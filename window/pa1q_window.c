@@ -1,0 +1,437 @@
+// pa1q window layout: the Mach-O parser, the ADT placeholder scan, and the boot_args.
+//
+// A line-for-line port of the checks Pagani's DarwinBoot.c makes (ParseKernel and
+// AdtNode), so the bare-metal loader rejects exactly what the only SM8750 loader
+// that has booted rejects. Freestanding: no libc, no allocation, no globals.
+#include "pa1q_window.h"
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd64(const uint8_t *p) {
+    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void wr64(uint8_t *p, uint64_t v) {
+    wr32(p, (uint32_t)v);
+    wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void zero(uint8_t *p, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) { p[i] = 0; }
+}
+
+static void copy(uint8_t *d, const uint8_t *s, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) { d[i] = s[i]; }
+}
+
+static uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+static int name_is(const uint8_t *name, uint32_t length, const char *s) {
+    uint32_t n = 0;
+
+    while (s[n] != 0) { n++; }
+    if (length != n + 1) { return 0; }
+    for (uint32_t i = 0; i <= n; i++) {
+        if (name[i] != (uint8_t)s[i]) { return 0; }
+    }
+    return 1;
+}
+
+// The 32-byte property name field, compared as a C string.
+static int field_is(const uint8_t *name32, const char *s) {
+    for (uint32_t i = 0; i < 32; i++) {
+        if (s[i] == 0) { return name32[i] == 0; }
+        if (name32[i] != (uint8_t)s[i]) { return 0; }
+    }
+    return 0;
+}
+
+int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *kernel) {
+    uint64_t offset;
+    uint64_t end;
+    uint32_t count;
+    int has_entry = 0;
+
+    if (image == 0 || kernel == 0) { return PA1Q_ERR_TRUNCATED; }
+    if (size < 32) { return PA1Q_ERR_TRUNCATED; }
+    if (rd32(image) != 0xfeedfacf || rd32(image + 4) != 0x0100000c ||
+        rd32(image + 8) != 0 || rd32(image + 12) != 2) {
+        return PA1Q_ERR_NOT_MACHO;
+    }
+    if (rd32(image + 20) > size - 32) { return PA1Q_ERR_COMMANDS; }
+
+    zero((uint8_t *)kernel, sizeof(*kernel));
+    count = rd32(image + 16);
+    end = 32 + rd32(image + 20);
+    offset = 32;
+
+    for (uint32_t index = 0; index < count; index++) {
+        uint32_t command;
+        uint32_t length;
+
+        if (end - offset < 8) { return PA1Q_ERR_COMMANDS; }
+        command = rd32(image + offset);
+        length = rd32(image + offset + 4);
+        if (length < 8 || (length & 7) || length > end - offset) { return PA1Q_ERR_COMMANDS; }
+
+        if (command == 0x19) { // LC_SEGMENT_64
+            struct pa1q_segment *segment;
+
+            if (length < 72 || rd32(image + offset + 64) > (length - 72) / 80) { return PA1Q_ERR_SEGMENT; }
+            if (rd64(image + offset + 32) == 0) { offset += length; continue; } // __PAGEZERO
+            if (kernel->count == PA1Q_MAX_SEGMENTS) { return PA1Q_ERR_SEGMENT; }
+
+            segment = &kernel->segments[kernel->count++];
+            segment->address = rd64(image + offset + 24);
+            segment->size = rd64(image + offset + 32);
+            segment->file_offset = rd64(image + offset + 40);
+            segment->file_size = rd64(image + offset + 48);
+            segment->protection = rd32(image + offset + 60);
+
+            if (segment->size > PA1Q_MAX_WINDOW ||
+                segment->address > ~(uint64_t)0 - segment->size ||
+                segment->file_size > segment->size ||
+                segment->file_offset > size ||
+                segment->file_size > size - segment->file_offset) {
+                return PA1Q_ERR_SEGMENT;
+            }
+        } else if (command == 5) { // LC_UNIXTHREAD
+            if (has_entry || length != 288 || rd32(image + offset + 8) != 6 ||
+                rd32(image + offset + 12) != 68) {
+                return PA1Q_ERR_ENTRY;
+            }
+            kernel->entry = rd64(image + offset + 272);
+            has_entry = 1;
+        }
+        offset += length;
+    }
+
+    if (offset != end || !has_entry || kernel->count == 0) { return PA1Q_ERR_COMMANDS; }
+
+    kernel->base = ~(uint64_t)0;
+    {
+        int executable = 0;
+
+        for (uint32_t index = 0; index < kernel->count; index++) {
+            struct pa1q_segment *segment = &kernel->segments[index];
+
+            if (segment->address < kernel->base) { kernel->base = segment->address; }
+            if (segment->address + segment->size > kernel->end) { kernel->end = segment->address + segment->size; }
+            if (kernel->entry >= segment->address &&
+                kernel->entry - segment->address < segment->file_size &&
+                (segment->protection & 4) != 0) {
+                executable = 1;
+            }
+            for (uint32_t other = 0; other < index; other++) {
+                const struct pa1q_segment *o = &kernel->segments[other];
+
+                if (segment->address < o->address + o->size &&
+                    o->address < segment->address + segment->size) {
+                    return PA1Q_ERR_OVERLAP;
+                }
+            }
+        }
+        if (!executable || (kernel->entry & 3) || (kernel->base & (PA1Q_PAGE - 1))) {
+            return PA1Q_ERR_ENTRY;
+        }
+    }
+    return PA1Q_OK;
+}
+
+struct adt_state {
+    uint64_t ramdisk;
+    uint64_t trust;
+    uint64_t memory;
+    uint64_t dram_base;
+    uint64_t dram_size;
+    int has_ramdisk;
+    int has_trust;
+    int has_memory;
+    int has_dram_base;
+    int has_dram_size;
+    int packed;
+};
+
+static int adt_node(const uint8_t *data, uint64_t size, uint64_t *offset, int depth, int parent,
+                    struct adt_state *state) {
+    uint32_t properties;
+    uint32_t children;
+    const uint8_t *name = 0;
+    uint32_t name_length = 0;
+    uint64_t ramdisk = 0;
+    uint64_t trust = 0;
+    uint64_t memory = 0;
+    uint64_t dram_base = 0;
+    uint64_t dram_size = 0;
+    int has_ramdisk = 0;
+    int has_trust = 0;
+    int has_memory = 0;
+    int has_dram_base = 0;
+    int has_dram_size = 0;
+    int path;
+
+    if (depth > 64 || size - *offset < 8) { return -1; }
+    properties = rd32(data + *offset);
+    children = rd32(data + *offset + 4);
+    *offset += 8;
+    if ((uint64_t)properties > (size - *offset) / 36) { return -1; }
+
+    for (uint32_t index = 0; index < properties; index++) {
+        const uint8_t *header;
+        uint32_t length;
+
+        if (size - *offset < 36) { return -1; }
+        header = data + *offset;
+        length = rd32(header + 32);
+        *offset += 36;
+        if (length > size - *offset) { return -1; }
+
+        if (field_is(header, "name")) {
+            if (name != 0) { return -1; }
+            name = data + *offset;
+            name_length = length;
+        }
+        if (field_is(header, "RAMDisk") || field_is(header, "PackedRAMDisk")) {
+            if (field_is(header, "PackedRAMDisk")) {
+                if (state->packed) { return -1; }
+                state->packed = 1;
+            }
+            if (has_ramdisk || length != 16) { return -1; }
+            has_ramdisk = 1;
+            ramdisk = *offset;
+        }
+        if (field_is(header, "TrustCache")) {
+            if (has_trust || length != 16) { return -1; }
+            has_trust = 1;
+            trust = *offset;
+        }
+        if (field_is(header, "darwinboot-memory-size")) {
+            if (has_memory || length != 8) { return -1; }
+            has_memory = 1;
+            memory = *offset;
+        }
+        if (field_is(header, "dram-base")) {
+            if (has_dram_base || length != 8) { return -1; }
+            has_dram_base = 1;
+            dram_base = *offset;
+        }
+        if (field_is(header, "dram-size")) {
+            if (has_dram_size || length != 8) { return -1; }
+            has_dram_size = 1;
+            dram_size = *offset;
+        }
+        *offset += length;
+        if ((*offset & 3) != 0) {
+            uint64_t aligned = (*offset + 3) & ~(uint64_t)3;
+
+            if (aligned > size) { return -1; }
+            *offset = aligned;
+        }
+    }
+
+    path = 3;
+    if (depth == 0) { path = 0; }
+    if (depth == 1 && parent == 0 && name != 0 && name_is(name, name_length, "chosen")) { path = 1; }
+    if (depth == 2 && parent == 1 && name != 0 && name_is(name, name_length, "memory-map")) { path = 2; }
+
+    if (path == 2 && has_ramdisk) {
+        if (state->has_ramdisk) { return -1; }
+        state->has_ramdisk = 1;
+        state->ramdisk = ramdisk;
+    }
+    if (path == 2 && has_trust) {
+        if (state->has_trust) { return -1; }
+        state->has_trust = 1;
+        state->trust = trust;
+    }
+    if (has_memory) {
+        if (path != 1 || state->has_memory) { return -1; }
+        state->has_memory = 1;
+        state->memory = memory;
+    }
+    if (has_dram_base) {
+        if (path != 1 || state->has_dram_base) { return -1; }
+        state->has_dram_base = 1;
+        state->dram_base = dram_base;
+    }
+    if (has_dram_size) {
+        if (path != 1 || state->has_dram_size) { return -1; }
+        state->has_dram_size = 1;
+        state->dram_size = dram_size;
+    }
+    if ((uint64_t)children > (size - *offset) / 8) { return -1; }
+    for (uint32_t index = 0; index < children; index++) {
+        if (adt_node(data, size, offset, depth + 1, path, state) != 0) { return -1; }
+    }
+    return 0;
+}
+
+int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out) {
+    struct adt_state state;
+    uint64_t offset = 0;
+
+    if (adt == 0 || out == 0) { return PA1Q_ERR_ADT; }
+    zero((uint8_t *)&state, sizeof(state));
+    if (adt_node(adt, size, &offset, 0, 0, &state) != 0) { return PA1Q_ERR_ADT; }
+    if (offset != size) { return PA1Q_ERR_ADT; }
+
+    zero((uint8_t *)out, sizeof(*out));
+    out->has_window_size = state.has_memory;
+    out->window_size = state.has_memory ? rd64(adt + state.memory) : 0;
+    out->has_ramdisk = state.has_ramdisk;
+    out->ramdisk_offset = state.ramdisk;
+    out->has_trust = state.has_trust;
+    out->trust_offset = state.trust;
+    out->has_dram_base = state.has_dram_base;
+    out->dram_base_offset = state.dram_base;
+    out->has_dram_size = state.has_dram_size;
+    out->dram_size_offset = state.dram_size;
+    out->packed = state.packed;
+    return PA1Q_OK;
+}
+
+static int window_size_valid(uint64_t size) {
+    return size >= PA1Q_MIN_WINDOW && size <= PA1Q_MAX_WINDOW && (size & (PA1Q_BLOCK - 1)) == 0;
+}
+
+int pa1q_layout(const uint8_t *image, uint64_t image_size,
+                const uint8_t *adt, uint64_t adt_size,
+                const uint8_t *ramdisk, uint64_t ramdisk_size,
+                const uint8_t *trust, uint64_t trust_size,
+                uint64_t window_base, uint64_t window_size,
+                const uint64_t video[6], const char *command_line,
+                uint8_t *window, struct pa1q_window *out) {
+    struct pa1q_kernel kernel;
+    struct pa1q_adt declarations;
+    uint64_t args;
+    uint64_t tree;
+    uint64_t ramdisk_address;
+    uint64_t ramdisk_bytes;
+    uint64_t trust_address;
+    uint64_t used;
+    uint8_t *args_bytes;
+    uint8_t *tree_bytes;
+    int status;
+
+    if (window == 0 || out == 0) { return PA1Q_ERR_WINDOW; }
+    status = pa1q_parse_kernel(image, image_size, &kernel);
+    if (status != PA1Q_OK) { return status; }
+    status = pa1q_scan_adt(adt, adt_size, &declarations);
+    if (status != PA1Q_OK) { return status; }
+
+    if (window_size == 0) {
+        window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
+    }
+    if (!window_size_valid(window_size)) { return PA1Q_ERR_WINDOW; }
+    if (declarations.has_window_size && declarations.window_size != window_size) { return PA1Q_ERR_WINDOW; }
+
+    // The caller and the tree must agree about the ramdisk, the trust cache and the
+    // DRAM pair, exactly as the UEFI loader requires.
+    if ((ramdisk != 0) != (ramdisk_size != 0)) { return PA1Q_ERR_ADT; }
+    if ((trust != 0) != (trust_size != 0)) { return PA1Q_ERR_ADT; }
+    if (ramdisk_size != 0) {
+        if (!declarations.has_ramdisk) { return PA1Q_ERR_ADT; }
+    } else if (declarations.has_ramdisk) {
+        return PA1Q_ERR_ADT;
+    }
+    if (trust_size != 0) {
+        if (!declarations.has_trust) { return PA1Q_ERR_ADT; }
+    } else if (declarations.has_trust) {
+        return PA1Q_ERR_ADT;
+    }
+    if (declarations.has_dram_base != declarations.has_dram_size) { return PA1Q_ERR_ADT; }
+    if (declarations.packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
+
+    args = align_up(window_base + (kernel.end - kernel.base), 16384);
+    tree = args + PA1Q_PAGE;
+    ramdisk_address = align_up(tree + adt_size, PA1Q_PAGE);
+    ramdisk_bytes = align_up(ramdisk_size, PA1Q_PAGE);
+    trust_address = ramdisk_address + ramdisk_bytes;
+    used = align_up(trust_address + trust_size, 16384) - window_base;
+    if (used > window_size - PA1Q_BLOCK) { return PA1Q_ERR_SPACE; }
+
+    zero(window, used);
+
+    for (uint32_t index = 0; index < kernel.count; index++) {
+        const struct pa1q_segment *segment = &kernel.segments[index];
+
+        copy(window + (segment->address - kernel.base),
+             image + segment->file_offset, segment->file_size);
+    }
+
+    args_bytes = window + (args - window_base);
+    wr16(args_bytes + 0x00, 2); // Revision
+    wr16(args_bytes + 0x02, 2); // Version
+    wr32(args_bytes + 0x04, 0); // Padding
+    wr64(args_bytes + 0x08, kernel.base);
+    wr64(args_bytes + 0x10, window_base);
+    wr64(args_bytes + 0x18, window_size);
+    wr64(args_bytes + 0x20, window_base + used);
+    for (int index = 0; index < 6; index++) {
+        wr64(args_bytes + 0x28 + index * 8, video[index]);
+    }
+    wr64(args_bytes + 0x60, kernel.base + (tree - window_base)); // DeviceTree, virtual
+    wr32(args_bytes + 0x68, (uint32_t)adt_size);
+    {
+        uint64_t index = 0;
+
+        if (command_line != 0) {
+            for (; command_line[index] != 0 && index < 1023; index++) {
+                args_bytes[0x6c + index] = (uint8_t)command_line[index];
+            }
+        }
+        args_bytes[0x6c + index] = 0;
+    }
+    wr64(args_bytes + 0x470, 0);
+    wr64(args_bytes + 0x478, window_size);
+
+    tree_bytes = window + (tree - window_base);
+    copy(tree_bytes, adt, adt_size);
+
+    if (declarations.has_dram_base) {
+        wr64(tree_bytes + declarations.dram_base_offset, window_base);
+    }
+    if (declarations.has_dram_size) {
+        wr64(tree_bytes + declarations.dram_size_offset, window_size);
+    }
+    if (ramdisk_size != 0) {
+        wr64(tree_bytes + declarations.ramdisk_offset, ramdisk_address);
+        wr64(tree_bytes + declarations.ramdisk_offset + 8, ramdisk_bytes);
+        copy(window + (ramdisk_address - window_base), ramdisk, ramdisk_size);
+    }
+    if (trust_size != 0) {
+        wr64(tree_bytes + declarations.trust_offset, trust_address);
+        wr64(tree_bytes + declarations.trust_offset + 8, trust_size);
+        copy(window + (trust_address - window_base), trust, trust_size);
+    }
+
+    out->physical_base = window_base;
+    out->window_size = window_size;
+    out->args = args;
+    out->tree = tree;
+    out->tree_size = adt_size;
+    out->ramdisk = ramdisk_size != 0 ? ramdisk_address : 0;
+    out->ramdisk_size = ramdisk_size != 0 ? ramdisk_bytes : 0;
+    out->trust = trust_size != 0 ? trust_address : 0;
+    out->trust_size = trust_size;
+    out->used = used;
+    out->entry = window_base + (kernel.entry - kernel.base);
+    out->device_tree = kernel.base + (tree - window_base);
+    return PA1Q_OK;
+}

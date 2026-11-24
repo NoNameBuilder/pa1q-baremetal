@@ -53,6 +53,7 @@ struct pa1q_adt {
     uint64_t dram_base_offset;
     int has_dram_size;
     uint64_t dram_size_offset;
+    int packed; // the ramdisk is DBRDISK1-packed (not expanded here)
 };
 
 struct pa1q_window {

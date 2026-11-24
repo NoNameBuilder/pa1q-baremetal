@@ -1,0 +1,293 @@
+// Host test for the pa1q window layout.
+//
+// Builds a synthetic arm64 Mach-O (two segments, an entry point) and a synthetic
+// Apple flat ADT (chosen > memory-map with RAMDisk and TrustCache placeholders,
+// plus darwinboot-memory-size and the dram pair), runs the same pa1q_layout() the
+// injector will call, and checks every byte it promises:
+//
+//   - the segment bytes land at window + (vmaddr - base)
+//   - boot_args has the Darwin 23 layout and the right addresses
+//   - the ADT placeholders become the physical ramdisk, trust cache and DRAM pair
+//
+// It also feeds the parser four bad images and requires the specific rejection, so
+// a green run is not a run that checks nothing.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pa1q_window.h"
+
+static int failures;
+
+#define CHECK(condition, message)                                            \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            printf("FAIL: %s\n", message);                                   \
+            failures++;                                                      \
+        }                                                                    \
+    } while (0)
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void put64(uint8_t *p, uint64_t v) {
+    put32(p, (uint32_t)v);
+    put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get64(const uint8_t *p) {
+    return (uint64_t)get32(p) | ((uint64_t)get32(p + 4) << 32);
+}
+
+#define TEXT_VMADDR 0xfffffff007004000ull
+#define TEXT_VMSIZE 0x10000ull
+#define TEXT_FILEOFF 0x1000ull
+#define TEXT_FILESIZE 0x8000ull
+#define DATA_VMADDR 0xfffffff007014000ull
+#define DATA_VMSIZE 0x8000ull
+#define DATA_FILEOFF 0x9000ull
+#define DATA_FILESIZE 0x4000ull
+#define LINK_VMADDR (DATA_VMADDR + DATA_VMSIZE)
+#define LINK_VMSIZE 0x2000ull
+#define ENTRY_VMADDR (TEXT_VMADDR + 0x800)
+#define IMAGE_SIZE 0xD000u
+
+static uint32_t segment(uint8_t *p, const char *name, uint64_t vmaddr, uint64_t vmsize,
+                        uint64_t fileoff, uint64_t filesize, uint32_t protection) {
+    memset(p, 0, 72);
+    put32(p + 0x00, 0x19); // LC_SEGMENT_64
+    put32(p + 0x04, 72);
+    memcpy(p + 0x08, name, strlen(name) < 16 ? strlen(name) : 16);
+    put64(p + 0x18, vmaddr);
+    put64(p + 0x20, vmsize);
+    put64(p + 0x28, fileoff);
+    put64(p + 0x30, filesize);
+    put32(p + 0x38, protection);
+    put32(p + 0x3c, protection);
+    put32(p + 0x40, 0);
+    put32(p + 0x44, 0);
+    return 72;
+}
+
+static void build_macho(uint8_t *image, uint64_t entry, uint64_t data_vmaddr) {
+    uint8_t *command = image + 32;
+    uint8_t *thread;
+
+    memset(image, 0, IMAGE_SIZE);
+    put32(image + 0x00, 0xfeedfacf);
+    put32(image + 0x04, 0x0100000c);
+    put32(image + 0x08, 0);
+    put32(image + 0x0c, 2);
+    put32(image + 0x10, 4);
+    put32(image + 0x14, 72 + 72 + 72 + 288);
+
+    command += segment(command, "__TEXT", TEXT_VMADDR, TEXT_VMSIZE, TEXT_FILEOFF, TEXT_FILESIZE, 5);
+    command += segment(command, "__DATA", data_vmaddr, DATA_VMSIZE, DATA_FILEOFF, DATA_FILESIZE, 3);
+    // A non-file-backed tail so the last segment ends 0x2000 into a 16 KiB block:
+    // the args alignment must round up, not fall on the segment end.
+    command += segment(command, "__LINKEDIT", LINK_VMADDR, LINK_VMSIZE, 0, 0, 1);
+
+    thread = command;
+    memset(thread, 0, 288);
+    put32(thread + 0x00, 5); // LC_UNIXTHREAD
+    put32(thread + 0x04, 288);
+    put32(thread + 0x08, 6);  // ARM_THREAD_STATE64
+    put32(thread + 0x0c, 68);
+    put64(thread + 272, entry);
+
+    for (uint64_t index = 0; index < TEXT_FILESIZE; index++) {
+        image[TEXT_FILEOFF + index] = (uint8_t)(0xa0 + (index & 0x1f));
+    }
+    for (uint64_t index = 0; index < DATA_FILESIZE; index++) {
+        image[DATA_FILEOFF + index] = (uint8_t)(0xb0 + (index & 0x0f));
+    }
+}
+
+struct adt_builder {
+    uint8_t bytes[8192];
+    uint64_t used;
+    uint64_t ramdisk_offset;
+    uint64_t trust_offset;
+    uint64_t dram_base_offset;
+    uint64_t dram_size_offset;
+};
+
+static void adt_u32(struct adt_builder *b, uint32_t v) {
+    put32(b->bytes + b->used, v);
+    b->used += 4;
+}
+
+static void adt_bytes(struct adt_builder *b, const void *p, uint32_t length) {
+    memcpy(b->bytes + b->used, p, length);
+    b->used += length;
+}
+
+static void adt_prop(struct adt_builder *b, const char *name, const void *value, uint32_t length) {
+    uint8_t field[32];
+
+    memset(field, 0, sizeof(field));
+    memcpy(field, name, strlen(name));
+    adt_bytes(b, field, 32);
+    adt_u32(b, length);
+    adt_bytes(b, value, length);
+    while ((b->used & 3) != 0) { b->bytes[b->used++] = 0; }
+}
+
+static void adt_node(struct adt_builder *b, const char *name, uint32_t properties, uint32_t children) {
+    adt_u32(b, properties);
+    adt_u32(b, children);
+    adt_prop(b, "name", name, (uint32_t)strlen(name) + 1);
+}
+
+static uint64_t build_adt(struct adt_builder *b) {
+    uint64_t zero = 0;
+    uint64_t window = PA1Q_DEFAULT_WINDOW;
+    uint64_t pair[2] = {0, 0};
+
+    memset(b, 0, sizeof(*b));
+
+    adt_node(b, "device-tree", 1, 1);
+
+    adt_node(b, "chosen", 4, 1);
+    adt_prop(b, "darwinboot-memory-size", &window, 8);
+    b->dram_base_offset = b->used + 32 + 4;
+    adt_prop(b, "dram-base", &zero, 8);
+    b->dram_size_offset = b->used + 32 + 4;
+    adt_prop(b, "dram-size", &zero, 8);
+
+    adt_node(b, "memory-map", 3, 0);
+    b->ramdisk_offset = b->used + 32 + 4;
+    adt_prop(b, "RAMDisk", &pair, 16);
+    b->trust_offset = b->used + 32 + 4;
+    adt_prop(b, "TrustCache", &pair, 16);
+
+    return b->used;
+}
+
+static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+int main(void) {
+    static uint8_t image[IMAGE_SIZE];
+    struct adt_builder adt;
+    uint8_t *window;
+    uint64_t adt_size;
+    uint32_t ramdisk[1024]; // 4 KiB, not a multiple of the page for the test
+    uint32_t trust[512];    // 2 KiB
+    uint64_t video[6] = {0x47000000, 1, 4320, 1080, 2340, 32};
+    const char *command_line = "-v serial=0 debug=0x14e";
+    const uint64_t window_base = 0x48000000;
+    struct pa1q_window layout;
+    struct pa1q_kernel kernel;
+    int status;
+
+    memset(ramdisk, 0x5a, sizeof(ramdisk));
+    memset(trust, 0x3c, sizeof(trust));
+
+    // A good image, parsed.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    status = pa1q_parse_kernel(image, IMAGE_SIZE, &kernel);
+    CHECK(status == PA1Q_OK, "a good Mach-O parses");
+    CHECK(kernel.count == 3, "three segments");
+    CHECK(kernel.base == TEXT_VMADDR, "base is __TEXT");
+    CHECK(kernel.end == LINK_VMADDR + LINK_VMSIZE, "end is the last segment");
+    CHECK(kernel.entry == ENTRY_VMADDR, "entry is LC_UNIXTHREAD's pc");
+
+    // The layout.
+    adt_size = build_adt(&adt);
+    window = malloc(PA1Q_DEFAULT_WINDOW);
+    if (window == 0) { printf("FAIL: no window\n"); return 1; }
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                         (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                         video, command_line, window, &layout);
+    CHECK(status == PA1Q_OK, "the window lays out");
+    if (status != PA1Q_OK) {
+        printf("FAIL: layout status %d\n", status);
+        free(window);
+        return 1;
+    }
+
+    uint64_t expect_args = align_up(window_base + (kernel.end - kernel.base), 16384);
+    uint64_t expect_tree = expect_args + PA1Q_PAGE;
+    uint64_t expect_ramdisk = align_up(expect_tree + adt_size, PA1Q_PAGE);
+    uint64_t expect_ramdisk_bytes = align_up(sizeof(ramdisk), PA1Q_PAGE);
+    uint64_t expect_trust = expect_ramdisk + expect_ramdisk_bytes;
+    uint64_t expect_used = align_up(expect_trust + sizeof(trust), 16384) - window_base;
+
+    CHECK(layout.physical_base == window_base, "physical base");
+    CHECK(layout.window_size == PA1Q_DEFAULT_WINDOW, "window size from the ADT");
+    CHECK(layout.args == expect_args, "args are 16 KiB aligned after the segments");
+    CHECK(layout.args % 16384 == 0, "args really are on a 16 KiB boundary");
+    CHECK(layout.tree == expect_tree, "the tree is one page after the args");
+    CHECK(layout.ramdisk == expect_ramdisk, "the ramdisk is page aligned after the tree");
+    CHECK(layout.ramdisk_size == expect_ramdisk_bytes, "the ramdisk is page padded");
+    CHECK(layout.trust == expect_trust, "the trust cache follows the ramdisk");
+    CHECK(layout.used == expect_used, "used is 16 KiB aligned");
+    CHECK(layout.entry == window_base + 0x800, "the physical entry");
+    CHECK(layout.device_tree == TEXT_VMADDR + (expect_tree - window_base), "the virtual tree address");
+
+    // Segment bytes.
+    CHECK(memcmp(window + 0, image + TEXT_FILEOFF, TEXT_FILESIZE) == 0, "__TEXT copied");
+    CHECK(memcmp(window + (DATA_VMADDR - TEXT_VMADDR), image + DATA_FILEOFF, DATA_FILESIZE) == 0,
+          "__DATA copied");
+
+    // boot_args.
+    const uint8_t *args = window + (layout.args - window_base);
+    CHECK(get32(args + 0x00) == 0x00020002 && get32(args + 0x04) == 0, "revision and version 2");
+    CHECK(get64(args + 0x08) == TEXT_VMADDR, "VirtualBase");
+    CHECK(get64(args + 0x10) == window_base, "PhysicalBase");
+    CHECK(get64(args + 0x18) == PA1Q_DEFAULT_WINDOW, "MemorySize");
+    CHECK(get64(args + 0x20) == window_base + expect_used, "TopOfKernelData");
+    CHECK(get64(args + 0x28) == video[0] && get64(args + 0x48) == video[4], "Video copied");
+    CHECK(get64(args + 0x60) == layout.device_tree, "DeviceTree");
+    CHECK(get32(args + 0x68) == adt_size, "DeviceTreeLength");
+    CHECK(strcmp((const char *)args + 0x6c, command_line) == 0, "CommandLine");
+    CHECK(get64(args + 0x470) == 0, "BootFlags");
+    CHECK(get64(args + 0x478) == PA1Q_DEFAULT_WINDOW, "MemorySizeActual");
+
+    // The ADT placeholders.
+    const uint8_t *tree = window + (layout.tree - window_base);
+    CHECK(get64(tree + adt.ramdisk_offset) == expect_ramdisk, "ADT RAMDisk address");
+    CHECK(get64(tree + adt.ramdisk_offset + 8) == expect_ramdisk_bytes, "ADT RAMDisk length");
+    CHECK(get64(tree + adt.trust_offset) == expect_trust, "ADT TrustCache address");
+    CHECK(get64(tree + adt.trust_offset + 8) == sizeof(trust), "ADT TrustCache length");
+    CHECK(get64(tree + adt.dram_base_offset) == window_base, "ADT dram-base");
+    CHECK(get64(tree + adt.dram_size_offset) == PA1Q_DEFAULT_WINDOW, "ADT dram-size");
+    CHECK(memcmp(window + (expect_ramdisk - window_base), ramdisk, sizeof(ramdisk)) == 0, "ramdisk bytes");
+    CHECK(memcmp(window + (expect_trust - window_base), trust, sizeof(trust)) == 0, "trust bytes");
+
+    // Negative controls: each bad image must be rejected by name.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x04, 0x0100000d); // cputype
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO, "wrong cputype rejected");
+
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x18, TEXT_VMADDR + 0x1000); // __TEXT overlaps __DATA
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_OVERLAP, "overlap rejected");
+
+    build_macho(image, ENTRY_VMADDR + 1, DATA_VMADDR); // entry not 4-byte aligned
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "unaligned entry rejected");
+
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, 0, 0,
+                         (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                         video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_ADT, "a trust cache the ADT does not name is rejected");
+
+    free(window);
+
+    if (failures != 0) {
+        printf("window: FAIL (%d)\n", failures);
+        return 1;
+    }
+    printf("window: PASS (layout, boot_args, ADT placeholders, four rejections)\n");
+    return 0;
+}
