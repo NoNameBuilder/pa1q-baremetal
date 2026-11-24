@@ -1,0 +1,97 @@
+// The pa1q window: the bytes an injector puts in RAM, and the boot_args XNU reads.
+//
+// This is the layout Pagani's UEFI loader (DarwinBoot.c) produces, and the one the
+// bare-metal track must reproduce without UEFI:
+//
+//   window base ─┬─ kernel segments, each at window + (vmaddr - kernel base)
+//                ├─ boot_args          (16 KiB aligned after the last segment)
+//                ├─ ADT / device tree  (one page after the args)
+//                ├─ ramdisk            (page aligned)
+//                └─ trust cache
+//
+// The code is freestanding: no libc, no globals, no allocation. The injector calls
+// pa1q_layout() on the window it has already claimed; the host test calls the same
+// function on a malloc'd buffer.
+#ifndef PA1Q_WINDOW_H
+#define PA1Q_WINDOW_H
+
+#include <stdint.h>
+
+#define PA1Q_BOOT_ARGS_SIZE 0x480
+#define PA1Q_PAGE           4096u
+#define PA1Q_BLOCK          (2u * 1024u * 1024u)
+#define PA1Q_DEFAULT_WINDOW 0x10000000ull // 256 MiB, DarwinBoot's default
+#define PA1Q_MIN_WINDOW     0x10000000ull
+#define PA1Q_MAX_WINDOW     0x200000000ull
+#define PA1Q_MAX_SEGMENTS   64
+
+struct pa1q_segment {
+    uint64_t address;
+    uint64_t size;
+    uint64_t file_offset;
+    uint64_t file_size;
+    uint32_t protection;
+};
+
+struct pa1q_kernel {
+    struct pa1q_segment segments[PA1Q_MAX_SEGMENTS];
+    uint32_t count;
+    uint64_t base;  // lowest vmaddr
+    uint64_t end;   // highest vmaddr + vmsize
+    uint64_t entry; // virtual entry point
+};
+
+// Where the ADT expects the loader to write a physical address and a length.
+struct pa1q_adt {
+    int has_window_size;
+    uint64_t window_size;
+    int has_ramdisk;
+    uint64_t ramdisk_offset; // into the ADT
+    int has_trust;
+    uint64_t trust_offset;
+    int has_dram_base;
+    uint64_t dram_base_offset;
+    int has_dram_size;
+    uint64_t dram_size_offset;
+};
+
+struct pa1q_window {
+    uint64_t physical_base;
+    uint64_t window_size;
+    uint64_t args;
+    uint64_t tree;
+    uint64_t tree_size;
+    uint64_t ramdisk;
+    uint64_t ramdisk_size;
+    uint64_t trust;
+    uint64_t trust_size;
+    uint64_t used;
+    uint64_t entry;         // physical entry
+    uint64_t device_tree;   // the virtual address boot_args carries
+};
+
+// Negative on failure; the value names the first check that failed.
+enum {
+    PA1Q_OK = 0,
+    PA1Q_ERR_TRUNCATED = -1,
+    PA1Q_ERR_NOT_MACHO = -2,
+    PA1Q_ERR_COMMANDS = -3,
+    PA1Q_ERR_SEGMENT = -4,
+    PA1Q_ERR_ENTRY = -5,
+    PA1Q_ERR_OVERLAP = -6,
+    PA1Q_ERR_WINDOW = -7,
+    PA1Q_ERR_ADT = -8,
+    PA1Q_ERR_SPACE = -9,
+};
+
+int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *kernel);
+int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
+int pa1q_layout(const uint8_t *image, uint64_t image_size,
+                const uint8_t *adt, uint64_t adt_size,
+                const uint8_t *ramdisk, uint64_t ramdisk_size,
+                const uint8_t *trust, uint64_t trust_size,
+                uint64_t window_base, uint64_t window_size,
+                const uint64_t video[6], const char *command_line,
+                uint8_t *window, struct pa1q_window *out);
+
+#endif

@@ -1,0 +1,6 @@
+# Build output: object files, ELFs, logs, compiled DTBs.
+out/
+*.o
+*.elf
+*.dtb
+*.log
