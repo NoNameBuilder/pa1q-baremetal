@@ -53,6 +53,10 @@ need 'qcom,mdss-dsi-panel-type = "dsi_cmd_mode";' 1 "command mode"
 # Panel reset line: TLMM gpio 98, active low.
 need 'qcom,platform-reset-gpio = <0x07 0x62 0x00>;' 1 "panel reset gpio 98"
 
+# Backlight range: the DCS dbv maximum and the level the bootloader starts at.
+need 'qcom,mdss-dsi-bl-max-level = <0xfff>;' 1 "backlight max 0xfff"
+need 'qcom,mdss-brightness-default-level = <0x9f6>;' 1 "backlight default 0x9f6"
+
 # Touch: STMicroelectronics on QUPv3 SE4, CS 51, irq 162, reset 161.
 need 'compatible = "stm_spi";' 1 "touch compatible stm_spi"
 need 'gpio_spi_cs = <0x07 0x33 0x00>;' 1 "touch CS gpio 51"

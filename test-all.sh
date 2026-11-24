@@ -6,6 +6,7 @@
 # window/  the Mach-O window layout, boot_args and ADT placeholders (host C)
 # adt/     the pa1q Apple device tree, encoded and decoded back (host C)
 # board/   the pa1q overlay compiles and its numbers are the ones measured (dtc)
+#          with PA1Q_DEVICE set, also that the kernel's board header agrees
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
 set -eu
 
@@ -15,6 +16,18 @@ fail=0
 "$here/window/test.sh" || fail=1
 "$here/adt/test.sh" || fail=1
 "$here/board/check.sh" || fail=1
+
+if [ -n "${PA1Q_DEVICE:-}" ]; then
+    "$here/board/check-kernel.sh" || fail=1
+else
+    echo "board: kernel constants skipped (set PA1Q_DEVICE to the kernel device repo)"
+fi
+
+if [ -n "${PA1Q_KERNEL:-}" ]; then
+    "$here/window/check-real.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
+else
+    echo "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)"
+fi
 
 if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1; then
     "$here/test.sh" || fail=1
