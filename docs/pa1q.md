@@ -1,6 +1,7 @@
 # pa1q bare metal: XNU on the SM-S931B's own hardware
 
-> **Status: scoping and host-side bring-up. Nothing in this file has run on the phone.** The hosted session
+> **Status: scoping and host-side bring-up. Nothing in this file has run on the phone; no boot has been
+> attempted.** The hosted session
 > ([s25.md](https://github.com/NoNameBuilder/OneiOS/blob/main/docs/s25.md)) is still the one that reaches
 > SpringBoard, and it stays the daily driver until this track reaches M3. The owner's call (2026-11-24):
 > bare-metal XNU, by a **kernel-only late load** — no UEFI, no fastboot, no partition writes, and a reboot is
@@ -92,7 +93,49 @@ bpp), reset `&tlmm 98 0`; touch `stm_spi` on QUPv3 SE4 `spi@a90000` with CS gpio
 4096x4096; rails vddio 1.8 V, vdd 1.0-1.1 V, vci 3.0 V, tvdd 1.8 V. So the board file no longer waits on a live
 `/proc/device-tree` pull.
 
-## 5. Milestones
+## 5. How we will know it boots
+
+A harness cannot answer this. The only thing that proves a boot is a boot, on the phone, with the image
+that would ship. Everything green in this repository today is evidence about *parts*, and saying which part
+each proves is the point of this section.
+
+**It has not booted. Not once, not even to a bar on the screen.** Today the tree cannot boot, because two of
+the things a boot needs do not exist yet: a kernel built for this board, and the ADT generator that gives it
+a device tree (the window lays out an ADT it is handed; nothing generates that tree from the DTS yet). Both
+are M0. Until M0 is done there is no image worth running.
+
+The ladder, bottom to top. Each rung is only allowed to claim what it actually tests:
+
+| Rung | State | Proves | Does **not** prove |
+|---|---|---|---|
+| Host: the stub under QEMU (`test.sh`) | green | `x0`-`x5`, the 0x480 `boot_args`, the branch, M/C off at the payload, the window flushed before the jump; and that forgetting M or C fails loudly | anything about SM8750. QEMU does not model the D-cache (the clean is a no-op there), the GIC, the timers, or the panel |
+| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, and four rejections | that the ADT describes *this* phone — that tree is not generated yet |
+| Host: the board overlay (`board/check.sh`) | green | the panel, touch and rail numbers are the ones in the phone's own firmware | that the panel lights. A correct DT entry is not a driver |
+| Phone: stub + a payload that paints the panel and halts | **not run** | the exploit's code execution reached the stub; the stub ran at EL1 with Linux's MMU on and then off; the jump into the window worked; the framebuffer address is right; the phone survives the handoff long enough to draw | that XNU starts. This is the first rung that is about the phone at all |
+| Phone: XNU, early boot with the UART | **not run** | the kernel entry, `boot_args` parsing, the platform layer, GIC and timer bring-up | display or touch |
+| Phone: M1 (display and touch) | **not run** | the first boot the owner asked for | anything past a probe screen |
+
+Rung 4 is the important one, and it is cheap: the stub already paints a blue bar over the top sixteenth of
+the framebuffer before it branches (that is why a black screen and a stub that never ran look different). It
+needs the injector and a framebuffer physical address — the bootloader's scanout, if it is still live when we
+jump, or a buffer we map ourselves. If it draws, the whole load path is real. If it does not, nothing above
+it matters yet.
+
+**The blind spot after Linux is gone.** There is no `printk` anymore. The GENI debug UART (`0x894000`,
+`serial0:115200n8`) is the only real log, and only if its pinmux is still what the bootloader left; otherwise
+the panel is the console, which is why the bar comes before the kernel. A bare-metal hang that produces
+nothing on either is the hard case, and the way to avoid it is to make rung 4 work before rung 5 is tried.
+
+**What the other SM8750 ports do and do not lend.** Pagani's OnePlus 13T reached system startup and touch on
+SM8750 with this kernel line — but through `fastboot boot`, which this phone does not have, and on a
+different board with a different panel and touch controller. dada and annibale boot through UEFI, which this
+phone also does not have. So the SoC layer is proven *somewhere*; it is not proven *here*, and none of them
+proves our load path.
+
+**What would change the answer fastest:** the bar on this phone's panel. Until that happens, "it will boot"
+is a design argument, not a result, and this file will keep saying so.
+
+## 6. Milestones
 
 | Milestone | Where | Done when |
 |---|---|---|
@@ -105,7 +148,7 @@ bpp), reset `&tlmm 98 0`; touch `stm_spi` on QUPv3 SE4 `spi@a90000` with CS gpio
 
 Each milestone is its own boot, and each boot ends in a power cycle, not a flash.
 
-## 6. Limits, stated plainly
+## 7. Limits, stated plainly
 
 - **Cellular** is not done on any SM8750 XNU port. The modem is a remoteproc (`mss@04080000`) that Android brings
   up with PIL and then speaks QMI to; that has to be reimplemented before a call is possible.
@@ -132,7 +175,7 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
   the trust cache. Pagani reaches that point from UEFI at EL2; this phone reaches it from Linux at EL1, which is the
   normal XNU entry. The stub is the first thing to write and the only piece with no prior art on this phone.
 
-## 7. Where the work starts
+## 8. Where the work starts
 
 0. The stub and its harness are in this repository (`test.sh`): a small EL1 host with the MMU and
    the caches on calls the stub, the stub drops both and branches into a payload that checks the ABI,
@@ -143,5 +186,9 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
    touch and rails; what the base tree adds is the SoC. No live phone pull is needed.
 2. Fetch and pin the SM8750 layer and the Pagani board as the base (`external/UniXNU`, schema 2), and write the
    `pa1q` board over it: SoC `sm8750`, 1080x2340 panel, `stm,stm_ts_spi`, UFS LUNs, the memory window.
-3. Build the kernel and payload on the host; check the emitted DT and the ADT against the numbers above.
-4. One phone boot: M1.
+3. Write the ADT generator: the window already consumes an Apple flat tree and rewrites its ramdisk, trust
+   cache and DRAM placeholders; what is missing is turning the board's DTS into that tree.
+4. Build the kernel and payload on the host; check the emitted DT and the ADT against the numbers above.
+5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). This
+   is the first run on the phone, and it needs the injector.
+6. Then XNU, early boot over the UART, and M1 (display and touch).
