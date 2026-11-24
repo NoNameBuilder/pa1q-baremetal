@@ -1,9 +1,13 @@
 # pa1q bare metal: XNU on the SM-S931B's own hardware
 
 > **Status: scoping and host-side bring-up. Nothing in this file has run on the phone.** The hosted session
-> ([s25.md](s25.md)) is still the one that reaches SpringBoard, and it stays the daily driver until this track
-> reaches M3. The owner's call (2026-11-24): bare-metal XNU, by a **kernel-only late load** — no UEFI, no
-> fastboot, no partition writes, and a reboot is the way back to One UI.
+> ([s25.md](https://github.com/NoNameBuilder/OneiOS/blob/main/docs/s25.md)) is still the one that reaches
+> SpringBoard, and it stays the daily driver until this track reaches M3. The owner's call (2026-11-24):
+> bare-metal XNU, by a **kernel-only late load** — no UEFI, no fastboot, no partition writes, and a reboot is
+> the way back to One UI.
+>
+> This repository is the bare-metal track on its own; the hosted port (the S25 and S24 Ultra trees) stays in
+> [NoNameBuilder/OneiOS](https://github.com/NoNameBuilder/OneiOS) and is not touched from here.
 
 ## 1. The model
 
@@ -18,7 +22,7 @@ What the phone-side loader must therefore provide, and nothing else:
 |---|---|
 | Entry | EL1, MMU off, D-cache off, one core running; the other seven parked (PSCI `CPU_OFF`, or spinning on a known address) |
 | Memory | one contiguous window XNU owns (Pagani runs a full system in 4 GiB), and the rest of RAM described as reserved so XNU never touches Android's remains |
-| Device tree | an FDT in Apple's shape, built from the phone's own DT plus the board overlay — the same tree `runtime/loader/src/machine.rs` already emits for the hosted board, so that code is the seed |
+| Device tree | an FDT in Apple's shape, built from the phone's own DT plus the board overlay — the same tree `runtime/loader/src/machine.rs` in NoNameBuilder/OneiOS already emits for the hosted board, so that code is the seed |
 | Boot args | `-v`, `debug=`, `serial=` as today |
 | Console | none from the firmware: the first output is the panel (M1) or the GENI debug UART (`0x894000`, below) as the fallback |
 | Return | nothing. The image lives in RAM, no flash is written, a power cycle brings One UI back |

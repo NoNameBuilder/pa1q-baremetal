@@ -62,5 +62,5 @@ Both run in about a second and need only `dtc`.
   `/reserved-memory`), not from a DTS, so they are not in this file; the window XNU owns is chosen
   by the loader, not by the board.
 - **The ADT.** This DTS is the hardware description; the Apple device tree XNU reads is generated
-  from it by the same code path as the hosted board (`runtime/loader/src/machine.rs`).
+  from it by the same code path as the hosted board (`runtime/loader/src/machine.rs` in NoNameBuilder/OneiOS).
 - **The injector.** See [../README.md](../README.md).
