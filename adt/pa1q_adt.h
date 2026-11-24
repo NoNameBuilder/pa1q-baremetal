@@ -1,0 +1,44 @@
+// The pa1q Apple device tree.
+//
+// This is the same tree shape the OnePlus 13T booted with (SM8750, Pagani's
+// DarwinBoot): one boot CPU, GICv3, the architecture timer, a Chosen node with
+// the 64-byte seed, the volatile NVRAM bank, the DRAM/window placeholders the
+// window writer fills, and the optional ramdisk and trust-cache pairs.
+//
+// Panel, touch and UFS are not DT-driven in the SM8750 XNU layer; those drivers
+// address the SoC through their own tables, which is why the 13T tree has no
+// nodes for them and still reached the display and touch bring-up.
+#ifndef PA1Q_ADT_TREE_H
+#define PA1Q_ADT_TREE_H
+
+#include <stdint.h>
+
+// SM8750: the same numbers the 13T's live.dtb exports for this SoC.
+#define PA1Q_GIC_BASE 0x16000000ull
+#define PA1Q_GIC_SIZE 0x00010000ull
+#define PA1Q_GICR_BASE 0x16080000ull
+#define PA1Q_GICR_SIZE 0x00200000ull
+#define PA1Q_GICR_STRIDE 0x00040000ull
+#define PA1Q_TIMEBASE 19200000u
+#define PA1Q_NVRAM_BYTES 8192u
+#define PA1Q_SEED_BYTES 64u
+
+struct pa1q_adt_params {
+    // The window the injector hands XNU. Must be 2 MiB aligned, 256 MiB..8 GiB.
+    uint64_t memory_size;
+    // 64 bytes from the kernel CSPRNG before Linux goes away.
+    const uint8_t *random_seed;
+    int trust_cache;
+    int ramdisk;
+    int packed_ramdisk; // requires ramdisk
+    // Defaults: "Samsung Galaxy S25 (SM-S931B)" and "SM-S931B".
+    const char *model;
+    const char *product;
+};
+
+// Encode into buffer[0..size). Returns 0 and sets *written, or -1 (invalid
+// parameters or the buffer is too small).
+int pa1q_adt_build(uint8_t *buffer, uint64_t size,
+                   const struct pa1q_adt_params *params, uint64_t *written);
+
+#endif

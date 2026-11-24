@@ -1,0 +1,192 @@
+// The pa1q Apple device tree. See pa1q_adt.h.
+#include "pa1q_adt.h"
+
+#include "adt.h"
+
+static const char default_model[] = "Samsung Galaxy S25 (SM-S931B)";
+static const char default_product[] = "SM-S931B";
+
+static void zero_bytes(uint8_t *at, uint64_t length) {
+    for (uint64_t index = 0; index < length; index++) { at[index] = 0; }
+}
+
+static void write_u16(uint8_t *at, uint16_t value) {
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
+}
+
+static void write_u32(uint8_t *at, uint32_t value) {
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
+    at[2] = (uint8_t)(value >> 16);
+    at[3] = (uint8_t)(value >> 24);
+}
+
+static uint32_t adler32(const uint8_t *data, uint64_t length) {
+    uint32_t a = 1;
+    uint32_t b = 0;
+
+    for (uint64_t index = 0; index < length; index++) {
+        a = (a + data[index]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+// One CHRP NVRAM header: 0x70, checksum, size/16, name[12].
+static void nvram_header(uint8_t *at, uint32_t size, const char *name) {
+    uint32_t checksum = 0;
+
+    zero_bytes(at, 16);
+    at[0] = 0x70;
+    write_u16(at + 2, (uint16_t)(size / 16));
+    for (uint32_t index = 0; name[index] != 0 && index < 12; index++) {
+        at[4 + index] = (uint8_t)name[index];
+    }
+    for (uint32_t index = 0; index < 16; index++) { checksum += at[index]; }
+    while (checksum > 255) { checksum = (checksum & 255) + (checksum >> 8); }
+    at[1] = (uint8_t)checksum;
+}
+
+static void nvram_bank(uint8_t *bank) {
+    zero_bytes(bank, PA1Q_NVRAM_BYTES);
+    nvram_header(bank, 32, "nvram");
+    nvram_header(bank + 32, 2064, "common");
+    nvram_header(bank + 2096, PA1Q_NVRAM_BYTES - 2096, "free");
+    write_u32(bank + 16, adler32(bank + 20, PA1Q_NVRAM_BYTES - 20));
+}
+
+static int memory_size_valid(uint64_t size) {
+    return size >= 0x10000000ull && size <= 0x200000000ull &&
+           (size & 0x1fffffull) == 0;
+}
+
+static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params,
+                  const uint8_t *bank) {
+    static const uint8_t empty_pair[16] = { 0 };
+
+    if (adt_begin(tree, "chosen") != 0) { return -1; }
+    if (adt_prop(tree, "random-seed", params->random_seed, PA1Q_SEED_BYTES) != 0) { return -1; }
+    if (adt_u32(tree, "nvram-bank-size", PA1Q_NVRAM_BYTES) != 0) { return -1; }
+    if (adt_u32(tree, "nvram-bank-count", 1) != 0) { return -1; }
+    if (adt_u32(tree, "nvram-current-bank", 0) != 0) { return -1; }
+    if (adt_prop(tree, "nvram-proxy-data", bank, PA1Q_NVRAM_BYTES) != 0) { return -1; }
+    if (adt_string(tree, "osenvironment", "main") != 0) { return -1; }
+    if (adt_string(tree, "crypto-hash-method", "sha2-384") != 0) { return -1; }
+    if (adt_u64(tree, "dram-base", 0) != 0) { return -1; }
+    if (adt_u64(tree, "dram-size", 0) != 0) { return -1; }
+    if (adt_u64(tree, "darwinboot-memory-size", params->memory_size) != 0) { return -1; }
+
+    // AppleImage4 expects the container even when it carries nothing.
+    if (adt_begin(tree, "memory-map") != 0) { return -1; }
+    if (params->trust_cache) {
+        if (adt_prop(tree, "TrustCache", empty_pair, sizeof(empty_pair)) != 0) { return -1; }
+    }
+    if (params->ramdisk) {
+        const char *name = params->packed_ramdisk ? "PackedRAMDisk" : "RAMDisk";
+
+        if (adt_prop(tree, name, empty_pair, sizeof(empty_pair)) != 0) { return -1; }
+    }
+    if (adt_end(tree) != 0) { return -1; }
+
+    if (adt_begin(tree, "manifest-properties") != 0) { return -1; }
+    if (adt_end(tree) != 0) { return -1; }
+
+    return adt_end(tree);
+}
+
+static int cpus(struct adt_builder *tree) {
+    if (adt_begin(tree, "cpus") != 0) { return -1; }
+    if (adt_begin(tree, "cpu0") != 0) { return -1; }
+    if (adt_string(tree, "state", "running") != 0) { return -1; }
+    if (adt_u32(tree, "reg", 0) != 0) { return -1; }
+    if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
+    if (adt_string(tree, "compatible", "arm,armv8") != 0) { return -1; }
+    if (adt_u32(tree, "timebase-frequency", PA1Q_TIMEBASE) != 0) { return -1; }
+    if (adt_end(tree) != 0) { return -1; }
+    return adt_end(tree);
+}
+
+static int arm_io(struct adt_builder *tree) {
+    // The 13T shipped these three u64s, not a 2/2-cell tuple: child base,
+    // parent base, span. XNU's ArmDTPlatform read them and booted, so the
+    // shape below is the measured one, not an inference from the cell counts.
+    uint8_t ranges[24];
+    uint8_t reg[32];
+
+    write_u32(ranges + 0, 0);
+    write_u32(ranges + 4, 0);
+    write_u32(ranges + 8, (uint32_t)PA1Q_GIC_BASE);
+    write_u32(ranges + 12, (uint32_t)(PA1Q_GIC_BASE >> 32));
+    write_u32(ranges + 16, (uint32_t)(PA1Q_GICR_BASE + PA1Q_GICR_SIZE - PA1Q_GIC_BASE));
+    write_u32(ranges + 20, (uint32_t)((PA1Q_GICR_BASE + PA1Q_GICR_SIZE - PA1Q_GIC_BASE) >> 32));
+
+    write_u32(reg + 0, 0);
+    write_u32(reg + 4, 0);
+    write_u32(reg + 8, (uint32_t)PA1Q_GIC_SIZE);
+    write_u32(reg + 12, (uint32_t)(PA1Q_GIC_SIZE >> 32));
+    write_u32(reg + 16, (uint32_t)(PA1Q_GICR_BASE - PA1Q_GIC_BASE));
+    write_u32(reg + 20, (uint32_t)((PA1Q_GICR_BASE - PA1Q_GIC_BASE) >> 32));
+    write_u32(reg + 24, (uint32_t)PA1Q_GICR_SIZE);
+    write_u32(reg + 28, (uint32_t)(PA1Q_GICR_SIZE >> 32));
+
+    if (adt_begin(tree, "arm-io") != 0) { return -1; }
+    if (adt_string(tree, "device_type", "arm-io") != 0) { return -1; }
+    if (adt_u32(tree, "#address-cells", 2) != 0) { return -1; }
+    if (adt_u32(tree, "#size-cells", 2) != 0) { return -1; }
+    if (adt_prop(tree, "ranges", ranges, sizeof(ranges)) != 0) { return -1; }
+    if (adt_begin(tree, "intc") != 0) { return -1; }
+    if (adt_string(tree, "compatible", "arm,gic-v3") != 0) { return -1; }
+    if (adt_prop(tree, "reg", reg, sizeof(reg)) != 0) { return -1; }
+    if (adt_u64(tree, "redistributor-stride", PA1Q_GICR_STRIDE) != 0) { return -1; }
+    if (adt_end(tree) != 0) { return -1; }
+    return adt_end(tree);
+}
+
+static int product(struct adt_builder *tree, const char *name) {
+    if (adt_begin(tree, "product") != 0) { return -1; }
+    if (adt_string(tree, "product-name", name) != 0) { return -1; }
+    if (adt_string(tree, "model", name) != 0) { return -1; }
+    return adt_end(tree);
+}
+
+int pa1q_adt_build(uint8_t *buffer, uint64_t size,
+                   const struct pa1q_adt_params *params, uint64_t *written) {
+    struct adt_builder tree;
+    uint8_t bank[PA1Q_NVRAM_BYTES];
+    const char *model;
+    const char *name;
+
+    if (written != 0) { *written = 0; }
+    if (buffer == 0 || params == 0 || written == 0) { return -1; }
+    if (params->random_seed == 0) { return -1; }
+    if (!memory_size_valid(params->memory_size)) { return -1; }
+    if (params->packed_ramdisk && !params->ramdisk) { return -1; }
+
+    model = params->model != 0 ? params->model : default_model;
+    name = params->product != 0 ? params->product : default_product;
+    nvram_bank(bank);
+
+    adt_init(&tree, buffer, size);
+    if (adt_begin(&tree, "device-tree") != 0) { return -1; }
+    if (adt_string(&tree, "model", model) != 0) { return -1; }
+    // One property, two NUL-terminated strings, as Apple's trees carry them.
+    if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) { return -1; }
+
+    if (chosen(&tree, params, bank) != 0) { return -1; }
+    if (cpus(&tree) != 0) { return -1; }
+    if (arm_io(&tree) != 0) { return -1; }
+
+    if (adt_begin(&tree, "defaults") != 0) { return -1; }
+    if (adt_u32(&tree, "sleep-disabled", 1) != 0) { return -1; }
+    if (adt_end(&tree) != 0) { return -1; }
+
+    if (adt_begin(&tree, "options") != 0) { return -1; }
+    if (adt_end(&tree) != 0) { return -1; }
+
+    if (product(&tree, name) != 0) { return -1; }
+    if (adt_end(&tree) != 0) { return -1; }
+
+    *written = adt_size(&tree);
+    return *written != 0 ? 0 : -1;
+}

@@ -1,0 +1,147 @@
+// Host tool: write a pa1q Apple device tree to a file.
+//
+//   adtgen --output pa1q.adt [--memory 0x10000000] [--trust] [--ramdisk [--packed]]
+//          [--seed HEX128] [--random]
+//
+// The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
+// which is what the injector does with get_random_bytes() on the phone.
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "pa1q_adt.h"
+
+static int read_random(uint8_t *seed) {
+    FILE *file = fopen("/dev/urandom", "rb");
+
+    if (file == NULL) { return -1; }
+    if (fread(seed, 1, PA1Q_SEED_BYTES, file) != PA1Q_SEED_BYTES) {
+        fclose(file);
+        return -1;
+    }
+    fclose(file);
+    return 0;
+}
+
+static int hex_nibble(char digit) {
+    if (digit >= '0' && digit <= '9') { return digit - '0'; }
+    if (digit >= 'a' && digit <= 'f') { return digit - 'a' + 10; }
+    if (digit >= 'A' && digit <= 'F') { return digit - 'A' + 10; }
+    return -1;
+}
+
+static int parse_seed(const char *text, uint8_t *seed) {
+    if (strlen(text) != PA1Q_SEED_BYTES * 2) { return -1; }
+    for (uint32_t index = 0; index < PA1Q_SEED_BYTES; index++) {
+        int high = hex_nibble(text[index * 2]);
+        int low = hex_nibble(text[index * 2 + 1]);
+
+        if (high < 0 || low < 0) { return -1; }
+        seed[index] = (uint8_t)((high << 4) | low);
+    }
+    return 0;
+}
+
+static int parse_size(const char *text, uint64_t *value) {
+    char *end = NULL;
+
+    errno = 0;
+    *value = strtoull(text, &end, 0);
+    return errno == 0 && end != text && *end == 0 ? 0 : -1;
+}
+
+static void usage(void) {
+    fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--trust] "
+                    "[--ramdisk [--packed]] [--seed HEX128] [--random]\n");
+}
+
+int main(int argc, char **argv) {
+    const char *output = NULL;
+    const char *seed_text = NULL;
+    const char *model = NULL;
+    const char *product = NULL;
+    uint8_t seed[PA1Q_SEED_BYTES];
+    struct pa1q_adt_params params;
+    uint8_t *buffer;
+    uint64_t size = 0;
+    FILE *file;
+
+    memset(&params, 0, sizeof(params));
+    params.memory_size = 0x10000000;
+
+    for (int index = 1; index < argc; index++) {
+        if (strcmp(argv[index], "--output") == 0 && index + 1 < argc) {
+            output = argv[++index];
+        } else if (strcmp(argv[index], "--memory") == 0 && index + 1 < argc) {
+            if (parse_size(argv[++index], &params.memory_size) != 0) {
+                fprintf(stderr, "adtgen: bad --memory\n");
+                return 2;
+            }
+        } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
+            seed_text = argv[++index];
+        } else if (strcmp(argv[index], "--model") == 0 && index + 1 < argc) {
+            model = argv[++index];
+        } else if (strcmp(argv[index], "--product") == 0 && index + 1 < argc) {
+            product = argv[++index];
+        } else if (strcmp(argv[index], "--trust") == 0) {
+            params.trust_cache = 1;
+        } else if (strcmp(argv[index], "--ramdisk") == 0) {
+            params.ramdisk = 1;
+        } else if (strcmp(argv[index], "--packed") == 0) {
+            params.packed_ramdisk = 1;
+        } else if (strcmp(argv[index], "--random") == 0) {
+            seed_text = NULL;
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (output == NULL) { usage(); return 2; }
+
+    if (seed_text != NULL) {
+        if (parse_seed(seed_text, seed) != 0) {
+            fprintf(stderr, "adtgen: --seed needs 128 hex digits\n");
+            return 2;
+        }
+    } else if (read_random(seed) != 0) {
+        perror("adtgen: /dev/urandom");
+        return 1;
+    }
+    params.random_seed = seed;
+    params.model = model;
+    params.product = product;
+
+    buffer = malloc(65536);
+    if (buffer == NULL) { perror("adtgen: malloc"); return 1; }
+    if (pa1q_adt_build(buffer, 65536, &params, &size) != 0) {
+        fprintf(stderr, "adtgen: the tree was rejected\n");
+        free(buffer);
+        return 1;
+    }
+
+    file = fopen(output, "wb");
+    if (file == NULL) {
+        perror(output);
+        free(buffer);
+        return 1;
+    }
+    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size) {
+        perror(output);
+        fclose(file);
+        free(buffer);
+        return 1;
+    }
+    fclose(file);
+
+    printf("adtgen: %llu bytes, %llu MiB window, seed %02x%02x%02x%02x..., "
+           "%s, %s\n",
+           (unsigned long long)size,
+           (unsigned long long)(params.memory_size >> 20), seed[0], seed[1],
+           seed[2], seed[3], params.trust_cache ? "trust cache" : "no trust cache",
+           params.ramdisk ? (params.packed_ramdisk ? "packed ramdisk" : "ramdisk")
+                          : "no ramdisk");
+    free(buffer);
+    return 0;
+}

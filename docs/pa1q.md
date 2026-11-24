@@ -99,18 +99,20 @@ A harness cannot answer this. The only thing that proves a boot is a boot, on th
 that would ship. Everything green in this repository today is evidence about *parts*, and saying which part
 each proves is the point of this section.
 
-**It has not booted. Not once, not even to a bar on the screen.** Today the tree cannot boot, because two of
-the things a boot needs do not exist yet: a kernel built for this board, and the ADT generator that gives it
-a device tree (the window lays out an ADT it is handed; nothing generates that tree from the DTS yet). Both
-are M0. Until M0 is done there is no image worth running.
+**It has not booted. Not once, not even to a bar on the screen.** Today the tree cannot boot, because one of
+the things a boot needs does not exist yet: a kernel built for this board. The other M0 piece, the Apple
+device tree XNU reads, now exists: `adt/` encodes it and a host decoder reads every byte back. A kernel is
+still M0. Until it exists there is no image worth running.
 
 The ladder, bottom to top. Each rung is only allowed to claim what it actually tests:
 
 | Rung | State | Proves | Does **not** prove |
 |---|---|---|---|
 | Host: the stub under QEMU (`test.sh`) | green | `x0`-`x5`, the 0x480 `boot_args`, the branch, M/C off at the payload, the window flushed before the jump; and that forgetting M or C fails loudly | anything about SM8750. QEMU does not model the D-cache (the clean is a no-op there), the GIC, the timers, or the panel |
-| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, and four rejections | that the ADT describes *this* phone — that tree is not generated yet |
+| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, and four rejections | that the tree describes *this* phone — the layout only rewrites a tree it is handed |
+| Host: the pa1q Apple DT (`adt/test.sh`) | green | the encoder emits the shape the 13T booted with, carrying this board's identity and SM8750's GIC, timer and boot CPU; the strict decoder reads all eleven nodes and every property back; the window's `pa1q_scan_adt` finds the placeholders; property padding is deterministic; bad windows, duplicate names, a 32-byte name and a sabotaged GIC all fail | that XNU accepts the tree on this phone. No XNU has read it yet |
 | Host: the board overlay (`board/check.sh`) | green | the panel, touch and rail numbers are the ones in the phone's own firmware | that the panel lights. A correct DT entry is not a driver |
+| Phone: EL1 code execution (`injector/`) | **reported** | our module passed the loader, its `init_module` ran at EL1, and it read and wrote kernel memory | that the handoff stub can be called from it, that the other CPUs can be parked, or anything about display. It touches no hardware |
 | Phone: stub + a payload that paints the panel and halts | **not run** | the exploit's code execution reached the stub; the stub ran at EL1 with Linux's MMU on and then off; the jump into the window worked; the framebuffer address is right; the phone survives the handoff long enough to draw | that XNU starts. This is the first rung that is about the phone at all |
 | Phone: XNU, early boot with the UART | **not run** | the kernel entry, `boot_args` parsing, the platform layer, GIC and timer bring-up | display or touch |
 | Phone: M1 (display and touch) | **not run** | the first boot the owner asked for | anything past a probe screen |
@@ -146,6 +148,10 @@ is a design argument, not a result, and this file will keep saying so.
 | **M4** — GPU | phone | Adreno 830 through `AdrenoPM4` + `ArmSmmu4K` + `NativeAdreno` + metal2vulkan; 120 Hz, no frame over budget |
 | **M5** — the rest | phone | audio (WCD9385/WSA8835), Bluetooth and Wi-Fi (WCN7850), camera, cellular last |
 
+**M0 is half done.** The Apple DT half is in `adt/`: it emits the 13T's proven shape with this board's
+identity and SM8750's GIC, timer and boot CPU, and a strict host decoder reads it back. The kernel half —
+the SM8750 layer built with a `pa1q` board — is not started here. That is the next thing a boot needs.
+
 Each milestone is its own boot, and each boot ends in a power cycle, not a flash.
 
 ## 7. Limits, stated plainly
@@ -162,8 +168,11 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
   can add `machine_kexec` — the reboot-into-a-new-kernel machinery is not compiled in. `CONFIG_DEVMEM` and
   `CONFIG_PROC_KCORE` are not set either, so userspace has no window onto physical memory. What is set: `MODULES=y`
   with `MODULE_SIG_FORCE=n` (and `is_module_sig_enforced()` returns 0), but `MODULE_SIG_PROTECT=y` and Samsung's
-  DEFEX sit in front of `init_module`/`finit_module` (`defex_syscall_enter`, its file-tailer check), so whether a
-  self-built `.ko` loads is a phone question, not a host one.
+  DEFEX sit in front of `init_module`/`finit_module` (`defex_syscall_enter`, its file-tailer check). That
+  question was answered on the phone on 2026-11-24: the owner's verdict is that a module we built ran its
+  `init_module` at EL1. It is the one in `injector/`, built against `android15-6.6` with the phone's own
+  `__versions` CRCs and a `struct module` layout identical to the phone's BTF. It printed to dmesg, read and
+  wrote kernel memory, and unloaded; it touched no hardware.
 
   The path that needs none of that is the code execution the exploit root already has: the jump is a **stub** that
   runs at EL1 with Linux's MMU on, parks the other seven CPUs, cleans the window, turns the MMU and caches off, and
@@ -186,9 +195,10 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
    touch and rails; what the base tree adds is the SoC. No live phone pull is needed.
 2. Fetch and pin the SM8750 layer and the Pagani board as the base (`external/UniXNU`, schema 2), and write the
    `pa1q` board over it: SoC `sm8750`, 1080x2340 panel, `stm,stm_ts_spi`, UFS LUNs, the memory window.
-3. Write the ADT generator: the window already consumes an Apple flat tree and rewrites its ramdisk, trust
-   cache and DRAM placeholders; what is missing is turning the board's DTS into that tree.
+3. The ADT generator is in `adt/`: `adt.c` writes Apple's flat tree, `pa1q_adt.c` is this board's tree
+   (the 13T's measured shape, SM8750's GIC and timer, this board's identity), and `adt/test.sh` decodes the
+   bytes back and runs the failure cases. It is C with no libc, so the injector can call it on the window.
 4. Build the kernel and payload on the host; check the emitted DT and the ADT against the numbers above.
-5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). This
-   is the first run on the phone, and it needs the injector.
+5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). The
+   EL1 probe is in `injector/`; copying the window and parking the CPUs are still to write.
 6. Then XNU, early boot over the UART, and M1 (display and touch).

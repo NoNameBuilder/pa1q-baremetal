@@ -1,0 +1,449 @@
+// Host checks for the flat device tree: decode it strictly, assert the pa1q
+// contract, and prove the failure paths fail.
+//
+//   adt-check                 run every check
+//   adt-check --parse FILE    decode FILE and print its paths
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "../window/pa1q_window.h"
+#include "adt.h"
+#include "pa1q_adt.h"
+
+#define MAX_NODES 32
+#define MAX_PROPS 24
+#define MAX_PATH 192
+#define ROOT "/device-tree"
+
+struct prop {
+    char name[32];
+    const uint8_t *value;
+    uint32_t length;
+};
+
+struct node {
+    char path[MAX_PATH];
+    struct prop props[MAX_PROPS];
+    uint32_t count;
+};
+
+struct tree {
+    struct node nodes[MAX_NODES];
+    uint32_t count;
+};
+
+static int failures;
+
+#define CHECK(condition, message)                                              \
+    do {                                                                       \
+        if (!(condition)) {                                                    \
+            fprintf(stderr, "adt: FAIL: %s (%s:%d)\n", message, __FILE__,     \
+                    __LINE__);                                                 \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+static uint32_t rd32(const uint8_t *at) {
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |
+           ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
+}
+
+static uint64_t rd64(const uint8_t *at) {
+    return (uint64_t)rd32(at) | ((uint64_t)rd32(at + 4) << 32);
+}
+
+static uint64_t align4(uint64_t value) { return (value + 3u) & ~(uint64_t)3u; }
+
+static struct node *find(struct tree *tree, const char *path) {
+    for (uint32_t index = 0; index < tree->count; index++) {
+        if (strcmp(tree->nodes[index].path, path) == 0) {
+            return &tree->nodes[index];
+        }
+    }
+    return NULL;
+}
+
+static struct prop *property(struct tree *tree, const char *path, const char *name) {
+    struct node *node = find(tree, path);
+
+    if (node == NULL) { return NULL; }
+    for (uint32_t index = 0; index < node->count; index++) {
+        if (strcmp(node->props[index].name, name) == 0) {
+            return &node->props[index];
+        }
+    }
+    return NULL;
+}
+
+static int parse_node(const uint8_t *data, uint64_t size, uint64_t *at,
+                      const char *parent, struct tree *tree, int depth) {
+    uint32_t props;
+    uint32_t children;
+    struct node *node;
+
+    if (depth > ADT_MAX_DEPTH || size - *at < 8) { return -1; }
+    props = rd32(data + *at);
+    children = rd32(data + *at + 4);
+    *at += 8;
+    if (props > MAX_PROPS || tree->count == MAX_NODES) { return -1; }
+
+    node = &tree->nodes[tree->count];
+    node->count = 0;
+    node->path[0] = 0;
+    for (uint32_t index = 0; index < props; index++) {
+        uint32_t length;
+        uint32_t name_length = 0;
+
+        if (size - *at < 36) { return -1; }
+        length = rd32(data + *at + 32);
+        if (length > size - *at - 36) { return -1; }
+        if (node->count == MAX_PROPS) { return -1; }
+
+        // The name is a NUL-terminated string inside name[32].
+        for (; name_length < 32 && data[*at + name_length] != 0; name_length++) { }
+        if (name_length == 32 || name_length == 0) { return -1; }
+        memcpy(node->props[node->count].name, data + *at, name_length);
+        node->props[node->count].name[name_length] = 0;
+        node->props[node->count].value = data + *at + 36;
+        node->props[node->count].length = length;
+        node->count++;
+        *at += 36 + align4(length);
+    }
+    if (node->count == 0 || strcmp(node->props[0].name, "name") != 0) { return -1; }
+    if (node->props[0].length == 0 ||
+        node->props[0].value[node->props[0].length - 1] != 0) { return -1; }
+    if (parent[0] == 0) {
+        snprintf(node->path, sizeof(node->path), "/%s", node->props[0].value);
+    } else {
+        snprintf(node->path, sizeof(node->path), "%s/%s", parent,
+                 node->props[0].value);
+    }
+    tree->count++;
+
+    for (uint32_t index = 0; index < children; index++) {
+        if (parse_node(data, size, at, node->path, tree, depth + 1) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int parse(const uint8_t *data, uint64_t size, struct tree *tree) {
+    uint64_t at = 0;
+
+    memset(tree, 0, sizeof(*tree));
+    if (parse_node(data, size, &at, "", tree, 0) != 0) { return -1; }
+    return at == size ? 0 : -1;
+}
+
+static int string_is(const struct prop *prop, const char *value) {
+    size_t length = strlen(value) + 1;
+
+    return prop != NULL && prop->length == length &&
+           memcmp(prop->value, value, length) == 0;
+}
+
+static uint32_t u32_of(const struct prop *prop) {
+    return prop != NULL && prop->length == 4 ? rd32(prop->value) : 0xffffffffu;
+}
+
+static uint64_t u64_of(const struct prop *prop) {
+    return prop != NULL && prop->length == 8 ? rd64(prop->value) : 0xffffffffffffffffull;
+}
+
+static uint32_t adler32(const uint8_t *data, uint64_t length) {
+    uint32_t a = 1;
+    uint32_t b = 0;
+
+    for (uint64_t index = 0; index < length; index++) {
+        a = (a + data[index]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static int nvram_ok(const uint8_t *bank, uint32_t length) {
+    static const uint32_t offsets[] = { 0, 32, 2096 };
+
+    if (length != PA1Q_NVRAM_BYTES) { return 0; }
+    for (uint32_t index = 0; index < 3; index++) {
+        uint32_t at = offsets[index];
+        uint32_t sum = 0;
+        uint32_t expected = bank[at + 1];
+
+        if (bank[at] != 0x70) { return 0; }
+        bank += at;
+        for (uint32_t byte = 0; byte < 16; byte++) {
+            sum += byte == 1 ? 0 : bank[byte];
+        }
+        while (sum > 255) { sum = (sum & 255) + (sum >> 8); }
+        if (sum != expected) { return 0; }
+        bank -= at;
+    }
+    return rd32(bank + 16) == adler32(bank + 20, length - 20);
+}
+
+static int build(uint8_t *buffer, uint64_t size, uint64_t memory, int trust,
+                 int ramdisk, int packed, uint64_t *written) {
+    uint8_t seed[PA1Q_SEED_BYTES];
+    struct pa1q_adt_params params;
+
+    for (uint32_t index = 0; index < PA1Q_SEED_BYTES; index++) {
+        seed[index] = (uint8_t)index;
+    }
+    memset(&params, 0, sizeof(params));
+    params.memory_size = memory;
+    params.random_seed = seed;
+    params.trust_cache = trust;
+    params.ramdisk = ramdisk;
+    params.packed_ramdisk = packed;
+    return pa1q_adt_build(buffer, size, &params, written);
+}
+
+static void check_tree(void) {
+    uint8_t buffer[65536];
+    uint64_t size = 0;
+    struct tree tree;
+    struct prop *prop;
+
+    memset(buffer, 0x5a, sizeof(buffer));
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, 0, &size) == 0,
+          "the 256 MiB tree builds");
+    CHECK(size > 0 && size <= 16384, "the tree stays under one 16 KiB page");
+    CHECK(parse(buffer, size, &tree) == 0, "the encoder's output parses back");
+
+    for (const char *const *path = (const char *const[]){
+             "/device-tree", ROOT "/chosen", ROOT "/chosen/memory-map",
+             ROOT "/chosen/manifest-properties", ROOT "/cpus", ROOT "/cpus/cpu0",
+             ROOT "/arm-io", ROOT "/arm-io/intc", ROOT "/defaults", ROOT "/options",
+             ROOT "/product", NULL };
+         *path != NULL; path++) {
+        CHECK(find(&tree, *path) != NULL, *path);
+    }
+
+    CHECK(string_is(property(&tree, ROOT, "model"),
+                    "Samsung Galaxy S25 (SM-S931B)"), "root model");
+    prop = property(&tree, ROOT, "compatible");
+    CHECK(prop != NULL && prop->length == 25 &&
+          memcmp(prop->value, "samsung,pa1q\0qcom,sm8750", 25) == 0,
+          "root compatible is the board and the SoC");
+
+    prop = property(&tree, ROOT "/chosen", "random-seed");
+    CHECK(prop != NULL && prop->length == PA1Q_SEED_BYTES, "seed is 64 bytes");
+    for (uint32_t index = 0; prop != NULL && index < PA1Q_SEED_BYTES; index++) {
+        if (prop->value[index] != (uint8_t)index) {
+            CHECK(0, "seed bytes are the caller's");
+            break;
+        }
+    }
+    CHECK(string_is(property(&tree, ROOT "/chosen", "osenvironment"), "main"),
+          "osenvironment");
+    CHECK(string_is(property(&tree, ROOT "/chosen", "crypto-hash-method"), "sha2-384"),
+          "crypto hash method");
+    CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 8192,
+          "nvram bank size");
+    CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-base")) == 0, "dram-base placeholder");
+    CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-size")) == 0, "dram-size placeholder");
+    CHECK(u64_of(property(&tree, ROOT "/chosen", "darwinboot-memory-size")) == 0x10000000,
+          "darwinboot-memory-size");
+    prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+    CHECK(prop != NULL && nvram_ok(prop->value, prop->length), "nvram proxy checksums");
+
+    prop = property(&tree, ROOT "/chosen/memory-map", "TrustCache");
+    CHECK(prop != NULL && prop->length == 16, "the trust cache pair is 16 bytes");
+    CHECK(property(&tree, ROOT "/chosen/memory-map", "RAMDisk") == NULL,
+          "no ramdisk pair without a ramdisk");
+
+    CHECK(u32_of(property(&tree, ROOT "/cpus/cpu0", "reg")) == 0, "cpu0 reg");
+    CHECK(string_is(property(&tree, ROOT "/cpus/cpu0", "state"), "running"), "cpu0 state");
+    CHECK(u32_of(property(&tree, ROOT "/cpus/cpu0", "timebase-frequency")) == 19200000,
+          "timebase");
+
+    prop = property(&tree, ROOT "/arm-io", "ranges");
+    CHECK(prop != NULL && prop->length == 24, "arm-io ranges is three cells");
+    CHECK(prop != NULL && rd64(prop->value) == 0, "ranges child base");
+    CHECK(prop != NULL && rd64(prop->value + 8) == 0x16000000ull, "ranges parent base");
+    CHECK(prop != NULL && rd64(prop->value + 16) == 0x00280000ull, "ranges span");
+
+    prop = property(&tree, ROOT "/arm-io/intc", "reg");
+    CHECK(prop != NULL && prop->length == 32, "intc reg is four cells");
+    CHECK(prop != NULL && rd64(prop->value) == 0, "GIC distributor base, child-relative");
+    CHECK(prop != NULL && rd64(prop->value + 8) == 0x00010000ull, "GIC distributor size");
+    CHECK(prop != NULL && rd64(prop->value + 16) == 0x00080000ull,
+          "GIC redistributor base, child-relative");
+    CHECK(prop != NULL && rd64(prop->value + 24) == 0x00200000ull,
+          "GIC redistributor size");
+    CHECK(u64_of(property(&tree, ROOT "/arm-io/intc", "redistributor-stride")) ==
+          0x00040000ull, "GIC redistributor stride");
+    CHECK(string_is(property(&tree, ROOT "/arm-io/intc", "compatible"), "arm,gic-v3"),
+          "GIC compatible");
+
+    CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "SM-S931B"),
+          "product name");
+    CHECK(string_is(property(&tree, ROOT "/product", "model"), "SM-S931B"), "product model");
+}
+
+static void check_determinism(void) {
+    uint8_t first[65536];
+    uint8_t second[65536];
+    uint64_t first_size = 0;
+    uint64_t second_size = 0;
+
+    // Different fill patterns, so a byte the encoder leaves uninitialised
+    // (property padding, above all) cannot pass as deterministic.
+    memset(first, 0xaa, sizeof(first));
+    memset(second, 0x55, sizeof(second));
+    CHECK(build(first, sizeof(first), 0x10000000, 1, 0, 0, &first_size) == 0,
+          "first build");
+    CHECK(build(second, sizeof(second), 0x10000000, 1, 0, 0, &second_size) == 0,
+          "second build");
+    CHECK(first_size == second_size && memcmp(first, second, first_size) == 0,
+          "the same inputs produce the same bytes");
+}
+
+static void check_scan(void) {
+    uint8_t buffer[65536];
+    uint64_t size = 0;
+    struct pa1q_adt adt;
+
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, 0, &size) == 0, "scan build");
+    CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "the window writer reads the tree");
+    CHECK(adt.has_window_size && adt.window_size == 0x10000000, "window size placeholder");
+    CHECK(adt.has_trust && adt.trust_offset != 0, "trust cache placeholder");
+    CHECK(!adt.has_ramdisk, "no ramdisk placeholder");
+    CHECK(adt.has_dram_base && adt.has_dram_size, "DRAM placeholders");
+    CHECK(!adt.packed, "dense by default");
+
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, 0, &size) == 0, "ramdisk build");
+    CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a ramdisk");
+    CHECK(adt.has_ramdisk && !adt.has_trust, "ramdisk only");
+
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, 1, &size) == 0, "packed build");
+    CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a packed ramdisk");
+    CHECK(adt.packed, "the packed name is reported");
+}
+
+static void check_rejections(void) {
+    uint8_t buffer[65536];
+    uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+    struct pa1q_adt_params params;
+    struct adt_builder builder;
+    uint64_t written = 1;
+
+    memset(&params, 0, sizeof(params));
+    params.memory_size = 0x10000000;
+    params.random_seed = seed;
+
+    CHECK(pa1q_adt_build(NULL, sizeof(buffer), &params, &written) != 0, "no buffer");
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), NULL, &written) != 0, "no params");
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, NULL) != 0, "no written");
+    params.random_seed = NULL;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "no seed");
+    params.random_seed = seed;
+    params.packed_ramdisk = 1;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "packed without ramdisk");
+
+    params.packed_ramdisk = 0;
+    params.memory_size = 0;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "zero window");
+    params.memory_size = 0x10100000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "unaligned window");
+    params.memory_size = 0x400000000ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "window too big");
+    params.memory_size = 0x10000000;
+
+    CHECK(pa1q_adt_build(buffer, 4096, &params, &written) != 0, "buffer too small");
+    CHECK(written == 0, "a rejected build reports no size");
+
+    // The builder itself. Each failure poisons its builder, so start fresh.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_prop(&builder, "orphan", "x", 1) != 0, "a property needs a node");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "name", 1) != 0, "name is reserved");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
+    CHECK(adt_u32(&builder, "value", 2) != 0, "duplicate property");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "abcdefghijklmnopqrstuvwxyz012345") != 0,
+          "a 32-byte name is too long");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_begin(&builder, "child") == 0, "open a child");
+    CHECK(adt_end(&builder) == 0, "close the child");
+    CHECK(adt_u32(&builder, "late", 1) != 0, "no properties after children");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
+    CHECK(adt_end(&builder) == 0, "close the root");
+    CHECK(adt_size(&builder) != 0, "a closed tree has a size");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "reopen a node");
+    CHECK(adt_size(&builder) == 0, "an open tree has no size");
+}
+
+static int print_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    uint8_t *buffer;
+    long length;
+    struct tree tree;
+
+    if (file == NULL) { perror(path); return 1; }
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        fclose(file);
+        return 1;
+    }
+    buffer = malloc((size_t)length);
+    if (buffer == NULL || fread(buffer, 1, (size_t)length, file) != (size_t)length) {
+        perror(path);
+        fclose(file);
+        free(buffer);
+        return 1;
+    }
+    fclose(file);
+    if (parse(buffer, (uint64_t)length, &tree) != 0) {
+        fprintf(stderr, "%s: not a flat device tree\n", path);
+        free(buffer);
+        return 1;
+    }
+    for (uint32_t index = 0; index < tree.count; index++) {
+        printf("%s\n", tree.nodes[index].path);
+    }
+    free(buffer);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--parse") == 0) {
+        return print_file(argv[2]);
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [--parse FILE]\n", argv[0]);
+        return 2;
+    }
+
+    check_tree();
+    check_determinism();
+    check_scan();
+    check_rejections();
+
+    if (failures != 0) {
+        fprintf(stderr, "adt: %d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("adt: pass\n");
+    return 0;
+}

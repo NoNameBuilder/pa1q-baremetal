@@ -4,3 +4,17 @@ out/
 *.elf
 *.dtb
 *.log
+
+# The injector's build products (source and build.sh are committed).
+injector/*.ko
+injector/*.full.ko
+injector/ko_img.h
+injector/pa1qload
+injector/pa1qload-static
+injector/*.cmd
+injector/*.mod
+injector/*.mod.c
+injector/modules.order
+injector/Module.symvers
+injector/.tmp_versions/
+injector/.*.cmd

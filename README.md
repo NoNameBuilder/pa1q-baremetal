@@ -9,7 +9,7 @@ the way iBoot does, with no UEFI and no flash. A reboot is the way back to One U
 measured load path are in [docs/pa1q.md](docs/pa1q.md).
 
 ```sh
-./test-all.sh     # window layout, board overlay, and the EL1 stub under QEMU
+./test-all.sh     # ADT, window layout, board overlay, and the EL1 stub under QEMU
 ```
 
 ## What is here
@@ -18,6 +18,8 @@ measured load path are in [docs/pa1q.md](docs/pa1q.md).
 |---|---|
 | `stub/entry.S` | the EL1 handoff: leaves Linux with the MMU and caches on, enters XNU with both off |
 | `harness/`, `test.sh` | an EL1 "Linux" and a payload that prove the stub's register and `boot_args` contract under QEMU |
+| `adt/` | the pa1q Apple device tree: a freestanding C encoder, this board's tree, and a strict host decoder |
+| `injector/` | the module that proved our code runs at EL1 on the phone, and the loader that stages it |
 | `board/` | the pa1q overlay (panel, touch, rails) measured from the phone's own firmware, and a `dtc` check |
 | `window/` | the Mach-O window layout, `boot_args` and ADT placeholders, with a host test |
 | `docs/pa1q.md` | the track: what is proven, what the phone's kernel allows, the milestones |
@@ -29,8 +31,8 @@ EL1 with the MMU and the caches off. It is the one piece with no prior art on th
 the same point from UEFI at EL2, and this phone has no UEFI and reaches it from Linux at EL1.
 
 It is not a kexec. The phone's own kernel has `CONFIG_KEXEC` off, no `/dev/mem` and no `/proc/kcore`
-(measured in `docs/pa1q.md`), so the jump is whatever code execution the root already has: a module
-that calls it, or an arbitrary-write injector that jumps to it.
+(measured in `docs/pa1q.md`), so the jump is the code execution the root already has. That is now a
+module: `injector/` is loaded on the phone and has run at EL1, with kernel read and write.
 
 | Register | Meaning |
 |---|---|
@@ -87,10 +89,30 @@ the ADT one page later, then the ramdisk and the trust cache, and fills every `b
 placeholder. `window/test.sh` builds a synthetic Mach-O and ADT, runs the same function, and checks
 every byte — plus four bad images that must be rejected by name.
 
+## The Apple device tree
+
+XNU does not read a Linux FDT. It reads Apple's flat tree: each node is a property count, a child count,
+then 32-byte-named properties, and every node's first property is its own name. `adt/adt.c` writes that
+format (freestanding: no libc, no allocation, no globals), `adt/pa1q_adt.c` is this board's tree, and
+`adt/gen.c` is the same encoder with a `main` for the host.
+
+The shape is not invented. It is the one the OnePlus 13T booted with on the same SM8750: one boot CPU,
+GICv3 at 0x16000000, the 19.2 MHz timer, a `chosen` node carrying the 64-byte seed, the volatile NVRAM
+bank, the DRAM and window placeholders the window writer fills, and the optional ramdisk and trust-cache
+pairs. Panel, touch and UFS are not DT-driven in the SM8750 XNU layer; the 13T's tree has no nodes for
+them and still reached the display and touch bring-up, so they are deliberately absent here too.
+
+`adt/test.sh` decodes the bytes back with a strict reader and checks every node and property, proves the
+same inputs produce the same bytes (with different fill patterns, so uninitialised padding cannot hide),
+feeds the tree to the window's `pa1q_scan_adt`, and runs the rejections: bad window sizes, a missing seed,
+a packed ramdisk without a ramdisk, a 32-byte property name, a duplicate property, a property after a
+child, and a buffer that is too small. Sabotaging the GIC address or the padding zeroing makes it fail,
+which is how we know the tests have teeth.
+
 ## Still to come
 
-- **The injector.** A module calling the stub, or the R/W path that writes it and jumps. Both use the
-  same stub; the difference is how the window is allocated and who parks the CPUs.
-- **The ADT generator.** The window lays out an ADT it is given; the tree XNU reads (Apple's flat
-  format) still has to be generated from the board's DTS.
+- **The kernel.** The remaining half of M0: the SM8750 XNU layer built with a `pa1q` board. Without it
+  there is nothing to jump to, so this is the next thing a boot needs.
+- **The handoff in the module.** The module now loads and runs at EL1; what it does not yet do is allocate
+  and fill the window, park the other seven CPUs, quiesce the display and UFS DMA, and call `pa1q_handoff`.
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
