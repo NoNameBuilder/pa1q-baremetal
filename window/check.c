@@ -175,6 +175,57 @@ static uint64_t build_adt(struct adt_builder *b) {
 
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
+static void check_window_choice(void) {
+    const uint64_t ram_start = 0x80000000ull;
+    const uint64_t ram_end = 0x380000000ull; // 12 GiB of RAM
+    const uint64_t size = PA1Q_DEFAULT_WINDOW;
+    struct pa1q_exclude exclude[4];
+    uint64_t base = 0;
+
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, &base) == PA1Q_OK,
+          "a window is chosen");
+    CHECK(base == 0x370000000ull, "the top of RAM is chosen first");
+
+    // An exclusion that covers the top 512 MiB pushes the window below it.
+    exclude[0].start = 0x360000000ull;
+    exclude[0].end = 0x380000000ull;
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 1, &base) == PA1Q_OK,
+          "a window below an exclusion");
+    CHECK(base == 0x350000000ull, "the window clears the top exclusion");
+
+    // Two exclusions: the second one, further down, is found after stepping.
+    exclude[1].start = 0x349000000ull;
+    exclude[1].end = 0x34A000000ull;
+    base = 0;
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 2, &base) == PA1Q_OK,
+          "a window below two exclusions");
+    CHECK(base + size <= exclude[1].start || base >= exclude[1].end,
+          "the window misses the lower exclusion");
+    CHECK(base + size <= exclude[0].start || base >= exclude[0].end,
+          "the window misses the upper exclusion");
+
+    // Every 2 MiB aligned candidate excluded: nothing fits.
+    exclude[0].start = ram_start;
+    exclude[0].end = ram_end;
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 1, &base) == PA1Q_ERR_WINDOW,
+          "a fully excluded map has no window");
+
+    // Too little RAM, a misaligned size and no output pointer are all refused.
+    CHECK(pa1q_choose_window(ram_start, ram_start + size - PA1Q_BLOCK, size, 0, 0, &base) ==
+              PA1Q_ERR_WINDOW,
+          "too little RAM is refused");
+    CHECK(pa1q_choose_window(ram_start, ram_end, size + 4096, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "a misaligned window size is refused");
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, 0) == PA1Q_ERR_WINDOW,
+          "a null output pointer is refused");
+
+    // A window that starts unaligned still steps down in 2 MiB units and stays in RAM.
+    CHECK(pa1q_choose_window(ram_start, ram_end - 4096, size, 0, 0, &base) == PA1Q_OK,
+          "an unaligned top still yields a window");
+    CHECK((base & (PA1Q_BLOCK - 1)) == 0, "the chosen window is 2 MiB aligned");
+    CHECK(base >= ram_start && base + size <= ram_end, "the chosen window is in RAM");
+}
+
 int main(void) {
     static uint8_t image[IMAGE_SIZE];
     struct adt_builder adt;
@@ -284,10 +335,12 @@ int main(void) {
 
     free(window);
 
+    check_window_choice();
+
     if (failures != 0) {
         printf("window: FAIL (%d)\n", failures);
         return 1;
     }
-    printf("window: PASS (layout, boot_args, ADT placeholders, four rejections)\n");
+    printf("window: PASS (layout, boot_args, ADT placeholders, four rejections, window choice)\n");
     return 0;
 }

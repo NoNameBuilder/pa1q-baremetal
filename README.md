@@ -89,6 +89,13 @@ the ADT one page later, then the ramdisk and the trust cache, and fills every `b
 placeholder. `window/test.sh` builds a synthetic Mach-O and ADT, runs the same function, and checks
 every byte — plus four bad images that must be rejected by name.
 
+`pa1q_choose_window` picks the window itself: the highest 2 MiB-aligned 256 MiB below the end of DRAM,
+stepping down past a short exclude list. `window/check-real.sh KERNEL ADT` runs the real kernel and the
+real tree through the same code, with the Sun map from the firmware (DRAM `0x80000000` to 14 GiB) and its
+reserved regions — gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC — as the
+exclusions. For the current kernel it chooses `0x370000000`, entry `0x370439488`, `boot_args`
+`0x371308000`, tree `0x371309000`, trust `0x37130c000`.
+
 ## The Apple device tree
 
 XNU does not read a Linux FDT. It reads Apple's flat tree: each node is a property count, a child count,

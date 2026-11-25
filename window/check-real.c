@@ -1,10 +1,13 @@
 // Lay out a real kernel image and a real ADT with the same code the injector runs.
 //
-//   check-real KERNEL ADT
+//   check-real KERNEL ADT [RAM_START RAM_END]
 //
-// KERNEL is the Mach-O the kernel build produced, ADT the tree adtgen emitted.
-// The only thing simulated is the trust-cache payload (the ADT's TrustCache entry
-// needs bytes, and the layout only cares about their size) and the window base.
+// KERNEL is the Mach-O the kernel build produced, ADT the tree adtgen emitted,
+// RAM_START/RAM_END the physical DRAM the module sees at run time (defaults are
+// the Sun map from the firmware: 0x80000000 to 14 GiB). The only thing simulated
+// is the trust-cache payload (the ADT's TrustCache entry needs bytes, and the
+// layout only cares about their size); the window is chosen exactly as the
+// module chooses it, against the firmware's reserved regions.
 //
 // Prints the numbers the EL1 module will use and fails if the window cannot hold
 // the image. Nothing here touches a phone.
@@ -13,6 +16,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The reserved-memory nodes of the Sun SoC tree (dtb_9 of the vendor_boot
+// DTBs): gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC.
+// The chosen window must miss all of them.
+static const struct pa1q_exclude reserved[] = {
+    {0x80000000ull, 0x81200000ull},                    // gunyah_hyp
+    {0x8ba00000ull, 0x8ba00000ull + 0x0f600000ull},    // mpss
+    {0x9ee00000ull, 0x9ee00000ull + 0x03a80000ull},    // adspslpi
+    {0xb8000000ull, 0xb8000000ull + 0x001c0000ull},    // xbl_ramdump
+    {0xd8000000ull, 0xd8000000ull + 0x00600000ull},    // tz_merged
+    {0xf3800000ull, 0xf3800000ull + 0x04400000ull},    // trust_ui_vm
+    {0xff800000ull, 0xff800000ull + 0x00800000ull},    // llcc_lpi
+};
 
 static uint8_t *slurp(const char *path, uint64_t *size) {
     FILE *file = fopen(path, "rb");
@@ -37,7 +53,6 @@ static uint8_t *slurp(const char *path, uint64_t *size) {
 }
 
 int main(int argc, char **argv) {
-    static const uint64_t window_base = 0x48000000ull;
     static uint64_t video[6];
     uint8_t *image;
     uint8_t *adt;
@@ -46,14 +61,21 @@ int main(int argc, char **argv) {
     uint64_t image_size = 0;
     uint64_t adt_size = 0;
     uint64_t window_size;
+    uint64_t ram_start = 0x80000000ull;
+    uint64_t ram_end = 0x380000000ull; // 14 GiB, where the Sun map ends
+    uint64_t window_base = 0;
     struct pa1q_adt declarations;
     struct pa1q_window layout;
     struct pa1q_kernel kernel;
     int status;
 
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s KERNEL ADT\n", argv[0]);
+    if (argc != 3 && argc != 5) {
+        fprintf(stderr, "usage: %s KERNEL ADT [RAM_START RAM_END]\n", argv[0]);
         return 2;
+    }
+    if (argc == 5) {
+        ram_start = strtoull(argv[3], 0, 0);
+        ram_end = strtoull(argv[4], 0, 0);
     }
     image = slurp(argv[1], &image_size);
     adt = slurp(argv[2], &adt_size);
@@ -71,6 +93,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
+    status = pa1q_choose_window(ram_start, ram_end, window_size, reserved,
+                                sizeof(reserved) / sizeof(reserved[0]), &window_base);
+    if (status != PA1Q_OK) {
+        fprintf(stderr, "window: no clear %llu-byte window in [%llx, %llx)\n",
+                (unsigned long long)window_size, (unsigned long long)ram_start,
+                (unsigned long long)ram_end);
+        return 1;
+    }
     window = malloc((size_t)window_size);
     trust = malloc(4096);
     if (window == 0 || trust == 0) {
@@ -78,7 +108,6 @@ int main(int argc, char **argv) {
         return 1;
     }
     memset(trust, 0x5a, 4096);
-    video[0] = window_base; // the frame the caller passes; 0 means none
     status = pa1q_layout(image, image_size, adt, adt_size, 0, 0, trust, 4096,
                          window_base, window_size, video, "-v", window, &layout);
     if (status != PA1Q_OK) {

@@ -99,17 +99,19 @@ A harness cannot answer this. The only thing that proves a boot is a boot, on th
 that would ship. Everything green in this repository today is evidence about *parts*, and saying which part
 each proves is the point of this section.
 
-**It has not booted. Not once, not even to a bar on the screen.** Today the tree cannot boot, because one of
-the things a boot needs does not exist yet: a kernel built for this board. The other M0 piece, the Apple
-device tree XNU reads, now exists: `adt/` encodes it and a host decoder reads every byte back. A kernel is
-still M0. Until it exists there is no image worth running.
+**It has not booted. Not once, not even to a bar on the screen.** The first kernel built for this board
+now exists: `enc3l` links `kernel.macho` (18,960,768 bytes, 10 segments, sha256 `e06d97f6…`), and
+`window/check-real.sh` lays it out against a real tree. It still has not run on the phone, which is the
+only thing that counts. The Apple device tree also exists: `adt/` encodes it and a host decoder reads
+every byte back. There is now an image worth running; there has been no run.
 
 The ladder, bottom to top. Each rung is only allowed to claim what it actually tests:
 
 | Rung | State | Proves | Does **not** prove |
 |---|---|---|---|
 | Host: the stub under QEMU (`test.sh`) | green | `x0`-`x5`, the 0x480 `boot_args`, the branch, M/C off at the payload, the window flushed before the jump; and that forgetting M or C fails loudly | anything about SM8750. QEMU does not model the D-cache (the clean is a no-op there), the GIC, the timers, or the panel |
-| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, and four rejections | that the tree describes *this* phone — the layout only rewrites a tree it is handed |
+| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, four rejections, and the window choice (top of RAM first, past each excluded range) | that the tree describes *this* phone — the layout only rewrites a tree it is handed |
+| Host: the real kernel and tree (`window/check-real.sh`) | green | the linked `kernel.macho` parses into 10 segments, the chosen window `0x370000000`…`0x380000000` misses every reserved region of the Sun tree, and the image, `boot_args`, ADT and trust cache fit in 19,988,480 bytes of it | that the phone's DRAM is where the firmware map says, or that the chosen top of RAM is free of live DMA at the moment of the jump |
 | Host: the pa1q Apple DT (`adt/test.sh`) | green | the encoder emits the shape the 13T booted with, carrying this board's identity and SM8750's GIC, timer and boot CPU; the strict decoder reads all eleven nodes and every property back; the window's `pa1q_scan_adt` finds the placeholders; property padding is deterministic; bad windows, duplicate names, a 32-byte name and a sabotaged GIC all fail | that XNU accepts the tree on this phone. No XNU has read it yet |
 | Host: the board overlay (`board/check.sh`) | green | the panel, touch and rail numbers are the ones in the phone's own firmware | that the panel lights. A correct DT entry is not a driver |
 | Phone: EL1 code execution (`injector/`) | **reported** | our module passed the loader, its `init_module` ran at EL1, and it read and wrote kernel memory | that the handoff stub can be called from it, that the other CPUs can be parked, or anything about display. It touches no hardware |

@@ -310,6 +310,44 @@ static int window_size_valid(uint64_t size) {
     return size >= PA1Q_MIN_WINDOW && size <= PA1Q_MAX_WINDOW && (size & (PA1Q_BLOCK - 1)) == 0;
 }
 
+static int ranges_overlap(uint64_t start, uint64_t size, uint64_t other, uint64_t other_size) {
+    return start < other + other_size && other < start + size;
+}
+
+int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
+                       const struct pa1q_exclude *exclude, uint32_t count,
+                       uint64_t *base) {
+    uint64_t candidate;
+
+    if (base == 0 || (exclude == 0 && count != 0)) { return PA1Q_ERR_WINDOW; }
+    if (!window_size_valid(size) || memory_start >= memory_end) { return PA1Q_ERR_WINDOW; }
+    if (memory_end - memory_start < size) { return PA1Q_ERR_WINDOW; }
+
+    // The top of RAM first, then a 2 MiB step down: the exclude list is short
+    // (a module, a stack, page tables), so the loop ends in a few iterations.
+    candidate = (memory_end - size) & ~(PA1Q_BLOCK - 1);
+    for (;;) {
+        int clear = 1;
+
+        if (candidate < memory_start) { break; }
+        for (uint32_t index = 0; index < count; index++) {
+            if (exclude[index].end <= exclude[index].start) { continue; }
+            if (ranges_overlap(candidate, size, exclude[index].start,
+                               exclude[index].end - exclude[index].start)) {
+                clear = 0;
+                break;
+            }
+        }
+        if (clear) {
+            *base = candidate;
+            return PA1Q_OK;
+        }
+        if (candidate < PA1Q_BLOCK) { break; }
+        candidate -= PA1Q_BLOCK;
+    }
+    return PA1Q_ERR_WINDOW;
+}
+
 int pa1q_layout(const uint8_t *image, uint64_t image_size,
                 const uint8_t *adt, uint64_t adt_size,
                 const uint8_t *ramdisk, uint64_t ramdisk_size,

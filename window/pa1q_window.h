@@ -19,7 +19,7 @@
 
 #define PA1Q_BOOT_ARGS_SIZE 0x480
 #define PA1Q_PAGE           4096u
-#define PA1Q_BLOCK          (2u * 1024u * 1024u)
+#define PA1Q_BLOCK          (2ull * 1024u * 1024u)
 #define PA1Q_DEFAULT_WINDOW 0x10000000ull // 256 MiB, DarwinBoot's default
 #define PA1Q_MIN_WINDOW     0x10000000ull
 #define PA1Q_MAX_WINDOW     0x200000000ull
@@ -85,8 +85,23 @@ enum {
     PA1Q_ERR_SPACE = -9,
 };
 
+// A physical range the window must not cover: the caller's own code, stack and
+// page tables are the ones that matter (the window overwrites everything else).
+struct pa1q_exclude {
+    uint64_t start;
+    uint64_t end; // exclusive
+};
+
 int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *kernel);
 int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
+
+// Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
+// does not intersect any exclude range. The late load has no memory manager to
+// ask: this is how the injector stays out of its own way.
+int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
+                       const struct pa1q_exclude *exclude, uint32_t count,
+                       uint64_t *base);
+
 int pa1q_layout(const uint8_t *image, uint64_t image_size,
                 const uint8_t *adt, uint64_t adt_size,
                 const uint8_t *ramdisk, uint64_t ramdisk_size,
