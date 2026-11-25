@@ -144,13 +144,15 @@ static void *idmap_alloc(void *arg)
 }
 
 // The bootloader leaves the panel showing its own splash in a reserved region
-// it adds to the tree as /reserved-memory/cont_splash_region -- the node the
-// vendor's display driver maps for continuous splash. It is not in the static
-// DTBs (the bootloader patches it in), so ask the live tree rather than carry
-// an address that would be wrong on another build.
+// it adds to the tree -- the node the vendor's display driver maps for
+// continuous splash. It is not in the static DTBs (the bootloader patches it
+// in), so ask the live tree rather than carry an address that would be wrong
+// on another build. The node's name and label have not stayed the same: this
+// firmware names it "splash_region" and labels it "cont_splash_region", so
+// match either, by name or by the label the display driver looks for.
 static int find_splash(uint64_t *pa, uint64_t *size)
 {
-    struct device_node *parent, *node;
+    struct device_node *parent, *node = NULL;
     struct resource resource;
     int status;
 
@@ -158,7 +160,13 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     if (!parent) {
         return -ENOENT;
     }
-    node = of_find_node_by_name(parent, "cont_splash_region");
+    for_each_child_of_node(parent, node) {
+        if (of_node_name_eq(node, "splash_region") ||
+            of_node_name_eq(node, "cont_splash_region") ||
+            of_property_match_string(node, "label", "cont_splash_region") >= 0) {
+            break;
+        }
+    }
     of_node_put(parent);
     if (!node) {
         return -ENOENT;

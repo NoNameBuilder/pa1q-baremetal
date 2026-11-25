@@ -130,9 +130,9 @@ The ladder, bottom to top. Each rung is only allowed to claim what it actually t
 Rung 4 is the important one, and it is cheap: the stub already paints a blue bar over the top sixteenth of
 the framebuffer before it branches (that is why a black screen and a stub that never ran look different). It
 needs the injector and the bootloader's scanout, which the module now finds itself in the live tree
-(`/reserved-memory/cont_splash_region`, the node the vendor's `sde` driver maps for continuous splash) and
-paints through a write-combining mapping; `--fb` still forces an address. If it draws, the whole load path is
-real. If it does not, nothing above it matters yet.
+(`/reserved-memory/splash_region`, labelled `cont_splash_region`, the node the vendor's `sde` driver maps
+for continuous splash) and paints through a write-combining mapping; `--fb` still forces an address. If it
+draws, the whole load path is real. If it does not, nothing above it matters yet.
 
 **The blind spot after Linux is gone.** There is no `printk` anymore. The GENI debug UART (`0x894000`,
 `serial0:115200n8`) is the only real log, and only if its pinmux is still what the bootloader left; otherwise

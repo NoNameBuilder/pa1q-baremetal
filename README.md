@@ -120,7 +120,7 @@ exclusions. For the current kernel it chooses `0x370000000`, entry `0x370439488`
 `window/pa1q_video.c` is the module's decision about the bar's frame, and the same file the host test
 runs. It applies the panel defaults (1080x2340x4), refuses a stride shorter than its own row, refuses a
 tree region that cannot hold one frame, and refuses a frame that would land in the window or on the
-stub's stack — so a wrong `cont_splash_region` is dropped, not painted over the payload. It also emits
+stub's stack — so a wrong splash region is dropped, not painted over the payload. It also emits
 the `Video[6]` block `boot_args` carries. `window/video-check.c` covers each of those cases, including
 the one-byte boundary on both sides of the stack reserve.
 
@@ -177,6 +177,6 @@ loader compares only `SMP preempt mod_unload modversions aarch64`, which is what
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
 - **The framebuffer address.** Android owns the panel's scanout. The bar uses the bootloader's
   continuous-splash region, and the module reads it from the live tree
-  (`/reserved-memory/cont_splash_region`) because the bootloader adds that node itself; the static
-  firmware only carries the sibling `disp_rdump_region@FC800000` in `xbl_config_a`. `--fb` still forces
-  an address.
+  (`/reserved-memory/splash_region`, whose `label` is `cont_splash_region`) because the bootloader adds
+  that node itself; the static firmware only carries the sibling `disp_rdump_region@FC800000` in
+  `xbl_config_a`. `--fb` still forces an address.
