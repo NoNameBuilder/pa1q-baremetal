@@ -153,5 +153,8 @@ loader compares only `SMP preempt mod_unload modversions aarch64`, which is what
   and the layout are proven on the host, and the stub is proven under QEMU. The module has not yet entered
   it on the phone.
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
-- **The framebuffer address.** Android owns the panel's scanout; the bar needs the physical address the
-  bootloader handed the splash, from the graphics DTB in `vm-bootsys_a`, before `--fb` can be passed.
+- **The framebuffer address.** Android owns the panel's scanout. The bar uses the bootloader's
+  continuous-splash region, and the module reads it from the live tree
+  (`/reserved-memory/cont_splash_region`) because the bootloader adds that node itself; the static
+  firmware only carries the sibling `disp_rdump_region@FC800000` in `xbl_config_a`. `--fb` still forces
+  an address.
