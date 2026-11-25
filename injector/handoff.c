@@ -117,6 +117,10 @@ static struct {
 } reservations[RESERVE_MAX];
 static int reservation_count;
 
+// The scratch bound is computed from the kernel's segment span. The parse
+// structure is ~2.5 KiB, too large for init_module's 2 KiB stack frame.
+static struct pa1q_kernel scratch_probe;
+
 void pa1q_enter(unsigned long ttbr0, unsigned long t0sz, const void *jump) __noreturn;
 
 struct pa1q_jump {
@@ -607,7 +611,28 @@ static int __init pa1q_handoff_init(void)
     // Lay the window out once in scratch: every rejection happens here, before
     // any memory is taken and before the CPUs are parked, so a bad image never
     // leaves the phone frozen.
-    scratch = vmalloc(size);
+    //
+    // The scratch only has to hold the bytes pa1q_layout() writes (segments,
+    // boot_args, ADT, ramdisk, trust), not the whole window. Sizing it to
+    // `size` pinned 256 MiB of unmovable pages immediately before the scan
+    // below, and those pages land inside the ~22 MB ranges it asks the
+    // allocator for -- on a running phone that alone can make every candidate
+    // fail. Bound it by the kernel span plus the inputs and alignment.
+    {
+        uint64_t scratch_size;
+
+        status = pa1q_parse_kernel(image, image_len, &scratch_probe);
+        if (status != PA1Q_OK) {
+            pr_err("pa1q: the kernel image does not parse (%d)\n", status);
+            goto out;
+        }
+        scratch_size = (scratch_probe.end - scratch_probe.base) + 2 * PA1Q_BLOCK +
+                       adt_len + ramdisk_len + trust_len + 4 * PA1Q_PAGE;
+        if (scratch_size > size) {
+            scratch_size = size;
+        }
+        scratch = vmalloc(scratch_size);
+    }
     if (!scratch) {
         status = -ENOMEM;
         goto out;

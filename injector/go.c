@@ -135,6 +135,59 @@ static void describe(char *out, size_t n)
              (int)getuid(), (int)geteuid(), ctx, disabled);
 }
 
+static int write_text(const char *path, const char *text)
+{
+    size_t len = strlen(text);
+    ssize_t written;
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+
+    if (fd < 0) {
+        return -errno;
+    }
+    written = write(fd, text, len);
+    close(fd);
+    return written == (ssize_t)len ? 0 : -EIO;
+}
+
+static void meminfo(const char *tag)
+{
+    char buf[8192];
+    char *line;
+    char *save = NULL;
+
+    if (read_text("/proc/meminfo", buf, sizeof buf) != 0) {
+        return;
+    }
+    printf("pa1qgo: %s", tag);
+    for (line = strtok_r(buf, "\n", &save); line != NULL;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (!strncmp(line, "MemFree:", 8) ||
+            !strncmp(line, "MemAvailable:", 13) ||
+            !strncmp(line, "CmaFree:", 8)) {
+            printf(" %s", line);
+        }
+    }
+    printf("\n");
+}
+
+// A dry run returns the bytes it took (the image plus headroom) to the buddy
+// as order-0 pages, and Android keeps allocating. Compact and free page cache
+// before the scan so the wet run does not need a fresh boot (and a fresh
+// temporary root).
+static void reclaim(void)
+{
+    int cache;
+    int compact;
+
+    sync();
+    cache = write_text("/proc/sys/vm/drop_caches", "3\n");
+    compact = write_text("/proc/sys/vm/compact_memory", "1\n");
+    printf("pa1qgo: reclaim: drop_caches %s, compact_memory %s\n",
+           cache ? strerror(-cache) : "ok",
+           compact ? strerror(-compact) : "ok");
+    meminfo("memory after:");
+}
+
 // The probe's last resort: a child that switches to vendor_modprobe and loads
 // the module there. fork keeps this mm, so the parameter pointers stay valid.
 static int load_as_vendor(const char *params)
@@ -151,19 +204,24 @@ static int load_as_vendor(const char *params)
         ssize_t w;
 
         if (fd < 0) {
-            _exit(2);
+            _exit(200);
         }
         attr = open("/proc/self/attr/current", O_WRONLY | O_CLOEXEC);
         if (attr < 0) {
-            _exit(3);
+            _exit(201);
         }
         w = write(attr, CTX_VENDOR, sizeof(CTX_VENDOR) - 1);
         close(attr);
         if (w != (ssize_t)(sizeof(CTX_VENDOR) - 1)) {
-            _exit(4);
+            _exit(202);
         }
         if (syscall(SYS_finit_module, fd, params, 0) != 0) {
-            _exit(5);
+            int error = errno;
+
+            close(fd);
+            // Pass the kernel's errno back so the caller can tell EBUSY
+            // (no window) from a real refusal and retry.
+            _exit(error > 1 && error < 128 ? error : 1);
         }
         close(fd);
         _exit(0);
@@ -171,8 +229,15 @@ static int load_as_vendor(const char *params)
     if (waitpid(pid, &status, 0) < 0) {
         return -errno;
     }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return 0;
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+
+        if (code == 0) {
+            return 0;
+        }
+        // 200.. are the child's own setup failures; everything else is the
+        // kernel's errno for the load.
+        return code >= 200 ? -EPERM : -code;
     }
     return -EPERM;
 }
@@ -234,6 +299,7 @@ int main(int argc, char **argv)
     const char *cmdline = "-v";
     int go = 0;
     int status;
+    int attempt;
     char params[900];
     int index;
 
@@ -329,10 +395,22 @@ int main(int argc, char **argv)
            adt.len, go ? ", ARMED" : ", dry run");
     fflush(stdout);
 
-    status = load_module(go_img, go_img_len, params);
-    if (status == 0) {
-        printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");
-        return 0;
+    meminfo("memory before:");
+    for (attempt = 0; attempt < 3; attempt++) {
+        if (attempt != 0) {
+            printf("pa1qgo: no window (%s), compacting and retrying\n",
+                   strerror(-status));
+            sleep(1);
+        }
+        reclaim();
+        status = load_module(go_img, go_img_len, params);
+        if (status == 0) {
+            printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");
+            return 0;
+        }
+        if (status != -EBUSY && status != -ENOMEM) {
+            break;
+        }
     }
     {
         char why[256];

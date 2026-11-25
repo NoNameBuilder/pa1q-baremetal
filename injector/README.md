@@ -62,9 +62,12 @@ the phone was 14,328 bytes, sha256
 1. `copy_from_user` the image, ADT, trust cache and ramdisk into `vmalloc`
    buffers (the loader is blocked in `init_module`, so its mapping is valid).
 2. Scan the ADT, choose a 2 MiB-aligned window, and run `pa1q_layout()` into a
-   scratch buffer. The layout puts the kernel `virtBase & (2 MiB-1)` bytes into
-   the window so `physBase` agrees with `virtBase`; every rejection happens
-   here, before anything is taken or parked.
+   scratch buffer sized to the bytes it writes, not the whole window. The
+   layout puts the kernel `virtBase & (2 MiB-1)` bytes into the window so
+   `physBase` agrees with `virtBase`; every rejection happens here, before
+   anything is taken or parked. A window-sized scratch would pin 256 MiB of
+   unmovable pages right before the allocator scan and can make it fail on a
+   phone that has been up for a while.
 3. `alloc_contig_range()` the bytes the layout will write, the stub's page at
    the top of the window, and 64 KiB below the window for the stub's stack.
    This is the safety gate: a page table, this module's text, its stack, a slab
@@ -101,6 +104,12 @@ adb shell su -c 'dmesg | grep pa1q; rmmod pa1q_handoff'
 
 A rehearsal prints the window, `boot_args`, tree, entry, the free bytes it
 took and gave back, and unloads. `--go` is the jump.
+
+Before every load `pa1qgo` frees page cache and compacts memory
+(`drop_caches=3`, `compact_memory=1`), then retries an `EBUSY`/`ENOMEM` load up
+to three times. A rehearsal returns its reservation as order-0 pages, and
+Android can consume them before the next load; this is what lets a `--go`
+follow a rehearsal on the same boot instead of needing a fresh one.
 
 ## Run the probe
 
