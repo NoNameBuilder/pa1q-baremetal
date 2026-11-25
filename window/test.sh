@@ -18,7 +18,10 @@ mkdir -p "$out"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/window-check" "$here/pa1q_window.c" "$here/check.c"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
+    -o "$out/map-check" "$here/pa1q_window.c" "$here/check-map.c"
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/video-check" "$here/pa1q_video.c" "$here/video-check.c"
 
 "$out/window-check"
+"$out/map-check"
 "$out/video-check"
