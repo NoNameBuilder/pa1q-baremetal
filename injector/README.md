@@ -61,13 +61,14 @@ the phone was 14,328 bytes, sha256
 
 1. `copy_from_user` the image, ADT, trust cache and ramdisk into `vmalloc`
    buffers (the loader is blocked in `init_module`, so its mapping is valid).
-2. Scan the ADT, choose the window, and run `pa1q_layout()` into a scratch
-   buffer. Every rejection happens here, before anything is taken or parked.
+2. Scan the ADT, parse the kernel's link base, choose a window whose low 2 MiB bits
+   match it, and run `pa1q_layout()` into a scratch buffer. Every rejection happens
+   here, before anything is taken or parked.
 3. `alloc_contig_range()` the bytes the layout will write, the stub's page at
    the top of the window, and 64 KiB below the window for the stub's stack.
    This is the safety gate: a page table, this module's text, its stack, a slab
    or a reserved hole makes the allocation fail, and the module steps a 2 MiB
-   block down instead of overwriting it.
+   block down (keeping the link offset) instead of overwriting it.
 4. Without `go=1`, give the range back, print the addresses and unload. With
    `go=1`: build the identity map (`trans_pgd_idmap_page`), map the
    framebuffer if there is one, `local_irq_disable()`, `smp_send_stop()`, lay

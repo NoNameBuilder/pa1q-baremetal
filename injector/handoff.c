@@ -346,7 +346,7 @@ static void release_reservations(void)
 }
 
 static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
-                        uint64_t *base)
+                        uint64_t offset, uint64_t *base)
 {
     uint64_t need = ((used + PA1Q_BLOCK) + 16383) & ~16383ull;
     int attempts = 0;
@@ -372,8 +372,9 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
     // Walk the live memory map from its top. The first block of RAM on this
     // phone is not free -- the firmware keeps the end of the highest bank -- so
     // a fixed step only proves the top is taken. Ask the allocator at every
-    // 2 MiB boundary instead; a refusal is a few microseconds, and the first
-    // base it hands over is the one the window uses.
+    // candidate that keeps the kernel's 2 MiB link offset instead; a refusal is
+    // a few microseconds, and the first base it hands over is the one the window
+    // uses.
     for (index = 0; index < ram_range_count; index++) {
         uint64_t low = ram_ranges[index].start;
         uint64_t high = ram_ranges[index].end;
@@ -385,10 +386,10 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
         if (high > end) {
             high = end;
         }
-        if (high <= low || high - low < size) {
+        if (high <= low || high - low < size || high - size < offset) {
             continue;
         }
-        candidate = (high - size) & ~(PA1Q_BLOCK - 1);
+        candidate = ((high - size - offset) & ~(PA1Q_BLOCK - 1)) + offset;
         for (;;) {
             if (candidate < low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
                 break;
@@ -440,6 +441,8 @@ static int __init pa1q_handoff_init(void)
     struct trans_pgd_info info = { .trans_alloc_page = idmap_alloc };
     struct pa1q_adt declarations;
     struct pa1q_window layout;
+    // 64 segments do not fit the kernel's 2 KiB frame limit; init runs once.
+    static struct pa1q_kernel image_kernel;
     phys_addr_t ttbr0 = 0;
     unsigned long t0sz = 0;
     void *image = NULL;
@@ -453,6 +456,7 @@ static int __init pa1q_handoff_init(void)
     uint64_t end;
     uint64_t size;
     uint64_t base = 0;
+    uint64_t link_offset = 0;
     uint64_t video[6] = {0};
     struct pa1q_video frame = {0};
     uint64_t fb_bytes = 0;
@@ -527,6 +531,16 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    // XNU's bootstrap page tables map the kernel with 2 MiB block entries and
+    // drop the low bits of the physical address. The window base must therefore
+    // have the same low 2 MiB bits as the kernel's link base (boot_args virtBase),
+    // or the KVA mapping lands the kernel 16 KiB off the bytes the layout writes.
+    if (pa1q_parse_kernel(image, image_len, &image_kernel) != PA1Q_OK) {
+        pr_err("pa1q: the kernel image does not parse\n");
+        status = -EINVAL;
+        goto out;
+    }
+    link_offset = image_kernel.base & (PA1Q_BLOCK - 1);
     size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     start = (uint64_t)memstart_addr;
     end = 0;
@@ -585,9 +599,11 @@ static int __init pa1q_handoff_init(void)
     }
     if (window_force) {
         base = window_force;
-        if (base < start || base + size > end || (base & (PA1Q_BLOCK - 1))) {
-            pr_err("pa1q: window %lx is not a 2 MiB aligned range inside %llx..%llx\n",
-                   window_force, (unsigned long long)start, (unsigned long long)end);
+        if (base < start || base + size > end ||
+            (base & (PA1Q_BLOCK - 1)) != link_offset) {
+            pr_err("pa1q: window %lx is not a range inside %llx..%llx with the kernel's %llx link offset\n",
+                   window_force, (unsigned long long)start, (unsigned long long)end,
+                   (unsigned long long)link_offset);
             status = -EINVAL;
             goto out;
         }
@@ -595,13 +611,13 @@ static int __init pa1q_handoff_init(void)
         // The first candidate is the top of the map; place_window() then asks
         // the allocator at every 2 MiB boundary, because the firmware reserves
         // the end of the highest bank.
-        if (end < start + size) {
+        if (end < start + size || end - size < link_offset) {
             pr_err("pa1q: %llu bytes of RAM cannot hold a %llu-byte window\n",
                    (unsigned long long)(end - start), (unsigned long long)size);
             status = -EINVAL;
             goto out;
         }
-        base = (end - size) & ~(PA1Q_BLOCK - 1);
+        base = ((end - size - link_offset) & ~(PA1Q_BLOCK - 1)) + link_offset;
     }
 
     // Lay the window out once in scratch: every rejection happens here, before
@@ -646,11 +662,12 @@ static int __init pa1q_handoff_init(void)
     // refuses a range that still contains them. The candidate is the top of
     // DRAM; on a refusal place_window() walks down, and the window is laid out
     // again at whatever base it found.
-    pr_info("pa1q: window candidate %llx size %llu used %llu, DRAM %llx..%llx\n",
-            (unsigned long long)base, (unsigned long long)size,
+    pr_info("pa1q: window candidate %llx (link %llx offset %llx) size %llu used %llu, DRAM %llx..%llx\n",
+            (unsigned long long)base, (unsigned long long)image_kernel.base,
+            (unsigned long long)link_offset, (unsigned long long)size,
             (unsigned long long)layout.used, (unsigned long long)start,
             (unsigned long long)end);
-    status = place_window(size, layout.used, start, end, &base);
+    status = place_window(size, layout.used, start, end, link_offset, &base);
     if (status) {
         pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
                (unsigned long long)size, (unsigned long long)layout.used,
@@ -680,8 +697,9 @@ static int __init pa1q_handoff_init(void)
 
     pr_info("pa1q: kernel image %llu bytes, entry %llx\n",
             (unsigned long long)image_len, (unsigned long long)layout.entry);
-    pr_info("pa1q: window %llx+%llu, args %llx, tree %llx+%llu, used %llu\n",
+    pr_info("pa1q: window %llx+%llu (link %llx), args %llx, tree %llx+%llu, used %llu\n",
             (unsigned long long)layout.physical_base, (unsigned long long)layout.window_size,
+            (unsigned long long)layout.link_base,
             (unsigned long long)layout.args, (unsigned long long)layout.tree,
             (unsigned long long)layout.tree_size, (unsigned long long)layout.used);
     pr_info("pa1q: handoff entry %llx, device tree %llx, trust %llx+%llu, fb %lx\n",

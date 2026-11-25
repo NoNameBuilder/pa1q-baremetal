@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
-    status = pa1q_choose_window(ram_start, ram_end, window_size, reserved,
+    status = pa1q_choose_window(ram_start, ram_end, window_size, kernel.base, reserved,
                                 sizeof(reserved) / sizeof(reserved[0]), &window_base);
     if (status != PA1Q_OK) {
         fprintf(stderr, "window: no clear %llu-byte window in [%llx, %llx)\n",

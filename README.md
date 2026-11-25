@@ -124,12 +124,13 @@ the ADT one page later, then the ramdisk and the trust cache, and fills every `b
 placeholder. `window/test.sh` builds a synthetic Mach-O and ADT, runs the same function, and checks
 every byte — plus four bad images that must be rejected by name.
 
-`pa1q_choose_window` picks the window itself: the highest 2 MiB-aligned 256 MiB below the end of DRAM,
-stepping down past a short exclude list. `window/check-real.sh KERNEL ADT` runs the real kernel and the
+`pa1q_choose_window` picks the window itself: the highest 256 MiB below the end of DRAM whose low
+2 MiB bits match the kernel's link base (XNU's bootstrap block mapping requires that), stepping down
+past a short exclude list. `window/check-real.sh KERNEL ADT` runs the real kernel and the
 real tree through the same code, with the Sun map from the firmware (DRAM `0x80000000` to 14 GiB) and its
 reserved regions — gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC — as the
-exclusions. For the current kernel it chooses `0x370000000`, entry `0x370439488`, `boot_args`
-`0x371308000`, tree `0x371309000`, no trust cache (the staged tree names none until there is a real one).
+exclusions. For the current kernel it chooses `0x36fe04000`, entry `0x37023d488`, `boot_args`
+`0x37110c000`, tree `0x37110d000`, no trust cache (the staged tree names none until there is a real one).
 
 ## The framebuffer
 

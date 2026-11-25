@@ -108,7 +108,7 @@ Apple's prelinked kexts (no root filesystem yet). The pa1q board leaves the 13T'
 drivers linked but not started (`pagani-panel=0`, `pagani-touch=0`): the transport pins coincide, the
 protocols do not (S6E3FAE and STM FTS here), and the first jump uses only `NativeLegacyDisplay` over
 the bootloader's scanout. `window/check-real.sh` lays it out against a real tree:
-window `0x370000000`…`0x380000000`, 19,972,096 bytes used, the entry at `0x370439488`. A rebuild is the same
+window `0x36fe04000`…`0x37fe04000`, 19,972,096 bytes used, the entry at `0x37023d488`. A rebuild is the same
 image except 49 words that carry the build clock (two links fourteen hours apart differed only there), so
 the sha256 names a build and the size, segments and entry are the invariants.
 
@@ -121,8 +121,8 @@ The ladder, bottom to top. Each rung is only allowed to claim what it actually t
 | Rung | State | Proves | Does **not** prove |
 |---|---|---|---|
 | Host: the stub under QEMU (`test.sh`) | green | `x0`-`x5`, the 0x480 `boot_args` (including the `Video` block, `TopOfKernelData` and the tree/length pair), the branch, M/C off and DAIF masked at the payload (the host enters with interrupts open), a 16-byte stack outside the window, the payload's entry inside the window, the window flushed before the jump, both caller styles (the stub paints; the module paints and passes `x4 = 0`), and that forgetting M, C, the DAIF mask or the `x4 = 0` guard fails loudly | anything about SM8750. QEMU does not model the D-cache (the clean is a no-op there), the GIC, the timers, or the panel |
-| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, six rejections (wrong cputype, overlap, unaligned entry, a trust cache the ADT does not name, an unaligned window, a length that would wrap), the window choice (top of RAM first, past each excluded range), and the framebuffer decision: panel defaults, a short stride, a region too small for one frame, and a frame that would land in the window or on the stub's stack | that the tree describes *this* phone — the layout only rewrites a tree it is handed |
-| Host: the real kernel and tree (`window/check-real.sh`) | green | the linked `kernel.macho` parses into 10 segments, the chosen window `0x370000000`…`0x380000000` misses every reserved region of the Sun tree, and the image, `boot_args` and ADT fit in 19,972,096 bytes of it (no trust cache: the staged tree names none) | that the phone's DRAM is where the firmware map says, or that the chosen top of RAM is free of live DMA at the moment of the jump |
+| Host: the window and ADT layout (`window/test.sh`) | green | the Mach-O parse, segment placement, `boot_args` bytes, ramdisk/trust/DRAM placeholder rewrites, six rejections (wrong cputype, overlap, unaligned entry, a trust cache the ADT does not name, a window off the kernel's link offset, a length that would wrap), the window choice (top of RAM first, keeping the kernel's low 2 MiB link offset, past each excluded range), and the framebuffer decision: panel defaults, a short stride, a region too small for one frame, and a frame that would land in the window or on the stub's stack | that the tree describes *this* phone — the layout only rewrites a tree it is handed |
+| Host: the real kernel and tree (`window/check-real.sh`) | green | the linked `kernel.macho` parses into 10 segments, the chosen window `0x36fe04000`…`0x37fe04000` misses every reserved region of the Sun tree, and the image, `boot_args` and ADT fit in 19,972,096 bytes of it (no trust cache: the staged tree names none) | that the phone's DRAM is where the firmware map says, or that the chosen top of RAM is free of live DMA at the moment of the jump |
 | Host: the pa1q Apple DT (`adt/test.sh`) | green | the encoder emits the shape the 13T booted with, carrying this board's identity and SM8750's GIC, timer and boot CPU; the strict decoder reads all eleven nodes and every property back; the window's `pa1q_scan_adt` finds the placeholders; property padding is deterministic; bad windows, duplicate names, a 32-byte name and a sabotaged GIC all fail | that XNU accepts the tree on this phone. No XNU has read it yet |
 | Host: the board overlay (`board/check.sh`) | green | the panel, touch and rail numbers are the ones in the phone's own firmware | that the panel lights. A correct DT entry is not a driver |
 | Phone: EL1 code execution (`injector/`) | **reported** | our module passed the loader, its `init_module` ran at EL1, and it read and wrote kernel memory | that the handoff stub can be called from it, that the other CPUs can be parked, or anything about display. It touches no hardware |
@@ -204,10 +204,11 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
   branches to the payload. What it hands over is not a guess — it is the ABI XNU already takes (measured from
   Pagani's loader, which is the only SM8750 loader that has booted): `x0` = boot args, `x1` = entry, `x2` = window,
   `x3` = window size, `x4` = framebuffer (0 for none), `x5` = its bytes; a 0x480-byte `boot_args` (revision and
-  version 2, video at 0x28, device tree at 0x60, command line at 0x6c, `MemorySizeActual` at 0x478); a 256 MiB,
-  2 MiB-aligned window (the ADT may raise it) holding the kernel segments, then the args, the ADT, the ramdisk and
-  the trust cache. Pagani reaches that point from UEFI at EL2; this phone reaches it from Linux at EL1, which is the
-  normal XNU entry. The stub is the first thing to write and the only piece with no prior art on this phone.
+  version 2, video at 0x28, device tree at 0x60, command line at 0x6c, `MemorySizeActual` at 0x478); a 256 MiB
+  window whose low 2 MiB bits match the kernel's link base (the ADT may raise the size) holding the kernel
+  segments, then the args, the ADT, the ramdisk and the trust cache. Pagani reaches that point from UEFI at EL2;
+  this phone reaches it from Linux at EL1, which is the normal XNU entry. The stub is the first thing to write and
+  the only piece with no prior art on this phone.
 
 ## 8. Where the work starts
 

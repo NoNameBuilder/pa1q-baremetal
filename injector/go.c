@@ -52,7 +52,7 @@ static void usage(const char *program)
             "\n"
             "  --trust FILE        trust cache the tree names\n"
             "  --ramdisk FILE      dense ramdisk the tree names\n"
-            "  --window ADDR       force a 2 MiB aligned window base\n"
+            "  --window ADDR       force a window base with the kernel's 2 MiB link offset\n"
             "  --ram-end ADDR      DRAM end (default: the kernel's System RAM)\n"
             "  --fb ADDR           framebuffer physical address (default: the\n"
             "                      bootloader's splash region, from the tree)\n"

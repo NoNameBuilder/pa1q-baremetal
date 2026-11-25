@@ -182,14 +182,14 @@ static void check_window_choice(void) {
     struct pa1q_exclude exclude[4];
     uint64_t base = 0;
 
-    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, &base) == PA1Q_OK,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, 0, &base) == PA1Q_OK,
           "a window is chosen");
     CHECK(base == 0x370000000ull, "the top of RAM is chosen first");
 
     // An exclusion that covers the top 512 MiB pushes the window below it.
     exclude[0].start = 0x360000000ull;
     exclude[0].end = 0x380000000ull;
-    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 1, &base) == PA1Q_OK,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, exclude, 1, &base) == PA1Q_OK,
           "a window below an exclusion");
     CHECK(base == 0x350000000ull, "the window clears the top exclusion");
 
@@ -197,7 +197,7 @@ static void check_window_choice(void) {
     exclude[1].start = 0x349000000ull;
     exclude[1].end = 0x34A000000ull;
     base = 0;
-    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 2, &base) == PA1Q_OK,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, exclude, 2, &base) == PA1Q_OK,
           "a window below two exclusions");
     CHECK(base + size <= exclude[1].start || base >= exclude[1].end,
           "the window misses the lower exclusion");
@@ -207,23 +207,33 @@ static void check_window_choice(void) {
     // Every 2 MiB aligned candidate excluded: nothing fits.
     exclude[0].start = ram_start;
     exclude[0].end = ram_end;
-    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 1, &base) == PA1Q_ERR_WINDOW,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, exclude, 1, &base) == PA1Q_ERR_WINDOW,
           "a fully excluded map has no window");
 
     // Too little RAM, a misaligned size and no output pointer are all refused.
-    CHECK(pa1q_choose_window(ram_start, ram_start + size - PA1Q_BLOCK, size, 0, 0, &base) ==
+    CHECK(pa1q_choose_window(ram_start, ram_start + size - PA1Q_BLOCK, size, 0, 0, 0, &base) ==
               PA1Q_ERR_WINDOW,
           "too little RAM is refused");
-    CHECK(pa1q_choose_window(ram_start, ram_end, size + 4096, 0, 0, &base) == PA1Q_ERR_WINDOW,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size + 4096, 0, 0, 0, &base) == PA1Q_ERR_WINDOW,
           "a misaligned window size is refused");
-    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, 0) == PA1Q_ERR_WINDOW,
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 0, 0, 0) == PA1Q_ERR_WINDOW,
           "a null output pointer is refused");
 
     // A window that starts unaligned still steps down in 2 MiB units and stays in RAM.
-    CHECK(pa1q_choose_window(ram_start, ram_end - 4096, size, 0, 0, &base) == PA1Q_OK,
+    CHECK(pa1q_choose_window(ram_start, ram_end - 4096, size, 0, 0, 0, &base) == PA1Q_OK,
           "an unaligned top still yields a window");
     CHECK((base & (PA1Q_BLOCK - 1)) == 0, "the chosen window is 2 MiB aligned");
     CHECK(base >= ram_start && base + size <= ram_end, "the chosen window is in RAM");
+
+    // XNU's bootstrap block mapping needs physBase to agree with virtBase below
+    // 2 MiB. A window chosen for the kernel's link base keeps that offset, so
+    // the top candidate is one block (less the offset) below the aligned top.
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, TEXT_VMADDR, 0, 0, &base) == PA1Q_OK,
+          "a window for a link base off the 2 MiB grid");
+    CHECK((base & (PA1Q_BLOCK - 1)) == (TEXT_VMADDR & (PA1Q_BLOCK - 1)),
+          "the window keeps the kernel's link offset");
+    CHECK(base == 0x36FE04000ull, "the offset window is the highest congruent one");
+    CHECK(base >= ram_start && base + size <= ram_end, "the offset window is in RAM");
 }
 
 int main(void) {
@@ -235,7 +245,7 @@ int main(void) {
     uint32_t trust[512];    // 2 KiB
     uint64_t video[6] = {0x47000000, 1, 4320, 1080, 2340, 32};
     const char *command_line = "-v serial=0 debug=0x14e";
-    const uint64_t window_base = 0x48000000;
+    const uint64_t window_base = 0x48004000;
     struct pa1q_window layout;
     struct pa1q_kernel kernel;
     int status;
@@ -274,6 +284,7 @@ int main(void) {
     uint64_t expect_used = align_up(expect_trust + sizeof(trust), 16384) - window_base;
 
     CHECK(layout.physical_base == window_base, "physical base");
+    CHECK(layout.link_base == TEXT_VMADDR, "link base is __TEXT");
     CHECK(layout.window_size == PA1Q_DEFAULT_WINDOW, "window size from the ADT");
     CHECK(layout.args == expect_args, "args are 16 KiB aligned after the segments");
     CHECK(layout.args % 16384 == 0, "args really are on a 16 KiB boundary");
@@ -333,12 +344,13 @@ int main(void) {
                          video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_ADT, "a trust cache the ADT does not name is rejected");
 
-    // A forced window off the 2 MiB grid: the stub page, the stack reservation
-    // and the framebuffer exclusion are all block-sized.
+    // A forced window on a 2 MiB boundary while the kernel links 16 KiB off one
+    // (the first wet run's window): XNU's block mapping would land the kernel
+    // 16 KiB past the bytes the layout wrote.
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
-                         (uint8_t *)trust, sizeof(trust), window_base + 4096, PA1Q_DEFAULT_WINDOW,
+                         (uint8_t *)trust, sizeof(trust), window_base - 0x4000, PA1Q_DEFAULT_WINDOW,
                          video, command_line, window, &layout);
-    CHECK(status == PA1Q_ERR_WINDOW, "a window that is not 2 MiB aligned is rejected");
+    CHECK(status == PA1Q_ERR_WINDOW, "a 2 MiB-aligned window is rejected for an offset kernel");
 
     // A length that would wrap align_up(): without the cap the `used` check
     // passes and the copy runs past the window.

@@ -39,7 +39,7 @@ int main(void)
         .trust_len = 0,
         .ramdisk = 0,
         .ramdisk_len = 0,
-        .window = 0x370000000UL,
+        .window = 0x36fe04000UL,
         .ram_end = 0x380000000UL,
         .fb = 0x47000000,
         .fb_row = 4320,

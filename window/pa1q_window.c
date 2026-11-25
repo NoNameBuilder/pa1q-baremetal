@@ -315,17 +315,20 @@ static int ranges_overlap(uint64_t start, uint64_t size, uint64_t other, uint64_
 }
 
 int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
-                       const struct pa1q_exclude *exclude, uint32_t count,
-                       uint64_t *base) {
+                       uint64_t link_base, const struct pa1q_exclude *exclude,
+                       uint32_t count, uint64_t *base) {
+    uint64_t offset = link_base & (PA1Q_BLOCK - 1);
     uint64_t candidate;
 
     if (base == 0 || (exclude == 0 && count != 0)) { return PA1Q_ERR_WINDOW; }
     if (!window_size_valid(size) || memory_start >= memory_end) { return PA1Q_ERR_WINDOW; }
     if (memory_end - memory_start < size) { return PA1Q_ERR_WINDOW; }
+    if (memory_end - size < offset) { return PA1Q_ERR_WINDOW; }
 
     // The top of RAM first, then a 2 MiB step down: the exclude list is short
     // (a module, a stack, page tables), so the loop ends in a few iterations.
-    candidate = (memory_end - size) & ~(PA1Q_BLOCK - 1);
+    // Candidates keep the kernel's link offset, so XNU's block mappings line up.
+    candidate = ((memory_end - size - offset) & ~(PA1Q_BLOCK - 1)) + offset;
     for (;;) {
         int clear = 1;
 
@@ -377,11 +380,13 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     }
     if (!window_size_valid(window_size)) { return PA1Q_ERR_WINDOW; }
-    // The stub page, the stack reservation below the base and the framebuffer
-    // exclusion are all block-sized, so a window on any other boundary would
-    // leave a partial block unaccounted for. choose_window() already aligns;
-    // a forced `window=` may not.
-    if ((window_base & (PA1Q_BLOCK - 1)) != 0 ||
+    // XNU's bootstrap page tables map the kernel with 2 MiB block entries and
+    // drop the low bits of the physical address. If virtBase (kernel.base) and
+    // physBase (window_base) disagree below 2 MiB, the KVA mapping lands the
+    // kernel 16 KiB (or whatever the link offset is) away from the bytes this
+    // layout wrote, and the jump to arm_init executes the wrong page.
+    // choose_window() keeps the offset; a forced `window=` may not.
+    if ((window_base & (PA1Q_BLOCK - 1)) != (kernel.base & (PA1Q_BLOCK - 1)) ||
         window_base > ~(uint64_t)0 - window_size) {
         return PA1Q_ERR_WINDOW;
     }
@@ -476,6 +481,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
 
     out->physical_base = window_base;
     out->window_size = window_size;
+    out->link_base = kernel.base;
     out->args = args;
     out->tree = tree;
     out->tree_size = adt_size;
