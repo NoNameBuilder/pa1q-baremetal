@@ -10,6 +10,8 @@
 # payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C)
 # injector/test-params.sh  the module parameter string pa1qgo builds (host C)
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
+# harness/qemu/test.sh  the real kernel through pa1q_layout(), under QEMU
+#          (needs PA1Q_KERNEL and an aarch64 cross compiler; skipped otherwise)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -45,6 +47,17 @@ if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1; then
     "$here/test.sh" || fail=1
 else
     echo "stub: skipped (no ${QEMU:-qemu-system-aarch64})"
+fi
+
+# The real kernel, laid out by the injector's own code and booted on QEMU virt.
+# It needs the kernel image and an aarch64 cross compiler, so it is skipped
+# unless both are present; PA1Q_KERNEL is the same switch the real-layout
+# checks above use.
+if [ -n "${PA1Q_KERNEL:-}" ] && command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
+   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1; then
+    "$here/harness/qemu/test.sh" || fail=1
+else
+    echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64 and aarch64-linux-gnu-gcc)"
 fi
 
 if [ "$fail" -ne 0 ]; then

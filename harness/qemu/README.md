@@ -1,0 +1,55 @@
+# QEMU load test
+
+This harness boots the **real** `out/kernel/pa1q-kernel.macho` on QEMU virt,
+after laying it out with the injector's own `window/pa1q_window.c`. It is the
+closest thing to the phone jump that does not need a phone.
+
+## What it builds
+
+| Piece | Source |
+| --- | --- |
+| window bytes | `harness/qemu/load.c` calls `pa1q_layout_check()` / `pa1q_layout()` |
+| device tree | `harness/qemu/virt-dt.c` writes an Apple-format ADT for QEMU's real addresses |
+| entry fixture | `harness/qemu/entry.S`, linked at QEMU's `0x40080000` |
+| runner | `harness/qemu/test.sh` |
+
+`virt-dt` is not the phone tree. QEMU does not have an SM8750 GIC or a Qualcomm
+UART, so the ADT carries QEMU virt's own numbers (taken from
+`qemu-system-aarch64 -M virt,dumpdtb=...`): GICv3 at `0x08000000`, redistributor
+at `0x080a0000`, PL011 at `0x09000000`, 62.5 MHz timebase. The node shape is the
+one `PaganiArmDTPlatform` reads; only the SoC addresses change. The live
+`dram-base`/`dram-size` and `darwinboot-memory-size` are patched by
+`pa1q_layout()` exactly as they are on the phone.
+
+## What it proves
+
+- The bytes the injector writes are a valid EL1 entry image.
+- `physBase` and `virtBase` are congruent below 2 MiB, so the kernel's
+  bootstrap block entries map the image that was actually copied.
+- The kernel executes past the entry and takes its first fault through
+  `_ExceptionVectorsBase`, i.e. after it installed its own vectors.
+
+The last point is the regression gate. The older fixture, which loaded the
+kernel at a 2 MiB-aligned `physBase` without the 16 KiB link offset, faulted
+through `_early_boot_progress_vectors` instead. This harness rejects that.
+
+## Run
+
+```sh
+PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./harness/qemu/test.sh
+```
+
+It needs `cc`, `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-ld` and
+`qemu-system-aarch64`. `./test-all.sh` runs it when `PA1Q_KERNEL` is set and
+those tools exist, and skips it cleanly otherwise.
+
+A pass looks like:
+
+```
+qemu-load: pass: reached virtual 0xfffffff0072a1c60 (FAR none), vector 0xfffffff007439000, entry 0x6043d488, used 0x1310000
+```
+
+The fault is expected: the fixture has no storage, display or platform I/O, so
+the kernel reaches its panic/debugger path. The addresses are the signal, not
+the absence of a fault. `harness/qemu/out/` keeps the QEMU logs and the entry
+ELF for inspection; `window.bin` (64 MiB) is removed after a pass.

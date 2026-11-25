@@ -1,0 +1,265 @@
+// Host tool: lay the real kernel into a window the way the injector does.
+//
+//   load KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE
+//
+// It calls the same window/pa1q_window.c the module calls, writes the bytes it
+// produced to OUTDIR/window.bin (loaded at WINDOW_BASE by QEMU), and writes
+// OUTDIR/layout.env with the addresses the EL1 entry fixture needs. No phone,
+// no kernel headers: this is the injector's own arithmetic on the host.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "pa1q_window.h"
+
+static uint8_t *read_file(const char *path, uint64_t *size) {
+    FILE *file = fopen(path, "rb");
+    uint8_t *data;
+    long length;
+
+    if (file == NULL) {
+        perror(path);
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        fclose(file);
+        return NULL;
+    }
+    data = malloc((size_t)length ? (size_t)length : 1);
+    if (data == NULL) {
+        perror("malloc");
+        fclose(file);
+        return NULL;
+    }
+    if (fread(data, 1, (size_t)length, file) != (size_t)length) {
+        perror(path);
+        free(data);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    *size = (uint64_t)length;
+    return data;
+}
+
+static int parse_size(const char *text, uint64_t *value) {
+    char *end = NULL;
+
+    *value = strtoull(text, &end, 0);
+    return end != text && *end == 0 ? 0 : -1;
+}
+
+static uint32_t load_u32(const uint8_t *at) {
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |
+           ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
+}
+
+static uint64_t load_u64(const uint8_t *at) {
+    return (uint64_t)load_u32(at) | ((uint64_t)load_u32(at + 4) << 32);
+}
+
+// The kernel is not stripped, so the harness can name the vector table the
+// kernel installs. That turns "the fault is somewhere in the image" into "the
+// kernel got far enough to install its own exception vectors".
+static uint64_t find_symbol(const uint8_t *image, uint64_t size, const char *name) {
+    uint64_t name_length = strlen(name);
+    uint32_t count;
+    uint64_t offset;
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+
+    if (size < 32 || load_u32(image) != 0xfeedfacfu) { return 0; }
+    count = load_u32(image + 16);
+    offset = 32;
+    for (uint32_t index = 0; index < count; index++) {
+        uint32_t command;
+        uint32_t length;
+
+        if (offset + 8 > size) { return 0; }
+        command = load_u32(image + offset);
+        length = load_u32(image + offset + 4);
+        if (length < 8 || offset + length > size) { return 0; }
+        if (command == 0x2 && length >= 24) { // LC_SYMTAB
+            symoff = load_u32(image + offset + 8);
+            nsyms = load_u32(image + offset + 12);
+            stroff = load_u32(image + offset + 16);
+            strsize = load_u32(image + offset + 20);
+            if ((uint64_t)symoff + (uint64_t)nsyms * 16 > size ||
+                (uint64_t)stroff + strsize > size) {
+                return 0;
+            }
+            for (uint32_t symbol = 0; symbol < nsyms; symbol++) {
+                const uint8_t *entry = image + symoff + (uint64_t)symbol * 16;
+                uint32_t string = load_u32(entry);
+
+                if (string >= strsize) { continue; }
+                if (strsize - string < name_length + 1) { continue; }
+                if (memcmp(image + stroff + string, name, name_length) == 0 &&
+                    image[stroff + string + name_length] == 0) {
+                    return load_u64(entry + 8);
+                }
+            }
+            return 0;
+        }
+        offset += length;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *kernel_path;
+    const char *adt_path;
+    const char *output_dir;
+    uint64_t window_base;
+    uint64_t window_size;
+    uint8_t *image;
+    uint8_t *adt;
+    uint8_t *window;
+    uint64_t image_size;
+    uint64_t adt_size;
+    uint64_t used = 0;
+    uint64_t phys_base = 0;
+    uint64_t need;
+    uint64_t video[6] = { 0, 0, 0, 0, 0, 0 };
+    const char *command_line = "-v serial=0 debug=0x14e";
+    struct pa1q_window layout;
+    struct pa1q_kernel parsed;
+    uint64_t image_bytes;
+    uint64_t vector_symbol;
+    char path[4096];
+    FILE *file;
+    int status;
+
+    if (argc != 6) {
+        fprintf(stderr, "usage: %s KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE\n", argv[0]);
+        return 2;
+    }
+    kernel_path = argv[1];
+    adt_path = argv[2];
+    output_dir = argv[3];
+    if (parse_size(argv[4], &window_base) != 0 ||
+        parse_size(argv[5], &window_size) != 0) {
+        fprintf(stderr, "load: bad window base or size\n");
+        return 2;
+    }
+
+    image = read_file(kernel_path, &image_size);
+    adt = read_file(adt_path, &adt_size);
+    if (image == NULL || adt == NULL) {
+        free(image);
+        free(adt);
+        return 1;
+    }
+
+    status = pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+                               window_size, window_base, &used, &phys_base);
+    if (status != PA1Q_OK) {
+        fprintf(stderr, "load: the layout rejects the inputs (%d)\n", status);
+        free(image);
+        free(adt);
+        return 1;
+    }
+    need = pa1q_window_need(used);
+    if (need == 0 || need > window_size || used + PA1Q_BLOCK > window_size) {
+        fprintf(stderr, "load: window %llu is too small for used %llu (need %llu)\n",
+                (unsigned long long)window_size, (unsigned long long)used,
+                (unsigned long long)need);
+        free(image);
+        free(adt);
+        return 1;
+    }
+
+    window = calloc(1, (size_t)window_size);
+    if (window == NULL) {
+        perror("calloc");
+        free(image);
+        free(adt);
+        return 1;
+    }
+    status = pa1q_layout(image, image_size, adt, adt_size, NULL, 0, NULL, 0,
+                         window_base, window_size, video, command_line,
+                         window, &layout);
+    if (status != PA1Q_OK) {
+        fprintf(stderr, "load: the layout failed (%d)\n", status);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
+
+    snprintf(path, sizeof(path), "%s/window.bin", output_dir);
+    file = fopen(path, "wb");
+    if (file == NULL) {
+        perror(path);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
+    if (fwrite(window, 1, (size_t)window_size, file) != (size_t)window_size) {
+        perror(path);
+        fclose(file);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
+    fclose(file);
+
+    if (pa1q_parse_kernel(image, image_size, &parsed) != PA1Q_OK) {
+        fprintf(stderr, "load: the Mach-O does not parse\n");
+        free(image);
+        free(adt);
+        return 1;
+    }
+    image_bytes = parsed.end - parsed.base;
+    vector_symbol = find_symbol(image, image_size, "_ExceptionVectorsBase");
+
+    snprintf(path, sizeof(path), "%s/layout.env", output_dir);    file = fopen(path, "w");
+    if (file == NULL) {
+        perror(path);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
+    fprintf(file, "WINDOW_BASE=0x%llx\n", (unsigned long long)layout.physical_base);
+    fprintf(file, "WINDOW_SIZE=0x%llx\n", (unsigned long long)layout.window_size);
+    fprintf(file, "USED=0x%llx\n", (unsigned long long)layout.used);
+    fprintf(file, "NEED=0x%llx\n", (unsigned long long)need);
+    fprintf(file, "PHYS_BASE=0x%llx\n", (unsigned long long)layout.phys_base);
+    fprintf(file, "ARGS_PA=0x%llx\n", (unsigned long long)layout.args);
+    fprintf(file, "TREE_PA=0x%llx\n", (unsigned long long)layout.tree);
+    fprintf(file, "ENTRY_PA=0x%llx\n", (unsigned long long)layout.entry);
+    fprintf(file, "LINK_BASE=0x%llx\n", (unsigned long long)layout.link_base);
+    fprintf(file, "PHYS_END=0x%llx\n", (unsigned long long)(layout.phys_base + image_bytes));
+    fprintf(file, "LINK_END=0x%llx\n", (unsigned long long)(layout.link_base + image_bytes));
+    fprintf(file, "VECTOR_SYMBOL=0x%llx\n",
+            (unsigned long long)vector_symbol);
+    fprintf(file, "VECTOR_END=0x%llx\n",
+            (unsigned long long)(vector_symbol ? vector_symbol + 0x1000 : 0));
+    fprintf(file, "DEVICE_TREE=0x%llx\n", (unsigned long long)layout.device_tree);
+    fclose(file);
+
+    printf("load: window %llx+%llx, kernel phys %llx, args %llx, tree %llx, used %llx, need %llx\n",
+           (unsigned long long)layout.physical_base,
+           (unsigned long long)layout.window_size,
+           (unsigned long long)layout.phys_base,
+           (unsigned long long)layout.args,
+           (unsigned long long)layout.tree,
+           (unsigned long long)layout.used,
+           (unsigned long long)need);
+    printf("load: entry %llx, device tree %llx\n",
+           (unsigned long long)layout.entry,
+           (unsigned long long)layout.device_tree);
+
+    free(window);
+    free(image);
+    free(adt);
+    return 0;
+}

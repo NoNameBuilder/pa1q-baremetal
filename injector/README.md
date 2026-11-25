@@ -65,11 +65,13 @@ the phone was 14,328 bytes, sha256
 2. `pa1q_layout_check()` validates the ADT, the header and the input lengths and
    returns the exact number of bytes the layout will write, without writing
    them. The window is the largest hole in the live map, up to the tree's size:
-   each `/memory` bank is split around the non-reusable `reserved-memory`
-   children (the trusted-UI VM, the bootloader's splash carveout) and aligned
-   inward to whole 2 MiB blocks, and the largest hole is tried first. A bank
-   smaller than the tree's 256 MiB is therefore usable, and the 192 MiB bank
-   that holds the VM and the splash yields a 76 MiB hole. The tree's
+   each `/memory` bank is split around every `reserved-memory` child (the
+   trusted-UI VM, the bootloader's splash carveout, the remote-VM regions;
+   `reusable` is Linux's promise, not a second OS's) and aligned inward to
+   whole 2 MiB blocks, and the largest hole is tried first. A bank smaller than
+   the tree's 256 MiB is therefore usable: on the current boot the 280 MiB bank
+   yields a 241 MiB hole at `e5000000..f3600000`, and the 192 MiB bank that
+   holds the VM and the splash still yields 76 MiB. The tree's
    `darwinboot-memory-size` is a ceiling, never a floor: the copy in the window
    is patched down to the actual size, `dram-size` with it.
 3. `alloc_contig_range()` one pageblock-aligned range, `pa1q_window_need(used)`

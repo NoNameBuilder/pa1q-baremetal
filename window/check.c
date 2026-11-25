@@ -241,7 +241,7 @@ static void check_window_choice(void) {
 // around the reserved-memory children and takes the largest hole. These are the
 // shapes that rule has to get right, including the phone's own 192 MiB bank.
 static void check_gaps(void) {
-    struct pa1q_exclude exclude[8];
+    struct pa1q_exclude exclude[PA1Q_MAX_EXCLUDE + 1];
     struct pa1q_gap gaps[8];
     uint32_t count;
 
@@ -323,6 +323,23 @@ static void check_gaps(void) {
             if (bytes > largest) { largest = bytes; }
         }
         CHECK(largest >= need, "the phone's bank holds the measured claim");
+    }
+
+    // The live Sun tree has dozens of children. The sort buffer must hold the
+    // whole tracked set, and one more must be refused rather than dropped: a
+    // dropped exclusion is a window placed over somebody else's memory.
+    {
+        uint32_t index;
+        uint64_t high = 0x40000000ull + (uint64_t)PA1Q_MAX_EXCLUDE * PA1Q_BLOCK * 2;
+
+        for (index = 0; index < PA1Q_MAX_EXCLUDE; index++) {
+            exclude[index].start = 0x40000000ull + (uint64_t)index * PA1Q_BLOCK * 2;
+            exclude[index].end = exclude[index].start + PA1Q_BLOCK;
+        }
+        CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE, gaps, 8) == 8,
+              "a full exclusion table fills the output cap");
+        CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE + 1, gaps, 8) == 0,
+              "more exclusions than the table holds are refused");
     }
 }
 

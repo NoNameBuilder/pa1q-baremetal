@@ -1,0 +1,145 @@
+#!/bin/sh
+# Build and run the real-kernel load test under QEMU.
+#
+#   ./harness/qemu/test.sh
+#
+# Unlike test.sh, which exercises the stub contract, this lays the actual
+# out/kernel/pa1q-kernel.macho through the injector's own window/pa1q_window.c
+# and boots the result on QEMU virt. The ADT is generated from the machine's
+# real addresses (harness/qemu/virt-dt.c), so the kernel reaches its platform
+# code instead of dying on the first GIC access.
+#
+# It proves three things no host test can:
+#   - the bytes pa1q_layout() writes are a valid EL1 entry image,
+#   - boot_args' physBase/virtBase congruence is right (the kernel's bootstrap
+#     page tables map the image it was actually given),
+#   - the kernel executes past the entry and faults (or does not) inside its
+#     own image, which is the same boundary the phone rehearsal reaches.
+#
+# Needs a host C compiler, an aarch64 cross compiler, qemu-system-aarch64, and
+# PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho). Nothing here touches a phone.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+out=${OUT:-"$here/out"}
+cc=${CC:-cc}
+cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
+cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
+qemu=${QEMU:-qemu-system-aarch64}
+kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
+
+for tool in "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "qemu-load: missing $tool" >&2; exit 1; }
+done
+if [ ! -f "$kernel" ]; then
+    echo "qemu-load: missing kernel $kernel" >&2
+    exit 1
+fi
+
+mkdir -p "$out"
+rm -f "$out/window.bin" "$out/layout.env" "$out/entry.elf" "$out/entry.o" \
+      "$out/serial.log" "$out/trace.log"
+
+flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
+
+# The layout tool is the injector's arithmetic, built for the host.
+"$cc" $flags -o "$out/load" "$here/load.c" "$root/window/pa1q_window.c"
+"$cc" $flags -o "$out/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
+
+"$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size 0x20000000
+
+# QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
+# fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
+window_base=0x60000000
+window_size=0x4000000
+
+"$out/load" "$kernel" "$out/virt.adt" "$out" "$window_base" "$window_size"
+set -a
+. "$out/layout.env"
+set +a
+
+# The entry fixture branches to the physical entry the layout produced, with
+# x0 = the physical boot_args pointer, exactly like the injector's stub.
+"$cross_cc" -c -nostdlib -ffreestanding -fno-pic -fno-stack-protector \
+    "-DBOOT_ARGS_PA=$ARGS_PA" "-DKERNEL_ENTRY_PA=$ENTRY_PA" \
+    -o "$out/entry.o" "$here/entry.S"
+"$cross_ld" -T "$here/link.ld" -o "$out/entry.elf" "$out/entry.o"
+
+# -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
+# from its own vector table if the fault lands before XNU installs one.
+set +e
+timeout 12 "$qemu" -M virt,virtualization=off,secure=off,gic-version=3 \
+    -accel tcg -cpu cortex-a710 -m 1024 -smp 1 \
+    -display none -monitor none -nic none -no-reboot \
+    -serial "file:$out/serial.log" -d int -D "$out/trace.log" \
+    -kernel "$out/entry.elf" \
+    -device "loader,file=$out/window.bin,addr=$WINDOW_BASE,force-raw=on" \
+    >"$out/qemu.stderr" 2>&1
+status=$?
+set -e
+
+if ! grep -q "ENTRY-PROBE: entering unchanged kernel" "$out/serial.log"; then
+    cat "$out/serial.log" "$out/qemu.stderr" 2>/dev/null || true
+    echo "qemu-load: FAIL: the fixture did not reach the kernel entry" >&2
+    exit 1
+fi
+
+elr=$(grep -o "with ELR 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $3}')
+far=$(grep -o "with FAR 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $3}')
+vector=$(grep -o "to EL1 PC 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $4}')
+
+# A fault is expected (the fixture has no I/O for a full boot), but it must be
+# inside the image the layout wrote, in either the physical window or the
+# kernel's virtual range. A fault in the fixture or in unmapped space is a
+# broken layout, not a kernel that ran.
+hexpad() {
+    value=${1#0x}
+    while [ ${#value} -lt 16 ]; do value=0$value; done
+    printf '%s' "$value"
+}
+inside() { # VALUE, LOW, HIGH
+    [ -n "$1" ] || return 1
+    value=$(hexpad "$1")
+    low=$(hexpad "$2")
+    high=$(hexpad "$3")
+    [ "$value" \< "$high" ] && { [ "$value" \> "$low" ] || [ "$value" = "$low" ]; }
+}
+
+if [ -n "$elr" ]; then
+    if inside "$elr" "$PHYS_BASE" "$PHYS_END"; then
+        where=physical
+    elif inside "$elr" "$LINK_BASE" "$LINK_END"; then
+        where=virtual
+    else
+        echo "qemu-load: FAIL: first fault ELR $elr is outside the image" >&2
+        echo "  window $WINDOW_BASE+$WINDOW_SIZE, kernel $PHYS_BASE+$USED, link $LINK_BASE" >&2
+        echo "  FAR ${far:-none}; trace $out/trace.log" >&2
+        exit 1
+    fi
+    # The kernel is not stripped, so the fixture can name the vector table it
+    # installs. A fault through that table means the kernel got past the entry
+    # and its bootstrap page tables; a fault through the fixture's table means
+    # it did not. If the symbol is absent, fall back to "inside the image".
+    case "${VECTOR_SYMBOL:-0}" in
+        0|0x0) vector_symbol=0 ;;
+        *) vector_symbol=1 ;;
+    esac
+    if [ "$vector_symbol" -eq 1 ]; then
+        if ! inside "$vector" "$VECTOR_SYMBOL" "$VECTOR_END"; then
+            echo "qemu-load: FAIL: the kernel did not install its exception vectors" >&2
+            echo "  ELR $elr, vector $vector, expected $VECTOR_SYMBOL; trace $out/trace.log" >&2
+            exit 1
+        fi
+    elif ! inside "$vector" "$LINK_BASE" "$LINK_END" &&
+         ! inside "$vector" 0x40080000 0x40090000; then
+        echo "qemu-load: FAIL: exception vector $vector is not in the image" >&2
+        echo "  ELR $elr, FAR ${far:-none}; trace $out/trace.log" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: reached $where $elr (FAR ${far:-none}), vector $vector, entry $ENTRY_PA, used $USED"
+    rm -f "$out/window.bin"
+else
+    echo "qemu-load: pass: no guest exception in 12 s, entry $ENTRY_PA, used $USED (qemu exit $status)"
+    rm -f "$out/window.bin"
+fi

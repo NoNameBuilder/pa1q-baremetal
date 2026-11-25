@@ -45,6 +45,7 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/gfp.h>
+#include <linux/slab.h>
 #include <linux/irqflags.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -196,9 +197,13 @@ static int find_splash(uint64_t *pa, uint64_t *size)
 // whole map is ~6144 candidates; a limit that low could run out in the last
 // bank, right before the free block. Give the walk room to cross the map.
 #define PA1Q_SCAN_ATTEMPTS 16384
-// The reserved-memory children that are not reusable, plus the gaps one bank
-// can leave around them.
-#define PA1Q_RESERVED_MAX 32
+// The reserved-memory children are memory Linux or a remote VM owns. They are
+// excluded whether or not they carry "reusable": reusable means Linux may use
+// the pages, not that a second OS can. The live Sun tree has dozens of them, so
+// the list is allocated from the tree and the cap only catches a tree that is
+// not this phone's. The gap sorter's table is the same size, so a list it would
+// refuse can never be collected here first.
+#define PA1Q_RESERVED_MAX PA1Q_MAX_EXCLUDE
 #define PA1Q_GAP_MAX 32
 
 static struct pa1q_ram_range {
@@ -206,7 +211,7 @@ static struct pa1q_ram_range {
     uint64_t end;
 } ram_ranges[PA1Q_RAM_RANGES];
 static int ram_range_count;
-static struct pa1q_exclude reserved_ranges[PA1Q_RESERVED_MAX];
+static struct pa1q_exclude *reserved_ranges;
 static int reserved_count;
 static int reserve_warnings = 8;
 static int describe_budget = 32;
@@ -311,45 +316,65 @@ static uint64_t dram_bounds(uint64_t *low)
 }
 
 // The regions inside /memory that are not RAM to us: the bootloader's splash
-// carveout, the trusted-UI VM, and any other reserved-memory child that is not
-// reusable. The allocator would refuse their pages, but the *window* is what XNU
-// will treat as RAM, so it must not cover them either. Reusable children (the
-// CMA pools, ramoops) are ordinary RAM the allocator already knows about; they
-// stay in the gap.
-static void collect_reserved(void)
+// carveout, the trusted-UI VM, and every other reserved-memory child. The
+// allocator would refuse their pages, but the *window* is what XNU will treat
+// as RAM, so it must not cover them either. "reusable" is a Linux promise, not
+// ours: a remote VM or the bootloader may still own those bytes, so they are
+// excluded too. The list is sized from the tree; a tree with more children than
+// the module tracks is refused rather than partially honoured.
+static int collect_reserved(void)
 {
     struct device_node *parent;
     struct device_node *node;
+    struct pa1q_exclude *ranges;
+    uint32_t count = 0;
+    uint32_t index = 0;
 
     reserved_count = 0;
     parent = of_find_node_by_name(NULL, "reserved-memory");
     if (!parent) {
-        return;
+        return 0;
     }
     for_each_child_of_node(parent, node) {
         struct resource resource;
 
-        if (of_get_property(node, "reusable", NULL)) {
-            continue;
+        if (of_address_to_resource(node, 0, &resource) == 0) {
+            count++;
         }
+    }
+    if (count == 0) {
+        of_node_put(parent);
+        return 0;
+    }
+    if (count > PA1Q_RESERVED_MAX) {
+        pr_err("pa1q: %u reserved regions, more than the %d tracked\n",
+               count, PA1Q_RESERVED_MAX);
+        of_node_put(parent);
+        return -ENOSPC;
+    }
+    ranges = kvmalloc_array(count, sizeof(*ranges), GFP_KERNEL);
+    if (!ranges) {
+        of_node_put(parent);
+        return -ENOMEM;
+    }
+    for_each_child_of_node(parent, node) {
+        struct resource resource;
+
         if (of_address_to_resource(node, 0, &resource) != 0) {
             continue;
         }
-        if (reserved_count == PA1Q_RESERVED_MAX) {
-            pr_warn("pa1q: more than %d reserved regions; ignoring the rest\n",
-                    PA1Q_RESERVED_MAX);
-            of_node_put(node);
-            break;
-        }
-        reserved_ranges[reserved_count].start = (uint64_t)resource.start;
-        reserved_ranges[reserved_count].end = (uint64_t)resource.end + 1;
+        ranges[index].start = (uint64_t)resource.start;
+        ranges[index].end = (uint64_t)resource.end + 1;
         pr_info("pa1q: reserved %llx..%llx %s\n",
                 (unsigned long long)resource.start,
                 (unsigned long long)resource.end + 1,
                 node->name ? node->name : "?");
-        reserved_count++;
+        index++;
     }
     of_node_put(parent);
+    reserved_ranges = ranges;
+    reserved_count = index;
+    return 0;
 }
 
 // Does [start, end) touch a CMA pageblock? Those are the large contiguous
@@ -856,7 +881,11 @@ static int __init pa1q_handoff_init(void)
     // bootloader's splash and the other reserved-memory children sit inside it
     // and are not ours. Splitting each bank around them is what makes a bank
     // smaller than the tree's window usable at all.
-    collect_reserved();
+    status = collect_reserved();
+    if (status) {
+        pr_err("pa1q: cannot read the reserved-memory list (%d)\n", status);
+        goto out;
+    }
     {
         struct pa1q_video_request request = {0};
 
@@ -1181,6 +1210,9 @@ out:
     if (stack_page) {
         __free_pages(stack_page, stack_order);
     }
+    kvfree(reserved_ranges);
+    reserved_ranges = NULL;
+    reserved_count = 0;
     vfree(scratch);
     vfree(ramdisk);
     vfree(trust);

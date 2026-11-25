@@ -32,7 +32,7 @@
 #define PA1Q_MIN_WINDOW     0x1000000ull  // 16 MiB
 #define PA1Q_MAX_WINDOW     0x200000000ull
 #define PA1Q_MAX_SEGMENTS   64
-#define PA1Q_MAX_EXCLUDE    48
+#define PA1Q_MAX_EXCLUDE    128
 
 struct pa1q_segment {
     uint64_t address;
