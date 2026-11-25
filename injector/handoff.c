@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * pa1q late-load handoff.
+ *
+ * The module is the caller the stub contract describes: it reads the kernel
+ * Mach-O, the Apple tree and (optionally) the trust cache and ramdisk from the
+ * loader's address space, takes the memory it is about to overwrite away from
+ * the page allocator, lays the window out with the same code the host tests
+ * run, parks every other CPU, cleans what it wrote, and enters the stub at its
+ * physical address with an identity mapping for the one page the stub itself
+ * occupies.
+ *
+ * Nothing is written to a partition and nothing survives a reboot. `go=0` (the
+ * default) does every check -- including the allocation of the memory it would
+ * overwrite -- and then gives the memory back: it proves the inputs, the
+ * addresses and the availability of the range without touching live RAM.
+ *
+ * The loader passes its buffers as user pointers. init_module runs in the
+ * loader's context, so copy_from_user is the reader; the buffers must stay
+ * mapped until init returns (the loader is blocked in the syscall).
+ *
+ * Parameters, all unsigned longs except cmdline:
+ *
+ *   image=ADDR image_len=N         the Mach-O (required)
+ *   adt=ADDR adt_len=N             the Apple device tree (required)
+ *   trust=ADDR trust_len=N         trust cache (0: the tree must not name one)
+ *   ramdisk=ADDR ramdisk_len=N     dense ramdisk (0: none)
+ *   window=ADDR                    force a window base (0: choose the top)
+ *   ram_end=ADDR                   DRAM end (0: the kernel's System RAM)
+ *   fb=ADDR fb_row=N fb_width=N fb_height=N fb_depth=N
+ *                                  the framebuffer, for the bar and boot_args
+ *   cmdline="..."                  boot-args (default "-v")
+ *   go=1                           park the CPUs and enter the stub
+ */
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/kprobes.h>
+#include <linux/vmalloc.h>
+#include <linux/mm.h>
+#include <linux/uaccess.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/gfp.h>
+#include <linux/irqflags.h>
+#include <asm/memory.h>
+#include <asm/trans_pgd.h>
+
+#include "stub_img.h"
+#include "../window/pa1q_window.h"
+
+// The stub's stack sits just below the window and grows down; take that much
+// away from the allocator too, so the stub cannot land on a page table.
+#define PA1Q_STACK_RESERVE (16 * PA1Q_PAGE)
+
+static unsigned long image_ptr;
+static unsigned long image_len;
+static unsigned long adt_ptr;
+static unsigned long adt_len;
+static unsigned long trust_ptr;
+static unsigned long trust_len;
+static unsigned long ramdisk_ptr;
+static unsigned long ramdisk_len;
+static unsigned long window_force;
+static unsigned long ram_end_param;
+static unsigned long fb_pa;
+static unsigned long fb_row;
+static unsigned long fb_width;
+static unsigned long fb_height;
+static unsigned long fb_depth;
+static char *cmdline = (char *)"-v";
+static unsigned int go;
+
+module_param_named(image, image_ptr, ulong, 0444);
+module_param_named(image_len, image_len, ulong, 0444);
+module_param_named(adt, adt_ptr, ulong, 0444);
+module_param_named(adt_len, adt_len, ulong, 0444);
+module_param_named(trust, trust_ptr, ulong, 0444);
+module_param_named(trust_len, trust_len, ulong, 0444);
+module_param_named(ramdisk, ramdisk_ptr, ulong, 0444);
+module_param_named(ramdisk_len, ramdisk_len, ulong, 0444);
+module_param_named(window, window_force, ulong, 0444);
+module_param_named(ram_end, ram_end_param, ulong, 0444);
+module_param_named(fb, fb_pa, ulong, 0444);
+module_param_named(fb_row, fb_row, ulong, 0444);
+module_param_named(fb_width, fb_width, ulong, 0444);
+module_param_named(fb_height, fb_height, ulong, 0444);
+module_param_named(fb_depth, fb_depth, ulong, 0444);
+module_param(cmdline, charp, 0444);
+module_param(go, uint, 0444);
+
+typedef unsigned long (*kln_t)(const char *);
+
+static kln_t kln;
+static int (*idmap_page)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *);
+static void (*stop_cpus)(void);
+static void (*clean_poc)(unsigned long, unsigned long);
+
+// The pages trans_pgd_idmap_page() allocates for the identity map. They are
+// allocated after the window is reserved, so they cannot be inside it.
+#define IDMAP_MAX 8
+static phys_addr_t idmap_pages[IDMAP_MAX];
+static int idmap_count;
+
+// Physical ranges taken from the page allocator for this handoff.
+#define RESERVE_MAX 4
+static struct {
+    unsigned long pfn;
+    unsigned long pages;
+    int held;
+} reservations[RESERVE_MAX];
+static int reservation_count;
+
+void pa1q_enter(unsigned long ttbr0, unsigned long t0sz, const void *jump) __noreturn;
+
+struct pa1q_jump {
+    uint64_t args;
+    uint64_t entry;
+    uint64_t window;
+    uint64_t window_bytes;
+    uint64_t fb;
+    uint64_t fb_bytes;
+    uint64_t stack;
+    uint64_t stub;
+};
+
+static void *idmap_alloc(void *arg)
+{
+    unsigned long page = __get_free_pages(GFP_ATOMIC | __GFP_ZERO, 0);
+
+    if (!page) {
+        return NULL;
+    }
+    if (idmap_count < IDMAP_MAX) {
+        idmap_pages[idmap_count++] = (phys_addr_t)virt_to_phys((void *)page);
+    }
+    return (void *)page;
+}
+
+static uint64_t dram_end(void)
+{
+    struct resource *resource;
+    uint64_t end = 0;
+
+    for (resource = iomem_resource.child; resource; resource = resource->sibling) {
+        if ((resource->flags & IORESOURCE_SYSTEM_RAM) != IORESOURCE_SYSTEM_RAM) {
+            continue;
+        }
+        if ((uint64_t)resource->end + 1 > end) {
+            end = (uint64_t)resource->end + 1;
+        }
+    }
+    return end;
+}
+
+// Take [start, end) away from the page allocator. alloc_contig_range() migrates
+// movable pages out and fails on anything it cannot move -- a page table, a
+// slab, a reserved hole. That failure is the point: the module is about to
+// write over this memory with the MMU and its own code still live, so a range
+// that still contains something in use is a reason not to jump, not a warning.
+static int reserve_range(uint64_t start, uint64_t end)
+{
+    unsigned long first = start >> PAGE_SHIFT;
+    unsigned long last = end >> PAGE_SHIFT;
+    unsigned long pfn;
+    int status;
+
+    for (pfn = first; pfn < last; pfn++) {
+        if (!pfn_valid(pfn)) {
+            pr_err("pa1q: %llx is not RAM\n", (unsigned long long)start);
+            return -EINVAL;
+        }
+    }
+    status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
+    if (status) {
+        pr_warn("pa1q: cannot take %llx..%llx from the allocator (%d)\n",
+                (unsigned long long)start, (unsigned long long)end, status);
+        return status;
+    }
+    if (reservation_count == RESERVE_MAX) {
+        free_contig_range(first, last - first);
+        return -ENOMEM;
+    }
+    reservations[reservation_count].pfn = first;
+    reservations[reservation_count].pages = last - first;
+    reservations[reservation_count].held = 1;
+    reservation_count++;
+    return 0;
+}
+
+static void release_reservations(void)
+{
+    int index;
+
+    for (index = 0; index < reservation_count; index++) {
+        if (reservations[index].held) {
+            free_contig_range(reservations[index].pfn, reservations[index].pages);
+            reservations[index].held = 0;
+        }
+    }
+    reservation_count = 0;
+}
+
+static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
+                        uint64_t *base)
+{
+    uint64_t candidate = *base;
+    int attempts = 0;
+
+    // One block of headroom: `used` is base-relative, but the second layout must
+    // not be able to outgrow what was taken.
+    used = ((used + PA1Q_BLOCK) + 16383) & ~16383ull;
+    for (;;) {
+        if (candidate < start + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
+            return -ENOMEM;
+        }
+        if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + used) == 0 &&
+            reserve_range(candidate + size - PA1Q_PAGE, candidate + size) == 0) {
+            *base = candidate;
+            return 0;
+        }
+        release_reservations();
+        // Every attempt migrates pages; 32 MiB of stepping is enough to tell a
+        // busy top of RAM from a fragmented one, and short enough to stay fast.
+        if (window_force || ++attempts >= 16) {
+            return -EBUSY;
+        }
+        candidate -= PA1Q_BLOCK;
+    }
+}
+
+static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height)
+{
+    unsigned long rows = height / 16 ? height / 16 : 1;
+    unsigned long words = rows * (row_bytes / 4);
+    uint32_t *pixels = (uint32_t *)fb;
+    unsigned long index;
+
+    for (index = 0; index < words; index++) {
+        pixels[index] = 0xff0000ff;
+    }
+}
+
+static void halt(void)
+{
+    for (;;) {
+        asm volatile("wfi");
+    }
+}
+
+static int __init pa1q_handoff_init(void)
+{
+    struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+    struct trans_pgd_info info = { .trans_alloc_page = idmap_alloc };
+    struct pa1q_adt declarations;
+    struct pa1q_window layout;
+    phys_addr_t ttbr0 = 0;
+    unsigned long t0sz = 0;
+    void *image = NULL;
+    void *adt = NULL;
+    void *trust = NULL;
+    void *ramdisk = NULL;
+    void *scratch = NULL;
+    void *window_va = NULL;
+    void *fb_va = NULL;
+    uint64_t start;
+    uint64_t end;
+    uint64_t size;
+    uint64_t base = 0;
+    uint64_t video[6] = {0};
+    uint64_t fb_bytes = 0;
+    uint64_t stub_pa;
+    uint64_t stack_top;
+    uint64_t x4 = 0;
+    uint64_t x5 = 0;
+    struct pa1q_jump jump;
+    int status;
+    int index;
+
+    if (register_kprobe(&kp) < 0) {
+        pr_err("pa1q: kprobe registration failed\n");
+        return -EINVAL;
+    }
+    kln = (kln_t)kp.addr;
+    unregister_kprobe(&kp);
+    if (!kln) {
+        return -EINVAL;
+    }
+    idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *))
+        kln("trans_pgd_idmap_page");
+    stop_cpus = (void (*)(void))kln("smp_send_stop");
+    clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
+    if (!idmap_page || !stop_cpus || !clean_poc) {
+        pr_err("pa1q: missing kernel symbols (idmap %px stop %px clean %px)\n",
+               (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);
+        return -EINVAL;
+    }
+
+    if (!image_ptr || !image_len || !adt_ptr || !adt_len) {
+        pr_err("pa1q: image and adt are required\n");
+        return -EINVAL;
+    }
+    if ((trust_ptr == 0) != (trust_len == 0) ||
+        (ramdisk_ptr == 0) != (ramdisk_len == 0)) {
+        pr_err("pa1q: a pointer and its length must agree\n");
+        return -EINVAL;
+    }
+    if (stub_img_len > PA1Q_PAGE) {
+        pr_err("pa1q: the stub is %u bytes, more than a page\n", stub_img_len);
+        return -EINVAL;
+    }
+
+    image = vmalloc(image_len);
+    adt = vmalloc(adt_len);
+    trust = trust_len ? vmalloc(trust_len) : NULL;
+    ramdisk = ramdisk_len ? vmalloc(ramdisk_len) : NULL;
+    if (!image || !adt || (trust_len && !trust) || (ramdisk_len && !ramdisk)) {
+        status = -ENOMEM;
+        goto out;
+    }
+    if (copy_from_user(image, (void __user *)image_ptr, image_len) ||
+        copy_from_user(adt, (void __user *)adt_ptr, adt_len) ||
+        (trust_len && copy_from_user(trust, (void __user *)trust_ptr, trust_len)) ||
+        (ramdisk_len && copy_from_user(ramdisk, (void __user *)ramdisk_ptr, ramdisk_len))) {
+        pr_err("pa1q: cannot copy the loader's buffers\n");
+        status = -EFAULT;
+        goto out;
+    }
+
+    if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
+        pr_err("pa1q: the device tree does not scan\n");
+        status = -EINVAL;
+        goto out;
+    }
+    size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
+    start = (uint64_t)memstart_addr;
+    end = ram_end_param ? ram_end_param : dram_end();
+    if (!end || end <= start) {
+        pr_err("pa1q: no DRAM (start %llx end %llx)\n",
+               (unsigned long long)start, (unsigned long long)end);
+        status = -EINVAL;
+        goto out;
+    }
+    if (fb_pa) {
+        if (!fb_row || !fb_height || fb_row < fb_width * 4) {
+            pr_err("pa1q: framebuffer geometry is inconsistent\n");
+            status = -EINVAL;
+            goto out;
+        }
+        fb_bytes = (uint64_t)fb_row * fb_height;
+        video[0] = fb_pa;
+        video[1] = 1; // v_display: DarwinBoot's "the panel is up", not a size
+        video[2] = fb_row;
+        video[3] = fb_width;
+        video[4] = fb_height;
+        video[5] = fb_depth ? fb_depth : 32;
+    }
+    if (window_force) {
+        base = window_force;
+        if (base < start || base + size > end || (base & (PA1Q_BLOCK - 1))) {
+            pr_err("pa1q: window %lx is not a 2 MiB aligned range inside %llx..%llx\n",
+                   window_force, (unsigned long long)start, (unsigned long long)end);
+            status = -EINVAL;
+            goto out;
+        }
+    } else {
+        if (pa1q_choose_window(start, end, size, NULL, 0, &base) != PA1Q_OK) {
+            pr_err("pa1q: no %llu-byte window in %llx..%llx\n",
+                   (unsigned long long)size, (unsigned long long)start,
+                   (unsigned long long)end);
+            status = -EINVAL;
+            goto out;
+        }
+    }
+
+    // Lay the window out once in scratch: every rejection happens here, before
+    // any memory is taken and before the CPUs are parked, so a bad image never
+    // leaves the phone frozen.
+    scratch = vmalloc(size);
+    if (!scratch) {
+        status = -ENOMEM;
+        goto out;
+    }
+    status = pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
+                         trust, trust_len, base, size, video, cmdline, scratch, &layout);
+    if (status != PA1Q_OK) {
+        pr_err("pa1q: layout rejected the inputs (%d)\n", status);
+        goto out;
+    }
+
+    // Take the bytes the layout writes out of the allocator. That is also the
+    // check that nothing we need is there: this module's text, its stack, its
+    // page tables and the buffers above are unmovable, and alloc_contig_range()
+    // refuses a range that still contains them. The candidate is the top of
+    // DRAM; on a refusal the window steps a block down and is laid out again.
+    status = place_window(size, layout.used, start, end, &base);
+    if (status) {
+        pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
+               (unsigned long long)size, (unsigned long long)layout.used,
+               (unsigned long long)start, (unsigned long long)end, status);
+        goto out;
+    }
+    if (base != layout.physical_base) {
+        status = pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
+                             trust, trust_len, base, size, video, cmdline, scratch,
+                             &layout);
+        if (status != PA1Q_OK) {
+            pr_err("pa1q: layout rejected %llx (%d)\n", (unsigned long long)base, status);
+            goto out;
+        }
+    }
+
+    pr_info("pa1q: kernel image %llu bytes, entry %llx\n",
+            (unsigned long long)image_len, (unsigned long long)layout.entry);
+    pr_info("pa1q: window %llx+%llu, args %llx, tree %llx+%llu, used %llu\n",
+            (unsigned long long)layout.physical_base, (unsigned long long)layout.window_size,
+            (unsigned long long)layout.args, (unsigned long long)layout.tree,
+            (unsigned long long)layout.tree_size, (unsigned long long)layout.used);
+    pr_info("pa1q: handoff entry %llx, device tree %llx, trust %llx+%llu, fb %lx\n",
+            (unsigned long long)layout.entry, (unsigned long long)layout.device_tree,
+            (unsigned long long)layout.trust, (unsigned long long)layout.trust_size, fb_pa);
+
+    if (!go) {
+        release_reservations();
+        pr_info("pa1q: go=0: %llu bytes were available, nothing written, no CPU parked\n",
+                (unsigned long long)layout.used);
+        status = 0;
+        goto out;
+    }
+
+    window_va = memremap(base, size, MEMREMAP_WB);
+    if (!window_va) {
+        pr_err("pa1q: cannot map the window\n");
+        status = -ENOMEM;
+        goto out;
+    }
+    if (is_vmalloc_addr(window_va)) {
+        // trans_pgd_idmap_page() translates a linear address; a vmalloc window
+        // here would mean the range is not System RAM, which is not a window.
+        pr_err("pa1q: the window is not linearly mapped\n");
+        status = -EINVAL;
+        goto out;
+    }
+    stub_pa = base + size - PA1Q_PAGE;
+    stack_top = base; // grows down, outside the window
+
+    idmap_count = 0;
+    status = idmap_page(&info, &ttbr0, &t0sz,
+                        (char *)window_va + size - PA1Q_PAGE);
+    if (status) {
+        pr_err("pa1q: idmap failed (%d)\n", status);
+        goto out;
+    }
+    for (index = 0; index < idmap_count; index++) {
+        // The identity map's own tables must survive the write. They are
+        // allocated after the window was reserved, so this cannot happen; if
+        // it ever does, the module must not jump.
+        if ((idmap_pages[index] >= base - PA1Q_STACK_RESERVE &&
+             idmap_pages[index] < base + layout.used) ||
+            (idmap_pages[index] >= base + size - PA1Q_PAGE &&
+             idmap_pages[index] < base + size)) {
+            pr_err("pa1q: the identity map landed in the window (%llx)\n",
+                   (unsigned long long)idmap_pages[index]);
+            status = -EINVAL;
+            goto out;
+        }
+    }
+    if (fb_pa) {
+        fb_va = memremap(fb_pa, fb_bytes, MEMREMAP_WC);
+        if (!fb_va) {
+            pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
+        }
+    }
+
+    pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
+            (unsigned long long)stub_pa, (unsigned long long)stack_top);
+    local_irq_disable();
+    stop_cpus();
+
+    // From here on the phone is XNU's. Nothing may fail: the inputs were laid
+    // out once already, and this call cannot reject what that one accepted.
+    if (pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
+                    trust, trust_len, base, size, video, cmdline, window_va,
+                    &layout) != PA1Q_OK) {
+        pr_err("pa1q: the second layout failed; halted\n");
+        halt();
+    }
+    memcpy((char *)window_va + size - PA1Q_PAGE, stub_img, stub_img_len);
+    if (fb_va) {
+        // The module paints through a write-combining mapping, so the stub has
+        // nothing to write and nothing to clean: x4 stays 0.
+        paint_bar(fb_va, fb_row, fb_height);
+        x4 = 0;
+        x5 = 0;
+    }
+
+    // The D-cache holds the payload, the args and the stub; the panel and the
+    // I-cache must not. Clean to the point of coherency and drop every fetched
+    // instruction, then the stub only has to keep the MMU on long enough to
+    // branch.
+    clean_poc((unsigned long)window_va, (unsigned long)window_va + layout.used);
+    clean_poc((unsigned long)window_va + size - PA1Q_PAGE,
+              (unsigned long)window_va + size);
+    asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
+
+    jump.args = layout.args;
+    jump.entry = layout.entry;
+    jump.window = (uint64_t)window_va;
+    jump.window_bytes = 0; // the module cleaned it above
+    jump.fb = x4;
+    jump.fb_bytes = x5;
+    jump.stack = stack_top;
+    jump.stub = stub_pa;
+
+    pa1q_enter(ttbr0, t0sz, &jump);
+    halt();
+
+out:
+    release_reservations();
+    vfree(scratch);
+    vfree(ramdisk);
+    vfree(trust);
+    vfree(adt);
+    vfree(image);
+    return status;
+}
+
+static void __exit pa1q_handoff_exit(void)
+{
+    pr_info("pa1q: handoff module unloaded\n");
+}
+
+module_init(pa1q_handoff_init);
+module_exit(pa1q_handoff_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("pa1q late-load handoff");

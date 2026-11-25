@@ -9,9 +9,14 @@
 // arbitrary-write injector jumps to it after cleaning its own code).
 //
 // In:  x0 = boot_args, physical      x1 = payload entry, physical
-//      x2 = window, physical         x3 = window bytes
-//      x4 = framebuffer, physical    x5 = framebuffer bytes
+//      x2 = window, virtual          x3 = window bytes (0: already clean)
+//      x4 = framebuffer, virtual     x5 = framebuffer bytes (x4 = 0: none)
 // Out: never. x0 still holds boot_args at the branch.
+//
+// x2..x5 are the addresses the caller's page tables give for those bytes, and
+// are used only while the MMU is still on: the bar is written through x4 and
+// both ranges are cleaned through x2/x4. x0 and x1 are physical because XNU
+// reads them after the switch, when a virtual address means nothing.
 //
 // What the caller must have done already, because none of it can be done from
 // here once the MMU is off:
@@ -45,16 +50,19 @@ pa1q_handoff:
 1:  stp     w10, w10, [x11], #8
     subs    x9, x9, #8
     b.hi    1b
-    // The panel reads memory, not our cache: clean the bar it must see.
+    // The panel reads memory, not our cache: clean the bar it must see. A
+    // Device mapping has nothing to clean, and the caller passes x4 = 0 then.
     mov     x8, x4
     add     x9, x4, x5, lsr #4
     bl      pa1q_clean
 2:
     // The window: the payload's code and the args the caller built with the
-    // MMU and the caches on.
+    // MMU and the caches on. x3 = 0 means the caller cleaned it itself.
+    cbz     x3, 3f
     mov     x8, x2
     add     x9, x2, x3
     bl      pa1q_clean
+3:
 
     // No instruction we are about to fetch may come from a stale I-cache line.
     ic      iallu

@@ -19,7 +19,7 @@ measured load path are in [docs/pa1q.md](docs/pa1q.md).
 | `stub/entry.S` | the EL1 handoff: leaves Linux with the MMU and caches on, enters XNU with both off |
 | `harness/`, `test.sh` | an EL1 "Linux" and a payload that prove the stub's register and `boot_args` contract under QEMU |
 | `adt/` | the pa1q Apple device tree: a freestanding C encoder, this board's tree, and a strict host decoder |
-| `injector/` | the module that proved our code runs at EL1 on the phone, and the loader that stages it |
+| `injector/` | the EL1 probe module, the handoff module and their loaders |
 | `board/` | the pa1q overlay (panel, touch, rails) measured from the phone's own firmware, and a `dtc` check |
 | `window/` | the Mach-O window layout, `boot_args` and ADT placeholders, with a host test |
 | `docs/pa1q.md` | the track: what is proven, what the phone's kernel allows, the milestones |
@@ -38,10 +38,16 @@ module: `injector/` is loaded on the phone and has run at EL1, with kernel read 
 |---|---|
 | `x0` | `boot_args`, physical |
 | `x1` | payload entry, physical |
-| `x2` | the window the payload owns, physical |
-| `x3` | its size in bytes |
-| `x4` | framebuffer, physical (0 for none) |
+| `x2` | the window the payload owns, virtual |
+| `x3` | its size in bytes (0: already clean) |
+| `x4` | framebuffer, virtual (0 for none) |
 | `x5` | framebuffer bytes |
+
+`x2`–`x5` are the caller's virtual addresses: the stub writes the bar and cleans both ranges while the
+MMU is still on, then throws the MMU away. `x0` and `x1` are physical because what reads them (XNU, and
+the branch itself) runs after the switch. The QEMU harness maps RAM twice, so the window and the
+framebuffer are passed at addresses that are not their physical ones — the case the phone has, since a
+module's `memremap` is never identity-mapped.
 
 At the branch: EL1, `SCTLR_EL1` M/C/I clear, DAIF masked, one core running. Only `x0` is meaningful to
 XNU. `boot_args` is the Darwin 23+ ABI (`stub/handoff.inc`): 0x480 bytes, revision and version 2, the
@@ -116,10 +122,36 @@ a packed ramdisk without a ramdisk, a 32-byte property name, a duplicate propert
 child, and a buffer that is too small. Sabotaging the GIC address or the padding zeroing makes it fail,
 which is how we know the tests have teeth.
 
+## The handoff in the module
+
+`injector/handoff.c` is the caller the stub contract describes. It reads the kernel Mach-O, the ADT and
+(optionally) the trust cache and ramdisk from the loader's address space, lays the window out once in
+scratch, **takes the bytes it will write away from the page allocator**, parks the other CPUs, lays the
+window out again into the real range, copies the stub to the top page, cleans to the point of coherency,
+and calls `pa1q_enter` — which swaps TTBR0 for a one-page identity map, sets `TCR.T0SZ` to match, and
+branches to the stub's physical address with the six contract registers.
+
+The allocation is the safety gate. `alloc_contig_range()` migrates movable pages out of the range and
+fails on anything it cannot move: this module's text, its stack, the page tables that map them, a slab, a
+reserved hole. A range that still contains something in use is a reason not to jump, not a warning, and
+the module steps a 2 MiB block down and tries again. It also reserves the page the stub lands on and 64
+KiB below the window for the stub's stack, and it allocates the identity map's tables *after* the
+reservation so they cannot land inside it.
+
+`pa1qgo` is the loader. Without `--go` the module does everything except write: it parses, chooses, takes
+the range, prints the addresses, gives the range back, and unloads. That is the rehearsal; the same run
+with `--go` is the jump, and only a reboot comes back.
+
+The module is built against the phone's own kernel: the `android15-6.6` tree with the phone's `.config`,
+and a `Module.symvers` extracted from the running firmware's `Image.elf`, so every `__versions` CRC is the
+phone's. The version prefix in `vermagic` may differ from the phone's; with a `__versions` section the
+loader compares only `SMP preempt mod_unload modversions aarch64`, which is what the tree produces.
+
 ## Still to come
 
-- **The kernel.** The remaining half of M0: the SM8750 XNU layer built with a `pa1q` board. Without it
-  there is nothing to jump to, so this is the next thing a boot needs.
-- **The handoff in the module.** The module now loads and runs at EL1; what it does not yet do is allocate
-  and fill the window, park the other seven CPUs, quiesce the display and UFS DMA, and call `pa1q_handoff`.
+- **The first real jump.** The kernel is linked (`kernel.macho`, 18,960,768 bytes), the range reservation
+  and the layout are proven on the host, and the stub is proven under QEMU. The module has not yet entered
+  it on the phone.
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
+- **The framebuffer address.** Android owns the panel's scanout; the bar needs the physical address the
+  bootloader handed the splash, from the graphics DTB in `vm-bootsys_a`, before `--fb` can be passed.

@@ -72,9 +72,9 @@ _start:
 
     ldr     x0, =ARGS_PA
     ldr     x1, =payload_entry
-    ldr     x2, =WINDOW_PA
+    ldr     x2, =WINDOW_VA
     ldr     x3, =WINDOW_SIZE
-    ldr     x4, =FB_PA
+    ldr     x4, =FB_VA
     ldr     x5, =FB_BYTES
     ldr     x9, =pa1q_handoff
     blr     x9
@@ -86,6 +86,8 @@ _start:
 
 // Identity map: L1[0] is 0x00000000 as Device-nGnRnE (the UART), L1[1] is
 // 0x40000000 as Normal WB inner-shareable (RAM). 1 GiB blocks, 39-bit VA.
+// L1[2] maps the same RAM at 0x80000000, so the window and the framebuffer
+// have a virtual address that is not their physical one, as on the phone.
 mmu_on:
     ldr     x0, =l1_table
     mov     x1, #0
@@ -99,6 +101,7 @@ mmu_on:
     str     x1, [x0]
     ldr     x1, =0x40000705         // 0x40000000, block, AF, SH, AttrIdx 1
     str     x1, [x0, #8]
+    str     x1, [x0, #16]           // the same RAM again at 0x80000000
 
     ldr     x1, =0xFF00             // MAIR: 0 = Device nGnRnE, 1 = Normal WB
     msr     mair_el1, x1

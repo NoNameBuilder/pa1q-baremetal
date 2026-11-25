@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build pa1q_el1.ko against the phone's kernel tree, embed it in the loader.
+# Build the phone's modules against its own kernel, and embed them in the loaders.
 #
 #   KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers ./build.sh
 #
@@ -10,6 +10,9 @@
 #
 # The tree is copied into KERNEL_DIR/Module.symvers because that is where
 # modpost reads it; nothing else in the kernel tree is written.
+#
+# Outputs: pa1q_el1.ko (the EL1 probe), pa1q_handoff.ko (the late load),
+# pa1qload (the probe's loader) and pa1qgo (the handoff's loader).
 set -eu
 
 : "${KERNEL_DIR:?set KERNEL_DIR to the configured android15-6.6 tree}"
@@ -17,18 +20,51 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-aarch64-linux-android26-clang}
+ld=${LD:-ld.lld}
+objcopy=${OBJCOPY:-llvm-objcopy}
+xxd=${XXD:-xxd}
+
+# The stub the module copies into the window: the .stub section alone, as a
+# position-independent blob. It has to be linked first: the section is
+# relocated by the linker (the two `bl pa1q_clean`), and objcopy on the
+# relocatable object would leave them as `bl .+0`, an endless loop that looks
+# like a hung phone. stub/blob.ld keeps the section name and puts it at 0, so
+# the displacements stay valid wherever the module copies the blob.
+"$cc" -c -nostdlib -ffreestanding -o "$here/stub.o" "$here/../stub/entry.S"
+"$ld" -T "$here/../stub/blob.ld" -e pa1q_handoff -o "$here/stub.elf" "$here/stub.o"
+"$objcopy" -O binary --only-section=.stub "$here/stub.elf" "$here/stub.bin"
+
+# A `bl` with offset 0 is the signature of an unresolved relocation: it
+# branches to itself. An empty blob would pass every later check, so it is a
+# failure too.
+if [ ! -s "$here/stub.bin" ]; then
+    echo "build.sh: the stub blob is empty" >&2
+    exit 1
+fi
+if od -An -tx4 -v "$here/stub.bin" | grep -qw 94000000; then
+    echo "build.sh: the stub has an unresolved bl (offset 0)" >&2
+    exit 1
+fi
+
+"$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"
 
 cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
 make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
      CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules
 
-# The module is linked with debug sections; they are not needed on the phone.
-cp "$here/pa1q_el1.ko" "$here/pa1q_el1.full.ko"
-llvm-strip -d -o "$here/pa1q_el1.ko" "$here/pa1q_el1.full.ko"
+# The modules are linked with debug sections; they are not needed on the phone.
+for module in pa1q_el1 pa1q_handoff; do
+    cp "$here/$module.ko" "$here/$module.full.ko"
+    llvm-strip -d -o "$here/$module.ko" "$here/$module.full.ko"
+done
 
-xxd -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"
+"$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"
+"$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/go_img.h"
 "$cc" -Os -s -o "$here/pa1qload" "$here/load.c"
 "$cc" -static -Os -s -o "$here/pa1qload-static" "$here/load.c"
+"$cc" -Os -s -o "$here/pa1qgo" "$here/go.c"
+"$cc" -static -Os -s -o "$here/pa1qgo-static" "$here/go.c"
 
 echo "injector: $here/pa1q_el1.ko"
-echo "injector: $here/pa1qload"
+echo "injector: $here/pa1q_handoff.ko ($(wc -c < "$here/stub.bin") bytes of stub)"
+echo "injector: $here/pa1qgo"

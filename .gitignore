@@ -9,8 +9,14 @@ out/
 injector/*.ko
 injector/*.full.ko
 injector/ko_img.h
+injector/go_img.h
+injector/stub_img.h
+injector/stub.bin
+injector/stub.o
 injector/pa1qload
 injector/pa1qload-static
+injector/pa1qgo
+injector/pa1qgo-static
 injector/*.cmd
 injector/*.mod
 injector/*.mod.c

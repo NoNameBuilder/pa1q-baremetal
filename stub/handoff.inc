@@ -34,6 +34,14 @@
 .equ MAGIC_PA,             0x48080000
 .equ FB_PA,                0x47000000
 .equ FB_BYTES,             0x00010000
+
+// The harness maps physical 0x40000000..0x80000000 a second time at
+// 0x80000000..0xC0000000, so the window and the framebuffer have a virtual
+// address that is not their physical one. The injector's memremap is the same
+// idea: the stub writes and cleans through the MMU, then branches physical.
+.equ VA_OFFSET,            0x40000000
+.equ WINDOW_VA,            (WINDOW_PA + VA_OFFSET)
+.equ FB_VA,                (FB_PA + VA_OFFSET)
 .equ FB_ROW_BYTES,         0x00000200
 .equ FB_WIDTH,             128
 .equ FB_HEIGHT,            128

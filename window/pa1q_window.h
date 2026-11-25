@@ -15,7 +15,11 @@
 #ifndef PA1Q_WINDOW_H
 #define PA1Q_WINDOW_H
 
+#ifdef __KERNEL__
+#include <linux/types.h>
+#else
 #include <stdint.h>
+#endif
 
 #define PA1Q_BOOT_ARGS_SIZE 0x480
 #define PA1Q_PAGE           4096u

@@ -1,0 +1,16 @@
+/* The stub as the module embeds it: one section, at address 0, nothing else.
+ *
+ * The link is what resolves the two `bl pa1q_clean`; extracting the section
+ * from the relocatable object instead leaves them as `bl .+0`, an endless loop
+ * once the blob is running in the window. Keeping the section name (an
+ * explicit output section, rather than letting the default script fold the
+ * orphan into `.text`) is what lets `objcopy --only-section=.stub` find it.
+ *
+ * Address 0 is deliberate: the blob is copied to an arbitrary page, and every
+ * branch in it is PC-relative, so only the offsets inside the section matter.
+ */
+SECTIONS
+{
+    .stub 0 : { *(.stub) }
+    /DISCARD/ : { *(.text) *(.data) *(.bss) *(.note*) *(.comment) *(.ARM.attributes) }
+}

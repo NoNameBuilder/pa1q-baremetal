@@ -1,0 +1,234 @@
+/*
+ * pa1qgo: the late-load loader.
+ *
+ * Maps the inputs read-only, hands their addresses and lengths to
+ * pa1q_handoff.ko as module parameters, and loads the module in this process.
+ * init_module then runs in this process's context, so the module can
+ * copy_from_user the buffers before this process returns (it never does when
+ * the handoff is armed).
+ *
+ *   pa1qgo --image kernel.macho --adt pa1q.adt                  # dry run
+ *   pa1qgo --image kernel.macho --adt pa1q.adt --go             # the jump
+ *
+ * Dry run: the module lays the window out in a scratch buffer, prints the
+ * addresses and every check, and unloads. Nothing is written over live RAM and
+ * no CPU is parked.
+ *
+ * --go: the module parks the other CPUs, writes the window, and branches to
+ * the stub. The phone is XNU's from that point; only a reboot comes back.
+ *
+ * The loader deliberately does not fork or exec: a module's init runs in the
+ * process that called init_module, and that is the only process whose mm has
+ * the buffers. The probe loader's insmod fallback cannot carry them.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "go_img.h"
+
+#define MOD_NAME "pa1q_handoff"
+#define KO_PATH "/data/local/tmp/pa1q_handoff.ko"
+
+struct input {
+    const char *path;
+    void *base;
+    size_t len;
+};
+
+static void usage(const char *program)
+{
+    fprintf(stderr,
+            "usage: %s --image FILE --adt FILE [options]\n"
+            "\n"
+            "  --trust FILE        trust cache the tree names\n"
+            "  --ramdisk FILE      dense ramdisk the tree names\n"
+            "  --window ADDR       force a 2 MiB aligned window base\n"
+            "  --ram-end ADDR      DRAM end (default: the kernel's System RAM)\n"
+            "  --fb ADDR           framebuffer physical address\n"
+            "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
+            "  --cmdline STR       boot-args (default -v)\n"
+            "  --go                park the CPUs and enter the stub\n",
+            program);
+}
+
+static int read_input(const char *path, struct input *input)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0) {
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        fprintf(stderr, "%s: not a file with bytes\n", path);
+        close(fd);
+        return -1;
+    }
+    input->path = path;
+    input->len = (size_t)st.st_size;
+    input->base = mmap(NULL, input->len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (input->base == MAP_FAILED) {
+        fprintf(stderr, "%s: mmap: %s\n", path, strerror(errno));
+        input->base = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static unsigned long number(const char *text)
+{
+    return strtoul(text, NULL, 0);
+}
+
+static int is_loaded(void)
+{
+    struct stat st;
+
+    return stat("/sys/module/" MOD_NAME, &st) == 0;
+}
+
+static int load_module(const void *image, size_t image_len, const char *params)
+{
+    int fd;
+    long result;
+
+    // finit_module from this process: the parameter pointers are this mm's.
+    fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t written = 0;
+
+        while ((size_t)written < image_len) {
+            ssize_t step = write(fd, (const char *)image + written, image_len - written);
+
+            if (step <= 0) {
+                break;
+            }
+            written += step;
+        }
+        close(fd);
+    }
+    fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return -errno;
+    }
+    errno = 0;
+    result = syscall(SYS_finit_module, fd, params, 0);
+    close(fd);
+    if (result == 0) {
+        return 0;
+    }
+    if (errno != EPERM && errno != EACCES && errno != ENOENT && errno != ENOSYS) {
+        return -errno;
+    }
+    // init_module(image, params): same process, same mm, no file needed.
+    errno = 0;
+    result = syscall(SYS_init_module, image, (unsigned long)image_len, params);
+    return result == 0 ? 0 : -errno;
+}
+
+int main(int argc, char **argv)
+{
+    struct input image = {0}, adt = {0}, trust = {0}, ramdisk = {0};
+    unsigned long window = 0, ram_end = 0, fb = 0;
+    unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
+    const char *fb_depth = NULL;
+    const char *cmdline = "-v";
+    int go = 0;
+    int status;
+    char params[900];
+    int index;
+
+    for (index = 1; index < argc; index++) {
+        const char *arg = argv[index];
+        const char *value = index + 1 < argc ? argv[index + 1] : NULL;
+
+        if (!strcmp(arg, "--go")) {
+            go = 1;
+            continue;
+        }
+        if (!value) {
+            usage(argv[0]);
+            return 2;
+        }
+        if (!strcmp(arg, "--image")) {
+            if (read_input(value, &image) != 0) return 1;
+        } else if (!strcmp(arg, "--adt")) {
+            if (read_input(value, &adt) != 0) return 1;
+        } else if (!strcmp(arg, "--trust")) {
+            if (read_input(value, &trust) != 0) return 1;
+        } else if (!strcmp(arg, "--ramdisk")) {
+            if (read_input(value, &ramdisk) != 0) return 1;
+        } else if (!strcmp(arg, "--window")) {
+            window = number(value);
+        } else if (!strcmp(arg, "--ram-end")) {
+            ram_end = number(value);
+        } else if (!strcmp(arg, "--fb")) {
+            fb = number(value);
+        } else if (!strcmp(arg, "--fb-row")) {
+            fb_row = number(value);
+        } else if (!strcmp(arg, "--fb-width")) {
+            fb_width = number(value);
+        } else if (!strcmp(arg, "--fb-height")) {
+            fb_height = number(value);
+        } else if (!strcmp(arg, "--fb-depth")) {
+            fb_depth = value;
+        } else if (!strcmp(arg, "--cmdline")) {
+            cmdline = value;
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+        index++;
+    }
+    if (!image.base || !adt.base) {
+        usage(argv[0]);
+        return 2;
+    }
+    // The kernel parses the module parameter string on spaces and commas; a
+    // boot-args value has to survive that as one token.
+    if (strpbrk(cmdline, " ,")) {
+        fprintf(stderr, "pa1qgo: --cmdline must not contain spaces or commas\n");
+        return 2;
+    }
+    if (is_loaded()) {
+        fprintf(stderr, "%s is already loaded; rmmod it first\n", MOD_NAME);
+        return 1;
+    }
+
+    // The parameter string is read by the kernel's parser before init runs:
+    // one key=value list, each value a number or (cmdline) a bare word.
+    snprintf(params, sizeof params,
+             "image=0x%lx,image_len=%zu,adt=0x%lx,adt_len=%zu,"
+             "trust=0x%lx,trust_len=%zu,ramdisk=0x%lx,ramdisk_len=%zu,"
+             "window=0x%lx,ram_end=0x%lx,fb=0x%lx,fb_row=%lu,fb_width=%lu,"
+             "fb_height=%lu,fb_depth=%s,cmdline=%s,go=%d",
+             (unsigned long)image.base, image.len,
+             (unsigned long)adt.base, adt.len,
+             (unsigned long)(trust.base ? trust.base : 0), trust.len,
+             (unsigned long)(ramdisk.base ? ramdisk.base : 0), ramdisk.len,
+             window, ram_end, fb, fb_row, fb_width, fb_height,
+             fb_depth ? fb_depth : "0", cmdline, go);
+
+    printf("pa1qgo: %s, image %zu bytes, adt %zu bytes%s\n", MOD_NAME, image.len,
+           adt.len, go ? ", ARMED" : ", dry run");
+    fflush(stdout);
+
+    status = load_module(go_img, go_img_len, params);
+    if (status == 0) {
+        printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");
+        return 0;
+    }
+    fprintf(stderr, "pa1qgo: load failed: %s (%d)\n", strerror(-status), -status);
+    return 1;
+}

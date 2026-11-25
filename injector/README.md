@@ -39,12 +39,60 @@ SYMVERS=/path/Module.symvers \
 ./build.sh
 ```
 
-`build.sh` writes `pa1q_el1.ko`, `ko_img.h`, `pa1qload` and
-`pa1qload-static`. The artifacts are not committed; the module that ran on the
-phone was 14,328 bytes, sha256
+`SYMVERS` must come from the firmware the phone is running:
+
+```sh
+python3 tools/extract_target_symvers.py Image.elf Module.symvers
+```
+
+(the extractor in the KernelSU tools; `Image.elf` is the `boot.img` kernel of the
+current build — for this phone, `S931BXXUCDZIF`, 9,153 symbols). With the
+phone's CRCs in place, `module_layout` and every imported symbol carry the
+running kernel's CRC, so the `__versions` check passes.
+
+`build.sh` writes `pa1q_el1.ko` (the probe), `pa1q_handoff.ko` (the late load),
+`pa1qload` and `pa1qgo`. The artifacts are not committed; the probe that ran on
+the phone was 14,328 bytes, sha256
 `197f84e77809321d3cf56f71ea6a2973536f5ad628be95c3bdf081c435f6b631`.
 
-## Run
+## The handoff module
+
+`handoff.c` is the caller the stub contract describes. In order:
+
+1. `copy_from_user` the image, ADT, trust cache and ramdisk into `vmalloc`
+   buffers (the loader is blocked in `init_module`, so its mapping is valid).
+2. Scan the ADT, choose the window, and run `pa1q_layout()` into a scratch
+   buffer. Every rejection happens here, before anything is taken or parked.
+3. `alloc_contig_range()` the bytes the layout will write, the stub's page at
+   the top of the window, and 64 KiB below the window for the stub's stack.
+   This is the safety gate: a page table, this module's text, its stack, a slab
+   or a reserved hole makes the allocation fail, and the module steps a 2 MiB
+   block down instead of overwriting it.
+4. Without `go=1`, give the range back, print the addresses and unload. With
+   `go=1`: build the identity map (`trans_pgd_idmap_page`), map the
+   framebuffer if one was given, `local_irq_disable()`, `smp_send_stop()`, lay
+   the window out again into the real range, copy the stub to its page, clean
+   to the point of coherency, and call `pa1q_enter`.
+
+`pa1q_enter` (`enter.S`) writes TTBR0 and `TCR.T0SZ` in the order
+`machine_kexec` uses, loads the six contract registers, points SP below the
+window and branches to the stub's physical address. The identity map covers
+exactly the stub's page; everything before the branch runs from TTBR1, and
+nothing after it is a virtual address.
+
+`pa1qgo` stages the module from the process whose mm holds the buffers:
+
+```sh
+adb push pa1qgo /data/local/tmp/
+adb shell su -c '/data/local/tmp/pa1qgo --image /data/local/tmp/kernel.macho \
+    --adt /data/local/tmp/pa1q.adt'          # rehearsal: nothing written
+adb shell su -c 'dmesg | grep pa1q; rmmod pa1q_handoff'
+```
+
+A rehearsal prints the window, `boot_args`, tree, entry, the free bytes it
+took and gave back, and unloads. `--go` is the jump.
+
+## Run the probe
 
 ```sh
 adb push pa1qload /data/local/tmp/
@@ -84,7 +132,10 @@ with no partition written.
 
 | File | What |
 | --- | --- |
-| `pa1q_el1.c` | the module: kprobe for `kallsyms_lookup_name`, reads, a kernel write, the layout numbers |
-| `Makefile` | one object |
-| `load.c` | the loader: embeds the module, tries `finit_module`, `init_module`, the vendor context and `insmod`, then unloads |
-| `build.sh` | builds the module and the loader |
+| `pa1q_el1.c` | the probe: kprobe for `kallsyms_lookup_name`, reads, a kernel write, the layout numbers |
+| `handoff.c` | the late load: buffers, window choice, range reservation, parking, the jump |
+| `enter.S` | TTBR0/TCR swap, the six contract registers, the branch to the stub's physical address |
+| `window_kernel.c` | compiles `../window/pa1q_window.c` into the module, so host and phone run the same layout code |
+| `load.c` | the probe's loader: embeds the module, tries `finit_module`, `init_module`, the vendor context and `insmod`, then unloads |
+| `go.c` | the handoff's loader: maps the inputs and passes their addresses to the module |
+| `build.sh` | builds both modules, the stub blob and both loaders |
