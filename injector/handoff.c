@@ -296,6 +296,22 @@ static uint64_t dram_bounds(uint64_t *low)
     return 0;
 }
 
+// Does [start, end) touch a CMA pageblock? Those are the large contiguous
+// regions Android reserves, and alloc_contig_range(MIGRATE_MOVABLE) can never
+// take one (has_unmovable_pages() treats a CMA page as unmovable).
+static int range_overlaps_cma(uint64_t start, uint64_t end)
+{
+    unsigned long pfn = start >> PAGE_SHIFT;
+    unsigned long last = end >> PAGE_SHIFT;
+
+    for (; pfn < last; pfn += pageblock_nr_pages) {
+        if (is_migrate_cma_page(pfn_to_page(pfn))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Take [start, end) away from the page allocator. alloc_contig_range() migrates
 // movable pages out and fails on anything it cannot move -- a page table, a
 // slab, a reserved hole. That failure is the point: the module is about to
@@ -315,6 +331,14 @@ static int reserve_range(uint64_t start, uint64_t end)
         }
     }
     status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
+    if (status && go && range_overlaps_cma(start, end)) {
+        // A wet run may take a CMA range: the jump is about to replace Linux,
+        // so re-marking it CMA does not matter. A dry run must not, or it
+        // would leave the change behind on the running phone. The overlap
+        // test keeps the fallback off ordinary memory, where it would convert
+        // pageblocks to CMA for nothing.
+        status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+    }
     if (status) {
         // The scan below asks the same question of many candidates; a dozen
         // refusals says what the top of RAM looks like, a thousand lines do not.
