@@ -70,9 +70,17 @@ the phone was 14,328 bytes, sha256
    block down instead of overwriting it.
 4. Without `go=1`, give the range back, print the addresses and unload. With
    `go=1`: build the identity map (`trans_pgd_idmap_page`), map the
-   framebuffer if one was given, `local_irq_disable()`, `smp_send_stop()`, lay
+   framebuffer if there is one, `local_irq_disable()`, `smp_send_stop()`, lay
    the window out again into the real range, copy the stub to its page, clean
    to the point of coherency, and call `pa1q_enter`.
+
+The framebuffer is the bootloader's: with no `fb=`, the module looks up
+`/reserved-memory/cont_splash_region` in the live tree (the node the vendor's
+`sde` driver maps for continuous splash; the bootloader adds it, so it is in no
+static DTB) and paints the bar through a write-combining mapping. The geometry
+defaults to the panel (1080x2340, 32 bpp) and the region has to hold one frame;
+a region that overlaps the window is dropped rather than painted over the
+payload.
 
 `pa1q_enter` (`enter.S`) writes TTBR0 and `TCR.T0SZ` in the order
 `machine_kexec` uses, loads the six contract registers, points SP below the

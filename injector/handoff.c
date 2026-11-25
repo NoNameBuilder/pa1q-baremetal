@@ -29,6 +29,9 @@
  *   ram_end=ADDR                   DRAM end (0: the kernel's System RAM)
  *   fb=ADDR fb_row=N fb_width=N fb_height=N fb_depth=N
  *                                  the framebuffer, for the bar and boot_args
+ *                                  (0: the bootloader's splash region, read from
+ *                                  the live tree; the geometry defaults to the
+ *                                  panel)
  *   cmdline="..."                  boot-args (default "-v")
  *   go=1                           park the CPUs and enter the stub
  */
@@ -43,11 +46,18 @@
 #include <linux/ioport.h>
 #include <linux/gfp.h>
 #include <linux/irqflags.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include <asm/memory.h>
 #include <asm/trans_pgd.h>
 
 #include "stub_img.h"
 #include "../window/pa1q_window.h"
+
+// The panel's native mode: the S25 is 1080x2340 at @3x (360x780 points). Only
+// used for the breadcrumb bar, when the caller does not name the geometry.
+#define PA1Q_PANEL_WIDTH 1080
+#define PA1Q_PANEL_HEIGHT 2340
 
 // The stub's stack sits just below the window and grows down; take that much
 // away from the allocator too, so the stub cannot land on a page table.
@@ -135,6 +145,36 @@ static void *idmap_alloc(void *arg)
         idmap_pages[idmap_count++] = (phys_addr_t)virt_to_phys((void *)page);
     }
     return (void *)page;
+}
+
+// The bootloader leaves the panel showing its own splash in a reserved region
+// it adds to the tree as /reserved-memory/cont_splash_region -- the node the
+// vendor's display driver maps for continuous splash. It is not in the static
+// DTBs (the bootloader patches it in), so ask the live tree rather than carry
+// an address that would be wrong on another build.
+static int find_splash(uint64_t *pa, uint64_t *size)
+{
+    struct device_node *parent, *node;
+    struct resource resource;
+    int status;
+
+    parent = of_find_node_by_name(NULL, "reserved-memory");
+    if (!parent) {
+        return -ENOENT;
+    }
+    node = of_find_node_by_name(parent, "cont_splash_region");
+    of_node_put(parent);
+    if (!node) {
+        return -ENOENT;
+    }
+    status = of_address_to_resource(node, 0, &resource);
+    of_node_put(node);
+    if (status) {
+        return status;
+    }
+    *pa = (uint64_t)resource.start;
+    *size = (uint64_t)resource.end - (uint64_t)resource.start + 1;
+    return 0;
 }
 
 static uint64_t dram_end(void)
@@ -341,8 +381,48 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    if (!fb_pa) {
+        uint64_t splash = 0;
+        uint64_t splash_size = 0;
+
+        if (find_splash(&splash, &splash_size) == 0) {
+            fb_pa = splash;
+            pr_info("pa1q: splash region %lx+%llu from the tree\n",
+                    fb_pa, (unsigned long long)splash_size);
+            if (!fb_width) {
+                fb_width = PA1Q_PANEL_WIDTH;
+            }
+            if (!fb_height) {
+                fb_height = PA1Q_PANEL_HEIGHT;
+            }
+            if (!fb_depth) {
+                fb_depth = 32;
+            }
+            if (!fb_row) {
+                fb_row = fb_width * 4;
+            }
+            if ((uint64_t)fb_row * fb_height > splash_size) {
+                pr_warn("pa1q: a %lux%lu frame is %llu bytes, more than the region: no bar\n",
+                        fb_width, fb_height,
+                        (unsigned long long)((uint64_t)fb_row * fb_height));
+                fb_pa = 0;
+            }
+        }
+    }
     if (fb_pa) {
-        if (!fb_row || !fb_height || fb_row < fb_width * 4) {
+        if (!fb_width) {
+            fb_width = PA1Q_PANEL_WIDTH;
+        }
+        if (!fb_height) {
+            fb_height = PA1Q_PANEL_HEIGHT;
+        }
+        if (!fb_depth) {
+            fb_depth = 32;
+        }
+        if (!fb_row) {
+            fb_row = fb_width * 4;
+        }
+        if (fb_row < fb_width * 4) {
             pr_err("pa1q: framebuffer geometry is inconsistent\n");
             status = -EINVAL;
             goto out;
@@ -408,6 +488,16 @@ static int __init pa1q_handoff_init(void)
             pr_err("pa1q: layout rejected %llx (%d)\n", (unsigned long long)base, status);
             goto out;
         }
+    }
+
+    // The bar is painted through its own mapping; a splash region that overlaps
+    // the window would be painted into the payload instead of the panel.
+    if (fb_pa && fb_pa < base + size && fb_pa + fb_bytes > base - PA1Q_STACK_RESERVE) {
+        pr_warn("pa1q: the splash region %lx+%llu overlaps the window: no bar\n",
+                fb_pa, (unsigned long long)fb_bytes);
+        fb_pa = 0;
+        fb_bytes = 0;
+        memset(video, 0, sizeof(video));
     }
 
     pr_info("pa1q: kernel image %llu bytes, entry %llx\n",
