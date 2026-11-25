@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "go_img.h"
+#include "params.h"
 
 #define MOD_NAME "pa1q_handoff"
 #define KO_PATH "/data/local/tmp/pa1q_handoff.ko"
@@ -196,8 +197,9 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
-    // The kernel parses the module parameter string on spaces and commas; a
-    // boot-args value has to survive that as one token.
+    // The kernel parses the module parameter string on spaces only; a comma
+    // belongs to the value (see params.h). A boot-args value has to survive
+    // that as one token.
     if (strpbrk(cmdline, " ,")) {
         fprintf(stderr, "pa1qgo: --cmdline must not contain spaces or commas\n");
         return 2;
@@ -208,18 +210,34 @@ int main(int argc, char **argv)
     }
 
     // The parameter string is read by the kernel's parser before init runs:
-    // one key=value list, each value a number or (cmdline) a bare word.
-    snprintf(params, sizeof params,
-             "image=0x%lx,image_len=%zu,adt=0x%lx,adt_len=%zu,"
-             "trust=0x%lx,trust_len=%zu,ramdisk=0x%lx,ramdisk_len=%zu,"
-             "window=0x%lx,ram_end=0x%lx,fb=0x%lx,fb_row=%lu,fb_width=%lu,"
-             "fb_height=%lu,fb_depth=%s,cmdline=%s,go=%d",
-             (unsigned long)image.base, image.len,
-             (unsigned long)adt.base, adt.len,
-             (unsigned long)(trust.base ? trust.base : 0), trust.len,
-             (unsigned long)(ramdisk.base ? ramdisk.base : 0), ramdisk.len,
-             window, ram_end, fb, fb_row, fb_width, fb_height,
-             fb_depth ? fb_depth : "0", cmdline, go);
+    // one key=value list separated by spaces, each value a number or (cmdline)
+    // a bare word.
+    {
+        struct handoff_params p = {
+            .image = (unsigned long)image.base,
+            .image_len = image.len,
+            .adt = (unsigned long)adt.base,
+            .adt_len = adt.len,
+            .trust = (unsigned long)trust.base,
+            .trust_len = trust.len,
+            .ramdisk = (unsigned long)ramdisk.base,
+            .ramdisk_len = ramdisk.len,
+            .window = window,
+            .ram_end = ram_end,
+            .fb = fb,
+            .fb_row = fb_row,
+            .fb_width = fb_width,
+            .fb_height = fb_height,
+            .fb_depth = fb_depth ? fb_depth : "0",
+            .cmdline = cmdline,
+            .go = (unsigned long)go,
+        };
+
+        if (handoff_params_format(params, sizeof params, &p) < 0) {
+            fprintf(stderr, "pa1qgo: the parameter string does not fit\n");
+            return 2;
+        }
+    }
 
     printf("pa1qgo: %s, image %zu bytes, adt %zu bytes%s\n", MOD_NAME, image.len,
            adt.len, go ? ", ARMED" : ", dry run");

@@ -7,6 +7,7 @@
 # adt/     the pa1q Apple device tree, encoded and decoded back (host C)
 # board/   the pa1q overlay compiles and its numbers are the ones measured (dtc)
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees
+# injector/test-params.sh  the module parameter string pa1qgo builds (host C)
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
 set -eu
 
@@ -16,6 +17,7 @@ fail=0
 "$here/window/test.sh" || fail=1
 "$here/adt/test.sh" || fail=1
 "$here/board/check.sh" || fail=1
+"$here/injector/test-params.sh" || fail=1
 
 if [ -n "${PA1Q_DEVICE:-}" ]; then
     "$here/board/check-kernel.sh" || fail=1

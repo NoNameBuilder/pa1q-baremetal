@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Host test of the module parameter string (params.h): it must be the tokens
+ * the kernel's parser expects, separated by single spaces, with every name
+ * handoff.c declares. The phone found the comma form on 2026-11-25:
+ *
+ *   pa1q_handoff: `0x7c77ff0000,image_len=18960768,...' invalid for parameter `image'
+ *
+ * so the first dry run never reached init. This runs on the host, no phone.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "params.h"
+
+static const char *const names[] = {PA1Q_PARAM_NAMES};
+#define NAME_COUNT (sizeof names / sizeof names[0])
+
+static int failures;
+
+static void check(int ok, const char *what, const char *detail)
+{
+    if (!ok) {
+        fprintf(stderr, "FAIL: %s%s%s\n", what, detail ? ": " : "",
+                detail ? detail : "");
+        failures++;
+    }
+}
+
+int main(void)
+{
+    struct handoff_params p = {
+        .image = 0x1234,
+        .image_len = 18960768,
+        .adt = 0x5678,
+        .adt_len = 10144,
+        .trust = 0,
+        .trust_len = 0,
+        .ramdisk = 0,
+        .ramdisk_len = 0,
+        .window = 0x370000000UL,
+        .ram_end = 0x380000000UL,
+        .fb = 0x47000000,
+        .fb_row = 4320,
+        .fb_width = 1080,
+        .fb_height = 2340,
+        .fb_depth = "32",
+        .cmdline = "-v",
+        .go = 0,
+    };
+    const unsigned long values[] = {
+        p.image, p.image_len, p.adt, p.adt_len, p.trust, p.trust_len,
+        p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_row,
+        p.fb_width, p.fb_height, 0, 0, p.go, /* fb_depth and cmdline below */
+    };
+    char params[900];
+    char small[8];
+    char copy[900];
+    char *token;
+    size_t index = 0;
+    int n;
+
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0, "formatting", NULL);
+    check(strchr(params, ',') == NULL, "no comma in the string", params);
+
+    strcpy(copy, params);
+    for (token = strtok(copy, " "); token; token = strtok(NULL, " "), index++) {
+        char *eq = strchr(token, '=');
+        check(eq != NULL, "a token has no '='", token);
+        if (!eq) {
+            continue;
+        }
+        *eq = '\0';
+        check(index < NAME_COUNT && strcmp(token, names[index]) == 0,
+              "the name is not the declared one", token);
+        if (*(eq + 1) == '\0') {
+            check(0, "a token has no value", token);
+            continue;
+        }
+        if (strcmp(token, "fb_depth") == 0) {
+            check(strcmp(eq + 1, "32") == 0, "fb_depth value", eq + 1);
+        } else if (strcmp(token, "cmdline") == 0) {
+            check(strcmp(eq + 1, "-v") == 0, "cmdline value", eq + 1);
+        } else if (index < NAME_COUNT) {
+            char *end = NULL;
+            unsigned long got = strtoul(eq + 1, &end, 0);
+            check(end && *end == '\0', "a value is not one number", eq + 1);
+            check(got == values[index], "a value changed", eq + 1);
+        }
+    }
+    check(index == NAME_COUNT, "the number of tokens is not the number of parameters",
+          params);
+
+    check(handoff_params_format(small, sizeof small, &p) < 0,
+          "a buffer too small is accepted", NULL);
+
+    if (failures) {
+        return 1;
+    }
+    printf("params: pass (%zu tokens, spaces only, all names of handoff.c)\n",
+           index);
+    return 0;
+}
