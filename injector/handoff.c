@@ -173,6 +173,35 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     return 0;
 }
 
+// The live /memory ranges, highest first. A vendor map is not one block: this
+// phone has several, and the top of the highest one is reserved by firmware,
+// so the window has to be searched for rather than assumed at "end - size".
+#define PA1Q_RAM_RANGES 48
+#define PA1Q_SCAN_ATTEMPTS 6144
+
+static struct pa1q_ram_range {
+    uint64_t start;
+    uint64_t end;
+} ram_ranges[PA1Q_RAM_RANGES];
+static int ram_range_count;
+static int reserve_warnings = 8;
+
+static void add_ram_range(uint64_t start, uint64_t end)
+{
+    int index;
+
+    if (end <= start || ram_range_count == PA1Q_RAM_RANGES) {
+        return;
+    }
+    for (index = ram_range_count;
+         index > 0 && ram_ranges[index - 1].end < end; index--) {
+        ram_ranges[index] = ram_ranges[index - 1];
+    }
+    ram_ranges[index].start = start;
+    ram_ranges[index].end = end;
+    ram_range_count++;
+}
+
 // The DRAM the window must fit in. The bootloader patches the device tree's
 // /memory node at boot (the DTB carried in vendor_boot has zeros), so the live
 // tree is the first answer -- its ranges are the ones the firmware handed the
@@ -188,6 +217,7 @@ static uint64_t dram_bounds(uint64_t *low)
     uint64_t end = 0;
     int index;
 
+    ram_range_count = 0;
     for_each_node_by_type(node, "memory") {
         for (index = 0; of_address_to_resource(node, index, &resource) == 0;
              index++) {
@@ -197,25 +227,24 @@ static uint64_t dram_bounds(uint64_t *low)
             if (last <= first) {
                 continue;
             }
-            pr_info("pa1q: memory %llx..%llx (device tree)\n",
-                    (unsigned long long)first, (unsigned long long)last);
-            if (start == 0 || first < start) {
-                start = first;
-            }
-            if (last > end) {
-                end = last;
-            }
+            add_ram_range(first, last);
         }
         of_node_put(node);
     }
-    if (end > start) {
+    if (ram_range_count != 0) {
+        for (index = 0; index < ram_range_count; index++) {
+            pr_info("pa1q: memory %llx..%llx (device tree)\n",
+                    (unsigned long long)ram_ranges[index].start,
+                    (unsigned long long)ram_ranges[index].end);
+            if (start == 0 || ram_ranges[index].start < start) {
+                start = ram_ranges[index].start;
+            }
+        }
         *low = start;
-        return end;
+        return ram_ranges[0].end;
     }
 
     pr_warn("pa1q: the device tree has no usable /memory range; reading iomem\n");
-    start = 0;
-    end = 0;
     {
         struct resource *entry;
 
@@ -234,6 +263,7 @@ static uint64_t dram_bounds(uint64_t *low)
                     (unsigned long long)first, (unsigned long long)last);
             if (first <= (uint64_t)memstart_addr &&
                 (uint64_t)memstart_addr < last) {
+                add_ram_range(first, last);
                 *low = first;
                 return last;
             }
@@ -247,6 +277,7 @@ static uint64_t dram_bounds(uint64_t *low)
         pr_warn("pa1q: no RAM entry holds %llx; using the highest (%llx..%llx)\n",
                 (unsigned long long)memstart_addr, (unsigned long long)start,
                 (unsigned long long)end);
+        add_ram_range(start, end);
         *low = start;
         return end;
     }
@@ -273,8 +304,13 @@ static int reserve_range(uint64_t start, uint64_t end)
     }
     status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
     if (status) {
-        pr_warn("pa1q: cannot take %llx..%llx from the allocator (%d)\n",
-                (unsigned long long)start, (unsigned long long)end, status);
+        // The scan below asks the same question of many candidates; a dozen
+        // refusals says what the top of RAM looks like, a thousand lines do not.
+        if (reserve_warnings > 0) {
+            reserve_warnings--;
+            pr_warn("pa1q: cannot take %llx..%llx from the allocator (%d)\n",
+                    (unsigned long long)start, (unsigned long long)end, status);
+        }
         return status;
     }
     if (reservation_count == RESERVE_MAX) {
@@ -304,30 +340,71 @@ static void release_reservations(void)
 static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
                         uint64_t *base)
 {
-    uint64_t candidate = *base;
+    uint64_t need = ((used + PA1Q_BLOCK) + 16383) & ~16383ull;
     int attempts = 0;
+    int index;
 
     // One block of headroom: `used` is base-relative, but the second layout must
     // not be able to outgrow what was taken.
-    used = ((used + PA1Q_BLOCK) + 16383) & ~16383ull;
-    for (;;) {
+    if (window_force) {
+        uint64_t candidate = window_force;
+
         if (candidate < start + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
             return -ENOMEM;
         }
-        if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + used) == 0 &&
+        if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + need) == 0 &&
             reserve_range(candidate + size - PA1Q_PAGE, candidate + size) == 0) {
             *base = candidate;
             return 0;
         }
         release_reservations();
-        // Every attempt migrates pages; 256 MiB of stepping gets past a reserved
-        // block at the top of RAM, and still ends long before the loader's copy
-        // of the image could matter.
-        if (window_force || ++attempts >= 128) {
-            return -EBUSY;
-        }
-        candidate -= PA1Q_BLOCK;
+        return -EBUSY;
     }
+
+    // Walk the live memory map from its top. The first block of RAM on this
+    // phone is not free -- the firmware keeps the end of the highest bank -- so
+    // a fixed step only proves the top is taken. Ask the allocator at every
+    // 2 MiB boundary instead; a refusal is a few microseconds, and the first
+    // base it hands over is the one the window uses.
+    for (index = 0; index < ram_range_count; index++) {
+        uint64_t low = ram_ranges[index].start;
+        uint64_t high = ram_ranges[index].end;
+        uint64_t candidate;
+
+        if (low < start) {
+            low = start;
+        }
+        if (high > end) {
+            high = end;
+        }
+        if (high <= low || high - low < size) {
+            continue;
+        }
+        candidate = (high - size) & ~(PA1Q_BLOCK - 1);
+        for (;;) {
+            if (candidate < low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
+                break;
+            }
+            if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + need) == 0 &&
+                reserve_range(candidate + size - PA1Q_PAGE, candidate + size) == 0) {
+                pr_info("pa1q: window %llx taken from %llx..%llx after %d probes\n",
+                        (unsigned long long)candidate, (unsigned long long)low,
+                        (unsigned long long)high, attempts + 1);
+                *base = candidate;
+                return 0;
+            }
+            release_reservations();
+            if (++attempts >= PA1Q_SCAN_ATTEMPTS) {
+                pr_warn("pa1q: no free window after %d probes (last at %llx)\n",
+                        attempts, (unsigned long long)candidate);
+                return -EBUSY;
+            }
+            candidate -= PA1Q_BLOCK;
+        }
+    }
+    pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges\n",
+            (unsigned long long)size, ram_range_count);
+    return -EBUSY;
 }
 
 static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height)
@@ -507,13 +584,16 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
     } else {
-        if (pa1q_choose_window(start, end, size, NULL, 0, &base) != PA1Q_OK) {
-            pr_err("pa1q: no %llu-byte window in %llx..%llx\n",
-                   (unsigned long long)size, (unsigned long long)start,
-                   (unsigned long long)end);
+        // The first candidate is the top of the map; place_window() then asks
+        // the allocator at every 2 MiB boundary, because the firmware reserves
+        // the end of the highest bank.
+        if (end < start + size) {
+            pr_err("pa1q: %llu bytes of RAM cannot hold a %llu-byte window\n",
+                   (unsigned long long)(end - start), (unsigned long long)size);
             status = -EINVAL;
             goto out;
         }
+        base = (end - size) & ~(PA1Q_BLOCK - 1);
     }
 
     // Lay the window out once in scratch: every rejection happens here, before
@@ -556,8 +636,9 @@ static int __init pa1q_handoff_init(void)
     // check that nothing we need is there: this module's text, its stack, its
     // page tables and the buffers above are unmovable, and alloc_contig_range()
     // refuses a range that still contains them. The candidate is the top of
-    // DRAM; on a refusal the window steps a block down and is laid out again.
-    pr_info("pa1q: window %llx size %llu used %llu, DRAM %llx..%llx\n",
+    // DRAM; on a refusal place_window() walks down, and the window is laid out
+    // again at whatever base it found.
+    pr_info("pa1q: window candidate %llx size %llu used %llu, DRAM %llx..%llx\n",
             (unsigned long long)base, (unsigned long long)size,
             (unsigned long long)layout.used, (unsigned long long)start,
             (unsigned long long)end);
