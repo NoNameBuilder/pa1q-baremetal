@@ -130,6 +130,9 @@ _start:
     ldr     x2, =WINDOW_VA
     ldr     x3, =WINDOW_SIZE
     ldr     x9, =pa1q_handoff
+    // An arbitrary-write injector would not have masked anything, and the stub
+    // must not rely on its caller for that: enter with every interrupt open.
+    msr     daifclr, #0xf
     blr     x9
 
     ldr     x0, =msg_returned

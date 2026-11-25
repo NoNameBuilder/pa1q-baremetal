@@ -333,6 +333,20 @@ int main(void) {
                          video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_ADT, "a trust cache the ADT does not name is rejected");
 
+    // A forced window off the 2 MiB grid: the stub page, the stack reservation
+    // and the framebuffer exclusion are all block-sized.
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                         (uint8_t *)trust, sizeof(trust), window_base + 4096, PA1Q_DEFAULT_WINDOW,
+                         video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_WINDOW, "a window that is not 2 MiB aligned is rejected");
+
+    // A length that would wrap align_up(): without the cap the `used` check
+    // passes and the copy runs past the window.
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                         ~(uint64_t)0 - 4095, (uint8_t *)trust, sizeof(trust),
+                         window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_SPACE, "a wrapping ramdisk length is rejected");
+
     free(window);
 
     check_window_choice();
@@ -341,6 +355,6 @@ int main(void) {
         printf("window: FAIL (%d)\n", failures);
         return 1;
     }
-    printf("window: PASS (layout, boot_args, ADT placeholders, four rejections, window choice)\n");
+    printf("window: PASS (layout, boot_args, ADT placeholders, six rejections, window choice)\n");
     return 0;
 }

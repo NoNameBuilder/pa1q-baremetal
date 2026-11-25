@@ -24,6 +24,35 @@ payload_entry:
     tst     x9, #(1 << 12)
     b.ne    fail_icache
 
+    // Every interrupt is masked: no exception may land on the vector table
+    // Linux left behind. 0x3c0 is D, A, I and F.
+    mrs     x9, daif
+    and     x9, x9, #0x3c0
+    cmp     x9, #0x3c0
+    b.ne    fail_daif
+
+    // A valid AAPCS64 stack, and not on top of the window's own bytes.
+    mov     x9, sp
+    tst     x9, #0xf
+    b.ne    fail_sp
+    ldr     x10, =WINDOW_PA
+    cmp     x9, x10
+    b.lo    sp_ok
+    ldr     x11, =WINDOW_SIZE
+    add     x10, x10, x11
+    cmp     x9, x10
+    b.lo    fail_sp
+sp_ok:
+
+    // The first instruction of the payload is in the window it was laid out in.
+    adr     x9, payload_entry
+    ldr     x10, =WINDOW_PA
+    cmp     x9, x10
+    b.lo    fail_entry
+    ldr     x10, =ARGS_PA
+    cmp     x9, x10
+    b.hs    fail_entry
+
 #ifdef PA1Q_HOST_PAINTS
     // The caller passed x4 = 0, so the stub must not have painted. A stray write
     // would land at VA 0, which the host pointed at SCRATCH_PA; clean the line
@@ -63,6 +92,54 @@ payload_entry:
     ldr     w10, =0x0000762d         // "-v"
     cmp     w9, w10
     b.ne    fail_cmdline
+    tst     x20, #0xf
+    b.ne    fail_args_align
+
+    // The panel the boot_args name: what XNU's display will scan out. The
+    // module's pa1q_video_boot_args() builds these six words; a wrong offset
+    // here is a black first boot, not a failed handoff.
+    ldr     x9, [x20, #BA_VIDEO]
+    ldr     x10, =FB_PA
+    cmp     x9, x10
+    b.ne    fail_video
+    ldr     x9, [x20, #(BA_VIDEO + 8)]
+    cmp     x9, #1
+    b.ne    fail_video
+    ldr     x9, [x20, #(BA_VIDEO + 16)]
+    ldr     x10, =FB_ROW_BYTES
+    cmp     x9, x10
+    b.ne    fail_video
+    ldr     x9, [x20, #(BA_VIDEO + 24)]
+    ldr     x10, =FB_WIDTH
+    cmp     x9, x10
+    b.ne    fail_video
+    ldr     x9, [x20, #(BA_VIDEO + 32)]
+    ldr     x10, =FB_HEIGHT
+    cmp     x9, x10
+    b.ne    fail_video
+    ldr     x9, [x20, #(BA_VIDEO + 40)]
+    cmp     x9, #32
+    b.ne    fail_video
+
+    // TopOfKernelData: after the args, inside the window.
+    ldr     x9, [x20, #BA_TOP_OF_KERNEL_DATA]
+    cmp     x9, x20
+    b.lo    fail_top
+    ldr     x10, =WINDOW_PA
+    ldr     x11, =WINDOW_SIZE
+    add     x10, x10, x11
+    cmp     x9, x10
+    b.hi    fail_top
+
+    // The tree pointer and its length are both there or both zero.
+    ldr     x9, [x20, #BA_DEVICETREE]
+    ldr     w10, [x20, #BA_DEVICETREELENGTH]
+    cbnz    x9, tree_present
+    cbnz    w10, fail_tree_len
+    b       tree_ok
+tree_present:
+    cbz     w10, fail_tree_len
+tree_ok:
 
     // The window: written with the caches on, so it is here only if the stub
     // cleaned it to the point of coherency.
@@ -90,13 +167,20 @@ fail_el:         ldr x0, =tag_el;         b fail
 fail_mmu:        ldr x0, =tag_mmu;        b fail
 fail_dcache:     ldr x0, =tag_dcache;     b fail
 fail_icache:     ldr x0, =tag_icache;     b fail
+fail_daif:       ldr x0, =tag_daif;       b fail
+fail_sp:         ldr x0, =tag_sp;         b fail
+fail_entry:      ldr x0, =tag_entry;      b fail
 fail_args:       ldr x0, =tag_args;       b fail
+fail_args_align: ldr x0, =tag_args_align; b fail
 fail_revision:   ldr x0, =tag_revision;   b fail
 fail_version:    ldr x0, =tag_version;    b fail
 fail_base:       ldr x0, =tag_base;       b fail
 fail_size:       ldr x0, =tag_size;       b fail
 fail_size_actual: ldr x0, =tag_size_actual; b fail
 fail_tree:       ldr x0, =tag_tree;       b fail
+fail_tree_len:   ldr x0, =tag_tree_len;   b fail
+fail_video:      ldr x0, =tag_video;      b fail
+fail_top:        ldr x0, =tag_top;        b fail
 fail_cmdline:    ldr x0, =tag_cmdline;    b fail
 fail_magic:      ldr x0, =tag_magic;      b fail
 fail_bar:        ldr x0, =tag_bar;        b fail
@@ -144,13 +228,20 @@ tag_el:          .asciz "not at EL1"
 tag_mmu:         .asciz "MMU still on"
 tag_dcache:      .asciz "D-cache still on"
 tag_icache:      .asciz "I-cache still on"
+tag_daif:        .asciz "interrupts are not masked"
+tag_sp:          .asciz "the stack is not a usable stack"
+tag_entry:       .asciz "the payload is not in the window"
 tag_args:        .asciz "x0 is not boot_args"
+tag_args_align:  .asciz "boot_args is not 16-byte aligned"
 tag_revision:    .asciz "revision"
 tag_version:     .asciz "version"
 tag_base:        .asciz "PhysicalBase"
 tag_size:        .asciz "MemorySize"
 tag_size_actual: .asciz "MemorySizeActual"
 tag_tree:        .asciz "DeviceTree"
+tag_tree_len:    .asciz "DeviceTree and its length disagree"
+tag_video:       .asciz "the Video block"
+tag_top:         .asciz "TopOfKernelData"
 tag_cmdline:     .asciz "command line"
 tag_magic:       .asciz "the window was not cleaned"
 tag_bar:         .asciz "the breadcrumb is not in memory"

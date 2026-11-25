@@ -314,6 +314,14 @@ static int __init pa1q_handoff_init(void)
     int status;
     int index;
 
+    // The stub is embedded at build time. One page holds it (the layout keeps
+    // the window's last page free for it), and an empty blob would leave the
+    // caller jumping into whatever the window had there.
+    if (stub_img_len == 0 || stub_img_len > PA1Q_PAGE) {
+        pr_err("pa1q: the embedded stub is %u bytes, not 1..%u\n",
+               (unsigned)stub_img_len, (unsigned)PA1Q_PAGE);
+        return -EINVAL;
+    }
     if (register_kprobe(&kp) < 0) {
         pr_err("pa1q: kprobe registration failed\n");
         return -EINVAL;

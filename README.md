@@ -69,8 +69,11 @@ mapped Device: cache maintenance on Device memory is UNPREDICTABLE.
 and the caches on, identity-maps RAM and the UART, builds `boot_args`, writes a magic into the window
 with the caches on, and calls the stub exactly as a module would), a fake framebuffer at 0x47000000,
 the payload in the window at 0x48000000, the args and the magic after it, and the stub at 0x49000000.
-The payload checks the exception level, that M/C/I are clear, every `boot_args` field it will rely on,
-the magic and the bar, then switches QEMU off.
+The payload checks the exception level, that M/C/I are clear and DAIF masked (the host enters with every
+interrupt open, as an arbitrary-write injector would), that the stack is 16-byte aligned and not inside the
+window, that its own entry is in the window, every `boot_args` field it will rely on (including the six
+`Video` words, `TopOfKernelData`, and a tree pointer/length that agree), the magic and the bar, then
+switches QEMU off.
 
 It runs twice, because the caller has two ways to put the bar on screen. In the `stub` run, `x4`/`x5`
 name the framebuffer and the stub paints and cleans it. In the `module` run the host paints the bar
@@ -79,9 +82,10 @@ points VA 0 at a scratch block with a sentinel in it, so the payload can prove t
 framebuffer alone when it was told there was none.
 
 What it proves: the register ABI, the `boot_args` layout, the branch, that the payload runs with the
-MMU off and can still use a device the host left initialized, that a stub which paints on `x4 = 0` is
-caught, and that a stub which forgets to clear M or C is caught — comment either `bic` out and the
-payload names the failure.
+MMU off and can still use a device the host left initialized, that interrupts are masked even when the
+caller did not mask them, that the stack and the payload's own address are where the contract says,
+that a stub which paints on `x4 = 0` is caught, and that a stub which forgets to clear M or C is
+caught — comment either `bic` out and the payload names the failure.
 
 What it cannot prove: QEMU does not model the data cache, so `dc civac` is a no-op there and the
 "window was cleaned" check passes trivially. On the phone that clean is what makes the check true.

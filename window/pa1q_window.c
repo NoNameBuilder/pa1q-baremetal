@@ -377,6 +377,21 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     }
     if (!window_size_valid(window_size)) { return PA1Q_ERR_WINDOW; }
+    // The stub page, the stack reservation below the base and the framebuffer
+    // exclusion are all block-sized, so a window on any other boundary would
+    // leave a partial block unaccounted for. choose_window() already aligns;
+    // a forced `window=` may not.
+    if ((window_base & (PA1Q_BLOCK - 1)) != 0 ||
+        window_base > ~(uint64_t)0 - window_size) {
+        return PA1Q_ERR_WINDOW;
+    }
+    // align_up() below must not wrap: each of these is placed by adding to the
+    // one before it, and a wrapped length would pass the `used` check and then
+    // copy past the window.
+    if (adt_size > PA1Q_MAX_WINDOW || ramdisk_size > PA1Q_MAX_WINDOW ||
+        trust_size > PA1Q_MAX_WINDOW) {
+        return PA1Q_ERR_SPACE;
+    }
     if (declarations.has_window_size && declarations.window_size != window_size) { return PA1Q_ERR_WINDOW; }
 
     // The caller and the tree must agree about the ramdisk, the trust cache and the
