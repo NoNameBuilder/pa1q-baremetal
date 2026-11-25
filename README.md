@@ -113,7 +113,7 @@ stepping down past a short exclude list. `window/check-real.sh KERNEL ADT` runs 
 real tree through the same code, with the Sun map from the firmware (DRAM `0x80000000` to 14 GiB) and its
 reserved regions — gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC — as the
 exclusions. For the current kernel it chooses `0x370000000`, entry `0x370439488`, `boot_args`
-`0x371308000`, tree `0x371309000`, trust `0x37130c000`.
+`0x371308000`, tree `0x371309000`, no trust cache (the staged tree names none until there is a real one).
 
 ## The framebuffer
 

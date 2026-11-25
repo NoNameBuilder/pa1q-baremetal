@@ -458,6 +458,27 @@ static int __init pa1q_handoff_init(void)
                          trust, trust_len, base, size, video, cmdline, scratch, &layout);
     if (status != PA1Q_OK) {
         pr_err("pa1q: layout rejected the inputs (%d)\n", status);
+        if (status == PA1Q_ERR_ADT) {
+            // Say which pair disagrees: the tree is an input file, so a loader
+            // mistake (a --trust or --ramdisk the tree does not name, or the
+            // reverse) is the common cause.
+            struct pa1q_adt declarations;
+            if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
+                pr_err("pa1q: the device tree does not parse\n");
+            } else if (declarations.has_trust != (trust_len != 0)) {
+                pr_err("pa1q: trust: the tree %s one, the loader passed %llu bytes\n",
+                       declarations.has_trust ? "names" : "names no",
+                       (unsigned long long)trust_len);
+            } else if (declarations.has_ramdisk != (ramdisk_len != 0)) {
+                pr_err("pa1q: ramdisk: the tree %s one, the loader passed %llu bytes\n",
+                       declarations.has_ramdisk ? "names" : "names no",
+                       (unsigned long long)ramdisk_len);
+            } else if (declarations.packed) {
+                pr_err("pa1q: packed ramdisks are not supported\n");
+            } else {
+                pr_err("pa1q: the DRAM pair in the tree is incomplete, or the tree is not this phone's\n");
+            }
+        }
         goto out;
     }
 

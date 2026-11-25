@@ -102,14 +102,26 @@ int main(int argc, char **argv) {
         return 1;
     }
     window = malloc((size_t)window_size);
-    trust = malloc(4096);
-    if (window == 0 || trust == 0) {
+    // The trust-cache payload only has to exist when the tree names it: the
+    // layout refuses one without the other both ways. The staged tree has none
+    // (there is no real cache for a native-only build), so the usual run passes
+    // 0/0, exactly as pa1qgo does without --trust.
+    trust = 0;
+    if (declarations.has_trust) {
+        trust = malloc(4096);
+        if (trust == 0) {
+            fprintf(stderr, "no memory for the trust cache\n");
+            return 1;
+        }
+        memset(trust, 0x5a, 4096);
+    }
+    if (window == 0) {
         fprintf(stderr, "no memory for the window\n");
         return 1;
     }
-    memset(trust, 0x5a, 4096);
-    status = pa1q_layout(image, image_size, adt, adt_size, 0, 0, trust, 4096,
-                         window_base, window_size, video, "-v", window, &layout);
+    status = pa1q_layout(image, image_size, adt, adt_size, 0, 0,
+                         trust, trust ? 4096 : 0, window_base, window_size, video,
+                         "-v", window, &layout);
     if (status != PA1Q_OK) {
         fprintf(stderr, "window: layout error %d (image %llu bytes, window %llu)\n",
                 status, (unsigned long long)image_size, (unsigned long long)window_size);
@@ -136,6 +148,9 @@ int main(int argc, char **argv) {
     printf("handoff: entry %llx, device tree %llx, trust %llx+%llu\n",
            (unsigned long long)layout.entry, (unsigned long long)layout.device_tree,
            (unsigned long long)layout.trust, (unsigned long long)layout.trust_size);
+    if (!declarations.has_trust) {
+        printf("trust: the tree names none; pass no --trust (the injector has no cache yet)\n");
+    }
     free(window);
     free(trust);
     free(image);
