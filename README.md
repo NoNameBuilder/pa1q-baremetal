@@ -10,6 +10,7 @@ measured load path are in [docs/pa1q.md](docs/pa1q.md).
 
 ```sh
 ./test-all.sh     # ADT, window and framebuffer layout, board overlay, and the EL1 stub under QEMU
+PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./test-all.sh   # ... and the real kernel in the window
 ```
 
 ## What is here
@@ -19,6 +20,7 @@ measured load path are in [docs/pa1q.md](docs/pa1q.md).
 | `stub/entry.S` | the EL1 handoff: leaves Linux with the MMU and caches on, enters XNU with both off |
 | `harness/`, `test.sh` | an EL1 "Linux" and a payload that prove the stub's register and `boot_args` contract under QEMU |
 | `adt/` | the pa1q Apple device tree: a freestanding C encoder, this board's tree, and a strict host decoder |
+| `kernel/` | `build.sh`, the pa1q XNU kernel (the payload): the `pa1q` board package over the 13T's kernel line, laid in the window by `window/check-real.sh` |
 | `injector/` | the EL1 probe module, the handoff module and their loaders |
 | `board/` | the pa1q overlay (panel, touch, rails) measured from the phone's own firmware, and a `dtc` check |
 | `window/` | the Mach-O window layout, `boot_args` and ADT placeholders, with a host test |

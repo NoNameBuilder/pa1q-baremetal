@@ -100,10 +100,18 @@ that would ship. Everything green in this repository today is evidence about *pa
 each proves is the point of this section.
 
 **It has not booted. Not once, not even to a bar on the screen.** The first kernel built for this board
-now exists: `enc3l` links `kernel.macho` (18,960,768 bytes, 10 segments, sha256 `e06d97f6…`), and
-`window/check-real.sh` lays it out against a real tree. It still has not run on the phone, which is the
-only thing that counts. The Apple device tree also exists: `adt/` encodes it and a host decoder reads
-every byte back. There is now an image worth running; there has been no run.
+now exists: the `pa1q` board package (device repository `d6ae11d`) builds `kernel.macho` on the 13T's
+`ipados-17.7.11-21H461` line, and `kernel/build.sh` reproduces it (`unixnu build kernel --skip-prelink`).
+It is 18,960,768 bytes in 10 segments, base `0xfffffff007004000`, entry `0xfffffff00743d488`; it is
+native-only, so it has the platform, display, panel and touch drivers as kernel archives and none of
+Apple's prelinked kexts (no root filesystem yet). `window/check-real.sh` lays it out against a real tree:
+window `0x370000000`…`0x380000000`, 19,988,480 bytes used, the entry at `0x370439488`. A rebuild is the same
+image except 49 words that carry the build clock (two links fourteen hours apart differed only there), so
+the sha256 names a build and the size, segments and entry are the invariants.
+
+It still has not run on the phone, which is the only thing that counts. The Apple device tree also exists:
+`adt/` encodes it and a host decoder reads every byte back. There is now an image worth running; there has
+been no run.
 
 The ladder, bottom to top. Each rung is only allowed to claim what it actually tests:
 
@@ -151,9 +159,12 @@ is a design argument, not a result, and this file will keep saying so.
 | **M4** — GPU | phone | Adreno 830 through `AdrenoPM4` + `ArmSmmu4K` + `NativeAdreno` + metal2vulkan; 120 Hz, no frame over budget |
 | **M5** — the rest | phone | audio (WCD9385/WSA8835), Bluetooth and Wi-Fi (WCN7850), camera, cellular last |
 
-**M0 is half done.** The Apple DT half is in `adt/`: it emits the 13T's proven shape with this board's
-identity and SM8750's GIC, timer and boot CPU, and a strict host decoder reads it back. The kernel half —
-the SM8750 layer built with a `pa1q` board — is not started here. That is the next thing a boot needs.
+**M0 is done on the host.** The Apple DT half is in `adt/`: it emits the 13T's proven shape with this board's
+identity and SM8750's GIC, timer and boot CPU, and a strict host decoder reads it back. The kernel half is the
+`pa1q` board package (device repository `d6ae11d`): it builds `kernel.macho` on the 13T's kernel line with the
+platform, display, panel and touch drivers, and `kernel/build.sh` reproduces it; `window/check-real.sh` lays
+that image in the window and prints the addresses the module needs. Nothing about M0 needs the phone, and
+nothing in M0 is a boot.
 
 Each milestone is its own boot, and each boot ends in a power cycle, not a flash.
 
@@ -201,7 +212,9 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
 3. The ADT generator is in `adt/`: `adt.c` writes Apple's flat tree, `pa1q_adt.c` is this board's tree
    (the 13T's measured shape, SM8750's GIC and timer, this board's identity), and `adt/test.sh` decodes the
    bytes back and runs the failure cases. It is C with no libc, so the injector can call it on the window.
-4. Build the kernel and payload on the host; check the emitted DT and the ADT against the numbers above.
+4. Build the kernel and payload on the host (`kernel/build.sh`, the `pa1q` board package over the 13T's
+   kernel line); check the emitted DT and the ADT against the numbers above. Done: the image exists and
+   `window/check-real.sh` lays it in the window.
 5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). The
    handoff module in `injector/` copies the window, reserves the range, parks the CPUs and calls the stub;
    what is left is the rehearsal on the phone (`pa1qgo --image kernel.macho --adt pa1q.adt`, no `--go`).
