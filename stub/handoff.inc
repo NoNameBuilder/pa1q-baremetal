@@ -11,6 +11,13 @@
 // At the branch: EL1, MMU off, D-cache off, I-cache off, DAIF masked, one
 // core running. Nothing else is promised; only x0 is meaningful to XNU.
 
+// The colour of the bar: BGRA 0xFF0000FF, opaque blue, the one the stub paints.
+// The harness's module-side run has the host paint it green instead, so a stub
+// that painted on a zero x4 is caught by the payload's colour check.
+#ifndef PA1Q_BAR_COLOR
+#define PA1Q_BAR_COLOR 0xFF0000FF
+#endif
+
 .equ BA_REVISION,          0x000   // u16
 .equ BA_VERSION,           0x002   // u16
 .equ BA_VIRTUALBASE,       0x008   // u64
@@ -45,3 +52,9 @@
 .equ FB_ROW_BYTES,         0x00000200
 .equ FB_WIDTH,             128
 .equ FB_HEIGHT,            128
+
+// The harness's trap for a stub that paints when the caller said there is no
+// framebuffer (x4 = 0). It maps VA 0 at this block and puts a sentinel in it, so
+// a stray paint lands somewhere the payload can see. "NOBAR" little-endian.
+.equ SCRATCH_PA,           0x4A000000
+.equ SCRATCH_SENTINEL,     0x0000005241424F4E

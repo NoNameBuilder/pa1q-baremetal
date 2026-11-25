@@ -24,6 +24,19 @@ payload_entry:
     tst     x9, #(1 << 12)
     b.ne    fail_icache
 
+#ifdef PA1Q_HOST_PAINTS
+    // The caller passed x4 = 0, so the stub must not have painted. A stray write
+    // would land at VA 0, which the host pointed at SCRATCH_PA; clean the line
+    // first (with the MMU off a VA is a PA) so a dirty line cannot hide it.
+    ldr     x9, =SCRATCH_PA
+    dc      civac, x9
+    dsb     sy
+    ldr     x10, [x9]
+    ldr     x11, =SCRATCH_SENTINEL
+    cmp     x10, x11
+    b.ne    fail_no_frame
+#endif
+
     ldr     x9, =ARGS_PA
     cmp     x20, x9
     b.ne    fail_args
@@ -62,7 +75,7 @@ payload_entry:
     // The breadcrumb: the bar is in memory, and the word after it is not.
     ldr     x9, =FB_PA
     ldr     w10, [x9]
-    ldr     w11, =0xFF0000FF
+    ldr     w11, =PA1Q_BAR_COLOR
     cmp     w10, w11
     b.ne    fail_bar
     add     x9, x9, #(FB_BYTES / 16)
@@ -88,6 +101,7 @@ fail_cmdline:    ldr x0, =tag_cmdline;    b fail
 fail_magic:      ldr x0, =tag_magic;      b fail
 fail_bar:        ldr x0, =tag_bar;        b fail
 fail_bar_past:   ldr x0, =tag_bar_past;   b fail
+fail_no_frame:   ldr x0, =tag_no_frame;   b fail
 
 fail:
     mov     x21, x0
@@ -141,3 +155,4 @@ tag_cmdline:     .asciz "command line"
 tag_magic:       .asciz "the window was not cleaned"
 tag_bar:         .asciz "the breadcrumb is not in memory"
 tag_bar_past:    .asciz "the breadcrumb wrote past its bar"
+tag_no_frame:    .asciz "the stub painted with no framebuffer"

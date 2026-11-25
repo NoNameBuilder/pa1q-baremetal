@@ -70,12 +70,65 @@ _start:
     ldr     x0, =msg_call
     bl      puts
 
+#ifdef PA1Q_HOST_PAINTS
+    // The module's side of the contract: pa1q_handoff paints the bar through a
+    // write-combining mapping and passes x4 = 0, so the stub must leave the
+    // framebuffer alone. This paint went through the cache, so clean it the way
+    // the stub would; on the phone there is nothing to clean.
+    ldr     x9, =FB_PA
+    ldr     x10, =FB_BYTES
+    lsr     x10, x10, #4
+    bic     x10, x10, #7
+    ldr     w11, =PA1Q_BAR_COLOR
+    mov     x12, x9
+1:  stp     w11, w11, [x12], #8
+    subs    x10, x10, #8
+    b.hi    1b
+    ldr     x10, =FB_BYTES
+    lsr     x10, x10, #4
+    bic     x10, x10, #7
+    add     x10, x9, x10
+2:  dc      civac, x9
+    add     x9, x9, #64
+    cmp     x9, x10
+    b.lo    2b
+    dsb     sy
+
+    // The stub must not paint when x4 = 0. Point VA 0 at a scratch block with a
+    // sentinel in it, so a stub that ignored the zero paints where we can see it.
+    // The UART lives at 0x09000000, outside the 2 MiB this table maps, and it is
+    // not printed through again.
+    ldr     x9, =SCRATCH_PA
+    movz    x10, #0x4F4E             // "NO"
+    movk    x10, #0x4142, lsl #16    // "BA"
+    movk    x10, #0x0052, lsl #32    // "R\0"
+    str     x10, [x9]
+    dc      civac, x9
+    dsb     sy
+
+    ldr     x9, =l2_table
+    ldr     x10, =0x4A000705         // scratch, Normal WB, rw, inner, AF
+    str     x10, [x9]
+    ldr     x9, =l1_table
+    ldr     x10, =l2_table
+    orr     x10, x10, #3             // a table, not a block
+    str     x10, [x9]
+    dsb     sy
+    tlbi    vmalle1
+    dsb     sy
+    isb
+
+    mov     x4, #0
+    mov     x5, #0
+#else
+    ldr     x4, =FB_VA
+    ldr     x5, =FB_BYTES
+#endif
+
     ldr     x0, =ARGS_PA
     ldr     x1, =payload_entry
     ldr     x2, =WINDOW_VA
     ldr     x3, =WINDOW_SIZE
-    ldr     x4, =FB_VA
-    ldr     x5, =FB_BYTES
     ldr     x9, =pa1q_handoff
     blr     x9
 
@@ -151,6 +204,9 @@ msg_returned: .asciz "PA1Q host: FAIL, the stub returned\n"
     .section .data
     .balign 4096
 l1_table:
+    .space 4096
+    .balign 4096
+l2_table:
     .space 4096
 
     .section .fb, "aw", %progbits

@@ -7,11 +7,19 @@
 # the caches and branches into the payload, which checks every promise and
 # switches QEMU off.
 #
-#   ./test.sh            build, run, assert the payload's PASS line
-#   ./test.sh --keep     also keep out/ when it fails (it always does)
+# It runs twice, because the caller has two ways to get the bar on screen:
 #
-# Needs aarch64-linux-gnu-gcc, aarch64-linux-gnu-ld and qemu-system-aarch64.
-# Nothing here touches a phone.
+#   stub    x4/x5 name the framebuffer and the stub paints and cleans it
+#   module  the caller painted it through its own write-combining mapping and
+#           passes x4 = 0, which is what pa1q_handoff does on the phone
+#
+# The payload checks the same bytes either way, so a stub that painted on a
+# zero x4 (or skipped the clean on a real one) fails in one of the two runs.
+#
+#   ./test.sh            build, run both, assert the payload's PASS line
+#
+# Needs aarch64-linux-gnu-gcc, aarch64-linux-gnu-ld, aarch64-linux-gnu-objcopy
+# and qemu-system-aarch64. Nothing here touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -28,10 +36,6 @@ done
 mkdir -p "$out"
 flags="-c -nostdlib -ffreestanding -fno-pic -fno-stack-protector"
 "$cc" $flags -o "$out/entry.o" "$here/stub/entry.S"
-"$cc" $flags -I"$here/stub" -o "$out/host.o" "$here/harness/host.S"
-"$cc" $flags -I"$here/stub" -o "$out/payload.o" "$here/harness/payload.S"
-"$ld" -T "$here/harness/link.ld" -o "$out/pa1q-handoff.elf" \
-    "$out/host.o" "$out/payload.o" "$out/entry.o"
 
 # The module embeds the .stub section alone, so it has to be linked before it
 # is cut out: on the relocatable object the two `bl pa1q_clean` are still
@@ -50,17 +54,32 @@ echo "baremetal: stub blob $(wc -c < "$out/stub.bin") bytes, linked"
 
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.
-set +e
-timeout 30 "$qemu" -M virt -cpu cortex-a76 -m 1024 -smp 1 -nographic -no-reboot \
-    -kernel "$out/pa1q-handoff.elf" >"$out/serial.log" 2>&1
-status=$?
-set -e
+run_case() { # NAME, extra cppflags
+    name=$1
+    shift
+    "$cc" $flags "$@" -I"$here/stub" -o "$out/host-$name.o" "$here/harness/host.S"
+    "$cc" $flags "$@" -I"$here/stub" -o "$out/payload-$name.o" "$here/harness/payload.S"
+    "$ld" -T "$here/harness/link.ld" -o "$out/pa1q-$name.elf" \
+        "$out/host-$name.o" "$out/payload-$name.o" "$out/entry.o"
 
-if grep -q "PA1Q PASS" "$out/serial.log"; then
-    grep "PA1Q" "$out/serial.log"
-    echo "baremetal: pass (qemu exit $status)"
-else
-    cat "$out/serial.log"
-    echo "baremetal: FAIL (qemu exit $status); log in $out/serial.log" >&2
-    exit 1
-fi
+    set +e
+    timeout 30 "$qemu" -M virt -cpu cortex-a76 -m 1024 -smp 1 -nographic -no-reboot \
+        -kernel "$out/pa1q-$name.elf" >"$out/serial-$name.log" 2>&1
+    status=$?
+    set -e
+
+    if grep -q "PA1Q PASS" "$out/serial-$name.log"; then
+        grep "PA1Q" "$out/serial-$name.log" | sed "s/^/[$name] /"
+        echo "baremetal: $name: pass (qemu exit $status)"
+    else
+        cat "$out/serial-$name.log"
+        echo "baremetal: FAIL ($name, qemu exit $status); log in $out/serial-$name.log" >&2
+        exit 1
+    fi
+}
+
+# The stub's own run: blue bar, painted by the stub, cleaned by the stub.
+# The module's run: the host paints green, passes x4 = 0, and the payload wants
+# green back -- so a stub that painted anyway (blue) fails.
+run_case stub -DPA1Q_BAR_COLOR=0xFF0000FF
+run_case module -DPA1Q_HOST_PAINTS -DPA1Q_BAR_COLOR=0xFF00FF00
