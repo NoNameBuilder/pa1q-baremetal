@@ -53,7 +53,8 @@ static void usage(const char *program)
             "  --ramdisk FILE      dense ramdisk the tree names\n"
             "  --window ADDR       force a 2 MiB aligned window base\n"
             "  --ram-end ADDR      DRAM end (default: the kernel's System RAM)\n"
-            "  --fb ADDR           framebuffer physical address\n"
+            "  --fb ADDR           framebuffer physical address (default: the\n"
+            "                      bootloader's splash region, from the tree)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default -v)\n"
             "  --go                park the CPUs and enter the stub\n",
