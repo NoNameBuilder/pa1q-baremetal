@@ -197,6 +197,7 @@ static struct pa1q_ram_range {
 } ram_ranges[PA1Q_RAM_RANGES];
 static int ram_range_count;
 static int reserve_warnings = 8;
+static int cma_warnings = 8;
 
 static void add_ram_range(uint64_t start, uint64_t end)
 {
@@ -330,6 +331,77 @@ static int range_all_cma(uint64_t start, uint64_t end)
     return 1;
 }
 
+// Why would has_unmovable_pages() stop in this range? The first page that is
+// neither free nor movable is the one alloc_contig_range() cannot migrate, and
+// its reason says which kind of pinning is in the way.
+static const char *page_reason(struct page *page)
+{
+    struct folio *folio = page_folio(page);
+
+    if (is_migrate_cma_page(page)) { return "cma"; }
+    if (PageReserved(page)) { return "reserved"; }
+    if (PageHuge(page) || PageTransCompound(page)) {
+        if (PageHuge(page) || folio_test_lru(folio) || __folio_test_movable(folio)) {
+            return "movable";
+        }
+        return "huge";
+    }
+    if (page_ref_count(page) == 0 && PageBuddy(page)) { return "free"; }
+    if (__PageMovable(page) || PageLRU(page)) { return "movable"; }
+    if (PageSlab(page)) { return "slab"; }
+    return "pinned";
+}
+
+static void describe_prefix(uint64_t start, uint64_t end)
+{
+    unsigned long pfn = start >> PAGE_SHIFT;
+    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    unsigned long first = 0;
+    const char *why = "none";
+
+    for (; pfn < last; pfn++) {
+        const char *reason = page_reason(pfn_to_page(pfn));
+
+        if (strcmp(reason, "free") == 0 || strcmp(reason, "movable") == 0) {
+            continue;
+        }
+        first = pfn << PAGE_SHIFT;
+        why = reason;
+        break;
+    }
+    pr_info("pa1q: range %llx..%llx: all_cma %d overlap_cma %d, first unmovable %llx %s\n",
+            (unsigned long long)start, (unsigned long long)end,
+            range_all_cma(start, end), range_overlaps_cma(start, end),
+            (unsigned long long)first, why);
+}
+
+// A vmalloc buffer is a set of order-0 pages, so it is unmovable and can sit
+// in the middle of the range the scan is asking for. Print the span it covers;
+// if the first unmovable page above is inside it, the buffer is the reason.
+static void describe_buffer(const char *name, const void *buffer, size_t bytes)
+{
+    unsigned long first = ~0ul;
+    unsigned long last = 0;
+    size_t offset;
+
+    for (offset = 0; offset < bytes; offset += PAGE_SIZE) {
+        struct page *page = vmalloc_to_page((const char *)buffer + offset);
+        unsigned long pfn;
+
+        if (!page) {
+            continue;
+        }
+        pfn = page_to_pfn(page);
+        if (pfn < first) { first = pfn; }
+        if (pfn > last) { last = pfn; }
+    }
+    if (first != ~0ul) {
+        pr_info("pa1q: %s %zu bytes spans %llx..%llx\n", name, bytes,
+                (unsigned long long)(first << PAGE_SHIFT),
+                (unsigned long long)((last + 1) << PAGE_SHIFT));
+    }
+}
+
 // Take [start, end) away from the page allocator. alloc_contig_range() migrates
 // movable pages out and fails on anything it cannot move -- a page table, a
 // slab, a reserved hole. That failure is the point: the module is about to
@@ -353,8 +425,15 @@ static int reserve_range(uint64_t start, uint64_t end)
         // The whole range is CMA, so taking it as MIGRATE_CMA and freeing it
         // again leaves every pageblock marked CMA: a dry run may use this
         // path without changing the phone. On a long-lived boot the CMA
-        // regions are often the only contiguous space a 22 MB prefix fits in.
-        status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+        // regions are often the only contiguous space a ~20 MB prefix fits in.
+        int cma_status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+
+        if (cma_status && cma_warnings > 0) {
+            cma_warnings--;
+            pr_info("pa1q: all-CMA %llx..%llx refused too (%d)\n",
+                    (unsigned long long)start, (unsigned long long)end, cma_status);
+        }
+        status = cma_status;
     } else if (status && go && range_overlaps_cma(start, end)) {
         // A wet run may also take a range that only touches CMA: the jump is
         // about to replace Linux, so converting the mixed pageblocks does not
@@ -400,12 +479,14 @@ static void release_reservations(void)
 static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
                         uint64_t *base)
 {
-    uint64_t need = ((used + PA1Q_BLOCK) + 16383) & ~16383ull;
+    // The second layout is deterministic: same inputs, same base, same `used`.
+    // Reserve the bytes it writes plus one page of slack, not a whole 2 MiB
+    // block the layout never touches. On a fragmented boot those 2 MiB are the
+    // difference between a window and no window.
+    uint64_t need = (used + PA1Q_PAGE + 16383) & ~16383ull;
     int attempts = 0;
     int index;
 
-    // One block of headroom: `used` is base-relative, but the second layout must
-    // not be able to outgrow what was taken.
     if (window_force) {
         uint64_t candidate = window_force;
 
@@ -430,6 +511,7 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
         uint64_t low = ram_ranges[index].start;
         uint64_t high = ram_ranges[index].end;
         uint64_t candidate;
+        uint64_t first_candidate;
 
         if (low < start) {
             low = start;
@@ -441,6 +523,7 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
             continue;
         }
         candidate = (high - size) & ~(PA1Q_BLOCK - 1);
+        first_candidate = candidate;
         for (;;) {
             if (candidate < low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
                 break;
@@ -460,6 +543,10 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
                 return -EBUSY;
             }
             candidate -= PA1Q_BLOCK;
+        }
+        if (first_candidate >= low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
+            describe_prefix(first_candidate - PA1Q_STACK_RESERVE,
+                            first_candidate + need);
         }
     }
     pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges\n",
@@ -596,6 +683,8 @@ static int __init pa1q_handoff_init(void)
         status = -EFAULT;
         goto out;
     }
+    describe_buffer("image", image, image_len);
+    describe_buffer("adt", adt, adt_len);
 
     if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
         pr_err("pa1q: the device tree does not scan\n");
@@ -686,7 +775,7 @@ static int __init pa1q_handoff_init(void)
     // The scratch only has to hold the bytes pa1q_layout() writes (segments,
     // boot_args, ADT, ramdisk, trust), not the whole window. Sizing it to
     // `size` pinned 256 MiB of unmovable pages immediately before the scan
-    // below, and those pages land inside the ~22 MB ranges it asks the
+    // below, and those pages land inside the ~20 MB ranges it asks the
     // allocator for -- on a running phone that alone can make every candidate
     // fail. Bound it by the kernel span plus the inputs and alignment.
     {
@@ -703,6 +792,9 @@ static int __init pa1q_handoff_init(void)
             scratch_size = size;
         }
         scratch = vmalloc(scratch_size);
+        if (scratch) {
+            describe_buffer("scratch", scratch, scratch_size);
+        }
     }
     if (!scratch) {
         status = -ENOMEM;
