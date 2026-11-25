@@ -36,6 +36,7 @@ fi
 if [ -n "${PA1Q_KERNEL:-}" ]; then
     "$here/window/check-real.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
     "$here/window/check-bootstrap.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
+    "$here/window/check-args.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
 else
     echo "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)"
 fi
