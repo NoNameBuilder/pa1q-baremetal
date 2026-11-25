@@ -65,16 +65,19 @@ the phone was 14,328 bytes, sha256
 2. `pa1q_layout_check()` validates the ADT, the header and the input lengths and
    returns the exact number of bytes the layout will write, without writing
    them. Choose a 2 MiB-aligned window.
-3. `alloc_contig_range()` the bytes the layout will write, the stub's page at
-   the top of the window, and 64 KiB below the window for the stub's stack (a
-   separate request: the stack pageblock can have a different migratetype than
-   the payload's first one). This is the safety gate: a page table, this
-   module's text, its stack, a slab or a reserved hole makes the allocation
-   fail, and the module steps a 2 MiB block down instead of overwriting it. A
-   `--go` run also retries the range as `MIGRATE_CMA` when it touches a CMA
-   pageblock; a plain movable request can never take one, and the CMA regions
-   are the largest contiguous blocks Android keeps. A rehearsal stays on
-   ordinary memory so it leaves no pageblock re-marked.
+3. `alloc_contig_range()` one pageblock-aligned range, `pa1q_window_need(used)`
+   bytes: the layout's bytes rounded up to whole 2 MiB blocks, with the stub's
+   page as the last page of that range. One claim matters because
+   `alloc_contig_range()` isolates whole pageblocks; separate requests for the
+   payload and a stack below the window demanded two clean pageblock sets, and
+   rejected a bank that starts exactly at the window base. This is the safety
+   gate: a page table, this module's text, its stack, a slab or a reserved hole
+   makes the allocation fail, and the module steps a 2 MiB block down instead of
+   overwriting it. A range whose pageblocks are all CMA is requested as
+   `MIGRATE_CMA` first, even without `--go`: giving it back restores the same
+   migratetype, and on a long-lived boot CMA is often the only contiguous space
+   left. A `--go` run may also take a range that merely touches CMA. A rehearsal
+   otherwise stays on ordinary memory so it leaves no pageblock re-marked.
 4. Only now copy the image, trust cache and ramdisk into `vmalloc` buffers.
    They are unmovable order-0 pages, and allocating them before step 3 scatters
    them through the free block the scan is about to claim: on a long-lived boot
@@ -83,11 +86,15 @@ the phone was 14,328 bytes, sha256
    The layout puts the kernel `virtBase & (2 MiB-1)` bytes into the window so
    `physBase` agrees with `virtBase`; every remaining rejection happens here,
    before anything is parked.
-5. Without `go=1`, give the range back, print the addresses and unload. With
-   `go=1`: build the identity map (`trans_pgd_idmap_page`), map the
-   framebuffer if there is one, `local_irq_disable()`, `smp_send_stop()`, lay
-   the window out again into the real range, copy the stub to its page, clean
-   to the point of coherency, and call `pa1q_enter`.
+5. Allocate the stub's stack with `alloc_pages()` (16 KiB, order 2). The stub
+   never touches SP and XNU installs its own early stack, so the pages need no
+   particular address; keeping them out of the claim is what lets a bank that
+   starts exactly at the window base be used.
+6. Without `go=1`, give the range and the stack back, print the addresses and
+   unload. With `go=1`: build the identity map (`trans_pgd_idmap_page`), map
+   the framebuffer if there is one, `local_irq_disable()`, `smp_send_stop()`,
+   lay the window out again into the real range, copy the stub to the last page
+   of the claim, clean to the point of coherency, and call `pa1q_enter`.
 
 The framebuffer is the bootloader's: with no `fb=`, the module looks up
 `/reserved-memory/cont_splash_region` in the live tree (the node the vendor's
@@ -98,10 +105,10 @@ a region that overlaps the window is dropped rather than painted over the
 payload.
 
 `pa1q_enter` (`enter.S`) writes TTBR0 and `TCR.T0SZ` in the order
-`machine_kexec` uses, loads the six contract registers, points SP below the
-window and branches to the stub's physical address. The identity map covers
-exactly the stub's page; everything before the branch runs from TTBR1, and
-nothing after it is a virtual address.
+`machine_kexec` uses, loads the six contract registers, points SP at the top of
+the `alloc_pages()` stack and branches to the stub's physical address. The
+identity map covers exactly the stub's page; everything before the branch runs
+from TTBR1, and nothing after it is a virtual address.
 
 `pa1qgo` stages the module from the process whose mm holds the buffers:
 

@@ -348,6 +348,15 @@ int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size
     return PA1Q_ERR_WINDOW;
 }
 
+// The claim is one pageblock-aligned range: alloc_contig_range() isolates whole
+// pageblocks, and the stub page sits just above the bytes the layout writes.
+uint64_t pa1q_window_need(uint64_t used) {
+    if (used > ~(uint64_t)0 - PA1Q_PAGE - (PA1Q_BLOCK - 1)) {
+        return 0;
+    }
+    return (used + PA1Q_PAGE + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
+}
+
 // Everything pa1q_layout() decides before it writes a byte. It is shared with
 // pa1q_layout_check() so the injector can size the window from the Mach-O
 // header alone: the 19 MB image and the layout scratch are unmovable pages, and

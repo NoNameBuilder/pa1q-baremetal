@@ -188,6 +188,13 @@ static void check_window_choice(void) {
           "a window is chosen");
     CHECK(base == 0x370000000ull, "the top of RAM is chosen first");
 
+    // A bank exactly the window size: the window fills it and starts at its
+    // base. This is the phone's 256 MiB bank; the late scan used to reject it
+    // because it also demanded a pageblock and the stub's stack below it.
+    CHECK(pa1q_choose_window(0xa8000000ull, 0xb8000000ull, size, 0, 0, &base) == PA1Q_OK,
+          "a bank exactly the window size holds a window");
+    CHECK(base == 0xa8000000ull, "the window starts at the bank's base");
+
     // An exclusion that covers the top 512 MiB pushes the window below it.
     exclude[0].start = 0x360000000ull;
     exclude[0].end = 0x380000000ull;
@@ -275,6 +282,47 @@ int main(void) {
     uint64_t expect_ramdisk_bytes = align_up(sizeof(ramdisk), PA1Q_PAGE);
     uint64_t expect_trust = expect_ramdisk + expect_ramdisk_bytes;
     uint64_t expect_used = align_up(expect_trust + sizeof(trust), 16384) - window_base;
+
+    // The injector claims pa1q_window_need(used) bytes: whole pageblocks, with
+    // one page above the layout for the stub. alloc_contig_range() isolates at
+    // pageblock granularity, so a 16 KiB-rounded claim would leave the last
+    // pageblock's tail unchecked.
+    {
+        uint64_t need = pa1q_window_need(expect_used);
+        uint64_t used;
+
+        CHECK(need != 0, "the claim size is representable");
+        CHECK(need % PA1Q_BLOCK == 0, "the claim is pageblock aligned");
+        CHECK(need >= expect_used + PA1Q_PAGE, "the claim holds the layout plus one page");
+        CHECK(need - PA1Q_PAGE >= expect_used, "the stub page is above the layout");
+        CHECK(need < expect_used + PA1Q_PAGE + PA1Q_BLOCK,
+              "the claim is the smallest pageblock run that fits");
+        CHECK(need <= PA1Q_DEFAULT_WINDOW, "the claim fits the window");
+
+        for (used = 0; used < 4 * PA1Q_BLOCK; used += PA1Q_PAGE) {
+            uint64_t value = pa1q_window_need(used);
+
+            CHECK(value % PA1Q_BLOCK == 0, "every claim is pageblock aligned");
+            CHECK(value >= used + PA1Q_PAGE, "every claim holds one page above the layout");
+            CHECK(value - PA1Q_PAGE >= used, "every stub page is above the layout");
+            CHECK(value < used + PA1Q_PAGE + PA1Q_BLOCK, "every claim is minimal");
+        }
+        CHECK(pa1q_window_need(~(uint64_t)0) == 0, "an unrepresentable claim is refused");
+        CHECK(pa1q_window_need(~(uint64_t)0 - PA1Q_PAGE - (PA1Q_BLOCK - 1)) != 0,
+              "the largest representable claim is accepted");
+
+        // The phone's rehearsal measured `used 19988480` (0x1310000): ten
+        // pageblocks are needed, and the stub lands at 0x13ff000.
+        CHECK(pa1q_window_need(19988480) == 20 * 1024 * 1024,
+              "the real layout needs ten pageblocks");
+        CHECK(pa1q_window_need(19988480) - PA1Q_PAGE == 0x13ff000ull,
+              "the real stub page is the last page of the claim");
+
+        // A layout that fills the window up to the reserved block still claims
+        // at most the window: need == size is allowed, need > size is not.
+        CHECK(pa1q_window_need(PA1Q_DEFAULT_WINDOW - PA1Q_BLOCK) == PA1Q_DEFAULT_WINDOW,
+              "a full layout claims the whole window");
+    }
 
     CHECK(layout.physical_base == window_base, "physical base");
     CHECK(layout.phys_base == phys_base, "the kernel sits at the link offset into the window");

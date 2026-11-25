@@ -127,4 +127,12 @@ int pa1q_layout_check(const uint8_t *image, uint64_t image_size,
                       uint64_t window_size, uint64_t window_base,
                       uint64_t *used, uint64_t *phys_base);
 
+// The bytes an injector must claim for a layout that writes `used` bytes:
+// rounded up to whole 2 MiB pageblocks, with one page above the layout for the
+// stub. alloc_contig_range() isolates whole pageblocks, so a claim rounded to
+// 16 KiB would make the last pageblock's tail part of the isolation without
+// being part of the range the injector checked. Returns 0 if `used` cannot be
+// represented.
+uint64_t pa1q_window_need(uint64_t used);
+
 #endif

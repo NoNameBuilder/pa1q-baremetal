@@ -55,9 +55,12 @@
 #include "../window/pa1q_video.h"
 #include "../window/pa1q_window.h"
 
-// The stub's stack sits just below the window and grows down; take that much
-// away from the allocator too, so the stub cannot land on a page table.
-#define PA1Q_STACK_RESERVE (16 * PA1Q_PAGE)
+// The stub's stack is ordinary RAM. The stub never touches SP and XNU installs
+// its own early stack, so the pages need no particular address: alloc_pages()
+// is enough. Keeping the stack out of the window claim means the claim stays a
+// single pageblock-aligned range, and a bank that starts exactly at the window
+// base is not rejected for the pageblock below it.
+#define PA1Q_STACK_BYTES (16 * PA1Q_PAGE)
 
 static unsigned long image_ptr;
 static unsigned long image_len;
@@ -200,7 +203,7 @@ static struct pa1q_ram_range {
 } ram_ranges[PA1Q_RAM_RANGES];
 static int ram_range_count;
 static int reserve_warnings = 8;
-static int cma_warnings = 8;
+static int cma_probes;
 
 static void add_ram_range(uint64_t start, uint64_t end)
 {
@@ -358,14 +361,18 @@ static const char *page_reason(struct page *page)
     return "pinned";
 }
 
-static void describe_prefix(uint64_t start, uint64_t end)
+static void describe_range(uint64_t start, uint64_t end)
 {
-    unsigned long pfn = start >> PAGE_SHIFT;
-    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    // alloc_contig_range() isolates whole pageblocks, so check the bytes it will
+    // check, not just the requested sub-range: an unmovable page in the tail of
+    // the last pageblock refuses the claim just as surely as one in the middle.
+    unsigned long first_pfn = pageblock_start_pfn(start >> PAGE_SHIFT);
+    unsigned long last_pfn = pageblock_align((end + PAGE_SIZE - 1) >> PAGE_SHIFT);
+    unsigned long pfn;
     unsigned long first = 0;
     const char *why = "none";
 
-    for (; pfn < last; pfn++) {
+    for (pfn = first_pfn; pfn < last_pfn; pfn++) {
         const char *reason = page_reason(pfn_to_page(pfn));
 
         if (strcmp(reason, "free") == 0 || strcmp(reason, "movable") == 0 ||
@@ -376,8 +383,10 @@ static void describe_prefix(uint64_t start, uint64_t end)
         why = reason;
         break;
     }
-    pr_info("pa1q: range %llx..%llx: all_cma %d overlap_cma %d, first unmovable %llx %s\n",
+    pr_info("pa1q: range %llx..%llx (pageblocks %llx..%llx): all_cma %d overlap_cma %d, first unmovable %llx %s\n",
             (unsigned long long)start, (unsigned long long)end,
+            (unsigned long long)(first_pfn << PAGE_SHIFT),
+            (unsigned long long)(last_pfn << PAGE_SHIFT),
             range_all_cma(start, end), range_overlaps_cma(start, end),
             (unsigned long long)first, why);
 }
@@ -427,27 +436,25 @@ static int reserve_range(uint64_t start, uint64_t end)
             return -EINVAL;
         }
     }
-    status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
-    if (status && range_all_cma(start, end)) {
-        // The whole range is CMA, so taking it as MIGRATE_CMA and freeing it
-        // again leaves every pageblock marked CMA: a dry run may use this
-        // path without changing the phone. On a long-lived boot the CMA
-        // regions are often the only contiguous space a ~20 MB prefix fits in.
-        int cma_status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
-
-        if (cma_status && cma_warnings > 0) {
-            cma_warnings--;
-            pr_info("pa1q: all-CMA %llx..%llx refused too (%d)\n",
-                    (unsigned long long)start, (unsigned long long)end, cma_status);
-        }
-        status = cma_status;
-    } else if (status && go && range_overlaps_cma(start, end)) {
-        // A wet run may also take a range that only touches CMA: the jump is
-        // about to replace Linux, so converting the mixed pageblocks does not
-        // matter. A dry run must not, or it would leave the change behind on
-        // the running phone. The overlap test keeps this off ordinary memory,
-        // where it would convert pageblocks to CMA for nothing.
+    if (range_all_cma(start, end)) {
+        // Every pageblock in the range is CMA, so asking for CMA is safe even
+        // in a dry run: undo_isolate_page_range() puts them back as CMA, which
+        // is where they were. CMA is also the pool built for large contiguous
+        // allocations, and on a fragmented boot it is usually the only one with
+        // a free ~20 MB run left.
+        cma_probes++;
         status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+    } else {
+        status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
+        if (status && go && range_overlaps_cma(start, end)) {
+            // A wet run may also take a range that only touches CMA: the jump
+            // is about to replace Linux, so converting the mixed pageblocks
+            // does not matter. A dry run must not, or it would leave the
+            // change behind on the running phone. The overlap test keeps this
+            // off ordinary memory, where it would convert pageblocks to CMA
+            // for nothing.
+            status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+        }
     }
     if (status) {
         // The scan below asks the same question of many candidates; a dozen
@@ -483,40 +490,27 @@ static void release_reservations(void)
     reservation_count = 0;
 }
 
-static int reserve_window(uint64_t candidate, uint64_t need, uint64_t size)
+static int reserve_window(uint64_t candidate, uint64_t need)
 {
-    // The stack is its own range: it sits 64 KiB below the window, in the
-    // pageblock below the payload's first one, and that pageblock can have a
-    // different migratetype. Reserving both together made the all-CMA fallback
-    // depend on the stack block being CMA too.
-    if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate) != 0) {
-        return -EBUSY;
-    }
-    if (reserve_range(candidate, candidate + need) != 0) {
-        return -EBUSY;
-    }
-    return reserve_range(candidate + size - PA1Q_PAGE, candidate + size);
+    // One claim, one pageblock-aligned range. The stub page is the last page of
+    // the claim, and the stack comes from alloc_pages() later. A second range
+    // below the window used to force the whole pageblock below it to be clean,
+    // which rejected a bank that starts exactly at the window base.
+    return reserve_range(candidate, candidate + need);
 }
 
-static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
+static int place_window(uint64_t size, uint64_t need, uint64_t start, uint64_t end,
                         uint64_t *base)
 {
-    // The second layout is deterministic: same inputs, same base, same `used`.
-    // Reserve the bytes it writes plus one page of slack, not a whole 2 MiB
-    // block the layout never touches. On a fragmented boot those 2 MiB are the
-    // difference between a window and no window.
-    uint64_t need = (used + PA1Q_PAGE + 16383) & ~16383ull;
     int attempts = 0;
     int index;
 
     if (window_force) {
-        uint64_t candidate = window_force;
-
-        if (candidate < start + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
+        if (end < size || window_force < start || window_force > end - size) {
             return -ENOMEM;
         }
-        if (reserve_window(candidate, need, size) == 0) {
-            *base = candidate;
+        if (reserve_window(window_force, need) == 0) {
+            *base = window_force;
             return 0;
         }
         release_reservations();
@@ -527,7 +521,9 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
     // phone is not free -- the firmware keeps the end of the highest bank -- so
     // a fixed step only proves the top is taken. Ask the allocator at every
     // 2 MiB boundary instead; a refusal is a few microseconds, and the first
-    // base it hands over is the one the window uses.
+    // base it hands over is the one the window uses. pa1q_choose_window() is
+    // the same tested rule the early loader uses: it keeps the window inside
+    // [low, high] and accepts a bank that is exactly `size` bytes.
     for (index = 0; index < ram_range_count; index++) {
         uint64_t low = ram_ranges[index].start;
         uint64_t high = ram_ranges[index].end;
@@ -540,16 +536,15 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
         if (high > end) {
             high = end;
         }
-        if (high <= low || high - low < size) {
+        if (pa1q_choose_window(low, high, size, NULL, 0, &candidate) != PA1Q_OK) {
             continue;
         }
-        candidate = (high - size) & ~(PA1Q_BLOCK - 1);
         first_candidate = candidate;
         for (;;) {
-            if (candidate < low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
+            if (candidate < low) {
                 break;
             }
-            if (reserve_window(candidate, need, size) == 0) {
+            if (reserve_window(candidate, need) == 0) {
                 pr_info("pa1q: window %llx taken from %llx..%llx after %d probes\n",
                         (unsigned long long)candidate, (unsigned long long)low,
                         (unsigned long long)high, attempts + 1);
@@ -562,17 +557,19 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
                         attempts, (unsigned long long)candidate);
                 return -EBUSY;
             }
+            if (candidate < PA1Q_BLOCK) {
+                break;
+            }
             candidate -= PA1Q_BLOCK;
         }
-        if (first_candidate >= low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
-            // The stack and the payload are separate reservations now; say
-            // which one the first candidate could not take.
-            describe_prefix(first_candidate - PA1Q_STACK_RESERVE, first_candidate);
-            describe_prefix(first_candidate, first_candidate + need);
+        if (first_candidate >= low) {
+            // Say which pageblock the first candidate in this bank could not
+            // take, over the bytes alloc_contig_range() actually isolates.
+            describe_range(first_candidate, first_candidate + need);
         }
     }
-    pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges\n",
-            (unsigned long long)size, ram_range_count);
+    pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges (all-CMA probes %d)\n",
+            (unsigned long long)size, ram_range_count, cma_probes);
     return -EBUSY;
 }
 
@@ -665,20 +662,24 @@ static int __init pa1q_handoff_init(void)
     uint64_t end;
     uint64_t size;
     uint64_t base = 0;
+    uint64_t need = 0;
     uint64_t video[6] = {0};
     struct pa1q_video frame = {0};
     uint64_t fb_bytes = 0;
     uint64_t stub_pa;
+    uint64_t stack_pa;
     uint64_t stack_top;
+    struct page *stack_page = NULL;
+    unsigned int stack_order = 0;
     uint64_t x4 = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
     int status;
     int index;
 
-    // The stub is embedded at build time. One page holds it (the layout keeps
-    // the window's last page free for it), and an empty blob would leave the
-    // caller jumping into whatever the window had there.
+    // The stub is embedded at build time. One page holds it (it goes in the
+    // last page of the pageblock-aligned claim, above the layout's bytes), and
+    // an empty blob would leave the caller jumping into whatever was there.
     if (stub_img_len == 0 || stub_img_len > PA1Q_PAGE) {
         pr_err("pa1q: the embedded stub is %u bytes, not 1..%u\n",
                (unsigned)stub_img_len, (unsigned)PA1Q_PAGE);
@@ -860,11 +861,18 @@ static int __init pa1q_handoff_init(void)
             explain_layout_error(status, adt, adt_len, trust_len, ramdisk_len);
             goto out;
         }
-        pr_info("pa1q: window candidate %llx size %llu used %llu, DRAM %llx..%llx\n",
+        need = pa1q_window_need(used);
+        if (need == 0 || need > size) {
+            pr_err("pa1q: %llu layout bytes do not fit a %llu-byte window\n",
+                   (unsigned long long)used, (unsigned long long)size);
+            status = -EINVAL;
+            goto out;
+        }
+        pr_info("pa1q: window candidate %llx size %llu used %llu need %llu, DRAM %llx..%llx\n",
                 (unsigned long long)base, (unsigned long long)size,
-                (unsigned long long)used, (unsigned long long)start,
-                (unsigned long long)end);
-        status = place_window(size, used, start, end, &base);
+                (unsigned long long)used, (unsigned long long)need,
+                (unsigned long long)start, (unsigned long long)end);
+        status = place_window(size, need, start, end, &base);
         if (status) {
             pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
                    (unsigned long long)size, (unsigned long long)used,
@@ -872,6 +880,19 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
     }
+
+    // The stub's stack is ordinary RAM. The stub never touches SP and XNU
+    // installs its own early stack, so alloc_pages() is enough, and the window
+    // claim stays one pageblock-aligned range.
+    stack_order = get_order(PA1Q_STACK_BYTES);
+    stack_page = alloc_pages(GFP_KERNEL, stack_order);
+    if (!stack_page) {
+        pr_err("pa1q: cannot allocate the stub's stack\n");
+        status = -ENOMEM;
+        goto out;
+    }
+    stack_pa = page_to_phys(stack_page);
+    stack_top = stack_pa + PA1Q_STACK_BYTES;
 
     // The window is out of the allocator now, so the buffers below cannot
     // fragment it. Copy them in, then lay the whole thing out once in scratch:
@@ -932,8 +953,10 @@ static int __init pa1q_handoff_init(void)
     }
 
     // The bar is painted through its own mapping; a splash region that overlaps
-    // the window would be painted into the payload instead of the panel.
-    if (pa1q_video_overlaps(&frame, base, size, PA1Q_STACK_RESERVE)) {
+    // the window would be painted into the payload instead of the panel. There
+    // is no reservation below the window any more: the stub's stack comes from
+    // alloc_pages(), so the framebuffer only has to clear the window itself.
+    if (pa1q_video_overlaps(&frame, base, size, 0)) {
         pr_warn("pa1q: the splash region %lx+%llu overlaps the window: no bar\n",
                 (unsigned long)frame.base, (unsigned long long)frame.bytes);
         memset(&frame, 0, sizeof(frame));
@@ -974,12 +997,13 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
-    stub_pa = base + size - PA1Q_PAGE;
-    stack_top = base; // grows down, outside the window
+    // The stub is the last page of the claim, above the bytes the layout
+    // writes. The stack was allocated separately and needs no window address.
+    stub_pa = base + need - PA1Q_PAGE;
 
     idmap_count = 0;
     status = idmap_page(&info, &ttbr0, &t0sz,
-                        (char *)window_va + size - PA1Q_PAGE);
+                        (char *)window_va + need - PA1Q_PAGE);
     if (status) {
         pr_err("pa1q: idmap failed (%d)\n", status);
         goto out;
@@ -988,10 +1012,9 @@ static int __init pa1q_handoff_init(void)
         // The identity map's own tables must survive the write. They are
         // allocated after the window was reserved, so this cannot happen; if
         // it ever does, the module must not jump.
-        if ((idmap_pages[index] >= base - PA1Q_STACK_RESERVE &&
-             idmap_pages[index] < base + layout.used) ||
-            (idmap_pages[index] >= base + size - PA1Q_PAGE &&
-             idmap_pages[index] < base + size)) {
+        if ((idmap_pages[index] >= base && idmap_pages[index] < base + need) ||
+            (idmap_pages[index] >= stack_pa &&
+             idmap_pages[index] < stack_pa + PA1Q_STACK_BYTES)) {
             pr_err("pa1q: the identity map landed in the window (%llx)\n",
                    (unsigned long long)idmap_pages[index]);
             status = -EINVAL;
@@ -1018,7 +1041,7 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: the second layout failed; halted\n");
         halt();
     }
-    memcpy((char *)window_va + size - PA1Q_PAGE, stub_img, stub_img_len);
+    memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
     if (fb_va) {
         // The module paints through a write-combining mapping, so the stub has
         // nothing to write and nothing to clean: x4 stays 0.
@@ -1032,8 +1055,8 @@ static int __init pa1q_handoff_init(void)
     // instruction, then the stub only has to keep the MMU on long enough to
     // branch.
     clean_poc((unsigned long)window_va, (unsigned long)window_va + layout.used);
-    clean_poc((unsigned long)window_va + size - PA1Q_PAGE,
-              (unsigned long)window_va + size);
+    clean_poc((unsigned long)window_va + need - PA1Q_PAGE,
+              (unsigned long)window_va + need);
     asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
 
     // Linux is about to cease to exist; the hypervisor's watchdog is the last
@@ -1056,6 +1079,9 @@ static int __init pa1q_handoff_init(void)
 
 out:
     release_reservations();
+    if (stack_page) {
+        __free_pages(stack_page, stack_order);
+    }
     vfree(scratch);
     vfree(ramdisk);
     vfree(trust);
