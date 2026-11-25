@@ -142,9 +142,14 @@ blob or an unresolved `bl` (`94000000`). It then embeds the module and the stub 
 
 This is the only step that needs the phone. It writes nothing, parks no CPU, and unloads itself.
 Do not add `--go`. It passed on 2026-11-25 with the framebuffer (`fb fc800000`); the full block is in
-`/home/signalss/oneios-s25/logs/pa1q-dry-run-2026-11-25.log`. The window search needs a freshly
-booted phone: after 3.5 days of uptime the largest free block was order 5 and every 256 MiB candidate
-was refused, so reboot before a rehearsal.
+`/home/signalss/oneios-s25/logs/pa1q-dry-run-2026-11-25.log`. Do **not** reboot first. `pa1qgo`
+frees page cache and compacts memory before every load (`drop_caches=3`, `compact_memory=1`), retries
+an `EBUSY`/`ENOMEM` load up to three times with another reclaim between attempts, and a rehearsal may
+take a range whose pageblocks are all CMA (requesting `MIGRATE_CMA` and freeing it again leaves them
+CMA, so nothing changes); a `--go` may also take a range that only touches CMA. The module reserves
+only the `used` prefix (~20 MB) at the window base plus the window's last page, not the whole
+256 MiB, so a phone that has been up for days is the normal case. The old "reboot before a rehearsal"
+advice described the build that pinned the whole window in vmalloc; `224d416` removed that.
 
 ```sh
 # Push the three files (pa1qgo carries the module):

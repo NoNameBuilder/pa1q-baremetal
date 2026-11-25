@@ -113,7 +113,12 @@ Before every load `pa1qgo` frees page cache and compacts memory
 (`drop_caches=3`, `compact_memory=1`), then retries an `EBUSY`/`ENOMEM` load up
 to three times. A rehearsal returns its reservation as order-0 pages, and
 Android can consume them before the next load; this is what lets a `--go`
-follow a rehearsal on the same boot instead of needing a fresh one.
+follow a rehearsal on the same boot instead of needing a fresh one. A
+rehearsal may also take a range whose pageblocks are all CMA: requesting
+`MIGRATE_CMA` and freeing it again leaves them CMA, so the phone's memory map
+is unchanged, and on a long-lived boot those regions are often the only
+contiguous space left. A `--go` may additionally take a range that only
+touches CMA, because the jump is about to replace Linux.
 
 ## Run the probe
 

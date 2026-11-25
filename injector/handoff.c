@@ -302,14 +302,32 @@ static uint64_t dram_bounds(uint64_t *low)
 static int range_overlaps_cma(uint64_t start, uint64_t end)
 {
     unsigned long pfn = start >> PAGE_SHIFT;
-    unsigned long last = end >> PAGE_SHIFT;
+    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
-    for (; pfn < last; pfn += pageblock_nr_pages) {
+    for (; pfn < last; pfn = pageblock_end_pfn(pfn)) {
         if (is_migrate_cma_page(pfn_to_page(pfn))) {
             return 1;
         }
     }
     return 0;
+}
+
+// Is every pageblock in [start, end) CMA? Taking an all-CMA range as
+// MIGRATE_CMA and giving it back leaves every pageblock marked CMA, so even a
+// dry run may use it and leave the phone's memory map as it found it. On a
+// long-lived boot the CMA regions are often the only contiguous space left;
+// refusing them would make a rehearsal need a reboot again.
+static int range_all_cma(uint64_t start, uint64_t end)
+{
+    unsigned long pfn = start >> PAGE_SHIFT;
+    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+    for (; pfn < last; pfn = pageblock_end_pfn(pfn)) {
+        if (!is_migrate_cma_page(pfn_to_page(pfn))) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // Take [start, end) away from the page allocator. alloc_contig_range() migrates
@@ -331,12 +349,18 @@ static int reserve_range(uint64_t start, uint64_t end)
         }
     }
     status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
-    if (status && go && range_overlaps_cma(start, end)) {
-        // A wet run may take a CMA range: the jump is about to replace Linux,
-        // so re-marking it CMA does not matter. A dry run must not, or it
-        // would leave the change behind on the running phone. The overlap
-        // test keeps the fallback off ordinary memory, where it would convert
-        // pageblocks to CMA for nothing.
+    if (status && range_all_cma(start, end)) {
+        // The whole range is CMA, so taking it as MIGRATE_CMA and freeing it
+        // again leaves every pageblock marked CMA: a dry run may use this
+        // path without changing the phone. On a long-lived boot the CMA
+        // regions are often the only contiguous space a 22 MB prefix fits in.
+        status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+    } else if (status && go && range_overlaps_cma(start, end)) {
+        // A wet run may also take a range that only touches CMA: the jump is
+        // about to replace Linux, so converting the mixed pageblocks does not
+        // matter. A dry run must not, or it would leave the change behind on
+        // the running phone. The overlap test keeps this off ordinary memory,
+        // where it would convert pageblocks to CMA for nothing.
         status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
     }
     if (status) {
