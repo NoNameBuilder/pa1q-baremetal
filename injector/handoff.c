@@ -52,12 +52,8 @@
 #include <asm/trans_pgd.h>
 
 #include "stub_img.h"
+#include "../window/pa1q_video.h"
 #include "../window/pa1q_window.h"
-
-// The panel's native mode: the S25 is 1080x2340 at @3x (360x780 points). Only
-// used for the breadcrumb bar, when the caller does not name the geometry.
-#define PA1Q_PANEL_WIDTH 1080
-#define PA1Q_PANEL_HEIGHT 2340
 
 // The stub's stack sits just below the window and grows down; take that much
 // away from the allocator too, so the stub cannot land on a page table.
@@ -308,6 +304,7 @@ static int __init pa1q_handoff_init(void)
     uint64_t size;
     uint64_t base = 0;
     uint64_t video[6] = {0};
+    struct pa1q_video frame = {0};
     uint64_t fb_bytes = 0;
     uint64_t stub_pa;
     uint64_t stack_top;
@@ -381,59 +378,47 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
-    if (!fb_pa) {
-        uint64_t splash = 0;
-        uint64_t splash_size = 0;
+    {
+        struct pa1q_video_request request = {0};
 
-        if (find_splash(&splash, &splash_size) == 0) {
-            fb_pa = splash;
-            pr_info("pa1q: splash region %lx+%llu from the tree\n",
-                    fb_pa, (unsigned long long)splash_size);
-            if (!fb_width) {
-                fb_width = PA1Q_PANEL_WIDTH;
-            }
-            if (!fb_height) {
-                fb_height = PA1Q_PANEL_HEIGHT;
-            }
-            if (!fb_depth) {
-                fb_depth = 32;
-            }
-            if (!fb_row) {
-                fb_row = fb_width * 4;
-            }
-            if ((uint64_t)fb_row * fb_height > splash_size) {
-                pr_warn("pa1q: a %lux%lu frame is %llu bytes, more than the region: no bar\n",
-                        fb_width, fb_height,
-                        (unsigned long long)((uint64_t)fb_row * fb_height));
-                fb_pa = 0;
+        request.address = fb_pa;
+        request.row_bytes = fb_row;
+        request.width = fb_width;
+        request.height = fb_height;
+        request.depth = fb_depth;
+        if (!fb_pa) {
+            uint64_t splash = 0;
+            uint64_t splash_size = 0;
+
+            if (find_splash(&splash, &splash_size) == 0) {
+                pr_info("pa1q: splash region %lx+%llu from the tree\n",
+                        (unsigned long) splash, (unsigned long long)splash_size);
+                request.address = splash;
+                request.region_bytes = splash_size;
             }
         }
-    }
-    if (fb_pa) {
-        if (!fb_width) {
-            fb_width = PA1Q_PANEL_WIDTH;
-        }
-        if (!fb_height) {
-            fb_height = PA1Q_PANEL_HEIGHT;
-        }
-        if (!fb_depth) {
-            fb_depth = 32;
-        }
-        if (!fb_row) {
-            fb_row = fb_width * 4;
-        }
-        if (fb_row < fb_width * 4) {
+        fb_pa = 0;
+        fb_bytes = 0;
+        switch (pa1q_video_setup(&request, &frame)) {
+        case PA1Q_VIDEO_OK:
+            fb_pa = frame.base;
+            fb_row = frame.row_bytes;
+            fb_width = frame.width;
+            fb_height = frame.height;
+            fb_depth = frame.depth;
+            fb_bytes = frame.bytes;
+            break;
+        case PA1Q_VIDEO_NONE:
+            break;
+        case PA1Q_VIDEO_TOO_SMALL:
+            pr_warn("pa1q: the splash region is smaller than one frame: no bar\n");
+            break;
+        case PA1Q_VIDEO_BAD_GEOMETRY:
             pr_err("pa1q: framebuffer geometry is inconsistent\n");
             status = -EINVAL;
             goto out;
         }
-        fb_bytes = (uint64_t)fb_row * fb_height;
-        video[0] = fb_pa;
-        video[1] = 1; // v_display: DarwinBoot's "the panel is up", not a size
-        video[2] = fb_row;
-        video[3] = fb_width;
-        video[4] = fb_height;
-        video[5] = fb_depth ? fb_depth : 32;
+        pa1q_video_boot_args(&frame, video);
     }
     if (window_force) {
         base = window_force;
@@ -492,12 +477,13 @@ static int __init pa1q_handoff_init(void)
 
     // The bar is painted through its own mapping; a splash region that overlaps
     // the window would be painted into the payload instead of the panel.
-    if (fb_pa && fb_pa < base + size && fb_pa + fb_bytes > base - PA1Q_STACK_RESERVE) {
+    if (pa1q_video_overlaps(&frame, base, size, PA1Q_STACK_RESERVE)) {
         pr_warn("pa1q: the splash region %lx+%llu overlaps the window: no bar\n",
-                fb_pa, (unsigned long long)fb_bytes);
+                (unsigned long)frame.base, (unsigned long long)frame.bytes);
+        memset(&frame, 0, sizeof(frame));
         fb_pa = 0;
         fb_bytes = 0;
-        memset(video, 0, sizeof(video));
+        pa1q_video_boot_args(&frame, video);
     }
 
     pr_info("pa1q: kernel image %llu bytes, entry %llx\n",

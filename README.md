@@ -9,7 +9,7 @@ the way iBoot does, with no UEFI and no flash. A reboot is the way back to One U
 measured load path are in [docs/pa1q.md](docs/pa1q.md).
 
 ```sh
-./test-all.sh     # ADT, window layout, board overlay, and the EL1 stub under QEMU
+./test-all.sh     # ADT, window and framebuffer layout, board overlay, and the EL1 stub under QEMU
 ```
 
 ## What is here
@@ -72,9 +72,16 @@ the payload in the window at 0x48000000, the args and the magic after it, and th
 The payload checks the exception level, that M/C/I are clear, every `boot_args` field it will rely on,
 the magic and the bar, then switches QEMU off.
 
+It runs twice, because the caller has two ways to put the bar on screen. In the `stub` run, `x4`/`x5`
+name the framebuffer and the stub paints and cleans it. In the `module` run the host paints the bar
+through its own mapping and passes `x4 = 0`, which is what `pa1q_handoff` does on the phone. The host
+points VA 0 at a scratch block with a sentinel in it, so the payload can prove the stub left the
+framebuffer alone when it was told there was none.
+
 What it proves: the register ABI, the `boot_args` layout, the branch, that the payload runs with the
-MMU off and can still use a device the host left initialized, and that a stub which forgets to clear M
-or C is caught — comment either `bic` out and the payload names the failure.
+MMU off and can still use a device the host left initialized, that a stub which paints on `x4 = 0` is
+caught, and that a stub which forgets to clear M or C is caught — comment either `bic` out and the
+payload names the failure.
 
 What it cannot prove: QEMU does not model the data cache, so `dc civac` is a no-op there and the
 "window was cleaned" check passes trivially. On the phone that clean is what makes the check true.
@@ -101,6 +108,15 @@ real tree through the same code, with the Sun map from the firmware (DRAM `0x800
 reserved regions — gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC — as the
 exclusions. For the current kernel it chooses `0x370000000`, entry `0x370439488`, `boot_args`
 `0x371308000`, tree `0x371309000`, trust `0x37130c000`.
+
+## The framebuffer
+
+`window/pa1q_video.c` is the module's decision about the bar's frame, and the same file the host test
+runs. It applies the panel defaults (1080x2340x4), refuses a stride shorter than its own row, refuses a
+tree region that cannot hold one frame, and refuses a frame that would land in the window or on the
+stub's stack — so a wrong `cont_splash_region` is dropped, not painted over the payload. It also emits
+the `Video[6]` block `boot_args` carries. `window/video-check.c` covers each of those cases, including
+the one-byte boundary on both sides of the stack reserve.
 
 ## The Apple device tree
 

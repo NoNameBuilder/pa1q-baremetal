@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// The framebuffer decision, shared by the module and the host test.
+
+#include "pa1q_video.h"
+
+static void zero_video(struct pa1q_video *video)
+{
+    video->base = 0;
+    video->bytes = 0;
+    video->row_bytes = 0;
+    video->width = 0;
+    video->height = 0;
+    video->depth = 0;
+}
+
+int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video *video)
+{
+    if (!request || !video) {
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
+    zero_video(video);
+    if (!request->address) {
+        return PA1Q_VIDEO_NONE;
+    }
+
+    video->base = request->address;
+    video->width = request->width ? request->width : PA1Q_PANEL_WIDTH;
+    video->height = request->height ? request->height : PA1Q_PANEL_HEIGHT;
+    video->depth = request->depth ? request->depth : PA1Q_PANEL_DEPTH;
+    video->row_bytes = request->row_bytes ? request->row_bytes : video->width * 4;
+
+    // A row shorter than its own pixels is a wrong stride, not a narrow screen:
+    // painting through it would write the bar skewed across the frame.
+    if (!video->height || video->row_bytes < video->width * 4) {
+        zero_video(video);
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
+    video->bytes = video->row_bytes * video->height;
+
+    // A region read from the tree has a known size: one frame has to fit, or the
+    // bar would run off the end of the buffer the bootloader reserved.
+    if (request->region_bytes && video->bytes > request->region_bytes) {
+        zero_video(video);
+        return PA1Q_VIDEO_TOO_SMALL;
+    }
+    return PA1Q_VIDEO_OK;
+}
+
+int pa1q_video_overlaps(const struct pa1q_video *video, uint64_t window_base,
+                        uint64_t window_size, uint64_t stack_reserve)
+{
+    if (!video || !video->base || !video->bytes) {
+        return 0;
+    }
+    // Half-open ranges: [base - reserve, base + size) is the handoff's memory.
+    return video->base < window_base + window_size &&
+           video->base + video->bytes > window_base - stack_reserve;
+}
+
+void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6])
+{
+    int index;
+
+    for (index = 0; index < 6; index++) {
+        video_block[index] = 0;
+    }
+    if (!video || !video->base) {
+        return;
+    }
+    video_block[0] = video->base;
+    video_block[1] = 1; // v_display: DarwinBoot's "the panel is up", not a size
+    video_block[2] = video->row_bytes;
+    video_block[3] = video->width;
+    video_block[4] = video->height;
+    video_block[5] = video->depth;
+}
