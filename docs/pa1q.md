@@ -121,9 +121,10 @@ The ladder, bottom to top. Each rung is only allowed to claim what it actually t
 
 Rung 4 is the important one, and it is cheap: the stub already paints a blue bar over the top sixteenth of
 the framebuffer before it branches (that is why a black screen and a stub that never ran look different). It
-needs the injector and a framebuffer physical address — the bootloader's scanout, if it is still live when we
-jump, or a buffer we map ourselves. If it draws, the whole load path is real. If it does not, nothing above
-it matters yet.
+needs the injector and the bootloader's scanout, which the module now finds itself in the live tree
+(`/reserved-memory/cont_splash_region`, the node the vendor's `sde` driver maps for continuous splash) and
+paints through a write-combining mapping; `--fb` still forces an address. If it draws, the whole load path is
+real. If it does not, nothing above it matters yet.
 
 **The blind spot after Linux is gone.** There is no `printk` anymore. The GENI debug UART (`0x894000`,
 `serial0:115200n8`) is the only real log, and only if its pinmux is still what the bootloader left; otherwise
@@ -202,5 +203,6 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
    bytes back and runs the failure cases. It is C with no libc, so the injector can call it on the window.
 4. Build the kernel and payload on the host; check the emitted DT and the ADT against the numbers above.
 5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). The
-   EL1 probe is in `injector/`; copying the window and parking the CPUs are still to write.
+   handoff module in `injector/` copies the window, reserves the range, parks the CPUs and calls the stub;
+   what is left is the rehearsal on the phone (`pa1qgo --image kernel.macho --adt pa1q.adt`, no `--go`).
 6. Then XNU, early boot over the UART, and M1 (display and touch).
