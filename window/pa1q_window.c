@@ -315,20 +315,17 @@ static int ranges_overlap(uint64_t start, uint64_t size, uint64_t other, uint64_
 }
 
 int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
-                       uint64_t link_base, const struct pa1q_exclude *exclude,
-                       uint32_t count, uint64_t *base) {
-    uint64_t offset = link_base & (PA1Q_BLOCK - 1);
+                       const struct pa1q_exclude *exclude, uint32_t count,
+                       uint64_t *base) {
     uint64_t candidate;
 
     if (base == 0 || (exclude == 0 && count != 0)) { return PA1Q_ERR_WINDOW; }
     if (!window_size_valid(size) || memory_start >= memory_end) { return PA1Q_ERR_WINDOW; }
     if (memory_end - memory_start < size) { return PA1Q_ERR_WINDOW; }
-    if (memory_end - size < offset) { return PA1Q_ERR_WINDOW; }
 
     // The top of RAM first, then a 2 MiB step down: the exclude list is short
     // (a module, a stack, page tables), so the loop ends in a few iterations.
-    // Candidates keep the kernel's link offset, so XNU's block mappings line up.
-    candidate = ((memory_end - size - offset) & ~(PA1Q_BLOCK - 1)) + offset;
+    candidate = (memory_end - size) & ~(PA1Q_BLOCK - 1);
     for (;;) {
         int clear = 1;
 
@@ -366,6 +363,8 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     uint64_t ramdisk_bytes;
     uint64_t trust_address;
     uint64_t used;
+    uint64_t offset;
+    uint64_t phys_base;
     uint8_t *args_bytes;
     uint8_t *tree_bytes;
     int status;
@@ -380,16 +379,21 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     }
     if (!window_size_valid(window_size)) { return PA1Q_ERR_WINDOW; }
-    // XNU's bootstrap page tables map the kernel with 2 MiB block entries and
-    // drop the low bits of the physical address. If virtBase (kernel.base) and
-    // physBase (window_base) disagree below 2 MiB, the KVA mapping lands the
-    // kernel 16 KiB (or whatever the link offset is) away from the bytes this
-    // layout wrote, and the jump to arm_init executes the wrong page.
-    // choose_window() keeps the offset; a forced `window=` may not.
-    if ((window_base & (PA1Q_BLOCK - 1)) != (kernel.base & (PA1Q_BLOCK - 1)) ||
+    // XNU's bootstrap page tables (start.s, create_l2_block_entries) map the
+    // kernel with 2 MiB block entries. A block entry carries only the physical
+    // address above bit 20; the low 21 bits of the virtual address are the
+    // offset inside the block. virtBase (kernel.base) and physBase must
+    // therefore have the same low 21 bits, or the KVA mapping lands the kernel
+    // `offset` bytes away from the bytes this layout wrote. iBoot loads at a
+    // congruent address; the injector's window is only 2 MiB aligned, so put
+    // physBase `offset` bytes into it. The padding below the kernel is unused.
+    if ((window_base & (PA1Q_BLOCK - 1)) != 0 ||
         window_base > ~(uint64_t)0 - window_size) {
         return PA1Q_ERR_WINDOW;
     }
+    offset = kernel.base & (PA1Q_BLOCK - 1);
+    if (offset > window_size) { return PA1Q_ERR_WINDOW; }
+    phys_base = window_base + offset;
     // align_up() below must not wrap: each of these is placed by adding to the
     // one before it, and a wrapped length would pass the `used` check and then
     // copy past the window.
@@ -416,7 +420,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     if (declarations.has_dram_base != declarations.has_dram_size) { return PA1Q_ERR_ADT; }
     if (declarations.packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
 
-    args = align_up(window_base + (kernel.end - kernel.base), 16384);
+    args = align_up(phys_base + (kernel.end - kernel.base), 16384);
     tree = args + PA1Q_PAGE;
     ramdisk_address = align_up(tree + adt_size, PA1Q_PAGE);
     ramdisk_bytes = align_up(ramdisk_size, PA1Q_PAGE);
@@ -429,7 +433,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     for (uint32_t index = 0; index < kernel.count; index++) {
         const struct pa1q_segment *segment = &kernel.segments[index];
 
-        copy(window + (segment->address - kernel.base),
+        copy(window + offset + (segment->address - kernel.base),
              image + segment->file_offset, segment->file_size);
     }
 
@@ -438,13 +442,13 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     wr16(args_bytes + 0x02, 2); // Version
     wr32(args_bytes + 0x04, 0); // Padding
     wr64(args_bytes + 0x08, kernel.base);
-    wr64(args_bytes + 0x10, window_base);
-    wr64(args_bytes + 0x18, window_size);
+    wr64(args_bytes + 0x10, phys_base);
+    wr64(args_bytes + 0x18, window_size - offset);
     wr64(args_bytes + 0x20, window_base + used);
     for (int index = 0; index < 6; index++) {
         wr64(args_bytes + 0x28 + index * 8, video[index]);
     }
-    wr64(args_bytes + 0x60, kernel.base + (tree - window_base)); // DeviceTree, virtual
+    wr64(args_bytes + 0x60, kernel.base + (tree - phys_base)); // DeviceTree, virtual
     wr32(args_bytes + 0x68, (uint32_t)adt_size);
     {
         uint64_t index = 0;
@@ -481,6 +485,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
 
     out->physical_base = window_base;
     out->window_size = window_size;
+    out->phys_base = phys_base;
     out->link_base = kernel.base;
     out->args = args;
     out->tree = tree;
@@ -490,7 +495,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     out->trust = trust_size != 0 ? trust_address : 0;
     out->trust_size = trust_size;
     out->used = used;
-    out->entry = window_base + (kernel.entry - kernel.base);
-    out->device_tree = kernel.base + (tree - window_base);
+    out->entry = phys_base + (kernel.entry - kernel.base);
+    out->device_tree = kernel.base + (tree - phys_base);
     return PA1Q_OK;
 }

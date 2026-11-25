@@ -24,8 +24,7 @@
 #define PA1Q_SEED_BYTES 64u
 
 struct pa1q_adt_params {
-    // The window the injector hands XNU. Must carry the kernel's low 2 MiB
-    // link offset, 256 MiB..8 GiB.
+    // The window the injector hands XNU. Must be 2 MiB aligned, 256 MiB..8 GiB.
     uint64_t memory_size;
     // 64 bytes from the kernel CSPRNG before Linux goes away.
     const uint8_t *random_seed;

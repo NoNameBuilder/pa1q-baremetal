@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
-    status = pa1q_choose_window(ram_start, ram_end, window_size, kernel.base, reserved,
+    status = pa1q_choose_window(ram_start, ram_end, window_size, reserved,
                                 sizeof(reserved) / sizeof(reserved[0]), &window_base);
     if (status != PA1Q_OK) {
         fprintf(stderr, "window: no clear %llu-byte window in [%llx, %llx)\n",
@@ -141,10 +141,11 @@ int main(int argc, char **argv) {
     printf("kernel: %llu bytes, %u segments, base %llx, entry vmaddr %llx\n",
            (unsigned long long)image_size, kernel.count,
            (unsigned long long)kernel.base, (unsigned long long)kernel.entry);
-    printf("window: base %llx size %llu used %llu, args %llx, tree %llx (%llu bytes)\n",
-           (unsigned long long)layout.physical_base, (unsigned long long)layout.window_size,
-           (unsigned long long)layout.used, (unsigned long long)layout.args,
-           (unsigned long long)layout.tree, (unsigned long long)layout.tree_size);
+    printf("window: base %llx phys %llx size %llu used %llu, args %llx, tree %llx (%llu bytes)\n",
+           (unsigned long long)layout.physical_base, (unsigned long long)layout.phys_base,
+           (unsigned long long)layout.window_size, (unsigned long long)layout.used,
+           (unsigned long long)layout.args, (unsigned long long)layout.tree,
+           (unsigned long long)layout.tree_size);
     printf("handoff: entry %llx, device tree %llx, trust %llx+%llu\n",
            (unsigned long long)layout.entry, (unsigned long long)layout.device_tree,
            (unsigned long long)layout.trust, (unsigned long long)layout.trust_size);

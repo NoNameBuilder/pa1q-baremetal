@@ -69,12 +69,13 @@ caller already painted it).
   DAIF masked, the stack below the window, the bar painted or deliberately not painted, a stub that
   forgets to clear M/C is caught. Both the "stub paints" and "module paints" paths pass.
 - **The window from the live memory map** — `pa1q_choose_window` reads the bootloader-patched
-  `/memory` ranges (highest first), steps down in 2 MiB steps that keep the kernel's low 2 MiB link
-  offset, and takes the range with `alloc_contig_range()`; `iomem` is only the fallback.
+  `/memory` ranges (highest first), steps down in 2 MiB steps, and takes the range with
+  `alloc_contig_range()`; `iomem` is only the fallback.
 - **The ADT staged without a trust cache** — the tree names no trust, the loader passes none, and the
   layout refuses a tree that disagrees.
 - **The real kernel in the window** — `window/check-real.sh` with the Sun map chooses
-  `0x36fe04000` + 256 MiB, entry `0x37023d488`, `boot_args` `0x37110c000`, tree `0x37110d000`.
+  `0x370000000` + 256 MiB, kernel physical base `0x370004000`, entry `0x37043d488`, `boot_args`
+  `0x37130c000`, tree `0x37130d000`.
 - **The board overlay** — panel `PA1_S6E3FAE_AMB616FL03` (1080x2340, 120/80/60/48/30/24/10 Hz, DSI
   command mode with DSC), touch `stm,stm_ts_spi`, haptics `cirrus,cs40l26a`, from the phone's own
   firmware; `board/check.sh --firmware` re-derives it.
@@ -225,15 +226,18 @@ that stops here is a load-path bug, not a kernel bug, and the bars say which.
 - **The ADT is staged without `--trust`.** There is no real trust cache for a native-only build; the
   loader passes no trust bytes, and the layout refuses a tree that names one.
 - **The window is chosen from the live `/memory`, not from `iomem`.** Highest range first, 2 MiB
-  steps that keep the kernel's low 2 MiB link offset, 256 MiB, `alloc_contig_range()` over the layout
-  bytes + stub page + 64 KiB below; step down on failure. `iomem` is only the fallback.
-- **The window base must agree with the kernel's link base below 2 MiB.** XNU's bootstrap page tables
-  (`start.s`, `create_l2_block_entries`) map the kernel with 2 MiB block entries and mask the low 21
-  bits off the physical address. This kernel links at `0xfffffff007004000` (offset `0x4000`), so a
-  `physBase` on a 2 MiB boundary maps KVA `virtBase` to `physBase + 0x4000`: the jump to `arm_init`
-  executes 16 KiB past the code. iBoot loads at a congruent address; `pa1q_layout` now rejects any
-  window that is not, and the loader chooses congruent candidates. The first wet run rebooted because
-  of exactly this, with the dry-run window at `0xae0c00000` (offset 0) and the kernel at `0x4000`.
+  steps, 256 MiB, `alloc_contig_range()` over the layout bytes + stub page + 64 KiB below; step down
+  on failure. `iomem` is only the fallback.
+- **physBase must agree with virtBase below 2 MiB.** XNU's bootstrap page tables (`start.s`,
+  `create_l2_block_entries`) map the kernel with 2 MiB block entries; an entry carries only the
+  physical address above bit 20, and the low 21 bits of the virtual address index the block. This
+  kernel links at `0xfffffff007004000` (offset `0x4000`), so an aligned `physBase` would map KVA
+  `virtBase` to `physBase + 0x4000` — 16 KiB past the copied code. The first wet run rebooted exactly
+  there (dry-run window `0xae0c00000`, offset 0). The layout now keeps the window 2 MiB aligned and
+  puts the kernel `virtBase & (2 MiB-1)` bytes into it, leaving the padding below the kernel unused;
+  `boot_args.memSize` starts at physBase. That is also the only placement that fits: the free 256 MiB
+  block the phone hands out starts exactly on a 2 MiB boundary, so an offset window base would need
+  16 KiB more than the block has.
 - **`TCR.T0SZ` and `TTBR0` are written inside `enter.S` in `machine_kexec` order.** Do not reorder.
 - **The stub blob is linked with `stub/blob.ld`, then `objcopy --only-section=.stub`.** An empty blob
   or a `94000000` word (an unresolved `bl .+0`) is refused.

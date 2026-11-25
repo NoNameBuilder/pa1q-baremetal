@@ -3,7 +3,8 @@
 // This is the layout Pagani's UEFI loader (DarwinBoot.c) produces, and the one the
 // bare-metal track must reproduce without UEFI:
 //
-//   window base ─┬─ kernel segments, each at window + (vmaddr - kernel base)
+//   window base ─┬─ (padding: virtBase's low 2 MiB bits, unused)
+//                ├─ kernel segments, each at physBase + (vmaddr - kernel base)
 //                ├─ boot_args          (16 KiB aligned after the last segment)
 //                ├─ ADT / device tree  (one page after the args)
 //                ├─ ramdisk            (page aligned)
@@ -61,8 +62,9 @@ struct pa1q_adt {
 };
 
 struct pa1q_window {
-    uint64_t physical_base;
+    uint64_t physical_base; // the 2 MiB-aligned container the injector claimed
     uint64_t window_size;
+    uint64_t phys_base;     // kernel physical base (boot_args physBase)
     uint64_t link_base;     // the kernel's lowest vmaddr (boot_args virtBase)
     uint64_t args;
     uint64_t tree;
@@ -100,18 +102,12 @@ struct pa1q_exclude {
 int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *kernel);
 int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
 
-// Pick the highest window of `size` bytes below `memory_end` that does not
-// intersect any exclude range. The late load has no memory manager to ask: this
-// is how the injector stays out of its own way.
-//
-// XNU's bootstrap page tables map the kernel with L2 block entries: each entry
-// covers PA1Q_BLOCK (2 MiB) and drops the low bits of the physical address. For
-// `link_base` (boot_args virtBase) to land on the window base (physBase), the two
-// must have the same low PA1Q_BLOCK bits. iBoot loads the kernel at such an
-// address; the window search has to as well.
+// Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
+// does not intersect any exclude range. The late load has no memory manager to
+// ask: this is how the injector stays out of its own way.
 int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
-                       uint64_t link_base, const struct pa1q_exclude *exclude,
-                       uint32_t count, uint64_t *base);
+                       const struct pa1q_exclude *exclude, uint32_t count,
+                       uint64_t *base);
 
 int pa1q_layout(const uint8_t *image, uint64_t image_size,
                 const uint8_t *adt, uint64_t adt_size,
