@@ -123,6 +123,7 @@ The ladder, bottom to top. Each rung is only allowed to claim what it actually t
 | Host: the pa1q Apple DT (`adt/test.sh`) | green | the encoder emits the shape the 13T booted with, carrying this board's identity and SM8750's GIC, timer and boot CPU; the strict decoder reads all eleven nodes and every property back; the window's `pa1q_scan_adt` finds the placeholders; property padding is deterministic; bad windows, duplicate names, a 32-byte name and a sabotaged GIC all fail | that XNU accepts the tree on this phone. No XNU has read it yet |
 | Host: the board overlay (`board/check.sh`) | green | the panel, touch and rail numbers are the ones in the phone's own firmware | that the panel lights. A correct DT entry is not a driver |
 | Phone: EL1 code execution (`injector/`) | **reported** | our module passed the loader, its `init_module` ran at EL1, and it read and wrote kernel memory | that the handoff stub can be called from it, that the other CPUs can be parked, or anything about display. It touches no hardware |
+| Host: the first-jump payload (`payload/`) | green | the payload is a one-segment arm64 Mach-O with its entry at the segment's first byte; the same `pa1q_layout()` places it at the window base, its args after it and its code at the entry; no unresolved branch and no copy of the link address (it is position independent) | that the paint reaches the phone's panel, or that the stub contract holds outside QEMU |
 | Phone: stub + a payload that paints the panel and halts | **not run** | the exploit's code execution reached the stub; the stub ran at EL1 with Linux's MMU on and then off; the jump into the window worked; the framebuffer address is right; the phone survives the handoff long enough to draw | that XNU starts. This is the first rung that is about the phone at all |
 | Phone: XNU, early boot with the UART | **not run** | the kernel entry, `boot_args` parsing, the platform layer, GIC and timer bring-up | display or touch |
 | Phone: M1 (display and touch) | **not run** | the first boot the owner asked for | anything past a probe screen |
@@ -133,6 +134,12 @@ needs the injector and the bootloader's scanout, which the module now finds itse
 (`/reserved-memory/splash_region`, labelled `cont_splash_region`, the node the vendor's `sde` driver maps
 for continuous splash) and paints through a write-combining mapping; `--fb` still forces an address. If it
 draws, the whole load path is real. If it does not, nothing above it matters yet.
+
+The payload for rung 4 is in `payload/`: it paints a green bar in the middle of the panel through
+`boot_args`' `Video` block, checks EL1, M/C/I and DAIF, paints a yellow bar beside it and halts. Blue
+alone means the module painted but the branch did not reach the payload; blue and green mean the load
+path worked and only the contract check failed; all three mean the first phone rung passed. It is
+position independent, and `payload/test.sh` puts it through the same layout the injector calls.
 
 **The blind spot after Linux is gone.** There is no `printk` anymore. The GENI debug UART (`0x894000`,
 `serial0:115200n8`) is the only real log, and only if its pinmux is still what the bootloader left; otherwise
@@ -217,5 +224,7 @@ Each milestone is its own boot, and each boot ends in a power cycle, not a flash
    `window/check-real.sh` lays it in the window.
 5. The bar on the phone: the stub with a real framebuffer and a payload that halts (section 5, rung 4). The
    handoff module in `injector/` copies the window, reserves the range, parks the CPUs and calls the stub;
-   what is left is the rehearsal on the phone (`pa1qgo --image kernel.macho --adt pa1q.adt`, no `--go`).
+   the payload is `payload/out/pa1q-test.macho` (green and yellow bars, `payload/README.md`), and what is
+   left is the rehearsal on the phone (`pa1qgo --image kernel.macho --adt pa1q.adt`, no `--go`), then the
+   owner's approval and the same command with `--go` and the test payload.
 6. Then XNU, early boot over the UART, and M1 (display and touch).

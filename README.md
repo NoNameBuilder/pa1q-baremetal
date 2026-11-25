@@ -9,7 +9,7 @@ the way iBoot does, with no UEFI and no flash. A reboot is the way back to One U
 measured load path are in [docs/pa1q.md](docs/pa1q.md).
 
 ```sh
-./test-all.sh     # ADT, window and framebuffer layout, board overlay, and the EL1 stub under QEMU
+./test-all.sh     # ADT, window and framebuffer layout, board overlay, the first-jump payload, and the EL1 stub under QEMU
 PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./test-all.sh   # ... and the real kernel in the window
 ```
 
@@ -19,6 +19,7 @@ PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./test-all.sh   # ... and the real kern
 |---|---|
 | `stub/entry.S` | the EL1 handoff: leaves Linux with the MMU and caches on, enters XNU with both off |
 | `harness/`, `test.sh` | an EL1 "Linux" and a payload that prove the stub's register and `boot_args` contract under QEMU |
+| `payload/` | the first-jump test payload: paints its own breadcrumb through `boot_args`, checks the stub contract, halts |
 | `adt/` | the pa1q Apple device tree: a freestanding C encoder, this board's tree, and a strict host decoder |
 | `kernel/` | `build.sh`, the pa1q XNU kernel (the payload): the `pa1q` board package over the 13T's kernel line, laid in the window by `window/check-real.sh` |
 | `injector/` | the EL1 probe module, the handoff module and their loaders |
@@ -91,6 +92,21 @@ caught — comment either `bic` out and the payload names the failure.
 
 What it cannot prove: QEMU does not model the data cache, so `dc civac` is a no-op there and the
 "window was cleaned" check passes trivially. On the phone that clean is what makes the check true.
+
+## The first-jump payload
+
+`payload/phone.S` is the phone's rung 4: the code to carry on the first `--go`, instead of XNU. It
+runs after the stub with the MMU and the caches off, paints a green bar in the middle of the panel
+through the `Video` block in `boot_args` (so the load path and the framebuffer address are proved
+together), checks EL1/M/C/I/DAIF, paints a yellow bar beside it, and halts. With the injector's blue
+bar over the top sixteenth, the three bars say: blue = the module painted; green = the payload ran;
+yellow = the stub's promises held. A failure keeps green and omits yellow; a black panel means the
+module never painted.
+
+`payload/macho.c` wraps the assembled code in the one-segment arm64 Mach-O the layout parses, and
+`payload/test.sh` runs it through the same `pa1q_layout()` the injector calls. The payload is position
+independent — the layout copies it to a window base the build cannot know — and the test refuses an
+unresolved branch or any copy of the link address. `payload/README.md` has the phone command.
 
 ## The board
 
