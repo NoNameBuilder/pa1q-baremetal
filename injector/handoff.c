@@ -320,9 +320,10 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
             return 0;
         }
         release_reservations();
-        // Every attempt migrates pages; 32 MiB of stepping is enough to tell a
-        // busy top of RAM from a fragmented one, and short enough to stay fast.
-        if (window_force || ++attempts >= 16) {
+        // Every attempt migrates pages; 256 MiB of stepping gets past a reserved
+        // block at the top of RAM, and still ends long before the loader's copy
+        // of the image could matter.
+        if (window_force || ++attempts >= 128) {
             return -EBUSY;
         }
         candidate -= PA1Q_BLOCK;
