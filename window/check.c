@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "pa1q_window.h"
 
@@ -287,6 +289,48 @@ int main(void) {
     CHECK(layout.ramdisk_size == expect_ramdisk_bytes, "the ramdisk is page padded");
     CHECK(layout.trust == expect_trust, "the trust cache follows the ramdisk");
     CHECK(layout.used == expect_used, "used is 16 KiB aligned");
+    {
+        uint64_t check_used = 0;
+        uint64_t check_phys = 0;
+
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &check_used, &check_phys) == PA1Q_OK,
+              "the layout check accepts the same inputs");
+        CHECK(check_used == expect_used, "the layout check agrees on used");
+        CHECK(check_phys == phys_base, "the layout check agrees on physBase");
+    }
+    {
+        // The injector calls pa1q_layout_check() with only the Mach-O header
+        // in memory. Put that header at the end of a mapping with a PROT_NONE
+        // page behind it, so a read of a segment byte is a fault rather than a
+        // lucky read of adjacent memory.
+        uint64_t header_len = 32 + get32(image + 20);
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        size_t span;
+        uint8_t *guard;
+        uint64_t used = 0;
+        uint64_t phys = 0;
+
+        if (page == 0) { page = 4096; }
+        span = (size_t)((header_len + page - 1) / page) * page;
+        guard = mmap(NULL, span + page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(guard != MAP_FAILED, "the header guard maps");
+        if (guard != MAP_FAILED) {
+            memcpy(guard + (span - header_len), image, (size_t)header_len);
+            CHECK(mprotect(guard + span, page, PROT_NONE) == 0,
+                  "the guard page is protected");
+            CHECK(pa1q_layout_check(guard + (span - header_len), IMAGE_SIZE,
+                                    adt.bytes, adt_size, sizeof(ramdisk),
+                                    sizeof(trust), PA1Q_DEFAULT_WINDOW,
+                                    window_base, &used, &phys) == PA1Q_OK,
+                  "the check needs only the Mach-O header");
+            CHECK(used == expect_used, "the header-only check agrees on used");
+            munmap(guard, span + page);
+        }
+    }
     CHECK(layout.entry == phys_base + 0x800, "the physical entry");
     CHECK(layout.device_tree == TEXT_VMADDR + (expect_tree - phys_base), "the virtual tree address");
 

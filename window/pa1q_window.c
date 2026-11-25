@@ -348,35 +348,48 @@ int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size
     return PA1Q_ERR_WINDOW;
 }
 
-int pa1q_layout(const uint8_t *image, uint64_t image_size,
-                const uint8_t *adt, uint64_t adt_size,
-                const uint8_t *ramdisk, uint64_t ramdisk_size,
-                const uint8_t *trust, uint64_t trust_size,
-                uint64_t window_base, uint64_t window_size,
-                const uint64_t video[6], const char *command_line,
-                uint8_t *window, struct pa1q_window *out) {
+// Everything pa1q_layout() decides before it writes a byte. It is shared with
+// pa1q_layout_check() so the injector can size the window from the Mach-O
+// header alone: the 19 MB image and the layout scratch are unmovable pages, and
+// taking them before the window is claimed fragments the free block the claim
+// needs.
+struct pa1q_placement {
     struct pa1q_kernel kernel;
     struct pa1q_adt declarations;
+    uint64_t window_size;
+    uint64_t phys_base;
     uint64_t args;
     uint64_t tree;
     uint64_t ramdisk_address;
     uint64_t ramdisk_bytes;
     uint64_t trust_address;
     uint64_t used;
+};
+
+static int layout_prepare(const uint8_t *image, uint64_t image_size,
+                          const uint8_t *adt, uint64_t adt_size,
+                          uint64_t ramdisk_size, uint64_t trust_size,
+                          uint64_t window_size, uint64_t window_base,
+                          struct pa1q_placement *placement) {
+    struct pa1q_kernel *kernel = &placement->kernel;
+    struct pa1q_adt *declarations = &placement->declarations;
     uint64_t offset;
     uint64_t phys_base;
-    uint8_t *args_bytes;
-    uint8_t *tree_bytes;
+    uint64_t args;
+    uint64_t tree;
+    uint64_t ramdisk_address;
+    uint64_t ramdisk_bytes;
+    uint64_t trust_address;
+    uint64_t used;
     int status;
 
-    if (window == 0 || out == 0) { return PA1Q_ERR_WINDOW; }
-    status = pa1q_parse_kernel(image, image_size, &kernel);
+    status = pa1q_parse_kernel(image, image_size, kernel);
     if (status != PA1Q_OK) { return status; }
-    status = pa1q_scan_adt(adt, adt_size, &declarations);
+    status = pa1q_scan_adt(adt, adt_size, declarations);
     if (status != PA1Q_OK) { return status; }
 
     if (window_size == 0) {
-        window_size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
+        window_size = declarations->has_window_size ? declarations->window_size : PA1Q_DEFAULT_WINDOW;
     }
     if (!window_size_valid(window_size)) { return PA1Q_ERR_WINDOW; }
     // XNU's bootstrap page tables (start.s, create_l2_block_entries) map the
@@ -391,7 +404,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         window_base > ~(uint64_t)0 - window_size) {
         return PA1Q_ERR_WINDOW;
     }
-    offset = kernel.base & (PA1Q_BLOCK - 1);
+    offset = kernel->base & (PA1Q_BLOCK - 1);
     if (offset > window_size) { return PA1Q_ERR_WINDOW; }
     phys_base = window_base + offset;
     // align_up() below must not wrap: each of these is placed by adding to the
@@ -401,26 +414,24 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         trust_size > PA1Q_MAX_WINDOW) {
         return PA1Q_ERR_SPACE;
     }
-    if (declarations.has_window_size && declarations.window_size != window_size) { return PA1Q_ERR_WINDOW; }
+    if (declarations->has_window_size && declarations->window_size != window_size) { return PA1Q_ERR_WINDOW; }
 
     // The caller and the tree must agree about the ramdisk, the trust cache and the
     // DRAM pair, exactly as the UEFI loader requires.
-    if ((ramdisk != 0) != (ramdisk_size != 0)) { return PA1Q_ERR_ADT; }
-    if ((trust != 0) != (trust_size != 0)) { return PA1Q_ERR_ADT; }
     if (ramdisk_size != 0) {
-        if (!declarations.has_ramdisk) { return PA1Q_ERR_ADT; }
-    } else if (declarations.has_ramdisk) {
+        if (!declarations->has_ramdisk) { return PA1Q_ERR_ADT; }
+    } else if (declarations->has_ramdisk) {
         return PA1Q_ERR_ADT;
     }
     if (trust_size != 0) {
-        if (!declarations.has_trust) { return PA1Q_ERR_ADT; }
-    } else if (declarations.has_trust) {
+        if (!declarations->has_trust) { return PA1Q_ERR_ADT; }
+    } else if (declarations->has_trust) {
         return PA1Q_ERR_ADT;
     }
-    if (declarations.has_dram_base != declarations.has_dram_size) { return PA1Q_ERR_ADT; }
-    if (declarations.packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
+    if (declarations->has_dram_base != declarations->has_dram_size) { return PA1Q_ERR_ADT; }
+    if (declarations->packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
 
-    args = align_up(phys_base + (kernel.end - kernel.base), 16384);
+    args = align_up(phys_base + (kernel->end - kernel->base), 16384);
     tree = args + PA1Q_PAGE;
     ramdisk_address = align_up(tree + adt_size, PA1Q_PAGE);
     ramdisk_bytes = align_up(ramdisk_size, PA1Q_PAGE);
@@ -428,27 +439,82 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     used = align_up(trust_address + trust_size, 16384) - window_base;
     if (used > window_size - PA1Q_BLOCK) { return PA1Q_ERR_SPACE; }
 
-    zero(window, used);
+    placement->window_size = window_size;
+    placement->phys_base = phys_base;
+    placement->args = args;
+    placement->tree = tree;
+    placement->ramdisk_address = ramdisk_address;
+    placement->ramdisk_bytes = ramdisk_bytes;
+    placement->trust_address = trust_address;
+    placement->used = used;
+    return PA1Q_OK;
+}
 
-    for (uint32_t index = 0; index < kernel.count; index++) {
-        const struct pa1q_segment *segment = &kernel.segments[index];
+// Validate the inputs and report the bytes the layout will write, without
+// writing them. The injector calls this with only the Mach-O header in memory,
+// so the image is still in the loader's buffer when the window is claimed.
+int pa1q_layout_check(const uint8_t *image, uint64_t image_size,
+                      const uint8_t *adt, uint64_t adt_size,
+                      uint64_t ramdisk_size, uint64_t trust_size,
+                      uint64_t window_size, uint64_t window_base,
+                      uint64_t *used, uint64_t *phys_base) {
+    struct pa1q_placement placement;
+    int status;
 
-        copy(window + offset + (segment->address - kernel.base),
+    if (used == 0) { return PA1Q_ERR_WINDOW; }
+    status = layout_prepare(image, image_size, adt, adt_size, ramdisk_size,
+                            trust_size, window_size, window_base, &placement);
+    if (status != PA1Q_OK) { return status; }
+    *used = placement.used;
+    if (phys_base != 0) { *phys_base = placement.phys_base; }
+    return PA1Q_OK;
+}
+
+int pa1q_layout(const uint8_t *image, uint64_t image_size,
+                const uint8_t *adt, uint64_t adt_size,
+                const uint8_t *ramdisk, uint64_t ramdisk_size,
+                const uint8_t *trust, uint64_t trust_size,
+                uint64_t window_base, uint64_t window_size,
+                const uint64_t video[6], const char *command_line,
+                uint8_t *window, struct pa1q_window *out) {
+    struct pa1q_placement placement;
+    struct pa1q_kernel *kernel = &placement.kernel;
+    struct pa1q_adt *declarations = &placement.declarations;
+    uint64_t offset;
+    uint8_t *args_bytes;
+    uint8_t *tree_bytes;
+    int status;
+
+    if (window == 0 || out == 0) { return PA1Q_ERR_WINDOW; }
+    if ((ramdisk != 0) != (ramdisk_size != 0)) { return PA1Q_ERR_ADT; }
+    if ((trust != 0) != (trust_size != 0)) { return PA1Q_ERR_ADT; }
+    status = layout_prepare(image, image_size, adt, adt_size, ramdisk_size,
+                            trust_size, window_size, window_base, &placement);
+    if (status != PA1Q_OK) { return status; }
+    window_size = placement.window_size;
+    offset = kernel->base & (PA1Q_BLOCK - 1);
+
+    zero(window, placement.used);
+
+    for (uint32_t index = 0; index < kernel->count; index++) {
+        const struct pa1q_segment *segment = &kernel->segments[index];
+
+        copy(window + offset + (segment->address - kernel->base),
              image + segment->file_offset, segment->file_size);
     }
 
-    args_bytes = window + (args - window_base);
+    args_bytes = window + (placement.args - window_base);
     wr16(args_bytes + 0x00, 2); // Revision
     wr16(args_bytes + 0x02, 2); // Version
     wr32(args_bytes + 0x04, 0); // Padding
-    wr64(args_bytes + 0x08, kernel.base);
-    wr64(args_bytes + 0x10, phys_base);
+    wr64(args_bytes + 0x08, kernel->base);
+    wr64(args_bytes + 0x10, placement.phys_base);
     wr64(args_bytes + 0x18, window_size - offset);
-    wr64(args_bytes + 0x20, window_base + used);
+    wr64(args_bytes + 0x20, window_base + placement.used);
     for (int index = 0; index < 6; index++) {
         wr64(args_bytes + 0x28 + index * 8, video[index]);
     }
-    wr64(args_bytes + 0x60, kernel.base + (tree - phys_base)); // DeviceTree, virtual
+    wr64(args_bytes + 0x60, kernel->base + (placement.tree - placement.phys_base)); // DeviceTree, virtual
     wr32(args_bytes + 0x68, (uint32_t)adt_size);
     {
         uint64_t index = 0;
@@ -463,39 +529,39 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     wr64(args_bytes + 0x470, 0);
     wr64(args_bytes + 0x478, window_size);
 
-    tree_bytes = window + (tree - window_base);
+    tree_bytes = window + (placement.tree - window_base);
     copy(tree_bytes, adt, adt_size);
 
-    if (declarations.has_dram_base) {
-        wr64(tree_bytes + declarations.dram_base_offset, window_base);
+    if (declarations->has_dram_base) {
+        wr64(tree_bytes + declarations->dram_base_offset, window_base);
     }
-    if (declarations.has_dram_size) {
-        wr64(tree_bytes + declarations.dram_size_offset, window_size);
+    if (declarations->has_dram_size) {
+        wr64(tree_bytes + declarations->dram_size_offset, window_size);
     }
     if (ramdisk_size != 0) {
-        wr64(tree_bytes + declarations.ramdisk_offset, ramdisk_address);
-        wr64(tree_bytes + declarations.ramdisk_offset + 8, ramdisk_bytes);
-        copy(window + (ramdisk_address - window_base), ramdisk, ramdisk_size);
+        wr64(tree_bytes + declarations->ramdisk_offset, placement.ramdisk_address);
+        wr64(tree_bytes + declarations->ramdisk_offset + 8, placement.ramdisk_bytes);
+        copy(window + (placement.ramdisk_address - window_base), ramdisk, ramdisk_size);
     }
     if (trust_size != 0) {
-        wr64(tree_bytes + declarations.trust_offset, trust_address);
-        wr64(tree_bytes + declarations.trust_offset + 8, trust_size);
-        copy(window + (trust_address - window_base), trust, trust_size);
+        wr64(tree_bytes + declarations->trust_offset, placement.trust_address);
+        wr64(tree_bytes + declarations->trust_offset + 8, trust_size);
+        copy(window + (placement.trust_address - window_base), trust, trust_size);
     }
 
     out->physical_base = window_base;
     out->window_size = window_size;
-    out->phys_base = phys_base;
-    out->link_base = kernel.base;
-    out->args = args;
-    out->tree = tree;
+    out->phys_base = placement.phys_base;
+    out->link_base = kernel->base;
+    out->args = placement.args;
+    out->tree = placement.tree;
     out->tree_size = adt_size;
-    out->ramdisk = ramdisk_size != 0 ? ramdisk_address : 0;
-    out->ramdisk_size = ramdisk_size != 0 ? ramdisk_bytes : 0;
-    out->trust = trust_size != 0 ? trust_address : 0;
+    out->ramdisk = ramdisk_size != 0 ? placement.ramdisk_address : 0;
+    out->ramdisk_size = ramdisk_size != 0 ? placement.ramdisk_bytes : 0;
+    out->trust = trust_size != 0 ? placement.trust_address : 0;
     out->trust_size = trust_size;
-    out->used = used;
-    out->entry = phys_base + (kernel.entry - kernel.base);
-    out->device_tree = kernel.base + (tree - phys_base);
+    out->used = placement.used;
+    out->entry = placement.phys_base + (kernel->entry - kernel->base);
+    out->device_tree = kernel->base + (placement.tree - placement.phys_base);
     return PA1Q_OK;
 }

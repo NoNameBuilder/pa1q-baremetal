@@ -189,7 +189,10 @@ static int find_splash(uint64_t *pa, uint64_t *size)
 // phone has several, and the top of the highest one is reserved by firmware,
 // so the window has to be searched for rather than assumed at "end - size".
 #define PA1Q_RAM_RANGES 48
-#define PA1Q_SCAN_ATTEMPTS 6144
+// Every 2 MiB boundary in every bank. The phone has ~12 GiB of RAM, so the
+// whole map is ~6144 candidates; a limit that low could run out in the last
+// bank, right before the free block. Give the walk room to cross the map.
+#define PA1Q_SCAN_ATTEMPTS 16384
 
 static struct pa1q_ram_range {
     uint64_t start;
@@ -340,13 +343,16 @@ static const char *page_reason(struct page *page)
 
     if (is_migrate_cma_page(page)) { return "cma"; }
     if (PageReserved(page)) { return "reserved"; }
+    // has_unmovable_pages() assumes a virtual zone is movable once reserved
+    // pages are out of the way, so a slab page there is not the blocker.
+    if (zid_is_virt(zone_idx(page_zone(page)))) { return "virt"; }
     if (PageHuge(page) || PageTransCompound(page)) {
         if (PageHuge(page) || folio_test_lru(folio) || __folio_test_movable(folio)) {
             return "movable";
         }
         return "huge";
     }
-    if (page_ref_count(page) == 0 && PageBuddy(page)) { return "free"; }
+    if (page_ref_count(page) == 0) { return "free"; }
     if (__PageMovable(page) || PageLRU(page)) { return "movable"; }
     if (PageSlab(page)) { return "slab"; }
     return "pinned";
@@ -362,7 +368,8 @@ static void describe_prefix(uint64_t start, uint64_t end)
     for (; pfn < last; pfn++) {
         const char *reason = page_reason(pfn_to_page(pfn));
 
-        if (strcmp(reason, "free") == 0 || strcmp(reason, "movable") == 0) {
+        if (strcmp(reason, "free") == 0 || strcmp(reason, "movable") == 0 ||
+            strcmp(reason, "virt") == 0) {
             continue;
         }
         first = pfn << PAGE_SHIFT;
@@ -410,7 +417,7 @@ static void describe_buffer(const char *name, const void *buffer, size_t bytes)
 static int reserve_range(uint64_t start, uint64_t end)
 {
     unsigned long first = start >> PAGE_SHIFT;
-    unsigned long last = end >> PAGE_SHIFT;
+    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
     unsigned long pfn;
     int status;
 
@@ -476,6 +483,21 @@ static void release_reservations(void)
     reservation_count = 0;
 }
 
+static int reserve_window(uint64_t candidate, uint64_t need, uint64_t size)
+{
+    // The stack is its own range: it sits 64 KiB below the window, in the
+    // pageblock below the payload's first one, and that pageblock can have a
+    // different migratetype. Reserving both together made the all-CMA fallback
+    // depend on the stack block being CMA too.
+    if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate) != 0) {
+        return -EBUSY;
+    }
+    if (reserve_range(candidate, candidate + need) != 0) {
+        return -EBUSY;
+    }
+    return reserve_range(candidate + size - PA1Q_PAGE, candidate + size);
+}
+
 static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t end,
                         uint64_t *base)
 {
@@ -493,8 +515,7 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
         if (candidate < start + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
             return -ENOMEM;
         }
-        if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + need) == 0 &&
-            reserve_range(candidate + size - PA1Q_PAGE, candidate + size) == 0) {
+        if (reserve_window(candidate, need, size) == 0) {
             *base = candidate;
             return 0;
         }
@@ -528,8 +549,7 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
             if (candidate < low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
                 break;
             }
-            if (reserve_range(candidate - PA1Q_STACK_RESERVE, candidate + need) == 0 &&
-                reserve_range(candidate + size - PA1Q_PAGE, candidate + size) == 0) {
+            if (reserve_window(candidate, need, size) == 0) {
                 pr_info("pa1q: window %llx taken from %llx..%llx after %d probes\n",
                         (unsigned long long)candidate, (unsigned long long)low,
                         (unsigned long long)high, attempts + 1);
@@ -545,8 +565,10 @@ static int place_window(uint64_t size, uint64_t used, uint64_t start, uint64_t e
             candidate -= PA1Q_BLOCK;
         }
         if (first_candidate >= low + PA1Q_BLOCK + PA1Q_STACK_RESERVE) {
-            describe_prefix(first_candidate - PA1Q_STACK_RESERVE,
-                            first_candidate + need);
+            // The stack and the payload are separate reservations now; say
+            // which one the first candidate could not take.
+            describe_prefix(first_candidate - PA1Q_STACK_RESERVE, first_candidate);
+            describe_prefix(first_candidate, first_candidate + need);
         }
     }
     pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges\n",
@@ -594,6 +616,34 @@ static long gunyah_watchdog_disable(void)
                  : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
                    "x13", "x14", "x15", "x16", "x17", "memory");
     return (long)x0;
+}
+
+// The layout says "the tree disagrees"; the tree is an input file, so a loader
+// mistake (a --trust or --ramdisk the tree does not name, or the reverse) is
+// the common cause. Say which pair is wrong.
+static void explain_layout_error(int status, const void *adt, uint64_t adt_len,
+                                 uint64_t trust_len, uint64_t ramdisk_len)
+{
+    struct pa1q_adt declarations;
+
+    if (status != PA1Q_ERR_ADT) {
+        return;
+    }
+    if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
+        pr_err("pa1q: the device tree does not parse\n");
+    } else if (declarations.has_trust != (trust_len != 0)) {
+        pr_err("pa1q: trust: the tree %s one, the loader passed %llu bytes\n",
+               declarations.has_trust ? "names" : "names no",
+               (unsigned long long)trust_len);
+    } else if (declarations.has_ramdisk != (ramdisk_len != 0)) {
+        pr_err("pa1q: ramdisk: the tree %s one, the loader passed %llu bytes\n",
+               declarations.has_ramdisk ? "names" : "names no",
+               (unsigned long long)ramdisk_len);
+    } else if (declarations.packed) {
+        pr_err("pa1q: packed ramdisks are not supported\n");
+    } else {
+        pr_err("pa1q: the DRAM pair in the tree is incomplete, or the tree is not this phone's\n");
+    }
 }
 
 static int __init pa1q_handoff_init(void)
@@ -667,23 +717,20 @@ static int __init pa1q_handoff_init(void)
         return -EINVAL;
     }
 
-    image = vmalloc(image_len);
+    // Only the tree is needed to size the window. The image, the ramdisk and
+    // the trust cache are copied after the window is claimed: they are
+    // unmovable pages, and taking them first scatters them through the free
+    // block the claim needs.
     adt = vmalloc(adt_len);
-    trust = trust_len ? vmalloc(trust_len) : NULL;
-    ramdisk = ramdisk_len ? vmalloc(ramdisk_len) : NULL;
-    if (!image || !adt || (trust_len && !trust) || (ramdisk_len && !ramdisk)) {
+    if (!adt) {
         status = -ENOMEM;
         goto out;
     }
-    if (copy_from_user(image, (void __user *)image_ptr, image_len) ||
-        copy_from_user(adt, (void __user *)adt_ptr, adt_len) ||
-        (trust_len && copy_from_user(trust, (void __user *)trust_ptr, trust_len)) ||
-        (ramdisk_len && copy_from_user(ramdisk, (void __user *)ramdisk_ptr, ramdisk_len))) {
-        pr_err("pa1q: cannot copy the loader's buffers\n");
+    if (copy_from_user(adt, (void __user *)adt_ptr, adt_len)) {
+        pr_err("pa1q: cannot copy the device tree\n");
         status = -EFAULT;
         goto out;
     }
-    describe_buffer("image", image, image_len);
     describe_buffer("adt", adt, adt_len);
 
     if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
@@ -768,16 +815,86 @@ static int __init pa1q_handoff_init(void)
         base = (end - size) & ~(PA1Q_BLOCK - 1);
     }
 
-    // Lay the window out once in scratch: every rejection happens here, before
-    // any memory is taken and before the CPUs are parked, so a bad image never
-    // leaves the phone frozen.
-    //
+    // Size the window from the Mach-O header alone, and claim it before the
+    // image and the layout scratch are copied into the kernel. Those buffers
+    // are unmovable order-0 pages: allocated first, they scatter through the
+    // largest free blocks, and on a long-lived boot that alone makes every
+    // ~20 MB candidate fail with -EBUSY. The header is all
+    // pa1q_layout_check() needs to know how many bytes the layout will write.
+    {
+        uint8_t header[32];
+        uint64_t header_len;
+        void *commands;
+        uint64_t used = 0;
+
+        if (copy_from_user(header, (void __user *)image_ptr, sizeof(header))) {
+            pr_err("pa1q: cannot read the kernel header\n");
+            status = -EFAULT;
+            goto out;
+        }
+        header_len = 32 + ((uint64_t)header[20] | ((uint64_t)header[21] << 8) |
+                           ((uint64_t)header[22] << 16) | ((uint64_t)header[23] << 24));
+        if (header_len > image_len || header_len > (1u << 20)) {
+            pr_err("pa1q: %llu bytes of load commands cannot be sized\n",
+                   (unsigned long long)header_len);
+            status = -EINVAL;
+            goto out;
+        }
+        commands = vmalloc(header_len);
+        if (!commands) {
+            status = -ENOMEM;
+            goto out;
+        }
+        if (copy_from_user(commands, (void __user *)image_ptr, header_len)) {
+            pr_err("pa1q: cannot read the kernel load commands\n");
+            vfree(commands);
+            status = -EFAULT;
+            goto out;
+        }
+        status = pa1q_layout_check(commands, image_len, adt, adt_len,
+                                   ramdisk_len, trust_len, size, base,
+                                   &used, NULL);
+        vfree(commands);
+        if (status != PA1Q_OK) {
+            pr_err("pa1q: layout rejected the inputs (%d)\n", status);
+            explain_layout_error(status, adt, adt_len, trust_len, ramdisk_len);
+            goto out;
+        }
+        pr_info("pa1q: window candidate %llx size %llu used %llu, DRAM %llx..%llx\n",
+                (unsigned long long)base, (unsigned long long)size,
+                (unsigned long long)used, (unsigned long long)start,
+                (unsigned long long)end);
+        status = place_window(size, used, start, end, &base);
+        if (status) {
+            pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
+                   (unsigned long long)size, (unsigned long long)used,
+                   (unsigned long long)start, (unsigned long long)end, status);
+            goto out;
+        }
+    }
+
+    // The window is out of the allocator now, so the buffers below cannot
+    // fragment it. Copy them in, then lay the whole thing out once in scratch:
+    // every remaining rejection happens before the CPUs are parked, so a bad
+    // image never leaves the phone frozen.
+    image = vmalloc(image_len);
+    trust = trust_len ? vmalloc(trust_len) : NULL;
+    ramdisk = ramdisk_len ? vmalloc(ramdisk_len) : NULL;
+    if (!image || (trust_len && !trust) || (ramdisk_len && !ramdisk)) {
+        status = -ENOMEM;
+        goto out;
+    }
+    if (copy_from_user(image, (void __user *)image_ptr, image_len) ||
+        (trust_len && copy_from_user(trust, (void __user *)trust_ptr, trust_len)) ||
+        (ramdisk_len && copy_from_user(ramdisk, (void __user *)ramdisk_ptr, ramdisk_len))) {
+        pr_err("pa1q: cannot copy the loader's buffers\n");
+        status = -EFAULT;
+        goto out;
+    }
+    describe_buffer("image", image, image_len);
+
     // The scratch only has to hold the bytes pa1q_layout() writes (segments,
-    // boot_args, ADT, ramdisk, trust), not the whole window. Sizing it to
-    // `size` pinned 256 MiB of unmovable pages immediately before the scan
-    // below, and those pages land inside the ~20 MB ranges it asks the
-    // allocator for -- on a running phone that alone can make every candidate
-    // fail. Bound it by the kernel span plus the inputs and alignment.
+    // boot_args, ADT, ramdisk, trust), not the whole window.
     {
         uint64_t scratch_size;
 
@@ -804,55 +921,14 @@ static int __init pa1q_handoff_init(void)
                          trust, trust_len, base, size, video, cmdline, scratch, &layout);
     if (status != PA1Q_OK) {
         pr_err("pa1q: layout rejected the inputs (%d)\n", status);
-        if (status == PA1Q_ERR_ADT) {
-            // Say which pair disagrees: the tree is an input file, so a loader
-            // mistake (a --trust or --ramdisk the tree does not name, or the
-            // reverse) is the common cause.
-            struct pa1q_adt declarations;
-            if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
-                pr_err("pa1q: the device tree does not parse\n");
-            } else if (declarations.has_trust != (trust_len != 0)) {
-                pr_err("pa1q: trust: the tree %s one, the loader passed %llu bytes\n",
-                       declarations.has_trust ? "names" : "names no",
-                       (unsigned long long)trust_len);
-            } else if (declarations.has_ramdisk != (ramdisk_len != 0)) {
-                pr_err("pa1q: ramdisk: the tree %s one, the loader passed %llu bytes\n",
-                       declarations.has_ramdisk ? "names" : "names no",
-                       (unsigned long long)ramdisk_len);
-            } else if (declarations.packed) {
-                pr_err("pa1q: packed ramdisks are not supported\n");
-            } else {
-                pr_err("pa1q: the DRAM pair in the tree is incomplete, or the tree is not this phone's\n");
-            }
-        }
-        goto out;
-    }
-
-    // Take the bytes the layout writes out of the allocator. That is also the
-    // check that nothing we need is there: this module's text, its stack, its
-    // page tables and the buffers above are unmovable, and alloc_contig_range()
-    // refuses a range that still contains them. The candidate is the top of
-    // DRAM; on a refusal place_window() walks down, and the window is laid out
-    // again at whatever base it found.
-    pr_info("pa1q: window candidate %llx size %llu used %llu, DRAM %llx..%llx\n",
-            (unsigned long long)base, (unsigned long long)size,
-            (unsigned long long)layout.used, (unsigned long long)start,
-            (unsigned long long)end);
-    status = place_window(size, layout.used, start, end, &base);
-    if (status) {
-        pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
-               (unsigned long long)size, (unsigned long long)layout.used,
-               (unsigned long long)start, (unsigned long long)end, status);
+        explain_layout_error(status, adt, adt_len, trust_len, ramdisk_len);
         goto out;
     }
     if (base != layout.physical_base) {
-        status = pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
-                             trust, trust_len, base, size, video, cmdline, scratch,
-                             &layout);
-        if (status != PA1Q_OK) {
-            pr_err("pa1q: layout rejected %llx (%d)\n", (unsigned long long)base, status);
-            goto out;
-        }
+        pr_err("pa1q: layout moved the window from %llx to %llx\n",
+               (unsigned long long)base, (unsigned long long)layout.physical_base);
+        status = -EINVAL;
+        goto out;
     }
 
     // The bar is painted through its own mapping; a splash region that overlaps

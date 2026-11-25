@@ -117,4 +117,14 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
                 const uint64_t video[6], const char *command_line,
                 uint8_t *window, struct pa1q_window *out);
 
+// Validate everything pa1q_layout() would validate, and report the number of
+// bytes it will write, without writing them. The injector calls this with only
+// the Mach-O header in memory, so the image's own pages cannot fragment the
+// range it is about to claim. Returns PA1Q_OK, or the first failing check.
+int pa1q_layout_check(const uint8_t *image, uint64_t image_size,
+                      const uint8_t *adt, uint64_t adt_size,
+                      uint64_t ramdisk_size, uint64_t trust_size,
+                      uint64_t window_size, uint64_t window_base,
+                      uint64_t *used, uint64_t *phys_base);
+
 #endif
