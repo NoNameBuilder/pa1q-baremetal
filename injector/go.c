@@ -17,9 +17,11 @@
  * --go: the module parks the other CPUs, writes the window, and branches to
  * the stub. The phone is XNU's from that point; only a reboot comes back.
  *
- * The loader deliberately does not fork or exec: a module's init runs in the
- * process that called init_module, and that is the only process whose mm has
- * the buffers. The probe loader's insmod fallback cannot carry them.
+ * The loader does not exec: a module's init runs in the process that called
+ * init_module, and that process's mm must still hold the buffers. A fork is
+ * safe (the child shares the pages copy-on-write), so the last resort is the
+ * probe's trick: set the child's SELinux label to vendor_modprobe and load
+ * from there.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -31,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "go_img.h"
@@ -38,6 +41,7 @@
 
 #define MOD_NAME "pa1q_handoff"
 #define KO_PATH "/data/local/tmp/pa1q_handoff.ko"
+#define CTX_VENDOR "u:r:vendor_modprobe:s0"
 
 struct input {
     const char *path;
@@ -100,9 +104,83 @@ static int is_loaded(void)
     return stat("/sys/module/" MOD_NAME, &st) == 0;
 }
 
+static int read_text(const char *path, char *buf, size_t n)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t r;
+
+    if (fd < 0) {
+        return -1;
+    }
+    r = read(fd, buf, n - 1);
+    close(fd);
+    if (r < 0) {
+        return -1;
+    }
+    buf[r] = 0;
+    while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r')) {
+        buf[--r] = 0;
+    }
+    return 0;
+}
+
+static void describe(char *out, size_t n)
+{
+    char ctx[128] = "?";
+    char disabled[32] = "?";
+
+    read_text("/proc/self/attr/current", ctx, sizeof ctx);
+    read_text("/proc/sys/kernel/modules_disabled", disabled, sizeof disabled);
+    snprintf(out, n, "uid=%d euid=%d ctx=%s modules_disabled=%s",
+             (int)getuid(), (int)geteuid(), ctx, disabled);
+}
+
+// The probe's last resort: a child that switches to vendor_modprobe and loads
+// the module there. fork keeps this mm, so the parameter pointers stay valid.
+static int load_as_vendor(const char *params)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid < 0) {
+        return -errno;
+    }
+    if (pid == 0) {
+        int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int attr;
+        ssize_t w;
+
+        if (fd < 0) {
+            _exit(2);
+        }
+        attr = open("/proc/self/attr/current", O_WRONLY | O_CLOEXEC);
+        if (attr < 0) {
+            _exit(3);
+        }
+        w = write(attr, CTX_VENDOR, sizeof(CTX_VENDOR) - 1);
+        close(attr);
+        if (w != (ssize_t)(sizeof(CTX_VENDOR) - 1)) {
+            _exit(4);
+        }
+        if (syscall(SYS_finit_module, fd, params, 0) != 0) {
+            _exit(5);
+        }
+        close(fd);
+        _exit(0);
+    }
+    if (waitpid(pid, &status, 0) < 0) {
+        return -errno;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return 0;
+    }
+    return -EPERM;
+}
+
 static int load_module(const void *image, size_t image_len, const char *params)
 {
     int fd;
+    int error;
     long result;
 
     // finit_module from this process: the parameter pointers are this mm's.
@@ -126,17 +204,25 @@ static int load_module(const void *image, size_t image_len, const char *params)
     }
     errno = 0;
     result = syscall(SYS_finit_module, fd, params, 0);
+    error = errno;
     close(fd);
     if (result == 0) {
         return 0;
     }
-    if (errno != EPERM && errno != EACCES && errno != ENOENT && errno != ENOSYS) {
-        return -errno;
+    if (error != EPERM && error != EACCES && error != ENOENT && error != ENOSYS) {
+        return -error;
     }
     // init_module(image, params): same process, same mm, no file needed.
     errno = 0;
     result = syscall(SYS_init_module, image, (unsigned long)image_len, params);
-    return result == 0 ? 0 : -errno;
+    error = errno;
+    if (result == 0) {
+        return 0;
+    }
+    if (error != EPERM && error != EACCES) {
+        return -error;
+    }
+    return load_as_vendor(params);
 }
 
 int main(int argc, char **argv)
@@ -248,6 +334,15 @@ int main(int argc, char **argv)
         printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");
         return 0;
     }
-    fprintf(stderr, "pa1qgo: load failed: %s (%d)\n", strerror(-status), -status);
+    {
+        char why[256];
+
+        describe(why, sizeof why);
+        fprintf(stderr, "pa1qgo: load failed: %s (%d); %s\n",
+                strerror(-status), -status, why);
+        if (geteuid() != 0) {
+            fprintf(stderr, "pa1qgo: not root; run this under su\n");
+        }
+    }
     return 1;
 }
