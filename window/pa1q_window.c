@@ -294,6 +294,7 @@ int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out) {
     zero((uint8_t *)out, sizeof(*out));
     out->has_window_size = state.has_memory;
     out->window_size = state.has_memory ? rd64(adt + state.memory) : 0;
+    out->window_offset = state.has_memory ? state.memory : 0;
     out->has_ramdisk = state.has_ramdisk;
     out->ramdisk_offset = state.ramdisk;
     out->has_trust = state.has_trust;
@@ -355,6 +356,59 @@ uint64_t pa1q_window_need(uint64_t used) {
         return 0;
     }
     return (used + PA1Q_PAGE + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
+}
+
+// Walk [low, high) and emit the 2 MiB-aligned runs the exclusions leave. The
+// exclusions come from the device tree in no particular order and may overlap,
+// so they are copied and sorted by start first. Alignment is inward: a window
+// must start on a block boundary and end on one, and the bytes outside the gap
+// are somebody else's.
+uint32_t pa1q_gaps(uint64_t low, uint64_t high,
+                   const struct pa1q_exclude *exclude, uint32_t count,
+                   struct pa1q_gap *gaps, uint32_t max) {
+    struct pa1q_exclude sorted[PA1Q_MAX_EXCLUDE];
+    uint32_t used = 0;
+    uint32_t out = 0;
+    uint32_t index;
+    uint64_t cursor;
+
+    if (gaps == 0 || max == 0 || low >= high) { return 0; }
+    if (count > PA1Q_MAX_EXCLUDE) { return 0; }
+    for (index = 0; index < count; index++) {
+        uint64_t start = exclude[index].start;
+        uint64_t end = exclude[index].end;
+        uint32_t at;
+
+        if (end <= low || start >= high) { continue; }
+        if (start < low) { start = low; }
+        if (end > high) { end = high; }
+        if (start >= end) { continue; }
+        at = used;
+        while (at > 0 && sorted[at - 1].start > start) {
+            sorted[at] = sorted[at - 1];
+            at--;
+        }
+        sorted[at].start = start;
+        sorted[at].end = end;
+        used++;
+    }
+
+    cursor = low;
+    for (index = 0; index <= used; index++) {
+        uint64_t next = (index < used) ? sorted[index].start : high;
+        uint64_t gap_start = (cursor + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
+        uint64_t gap_end = next & ~(PA1Q_BLOCK - 1);
+
+        if (gap_start < gap_end && out < max) {
+            gaps[out].start = gap_start;
+            gaps[out].end = gap_end;
+            out++;
+        }
+        if (index < used && sorted[index].end > cursor) {
+            cursor = sorted[index].end;
+        }
+    }
+    return out;
 }
 
 // Everything pa1q_layout() decides before it writes a byte. It is shared with
@@ -423,7 +477,13 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
         trust_size > PA1Q_MAX_WINDOW) {
         return PA1Q_ERR_SPACE;
     }
-    if (declarations->has_window_size && declarations->window_size != window_size) { return PA1Q_ERR_WINDOW; }
+    // The ADT names the window DarwinBoot would hand over. The late load may
+    // shrink it to the largest hole in the live memory map, never grow it: a
+    // tree that promised less than the kernel gets is as wrong as one that
+    // promised more. The copy in the window is patched to the actual size below.
+    if (declarations->has_window_size && window_size > declarations->window_size) {
+        return PA1Q_ERR_WINDOW;
+    }
 
     // The caller and the tree must agree about the ramdisk, the trust cache and the
     // DRAM pair, exactly as the UEFI loader requires.
@@ -546,6 +606,11 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     }
     if (declarations->has_dram_size) {
         wr64(tree_bytes + declarations->dram_size_offset, window_size);
+    }
+    if (declarations->has_window_size) {
+        // The tree's own size field follows the actual window, so a consumer
+        // that reads it instead of chosen/dram-size sees the same memory.
+        wr64(tree_bytes + declarations->window_offset, window_size);
     }
     if (ramdisk_size != 0) {
         wr64(tree_bytes + declarations->ramdisk_offset, placement.ramdisk_address);

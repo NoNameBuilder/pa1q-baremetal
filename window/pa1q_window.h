@@ -26,9 +26,13 @@
 #define PA1Q_PAGE           4096u
 #define PA1Q_BLOCK          (2ull * 1024u * 1024u)
 #define PA1Q_DEFAULT_WINDOW 0x10000000ull // 256 MiB, DarwinBoot's default
-#define PA1Q_MIN_WINDOW     0x10000000ull
+// The ADT declares the window DarwinBoot would use; the late load may shrink it
+// to the largest hole in the live memory map. The layout's own check (the image
+// must fit with a block to spare) is the real floor.
+#define PA1Q_MIN_WINDOW     0x1000000ull  // 16 MiB
 #define PA1Q_MAX_WINDOW     0x200000000ull
 #define PA1Q_MAX_SEGMENTS   64
+#define PA1Q_MAX_EXCLUDE    48
 
 struct pa1q_segment {
     uint64_t address;
@@ -50,6 +54,7 @@ struct pa1q_kernel {
 struct pa1q_adt {
     int has_window_size;
     uint64_t window_size;
+    uint64_t window_offset; // where the size value sits in the tree
     int has_ramdisk;
     uint64_t ramdisk_offset; // into the ADT
     int has_trust;
@@ -108,6 +113,21 @@ int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
 int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size,
                        const struct pa1q_exclude *exclude, uint32_t count,
                        uint64_t *base);
+
+// A 2 MiB-aligned run of RAM that no exclusion covers.
+struct pa1q_gap {
+    uint64_t start;
+    uint64_t end; // exclusive, 2 MiB aligned
+};
+
+// Split [low, high) into the runs between the exclusions, aligned inward to
+// whole 2 MiB blocks. The late load uses this instead of pa1q_choose_window():
+// a phone's /memory is not one range, and the reserved-memory children (the
+// trusted-UI VM, the splash carveout) sit inside it. Returns how many gaps were
+// written, at most `max`; they are not sorted.
+uint32_t pa1q_gaps(uint64_t low, uint64_t high,
+                   const struct pa1q_exclude *exclude, uint32_t count,
+                   struct pa1q_gap *gaps, uint32_t max);
 
 int pa1q_layout(const uint8_t *image, uint64_t image_size,
                 const uint8_t *adt, uint64_t adt_size,

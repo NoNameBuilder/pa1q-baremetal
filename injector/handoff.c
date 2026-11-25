@@ -196,13 +196,20 @@ static int find_splash(uint64_t *pa, uint64_t *size)
 // whole map is ~6144 candidates; a limit that low could run out in the last
 // bank, right before the free block. Give the walk room to cross the map.
 #define PA1Q_SCAN_ATTEMPTS 16384
+// The reserved-memory children that are not reusable, plus the gaps one bank
+// can leave around them.
+#define PA1Q_RESERVED_MAX 32
+#define PA1Q_GAP_MAX 32
 
 static struct pa1q_ram_range {
     uint64_t start;
     uint64_t end;
 } ram_ranges[PA1Q_RAM_RANGES];
 static int ram_range_count;
+static struct pa1q_exclude reserved_ranges[PA1Q_RESERVED_MAX];
+static int reserved_count;
 static int reserve_warnings = 8;
+static int describe_budget = 32;
 static int cma_probes;
 
 static void add_ram_range(uint64_t start, uint64_t end)
@@ -301,6 +308,48 @@ static uint64_t dram_bounds(uint64_t *low)
         return end;
     }
     return 0;
+}
+
+// The regions inside /memory that are not RAM to us: the bootloader's splash
+// carveout, the trusted-UI VM, and any other reserved-memory child that is not
+// reusable. The allocator would refuse their pages, but the *window* is what XNU
+// will treat as RAM, so it must not cover them either. Reusable children (the
+// CMA pools, ramoops) are ordinary RAM the allocator already knows about; they
+// stay in the gap.
+static void collect_reserved(void)
+{
+    struct device_node *parent;
+    struct device_node *node;
+
+    reserved_count = 0;
+    parent = of_find_node_by_name(NULL, "reserved-memory");
+    if (!parent) {
+        return;
+    }
+    for_each_child_of_node(parent, node) {
+        struct resource resource;
+
+        if (of_get_property(node, "reusable", NULL)) {
+            continue;
+        }
+        if (of_address_to_resource(node, 0, &resource) != 0) {
+            continue;
+        }
+        if (reserved_count == PA1Q_RESERVED_MAX) {
+            pr_warn("pa1q: more than %d reserved regions; ignoring the rest\n",
+                    PA1Q_RESERVED_MAX);
+            of_node_put(node);
+            break;
+        }
+        reserved_ranges[reserved_count].start = (uint64_t)resource.start;
+        reserved_ranges[reserved_count].end = (uint64_t)resource.end + 1;
+        pr_info("pa1q: reserved %llx..%llx %s\n",
+                (unsigned long long)resource.start,
+                (unsigned long long)resource.end + 1,
+                node->name ? node->name : "?");
+        reserved_count++;
+    }
+    of_node_put(parent);
 }
 
 // Does [start, end) touch a CMA pageblock? Those are the large contiguous
@@ -499,77 +548,127 @@ static int reserve_window(uint64_t candidate, uint64_t need)
     return reserve_range(candidate, candidate + need);
 }
 
-static int place_window(uint64_t size, uint64_t need, uint64_t start, uint64_t end,
-                        uint64_t *base)
+static uint64_t align_up_block(uint64_t value)
 {
+    return (value + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
+}
+
+static uint64_t align_down_block(uint64_t value)
+{
+    return value & ~(PA1Q_BLOCK - 1);
+}
+
+static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64_t end,
+                        uint64_t *base, uint64_t *size)
+{
+    struct pa1q_gap gaps[PA1Q_GAP_MAX];
+    uint64_t need = pa1q_window_need(used);
+    uint64_t min_window = align_up_block(used + PA1Q_BLOCK);
     int attempts = 0;
     int index;
 
+    if (need == 0 || min_window > max_size) {
+        return -ENOMEM;
+    }
+
     if (window_force) {
-        if (end < size || window_force < start || window_force > end - size) {
+        uint64_t forced = align_down_block(max_size);
+
+        if (forced < min_window || window_force < start || window_force > end ||
+            forced > end - window_force) {
             return -ENOMEM;
         }
         if (reserve_window(window_force, need) == 0) {
             *base = window_force;
+            *size = forced;
             return 0;
         }
         release_reservations();
         return -EBUSY;
     }
 
-    // Walk the live memory map from its top. The first block of RAM on this
-    // phone is not free -- the firmware keeps the end of the highest bank -- so
-    // a fixed step only proves the top is taken. Ask the allocator at every
-    // 2 MiB boundary instead; a refusal is a few microseconds, and the first
-    // base it hands over is the one the window uses. pa1q_choose_window() is
-    // the same tested rule the early loader uses: it keeps the window inside
-    // [low, high] and accepts a bank that is exactly `size` bytes.
+    // Walk every bank, split it around the reserved regions, and try the
+    // largest hole first. The window is as large as the hole allows, up to the
+    // ADT's size: a hole below 256 MiB is still usable, and the 192 MiB bank
+    // that holds the trusted-UI VM and the splash was never searched while the
+    // rule was "the whole window must fit". The base starts at the hole's low
+    // edge, which gives the largest window; each 2 MiB step trades 2 MiB of
+    // window for another claim position, so a fragmented hole gets many tries.
     for (index = 0; index < ram_range_count; index++) {
         uint64_t low = ram_ranges[index].start;
         uint64_t high = ram_ranges[index].end;
-        uint64_t candidate;
-        uint64_t first_candidate;
+        uint32_t gap_count;
+        uint32_t left;
 
-        if (low < start) {
-            low = start;
-        }
-        if (high > end) {
-            high = end;
-        }
-        if (pa1q_choose_window(low, high, size, NULL, 0, &candidate) != PA1Q_OK) {
-            continue;
-        }
-        first_candidate = candidate;
-        for (;;) {
-            if (candidate < low) {
+        if (low < start) { low = start; }
+        if (high > end) { high = end; }
+        if (low >= high) { continue; }
+        gap_count = pa1q_gaps(low, high, reserved_ranges, (uint32_t)reserved_count,
+                              gaps, PA1Q_GAP_MAX);
+        left = gap_count;
+        while (left > 0) {
+            uint32_t best = PA1Q_GAP_MAX;
+            uint64_t best_bytes = 0;
+            uint64_t gap_start;
+            uint64_t gap_end;
+            uint64_t candidate;
+            uint32_t gap;
+
+            for (gap = 0; gap < gap_count; gap++) {
+                uint64_t bytes = gaps[gap].end - gaps[gap].start;
+
+                if (bytes >= min_window && bytes > best_bytes) {
+                    best = gap;
+                    best_bytes = bytes;
+                }
+            }
+            if (best == PA1Q_GAP_MAX) {
                 break;
             }
-            if (reserve_window(candidate, need) == 0) {
-                pr_info("pa1q: window %llx taken from %llx..%llx after %d probes\n",
-                        (unsigned long long)candidate, (unsigned long long)low,
-                        (unsigned long long)high, attempts + 1);
-                *base = candidate;
-                return 0;
+            gap_start = gaps[best].start;
+            gap_end = gaps[best].end;
+            gaps[best].end = gaps[best].start; // consume it
+            left--;
+
+            pr_info("pa1q: gap %llx..%llx (%llu bytes)%s\n",
+                    (unsigned long long)gap_start, (unsigned long long)gap_end,
+                    (unsigned long long)(gap_end - gap_start),
+                    best_bytes > max_size ? ", the tree caps the window" : "");
+            if (describe_budget > 0) {
+                describe_budget--;
+                describe_range(gap_start, gap_start + need);
             }
-            release_reservations();
-            if (++attempts >= PA1Q_SCAN_ATTEMPTS) {
-                pr_warn("pa1q: no free window after %d probes (last at %llx)\n",
-                        attempts, (unsigned long long)candidate);
-                return -EBUSY;
+
+            for (candidate = gap_start; gap_end - candidate >= min_window;
+                 candidate += PA1Q_BLOCK) {
+                uint64_t window_size = align_down_block(gap_end - candidate);
+
+                if (window_size > max_size) {
+                    window_size = align_down_block(max_size);
+                }
+                if (window_size < min_window) {
+                    break;
+                }
+                if (reserve_window(candidate, need) == 0) {
+                    pr_info("pa1q: window %llx..%llx (%llu bytes) after %d probes\n",
+                            (unsigned long long)candidate,
+                            (unsigned long long)(candidate + window_size),
+                            (unsigned long long)window_size, attempts + 1);
+                    *base = candidate;
+                    *size = window_size;
+                    return 0;
+                }
+                release_reservations();
+                if (++attempts >= PA1Q_SCAN_ATTEMPTS) {
+                    pr_warn("pa1q: no free window after %d probes (last at %llx)\n",
+                            attempts, (unsigned long long)candidate);
+                    return -EBUSY;
+                }
             }
-            if (candidate < PA1Q_BLOCK) {
-                break;
-            }
-            candidate -= PA1Q_BLOCK;
-        }
-        if (first_candidate >= low) {
-            // Say which pageblock the first candidate in this bank could not
-            // take, over the bytes alloc_contig_range() actually isolates.
-            describe_range(first_candidate, first_candidate + need);
         }
     }
-    pr_warn("pa1q: no %llu-byte window in any of %d RAM ranges (all-CMA probes %d)\n",
-            (unsigned long long)size, ram_range_count, cma_probes);
+    pr_warn("pa1q: no %llu-byte claim in %d RAM ranges (reserved %d, all-CMA probes %d)\n",
+            (unsigned long long)need, ram_range_count, reserved_count, cma_probes);
     return -EBUSY;
 }
 
@@ -753,6 +852,11 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    // The live /memory is not the whole story: the trusted-UI VM, the
+    // bootloader's splash and the other reserved-memory children sit inside it
+    // and are not ours. Splitting each bank around them is what makes a bank
+    // smaller than the tree's window usable at all.
+    collect_reserved();
     {
         struct pa1q_video_request request = {0};
 
@@ -797,23 +901,18 @@ static int __init pa1q_handoff_init(void)
     }
     if (window_force) {
         base = window_force;
-        if (base < start || base + size > end || (base & (PA1Q_BLOCK - 1))) {
-            pr_err("pa1q: window %lx is not a 2 MiB aligned range inside %llx..%llx\n",
-                   window_force, (unsigned long long)start, (unsigned long long)end);
+        if (base < start || (base & (PA1Q_BLOCK - 1))) {
+            pr_err("pa1q: window %lx is not a 2 MiB aligned address above %llx\n",
+                   window_force, (unsigned long long)start);
             status = -EINVAL;
             goto out;
         }
     } else {
-        // The first candidate is the top of the map; place_window() then asks
-        // the allocator at every 2 MiB boundary, because the firmware reserves
-        // the end of the highest bank.
-        if (end < start + size) {
-            pr_err("pa1q: %llu bytes of RAM cannot hold a %llu-byte window\n",
-                   (unsigned long long)(end - start), (unsigned long long)size);
-            status = -EINVAL;
-            goto out;
-        }
-        base = (end - size) & ~(PA1Q_BLOCK - 1);
+        // Only a provisional base: layout_prepare() needs one to measure the
+        // bytes the layout writes, and `used` does not depend on which 2 MiB
+        // block the window starts in. place_window() picks the real one from
+        // the largest hole the reserved regions leave.
+        base = (start + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
     }
 
     // Size the window from the Mach-O header alone, and claim it before the
@@ -862,20 +961,20 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
         need = pa1q_window_need(used);
-        if (need == 0 || need > size) {
-            pr_err("pa1q: %llu layout bytes do not fit a %llu-byte window\n",
-                   (unsigned long long)used, (unsigned long long)size);
+        if (need == 0) {
+            pr_err("pa1q: the layout size %llu does not round to a claim\n",
+                   (unsigned long long)used);
             status = -EINVAL;
             goto out;
         }
-        pr_info("pa1q: window candidate %llx size %llu used %llu need %llu, DRAM %llx..%llx\n",
-                (unsigned long long)base, (unsigned long long)size,
+        pr_info("pa1q: layout used %llu need %llu, tree window up to %llu, DRAM %llx..%llx\n",
                 (unsigned long long)used, (unsigned long long)need,
+                (unsigned long long)size,
                 (unsigned long long)start, (unsigned long long)end);
-        status = place_window(size, need, start, end, &base);
+        status = place_window(used, size, start, end, &base, &size);
         if (status) {
-            pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
-                   (unsigned long long)size, (unsigned long long)used,
+            pr_err("pa1q: no %llu-byte claim for a %llu-byte window in %llx..%llx (%d)\n",
+                   (unsigned long long)need, (unsigned long long)used,
                    (unsigned long long)start, (unsigned long long)end, status);
             goto out;
         }

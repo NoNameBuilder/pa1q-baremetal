@@ -117,6 +117,7 @@ static void build_macho(uint8_t *image, uint64_t entry, uint64_t data_vmaddr) {
 struct adt_builder {
     uint8_t bytes[8192];
     uint64_t used;
+    uint64_t window_offset;
     uint64_t ramdisk_offset;
     uint64_t trust_offset;
     uint64_t dram_base_offset;
@@ -160,6 +161,7 @@ static uint64_t build_adt(struct adt_builder *b) {
     adt_node(b, "device-tree", 1, 1);
 
     adt_node(b, "chosen", 4, 1);
+    b->window_offset = b->used + 32 + 4;
     adt_prop(b, "darwinboot-memory-size", &window, 8);
     b->dram_base_offset = b->used + 32 + 4;
     adt_prop(b, "dram-base", &zero, 8);
@@ -233,6 +235,95 @@ static void check_window_choice(void) {
           "an unaligned top still yields a window");
     CHECK((base & (PA1Q_BLOCK - 1)) == 0, "the chosen window is 2 MiB aligned");
     CHECK(base >= ram_start && base + size <= ram_end, "the chosen window is in RAM");
+}
+
+// The late load does not ask for "a 256 MiB window"; it splits each live bank
+// around the reserved-memory children and takes the largest hole. These are the
+// shapes that rule has to get right, including the phone's own 192 MiB bank.
+static void check_gaps(void) {
+    struct pa1q_exclude exclude[8];
+    struct pa1q_gap gaps[8];
+    uint32_t count;
+
+    // No exclusions: the whole bank is one hole, aligned inward.
+    count = pa1q_gaps(0x80000000ull, 0x380000000ull, 0, 0, gaps, 8);
+    CHECK(count == 1, "a bank with no exclusions is one gap");
+    CHECK(gaps[0].start == 0x80000000ull && gaps[0].end == 0x380000000ull,
+          "the whole bank is the gap");
+
+    // The phone's 192 MiB bank: trust_ui_vm at its base, the splash carveout in
+    // the middle, llcc_lpi past the top. The 80 MiB run between the VM and the
+    // splash is the one the 256 MiB rule could never see.
+    exclude[0].start = 0xf3800000ull; // trust_ui_vm
+    exclude[0].end = 0xf7c00000ull;
+    exclude[1].start = 0xfc800000ull; // cont_splash_region
+    exclude[1].end = 0xff300000ull;
+    exclude[2].start = 0xff800000ull; // llcc_lpi, outside the bank
+    exclude[2].end = 0x100000000ull;
+    count = pa1q_gaps(0xf3800000ull, 0xff800000ull, exclude, 3, gaps, 8);
+    CHECK(count == 2, "the phone's bank leaves two holes");
+    CHECK(gaps[0].start == 0xf7c00000ull && gaps[0].end == 0xfc800000ull,
+          "the 80 MiB hole sits between the VM and the splash");
+    CHECK(gaps[0].end - gaps[0].start == 0x4c00000ull, "the hole is 76 MiB");
+    CHECK(gaps[1].start == 0xff400000ull && gaps[1].end == 0xff800000ull,
+          "the 4 MiB tail after the splash is a hole too");
+    CHECK(gaps[0].start >= exclude[0].end && gaps[0].end <= exclude[1].start,
+          "the large hole clears both neighbours");
+
+    // Overlapping and unsorted exclusions are merged, not double-counted.
+    exclude[0].start = 0x6000000ull;
+    exclude[0].end = 0xa000000ull;
+    exclude[1].start = 0x4000000ull;
+    exclude[1].end = 0x8000000ull;
+    count = pa1q_gaps(0, 0x10000000ull, exclude, 2, gaps, 8);
+    CHECK(count == 2, "overlapping exclusions leave two gaps");
+    CHECK(gaps[0].start == 0 && gaps[0].end == 0x4000000ull, "the first gap");
+    CHECK(gaps[1].start == 0xa000000ull && gaps[1].end == 0x10000000ull, "the second gap");
+
+    // Exclusions outside [low, high) are clipped away, and an unaligned bank
+    // is trimmed inward to whole 2 MiB blocks.
+    exclude[0].start = 0;
+    exclude[0].end = 0x1000ull;
+    exclude[1].start = 0x20000000ull;
+    exclude[1].end = 0x30000000ull;
+    count = pa1q_gaps(0x1000ull, 0x1fffffffull, exclude, 2, gaps, 8);
+    CHECK(count == 1, "clipped exclusions leave one gap");
+    CHECK(gaps[0].start == 0x200000ull && gaps[0].end == 0x1fe00000ull,
+          "the gap is aligned inward");
+
+    // A hole smaller than one block is not a gap.
+    CHECK(pa1q_gaps(0x1000ull, 0x1fffffull, 0, 0, gaps, 8) == 0,
+          "a sub-block bank is not a gap");
+    CHECK(pa1q_gaps(0x200000ull, 0x200000ull, 0, 0, gaps, 8) == 0,
+          "an empty bank is not a gap");
+
+    // Output is capped and bad input is refused.
+    count = pa1q_gaps(0, 0x10000000ull, 0, 0, gaps, 0);
+    CHECK(count == 0, "a zero-capacity output writes nothing");
+    CHECK(pa1q_gaps(0, 0x10000000ull, 0, 0, 0, 8) == 0, "a null output is refused");
+    CHECK(pa1q_gaps(0, 0x10000000ull, 0, PA1Q_MAX_EXCLUDE + 1, gaps, 8) == 0,
+          "too many exclusions are refused");
+
+    // The largest hole in the phone's bank holds the measured claim.
+    {
+        uint64_t need = pa1q_window_need(19988480);
+        uint64_t largest = 0;
+        uint32_t index;
+
+        exclude[0].start = 0xf3800000ull;
+        exclude[0].end = 0xf7c00000ull;
+        exclude[1].start = 0xfc800000ull;
+        exclude[1].end = 0xff300000ull;
+        exclude[2].start = 0xff800000ull;
+        exclude[2].end = 0x100000000ull;
+        count = pa1q_gaps(0xf3800000ull, 0xff800000ull, exclude, 3, gaps, 8);
+        for (index = 0; index < count; index++) {
+            uint64_t bytes = gaps[index].end - gaps[index].start;
+
+            if (bytes > largest) { largest = bytes; }
+        }
+        CHECK(largest >= need, "the phone's bank holds the measured claim");
+    }
 }
 
 int main(void) {
@@ -446,14 +537,61 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a wrapping ramdisk length is rejected");
 
+    // The late load may shrink the window to a hole in the live memory map. The
+    // layout accepts anything from the image's floor up to the tree's size, and
+    // its copy of the tree follows the actual window.
+    {
+        struct adt_builder small;
+        struct pa1q_window shrunk;
+        uint64_t small_size = build_adt(&small);
+        uint64_t shrunk_size = 76ull * 1024 * 1024;
+        uint64_t tree_at;
+
+        status = pa1q_layout(image, IMAGE_SIZE, small.bytes, small_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             shrunk_size, video, command_line, window, &shrunk);
+        CHECK(status == PA1Q_OK, "a hole-sized window lays out");
+        if (status == PA1Q_OK) {
+            tree_at = shrunk.tree - shrunk.physical_base;
+            CHECK(shrunk.window_size == shrunk_size, "the layout keeps the smaller window");
+            CHECK(get64(window + tree_at + small.dram_size_offset) == shrunk_size,
+                  "dram-size follows the actual window");
+            CHECK(get64(window + tree_at + small.dram_base_offset) == window_base,
+                  "dram-base is the window base");
+            CHECK(get64(window + tree_at + small.window_offset) == shrunk_size,
+                  "the tree's window size follows the actual window");
+            CHECK(shrunk.used <= shrunk_size - PA1Q_BLOCK,
+                  "the smaller window leaves a block above the layout");
+        }
+        // Growing past the tree's promise is refused: a tree that promised less
+        // than the kernel gets is as wrong as one that promised more.
+        CHECK(pa1q_layout(image, IMAGE_SIZE, small.bytes, small_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk),
+                          (uint8_t *)trust, sizeof(trust), window_base,
+                          PA1Q_DEFAULT_WINDOW + PA1Q_BLOCK, video, command_line,
+                          window, &shrunk) == PA1Q_ERR_WINDOW,
+              "a window larger than the tree promised is refused");
+        // Below the image's floor: with this small synthetic image a 16 MiB
+        // window is still enough, so the floor itself is exercised by the
+        // injector's real 19 MB image. Here, at least, the minimum is accepted.
+        CHECK(pa1q_layout(image, IMAGE_SIZE, small.bytes, small_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk),
+                          (uint8_t *)trust, sizeof(trust), window_base,
+                          16ull * 1024 * 1024, video, command_line,
+                          window, &shrunk) == PA1Q_OK,
+              "the smallest allowed window still lays out");
+    }
+
     free(window);
 
     check_window_choice();
+    check_gaps();
 
     if (failures != 0) {
         printf("window: FAIL (%d)\n", failures);
         return 1;
     }
-    printf("window: PASS (layout, boot_args, ADT placeholders, six rejections, window choice)\n");
+    printf("window: PASS (layout, boot_args, ADT placeholders, shrink, rejections, gaps, window choice)\n");
     return 0;
 }

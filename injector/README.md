@@ -64,7 +64,14 @@ the phone was 14,328 bytes, sha256
    plus its load commands) to learn the kernel's span.
 2. `pa1q_layout_check()` validates the ADT, the header and the input lengths and
    returns the exact number of bytes the layout will write, without writing
-   them. Choose a 2 MiB-aligned window.
+   them. The window is the largest hole in the live map, up to the tree's size:
+   each `/memory` bank is split around the non-reusable `reserved-memory`
+   children (the trusted-UI VM, the bootloader's splash carveout) and aligned
+   inward to whole 2 MiB blocks, and the largest hole is tried first. A bank
+   smaller than the tree's 256 MiB is therefore usable, and the 192 MiB bank
+   that holds the VM and the splash yields a 76 MiB hole. The tree's
+   `darwinboot-memory-size` is a ceiling, never a floor: the copy in the window
+   is patched down to the actual size, `dram-size` with it.
 3. `alloc_contig_range()` one pageblock-aligned range, `pa1q_window_need(used)`
    bytes: the layout's bytes rounded up to whole 2 MiB blocks, with the stub's
    page as the last page of that range. One claim matters because
@@ -73,11 +80,12 @@ the phone was 14,328 bytes, sha256
    rejected a bank that starts exactly at the window base. This is the safety
    gate: a page table, this module's text, its stack, a slab or a reserved hole
    makes the allocation fail, and the module steps a 2 MiB block down instead of
-   overwriting it. A range whose pageblocks are all CMA is requested as
-   `MIGRATE_CMA` first, even without `--go`: giving it back restores the same
-   migratetype, and on a long-lived boot CMA is often the only contiguous space
-   left. A `--go` run may also take a range that merely touches CMA. A rehearsal
-   otherwise stays on ordinary memory so it leaves no pageblock re-marked.
+   overwriting it; when a hole is exhausted it moves to the next largest. A
+   range whose pageblocks are all CMA is requested as `MIGRATE_CMA` first, even
+   without `--go`: giving it back restores the same migratetype, and on a
+   long-lived boot CMA is often the only contiguous space left. A `--go` run may
+   also take a range that merely touches CMA. A rehearsal otherwise stays on
+   ordinary memory so it leaves no pageblock re-marked.
 4. Only now copy the image, trust cache and ramdisk into `vmalloc` buffers.
    They are unmovable order-0 pages, and allocating them before step 3 scatters
    them through the free block the scan is about to claim: on a long-lived boot
