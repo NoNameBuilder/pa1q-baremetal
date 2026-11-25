@@ -374,6 +374,7 @@ static int collect_reserved(void)
     of_node_put(parent);
     reserved_ranges = ranges;
     reserved_count = index;
+    pr_info("pa1q: %u reserved regions from the live tree\n", reserved_count);
     return 0;
 }
 
