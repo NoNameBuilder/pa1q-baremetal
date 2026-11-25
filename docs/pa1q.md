@@ -104,7 +104,10 @@ now exists: the `pa1q` board package (device repository `d6ae11d`) builds `kerne
 `ipados-17.7.11-21H461` line, and `kernel/build.sh` reproduces it (`unixnu build kernel --skip-prelink`).
 It is 18,960,768 bytes in 10 segments, base `0xfffffff007004000`, entry `0xfffffff00743d488`; it is
 native-only, so it has the platform, display, panel and touch drivers as kernel archives and none of
-Apple's prelinked kexts (no root filesystem yet). `window/check-real.sh` lays it out against a real tree:
+Apple's prelinked kexts (no root filesystem yet). The pa1q board leaves the 13T's panel and touch
+drivers linked but not started (`pagani-panel=0`, `pagani-touch=0`): the transport pins coincide, the
+protocols do not (S6E3FAE and STM FTS here), and the first jump uses only `NativeLegacyDisplay` over
+the bootloader's scanout. `window/check-real.sh` lays it out against a real tree:
 window `0x370000000`…`0x380000000`, 19,972,096 bytes used, the entry at `0x370439488`. A rebuild is the same
 image except 49 words that carry the build clock (two links fourteen hours apart differed only there), so
 the sha256 names a build and the size, segments and entry are the invariants.
@@ -170,8 +173,9 @@ is a design argument, not a result, and this file will keep saying so.
 identity and SM8750's GIC, timer and boot CPU, and a strict host decoder reads it back. The kernel half is the
 `pa1q` board package (device repository `d6ae11d`): it builds `kernel.macho` on the 13T's kernel line with the
 platform, display, panel and touch drivers, and `kernel/build.sh` reproduces it; `window/check-real.sh` lays
-that image in the window and prints the addresses the module needs. Nothing about M0 needs the phone, and
-nothing in M0 is a boot.
+that image in the window and prints the addresses the module needs. The board starts only the display and
+the buttons; the 13T panel and touch drivers are linked for their ABI and left off until pa1q's own S6E3FAE
+panel and STM touch drivers exist. Nothing about M0 needs the phone, and nothing in M0 is a boot.
 
 Each milestone is its own boot, and each boot ends in a power cycle, not a flash.
 
