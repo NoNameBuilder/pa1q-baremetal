@@ -173,20 +173,84 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     return 0;
 }
 
-static uint64_t dram_end(void)
+// The DRAM the window must fit in. The bootloader patches the device tree's
+// /memory node at boot (the DTB carried in vendor_boot has zeros), so the live
+// tree is the first answer -- its ranges are the ones the firmware handed the
+// kernel. iomem is only a fallback, and there the entry that contains the
+// linear map's base wins: a vendor tree can keep a present-but-reserved region
+// far above DRAM, and taking the highest end then picks memory that
+// alloc_contig_range() can never hand out.
+static uint64_t dram_bounds(uint64_t *low)
 {
-    struct resource *resource;
+    struct device_node *node;
+    struct resource resource;
+    uint64_t start = 0;
     uint64_t end = 0;
+    int index;
 
-    for (resource = iomem_resource.child; resource; resource = resource->sibling) {
-        if ((resource->flags & IORESOURCE_SYSTEM_RAM) != IORESOURCE_SYSTEM_RAM) {
-            continue;
+    for_each_node_by_type(node, "memory") {
+        for (index = 0; of_address_to_resource(node, index, &resource) == 0;
+             index++) {
+            uint64_t first = (uint64_t)resource.start;
+            uint64_t last = (uint64_t)resource.end + 1;
+
+            if (last <= first) {
+                continue;
+            }
+            pr_info("pa1q: memory %llx..%llx (device tree)\n",
+                    (unsigned long long)first, (unsigned long long)last);
+            if (start == 0 || first < start) {
+                start = first;
+            }
+            if (last > end) {
+                end = last;
+            }
         }
-        if ((uint64_t)resource->end + 1 > end) {
-            end = (uint64_t)resource->end + 1;
+        of_node_put(node);
+    }
+    if (end > start) {
+        *low = start;
+        return end;
+    }
+
+    pr_warn("pa1q: the device tree has no usable /memory range; reading iomem\n");
+    start = 0;
+    end = 0;
+    {
+        struct resource *entry;
+
+        for (entry = iomem_resource.child; entry; entry = entry->sibling) {
+            uint64_t first, last;
+
+            if ((entry->flags & IORESOURCE_SYSTEM_RAM) != IORESOURCE_SYSTEM_RAM) {
+                continue;
+            }
+            first = (uint64_t)entry->start;
+            last = (uint64_t)entry->end + 1;
+            if (last <= first) {
+                continue;
+            }
+            pr_info("pa1q: RAM %llx..%llx (iomem)\n",
+                    (unsigned long long)first, (unsigned long long)last);
+            if (first <= (uint64_t)memstart_addr &&
+                (uint64_t)memstart_addr < last) {
+                *low = first;
+                return last;
+            }
+            if (last > end) {
+                start = first;
+                end = last;
+            }
         }
     }
-    return end;
+    if (end > start) {
+        pr_warn("pa1q: no RAM entry holds %llx; using the highest (%llx..%llx)\n",
+                (unsigned long long)memstart_addr, (unsigned long long)start,
+                (unsigned long long)end);
+        *low = start;
+        return end;
+    }
+    return 0;
 }
 
 // Take [start, end) away from the page allocator. alloc_contig_range() migrates
@@ -379,7 +443,12 @@ static int __init pa1q_handoff_init(void)
     }
     size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     start = (uint64_t)memstart_addr;
-    end = ram_end_param ? ram_end_param : dram_end();
+    end = 0;
+    if (ram_end_param) {
+        end = ram_end_param;
+    } else {
+        end = dram_bounds(&start);
+    }
     if (!end || end <= start) {
         pr_err("pa1q: no DRAM (start %llx end %llx)\n",
                (unsigned long long)start, (unsigned long long)end);
@@ -487,6 +556,10 @@ static int __init pa1q_handoff_init(void)
     // page tables and the buffers above are unmovable, and alloc_contig_range()
     // refuses a range that still contains them. The candidate is the top of
     // DRAM; on a refusal the window steps a block down and is laid out again.
+    pr_info("pa1q: window %llx size %llu used %llu, DRAM %llx..%llx\n",
+            (unsigned long long)base, (unsigned long long)size,
+            (unsigned long long)layout.used, (unsigned long long)start,
+            (unsigned long long)end);
     status = place_window(size, layout.used, start, end, &base);
     if (status) {
         pr_err("pa1q: no %llu-byte window with %llu free bytes in %llx..%llx (%d)\n",
