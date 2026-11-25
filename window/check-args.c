@@ -153,18 +153,27 @@ static void check_tree(const struct expected *e)
 }
 
 // arm_vm_init()'s arithmetic, with the worst-case physmap slide. The values
-// are the ones the pa1q build compiles in: !ARM_LARGE_MEMORY, 16 KiB software
-// pages, PTOV_TABLE_SIZE 8, a 2 MiB twig, and the 3-level kernel VA window.
-// A window that trips any of these panics before the console exists.
+// are the ones the pa1q build compiles in: !ARM_LARGE_MEMORY, PTOV_TABLE_SIZE
+// 8, a 2 MiB twig, and the 3-level kernel VA window. A window that trips any
+// of these panics before the console exists.
+//
+// arm_init() picks the advertised page size from args->memSize: more than
+// 1 GiB gets 16 KiB, otherwise the hardware page (this build has no
+// __ARM_16K_PG__, so ARM_PGSHIFT is 12). arm_vm_init()'s round_page(), its
+// memSize rounding and the physmap slide all use that value, so the model has
+// to as well. A 256 MiB container is a 4 KiB kernel, not the 16 KiB one the
+// phone runs with its own boot_args.
 static void check_arm_vm_init(const struct expected *e)
 {
     const struct boot_args *args = e->args;
-    const uint64_t page_mask = 0x3fffull;              // PAGE_SIZE 16 KiB
     const uint64_t twig = PA1Q_BLOCK;                  // ARM_TT_L2_SIZE, 4K
     const uint64_t ptov = 8;                           // PTOV_TABLE_SIZE
     const uint64_t min_kernel = 0xffffffe000000000ull; // VM_MIN_KERNEL_ADDRESS
     const uint64_t max_kernel = 0xfffffffbffffffffull; // VM_MAX_KERNEL_ADDRESS
-    const uint64_t slide = 0x3fffc000ull;              // < 1 GiB, page aligned
+    const uint64_t page = args->memSize > (1ull << 30) ? 16384 : 4096;
+    const uint64_t page_mask = page - 1;
+    const uint64_t arm_pg = 4096;                      // ARM_PGBYTES, alloc_ptpage()
+    const uint64_t slide = 0x40000000ull - page;       // < 1 GiB, page aligned
     uint64_t mem_size;
     uint64_t physmap_base;
     uint64_t static_memory_end;
@@ -198,6 +207,36 @@ static void check_arm_vm_init(const struct expected *e)
                "%llu of 34 bootstrap pages\n",
                (unsigned long long)mem_size, (unsigned long long)physmap_base,
                (unsigned long long)static_memory_end, (unsigned long long)pages_used);
+    }
+
+    // The dynamic L3 tables are sized from Video as well:
+    //   mem_segments = (mem_size + 0x0FFFFFFF) >> 28
+    //   va_l1_end = dynamic + ((2 + mem_segments * 10) << 20)
+    //             + round_page(height * rowBytes)     (initialize_screen)
+    //             + round_page(height * rowBytes)     (XNU_EARLY_BOOT_PROGRESS)
+    // The loop takes one hardware page per 2 MiB from avail_start, i.e. from
+    // the free tail of the window. The current image is built with
+    // XNU_EARLY_BOOT_PROGRESS=1, so the frame is counted twice. A frame that
+    // is larger than the panel, or a window whose tables would run past
+    // avail_end, faults with the MMU on and no console.
+    {
+        const uint64_t block = PA1Q_BLOCK;
+        const uint64_t frame = (uint64_t)e->video->row_bytes * e->video->height;
+        const uint64_t frame_pages = (frame + page_mask) & ~page_mask;
+        const uint64_t mem_segments = (mem_size + 0x0FFFFFFFull) >> 28;
+        const uint64_t va_span = ((2 + mem_segments * 10) << 20) + 2 * frame_pages;
+        const uint64_t va_l1_end = (static_memory_end + va_span + block - 1) & ~(block - 1);
+        const uint64_t l3_pages = (va_l1_end - static_memory_end + block - 1) / block;
+
+        CHECK(va_l1_end <= max_kernel, "the dynamic L3 map ends past the kernel VA");
+        CHECK(l3_pages * arm_pg <= avail_end - args->topOfKernelData,
+              "the dynamic L3 tables do not fit above topOfKernelData");
+        if (!probing) {
+            printf("args: dynamic L3 map %llx..%llx, %llu tables, frame %llu bytes\n",
+                   (unsigned long long)static_memory_end,
+                   (unsigned long long)va_l1_end, (unsigned long long)l3_pages,
+                   (unsigned long long)frame);
+        }
     }
 
     // first_avail_phys is what pmap_bootstrap hands out first.
@@ -303,6 +342,42 @@ static void check_window(const struct expected *e)
           "physical entry is not the image entry plus the delta");
     CHECK((layout->entry & (PA1Q_BLOCK - 1)) == (kernel->entry & (PA1Q_BLOCK - 1)),
           "the entry's low block bits do not survive the move");
+}
+
+// early_boot_progress_init() paints the only screen that can report a fault
+// before the console exists. Pagani's geometry() rejects the boot_args Video
+// silently (it returns without painting), so a frame the module accepted but
+// that function does not would look exactly like a dead jump: a phone that
+// reboots with nothing on the panel. The numbers are BootProgress.c's:
+// SCALE 3, CELL 6*SCALE, LINE 14*SCALE, LOG_TOP 6, and a 64 MiB frame cap.
+static void check_video_geometry(const struct expected *e)
+{
+    const struct boot_args *args = e->args;
+    const struct pa1q_video *video = e->video;
+    const uint64_t cell = 18;   // 6 * SCALE
+    const uint64_t line = 42;   // 14 * SCALE
+    const uint64_t top = 6;     // LOG_TOP
+    const uint64_t bytes = (uint64_t)video->row_bytes * video->height;
+
+    if (!video->base) {
+        CHECK(args->Video.v_baseAddr == 0,
+              "no frame, but Video.v_baseAddr is %lx", args->Video.v_baseAddr);
+        return;
+    }
+    CHECK((video->base & 3) == 0, "the frame is not 4-byte aligned");
+    CHECK((video->depth & 255) == 32, "the frame is not 32-bit deep");
+    CHECK(video->width >= cell && video->width <= 8192,
+          "width %llu is outside geometry()'s range",
+          (unsigned long long)video->width);
+    CHECK(video->height >= (top + 1) * line && video->height <= 8192,
+          "height %llu is outside geometry()'s range",
+          (unsigned long long)video->height);
+    CHECK(video->row_bytes >= video->width * 4 && video->row_bytes <= 32768 &&
+          (video->row_bytes & 3) == 0,
+          "rowBytes %llu is outside geometry()'s range",
+          (unsigned long long)video->row_bytes);
+    CHECK(bytes <= 64ull * 1024 * 1024, "the frame is larger than the 64 MiB cap");
+    CHECK(video->base <= UINTPTR_MAX - bytes, "the frame wraps the address space");
 }
 
 int main(int argc, char **argv)
@@ -413,6 +488,7 @@ int main(int argc, char **argv)
     failures = 0;
     check_tree(&expected);
     check_window(&expected);
+    check_video_geometry(&expected);
     check_arm_vm_init(&expected);
     if (failures != 0) {
         fprintf(stderr, "args: %d check(s) failed\n", failures);
