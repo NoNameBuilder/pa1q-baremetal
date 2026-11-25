@@ -462,6 +462,29 @@ static void halt(void)
     }
 }
 
+// Android arms the Gunyah primary-VM watchdog through gh_virt_wdt.ko
+// (qcom_wdt_core.ko: bark 20000 ms, bite 23000 ms, pet every 9360 ms). Once the
+// CPUs are parked and the jump is next, nothing can pet it: a kernel that hangs
+// before it arms its own watchdog (GunyahWdog.c, later in boot_progress_start)
+// would be reset by the hypervisor instead of staying on the screen. Disable it
+// with the call the phone's own driver makes (GunyahWdog.h: CONTROL
+// 0x86000005, w1 = 2). A nonzero return means unimplemented or already off, and
+// leaves whatever the firmware had in place. SMC32, conduit SMC, like Android.
+static long gunyah_watchdog_disable(void)
+{
+    register uint64_t x0 asm("x0") = 0x86000005u;
+    register uint64_t x1 asm("x1") = 2;
+    register uint64_t x2 asm("x2") = 0;
+    register uint64_t x3 asm("x3") = 0;
+
+    asm volatile("smc #0"
+                 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                 :
+                 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                   "x13", "x14", "x15", "x16", "x17", "memory");
+    return (long)x0;
+}
+
 static int __init pa1q_handoff_init(void)
 {
     struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
@@ -820,6 +843,12 @@ static int __init pa1q_handoff_init(void)
     clean_poc((unsigned long)window_va + size - PA1Q_PAGE,
               (unsigned long)window_va + size);
     asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
+
+    // Linux is about to cease to exist; the hypervisor's watchdog is the last
+    // thing that can still reset the phone. Disable it now, after every
+    // fallible step, so an XNU that hangs before it can arm its own watchdog
+    // stays on the screen instead of rebooting 23 s later.
+    gunyah_watchdog_disable();
 
     jump.args = layout.args;
     jump.entry = layout.entry;
