@@ -162,7 +162,9 @@ reservation so they cannot land inside it.
 
 `pa1qgo` is the loader. Without `--go` the module does everything except write: it parses, chooses, takes
 the range, prints the addresses, gives the range back, and unloads. That is the rehearsal; the same run
-with `--go` is the jump, and only a reboot comes back.
+with `--go` is the jump, and only a reboot comes back. The rehearsal passed on the phone on 2026-11-25
+(window `0xae0c00000` + 256 MiB, entry `0xae1039488`, splash `0xfc800000`, `trust 0+0`, `go=0`); the
+jump itself has not been attempted.
 
 The module is built against the phone's own kernel: the `android15-6.6` tree with the phone's `.config`,
 and a `Module.symvers` extracted from the running firmware's `Image.elf`, so every `__versions` CRC is the
@@ -172,8 +174,8 @@ loader compares only `SMP preempt mod_unload modversions aarch64`, which is what
 ## Still to come
 
 - **The first real jump.** The kernel is linked (`kernel.macho`, 18,960,768 bytes), the range reservation
-  and the layout are proven on the host, and the stub is proven under QEMU. The module has not yet entered
-  it on the phone.
+  and the layout are proven on the host, the stub is proven under QEMU, and the loader's dry run passes on
+  the phone. The module has not yet entered the payload on the phone.
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
 - **The framebuffer address.** Android owns the panel's scanout. The bar uses the bootloader's
   continuous-splash region, and the module reads it from the live tree
