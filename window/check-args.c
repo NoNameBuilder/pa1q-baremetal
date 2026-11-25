@@ -152,6 +152,60 @@ static void check_tree(const struct expected *e)
     free(want);
 }
 
+// arm_vm_init()'s arithmetic, with the worst-case physmap slide. The values
+// are the ones the pa1q build compiles in: !ARM_LARGE_MEMORY, 16 KiB software
+// pages, PTOV_TABLE_SIZE 8, a 2 MiB twig, and the 3-level kernel VA window.
+// A window that trips any of these panics before the console exists.
+static void check_arm_vm_init(const struct expected *e)
+{
+    const struct boot_args *args = e->args;
+    const uint64_t page_mask = 0x3fffull;              // PAGE_SIZE 16 KiB
+    const uint64_t twig = PA1Q_BLOCK;                  // ARM_TT_L2_SIZE, 4K
+    const uint64_t ptov = 8;                           // PTOV_TABLE_SIZE
+    const uint64_t min_kernel = 0xffffffe000000000ull; // VM_MIN_KERNEL_ADDRESS
+    const uint64_t max_kernel = 0xfffffffbffffffffull; // VM_MAX_KERNEL_ADDRESS
+    const uint64_t slide = 0x3fffc000ull;              // < 1 GiB, page aligned
+    uint64_t mem_size;
+    uint64_t physmap_base;
+    uint64_t static_memory_end;
+    uint64_t physmap_end;
+    uint64_t avail_end;
+    uint64_t l1_entries;
+    uint64_t pages_used;
+
+    // gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase
+    mem_size = ((args->physBase + args->memSize) & ~page_mask) - args->physBase;
+    CHECK(mem_size == args->memSize, "arm_vm_init rounds memSize to %llx",
+          (unsigned long long)mem_size);
+    avail_end = args->physBase + mem_size;
+    CHECK((avail_end & page_mask) == 0, "avail_end is not PAGE_SIZE aligned");
+    CHECK(mem_size < (max_kernel - min_kernel) / 2, "memSize trips the VA sanity panic");
+
+    // The non-XNU_MONITOR, !ARM_LARGE_MEMORY branch, with the largest slide.
+    physmap_base = args->virtBase + (args->topOfKernelData - args->physBase) + slide;
+    static_memory_end = physmap_base + mem_size + ptov * twig;
+    physmap_end = physmap_base + args->memSize + ptov * twig;
+    CHECK(static_memory_end <= max_kernel, "dynamic_memory_begin is past the kernel VA");
+    CHECK(physmap_end <= max_kernel, "physmap_end is past the kernel VA");
+
+    // The DEBUG bootstrap sanity check in arm_vm_init.
+    l1_entries = 1 + ((static_memory_end - args->virtBase + (1ull << 30) - 1) >> 30);
+    pages_used = 2 * (l1_entries + 1);
+    CHECK(pages_used <= 34, "BOOTSTRAP_TABLE_SIZE too small: %llu pages",
+          (unsigned long long)pages_used);
+    if (!probing) {
+        printf("args: arm_vm_init mem_size %llx, physmap %llx, dynamic %llx, "
+               "%llu of 34 bootstrap pages\n",
+               (unsigned long long)mem_size, (unsigned long long)physmap_base,
+               (unsigned long long)static_memory_end, (unsigned long long)pages_used);
+    }
+
+    // first_avail_phys is what pmap_bootstrap hands out first.
+    CHECK(args->topOfKernelData >= args->physBase + (e->kernel->end - e->kernel->base),
+          "first_avail_phys is below the end of the kernel image");
+    CHECK(args->topOfKernelData < avail_end, "first_avail_phys is at or past avail_end");
+}
+
 static void check_window(const struct expected *e)
 {
     const struct boot_args *args = e->args;
@@ -359,6 +413,7 @@ int main(int argc, char **argv)
     failures = 0;
     check_tree(&expected);
     check_window(&expected);
+    check_arm_vm_init(&expected);
     if (failures != 0) {
         fprintf(stderr, "args: %d check(s) failed\n", failures);
         return 1;
@@ -377,6 +432,7 @@ int main(int argc, char **argv)
         probing = 1;
         check_tree(&expected);
         check_window(&expected);
+        check_arm_vm_init(&expected);
         probing = 0;
         if (failures == 0) {
             fprintf(stderr, "args: probe: a wrong memSize was not caught\n");
