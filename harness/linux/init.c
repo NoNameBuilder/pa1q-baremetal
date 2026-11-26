@@ -1,0 +1,128 @@
+// Minimal init for the Linux-kernel harness. It is PID 1 in a throwaway
+// initramfs: mount the filesystems pa1qgo reads, run the dry run, then print
+// the kernel records that matter and power the machine off.
+//
+// It is deliberately small and dependency-free: a static aarch64 binary, no
+// shell, no busybox. The harness runs on the phone's own kernel image, so the
+// fewer moving parts between the kernel and the module, the better.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define KLOG_BYTES (1u << 20)
+
+static void say(const char *text)
+{
+    (void)write(STDOUT_FILENO, text, strlen(text));
+}
+
+static void mount_one(const char *source, const char *target, const char *type)
+{
+    if (mkdir(target, 0755) < 0 && errno != EEXIST) {
+        printf("harness: mkdir %s: %s\n", target, strerror(errno));
+    }
+    if (mount(source, target, type, 0, NULL) < 0) {
+        printf("harness: mount %s: %s\n", target, strerror(errno));
+    }
+}
+
+static int run_dry_run(void)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid < 0) {
+        printf("harness: fork: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        char *const argv[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt", NULL,
+        };
+        char *const envp[] = { "PATH=/", "HOME=/", NULL };
+
+        execve(argv[0], argv, envp);
+        printf("harness: exec %s: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            printf("harness: waitpid: %s\n", strerror(errno));
+            return -1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
+}
+
+// SYSLOG_ACTION_READ_ALL (3) copies the ring buffer without clearing it, so a
+// failed run still leaves the records for a later pstore/console read.
+static void dump_klog(void)
+{
+    static char buffer[KLOG_BYTES];
+    long bytes = syscall(SYS_syslog, 3, buffer, sizeof(buffer) - 1);
+    char *line;
+
+    if (bytes < 0) {
+        printf("harness: syslog: %s\n", strerror(errno));
+        return;
+    }
+    buffer[bytes] = '\0';
+    say("harness: klog begin\n");
+    for (line = buffer; line && *line; ) {
+        char *newline = strchr(line, '\n');
+
+        if (newline) {
+            *newline = '\0';
+        }
+        if (strstr(line, "pa1q") || strstr(line, "Kernel panic") ||
+            strstr(line, "BUG:") || strstr(line, "kernel BUG at") ||
+            strstr(line, "KASAN") ||
+            strstr(line, "Call trace") || strstr(line, "WARNING") ||
+            strstr(line, "Oops") || strstr(line, "Internal error")) {
+            printf("klog: %s\n", line);
+        }
+        line = newline ? newline + 1 : NULL;
+    }
+    say("harness: klog end\n");
+}
+
+int main(void)
+{
+    int rc;
+
+    say("harness: init\n");
+    mount_one("proc", "/proc", "proc");
+    mount_one("sysfs", "/sys", "sysfs");
+    mount_one("devtmpfs", "/dev", "devtmpfs");
+
+    say("harness: dry run begins\n");
+    rc = run_dry_run();
+    printf("harness: pa1qgo rc=%d\n", rc);
+    dump_klog();
+    say("harness: done\n");
+
+    sync();
+    reboot(RB_POWER_OFF);
+    // If the poweroff did not take, do not spin in a way that looks like a
+    // pass: say so and let the harness timeout kill QEMU.
+    say("harness: poweroff failed\n");
+    for (;;) {
+        pause();
+    }
+}

@@ -15,6 +15,8 @@
 #          (needs PA1Q_KERNEL and an aarch64 cross compiler; skipped otherwise)
 # harness/qemu/boot.sh  the real kernel through the real stub, to BSD autoconf
 #          (same switches; needs python3 too)
+# harness/linux/run.sh  the phone's Linux kernel, running the real module's dry
+#          run (needs PA1Q_LINUX_IMAGE and the built module; skipped otherwise)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -65,6 +67,21 @@ if [ -n "${PA1Q_KERNEL:-}" ] && command -v "${QEMU:-qemu-system-aarch64}" >/dev/
 else
     echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
     echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
+fi
+
+# The phone's Linux kernel, running the real module's dry run. It needs the
+# kernel image, the built module and a small tool set, so it skips cleanly
+# when any of them is absent.
+linux_module=${PA1Q_MODULE:-$here/injector/pa1q_handoff.ko}
+if [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ -f "$linux_module" ] &&
+   command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
+   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
+   command -v cpio >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 &&
+   command -v xxd >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    "$here/harness/linux/run.sh" || fail=1
+else
+    echo "linux-boot: skipped (set PA1Q_LINUX_IMAGE and build injector/pa1q_handoff.ko;"
+    echo "             needs qemu-system-aarch64, aarch64-linux-gnu-gcc, cpio, gzip, xxd and timeout)"
 fi
 
 if [ "$fail" -ne 0 ]; then
