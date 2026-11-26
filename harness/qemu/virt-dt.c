@@ -12,7 +12,7 @@
 //   timebase   62.5 MHz
 //
 //   virt-dt --output virt.adt [--memory 0x10000000] [--dram-size 0x20000000]
-//           [--seed HEX128]
+//           [--cpus 1] [--seed HEX128]
 //
 // The seed defaults to 00..3f so a failing run is reproducible.
 #include <errno.h>
@@ -108,17 +108,40 @@ static int chosen(struct adt_builder *tree, const uint8_t *seed,
     return adt_end(tree);                  // chosen
 }
 
-static int cpus(struct adt_builder *tree) {
+// QEMU numbers its CPUs with MPIDR affinity level 0, so cpuN is reg N. The
+// pa1q kernel builds its per-CPU table from these nodes and matches each CPU
+// by MPIDR at reset, so the reg values are the MPIDRs QEMU will present.
+//
+// Only the boot CPU is "running"; XNU treats every "running" node as the boot
+// CPU and asserts when it finds a second one (machine_routines.c:1141). The
+// rest are "waiting", the same split the real device-tree conversion makes
+// (enc3l scripts/unixnu/devicetree.py).
+static int cpus(struct adt_builder *tree, uint32_t count) {
+    char name[16];
+
     if (adt_begin(tree, "cpus") != 0) { return -1; }
-    if (adt_begin(tree, "cpu0") != 0) { return -1; }
-    if (adt_string(tree, "state", "running") != 0) { return -1; }
-    if (adt_u32(tree, "reg", 0) != 0) { return -1; }
-    if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
-    if (adt_string(tree, "compatible", "arm,cortex-a710") != 0) { return -1; }
-    if (adt_u32(tree, "timebase-frequency", QEMU_TIMEBASE) != 0) { return -1; }
-    if (adt_u32(tree, "clock-frequency", QEMU_CLOCK) != 0) { return -1; }
-    if (adt_end(tree) != 0) { return -1; } // cpu0
-    return adt_end(tree);                  // cpus
+    for (uint32_t index = 0; index < count; index++) {
+        snprintf(name, sizeof(name), "cpu%u", index);
+        if (adt_begin(tree, name) != 0) { return -1; }
+        if (adt_string(tree, "state", index == 0 ? "running" : "waiting") != 0) { return -1; }
+        if (adt_u32(tree, "reg", index) != 0) { return -1; }
+        if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
+        if (adt_string(tree, "compatible", "arm,cortex-a710") != 0) { return -1; }
+        if (adt_u32(tree, "timebase-frequency", QEMU_TIMEBASE) != 0) { return -1; }
+        if (adt_u32(tree, "clock-frequency", QEMU_CLOCK) != 0) { return -1; }
+        if (adt_end(tree) != 0) { return -1; } // cpuN
+    }
+    return adt_end(tree);                      // cpus
+}
+
+static int psci(struct adt_builder *tree) {
+    // XNU's ArmCpu reads /psci/method to pick the conduit; without the node it
+    // reports no PSCI (-1001) and never starts a secondary. QEMU virt serves
+    // PSCI over SMC at EL2 with virtualization=on.
+    if (adt_begin(tree, "psci") != 0) { return -1; }
+    if (adt_string(tree, "method", "smc") != 0) { return -1; }
+    if (adt_string(tree, "compatible", "arm,psci-1.0") != 0) { return -1; }
+    return adt_end(tree);
 }
 
 static int arm_io(struct adt_builder *tree) {
@@ -177,7 +200,7 @@ static int parse_size(const char *text, uint64_t *value) {
 
 static void usage(void) {
     fprintf(stderr, "usage: virt-dt --output FILE [--memory SIZE] "
-                    "[--dram-size SIZE] [--seed HEX128]\n");
+                    "[--dram-size SIZE] [--cpus COUNT] [--seed HEX128]\n");
 }
 
 int main(int argc, char **argv) {
@@ -185,6 +208,7 @@ int main(int argc, char **argv) {
     const char *seed_text = NULL;
     uint64_t memory_size = 0x10000000ull;
     uint64_t dram_size = 0x20000000ull;
+    uint32_t cpu_count = 1;
     uint8_t seed[QEMU_SEED_BYTES];
     uint8_t bank[QEMU_NVRAM_BYTES];
     struct adt_builder tree;
@@ -205,6 +229,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "virt-dt: bad --dram-size\n");
                 return 2;
             }
+        } else if (strcmp(argv[index], "--cpus") == 0 && index + 1 < argc) {
+            char *end = NULL;
+            unsigned long value = strtoul(argv[++index], &end, 0);
+            if (end == argv[index] || *end != 0 || value == 0 || value > 32) {
+                fprintf(stderr, "virt-dt: bad --cpus\n");
+                return 2;
+            }
+            cpu_count = (uint32_t)value;
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
         } else {
@@ -244,7 +276,8 @@ int main(int argc, char **argv) {
     STEP(adt_string(&tree, "model", "qemu-entry-fixture"));
     STEP(adt_string(&tree, "compatible", "linux,dummy-virt"));
     STEP(chosen(&tree, seed, bank, memory_size, dram_size));
-    STEP(cpus(&tree));
+    STEP(cpus(&tree, cpu_count));
+    STEP(psci(&tree));
     STEP(arm_io(&tree));
     STEP(adt_begin(&tree, "defaults"));
     STEP(adt_u32(&tree, "vmm-present", 1));
@@ -274,8 +307,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     fclose(file);
-    printf("virt-dt: %llu bytes, %llu MiB ceiling, GIC %llx, timebase %u\n",
+    printf("virt-dt: %llu bytes, %llu MiB ceiling, %u cpu%s, GIC %llx, timebase %u\n",
            (unsigned long long)size, (unsigned long long)(memory_size >> 20),
+           cpu_count, cpu_count == 1 ? "" : "s",
            (unsigned long long)QEMU_GIC_BASE, QEMU_TIMEBASE);
     free(buffer);
     return 0;

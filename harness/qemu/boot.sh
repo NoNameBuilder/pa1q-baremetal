@@ -12,9 +12,14 @@
 # the portable kalloc fallback's KT_DATA_ONLY and refills the corecrypto POST
 # HMAC over the final text. A failure here is a failure the phone would hit.
 #
-# What it cannot model: the SM8750 GIC/UART, Gunyah, the watchdog, the phone's
-# ADT and secondary CPUs. It runs -smp 1 at EL1 with PSCI serviced at EL2,
-# which is what makes the kernel's own PSCI/SMC probe succeed.
+# What it cannot model: the SM8750 GIC/UART, Gunyah, the watchdog and the
+# phone's ADT. It runs at EL1 with PSCI serviced at EL2, which is what makes the
+# kernel's own PSCI/SMC probe succeed. SMP is opt-in in both the kernel and this
+# harness: the synthetic ADT names N CPUs, but the kernel brings a secondary up
+# only with sheng-smp=1, so the default run stays on one CPU.
+#
+# Environment: BOOT_SECONDS (30), SMP (1), ADT_CPUS (SMP), CMDLINE
+# ("-v serial=0 debug=0x14e") and KEEP (0; 1 keeps the dump and the logs).
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler,
 # qemu-system-aarch64 and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
@@ -29,6 +34,10 @@ cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
 boot_seconds=${BOOT_SECONDS:-30}
+smp=${SMP:-1}
+adt_cpus=${ADT_CPUS:-$smp}
+cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
+keep=${KEEP:-0}
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
@@ -47,12 +56,24 @@ python3 "$root/kernel/prepare.py" "$work/kernel.macho" > "$work/prepare.log"
 flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 "$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c"
 "$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
-"$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000
+"$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
+    --cpus "$adt_cpus"
+python3 - "$work/virt.adt" "$adt_cpus" <<'PY'
+import sys
+raw = open(sys.argv[1], 'rb').read()
+cpus = int(sys.argv[2])
+running = raw.count(b'running\0')
+waiting = raw.count(b'waiting\0')
+if running != 1 or waiting != cpus - 1:
+    print('qemu-boot: FAIL: the ADT has %d running and %d waiting CPUs, want 1 and %d'
+          % (running, waiting, cpus - 1), file=sys.stderr)
+    sys.exit(1)
+PY
 
 window_base=0x60000000
 window_size=0x4000000
 "$work/load" "$work/kernel.macho" "$work/virt.adt" "$work" "$window_base" "$window_size" \
-    > "$work/load.log"
+    "$cmdline" > "$work/load.log"
 set -a
 . "$work/layout.env"
 set +a
@@ -73,7 +94,7 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
 # writes the file relative to its own cwd, and its HMP parser trips over an
 # unquoted path, so the path is absolute and quoted.
 "$qemu" -M virt,virtualization=on,secure=off,gic-version=3 \
-    -accel tcg -cpu cortex-a710 -m 1024 -smp 1 \
+    -accel tcg -cpu cortex-a710 -m 1024 -smp "$smp" \
     -display none -monitor "unix:$work/mon,server,nowait" -nic none -no-reboot \
     -serial "file:$work/serial.log" -d int -D "$work/trace.log" \
     -kernel "$work/host.elf" \
@@ -140,4 +161,8 @@ for needle in ('Assertion failed', 'panic(', 'FIPSPOST_KEXT'):
 print('qemu-boot: pass: kalloc, FIPS POST and BSD autoconf reached')
 PY
 
-rm -f "$work/window.bin" "$work/window-prefix.bin" "$work/dump.bin"
+if [ "$keep" = 1 ]; then
+    echo "qemu-boot: kept $work"
+else
+    rm -f "$work/window.bin" "$work/window-prefix.bin" "$work/dump.bin"
+fi
