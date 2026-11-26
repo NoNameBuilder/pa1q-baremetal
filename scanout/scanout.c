@@ -218,8 +218,15 @@ static int cmd_query(int fd)
     }
 
     count = (int)res.count_connectors;
+    printf("pa1qscan: connector ids:");
+    for (index = 0; index < count; index++) {
+        printf(" %u", connector_ids[index]);
+    }
+    printf("%s\n", count ? "" : " (none)");
     for (index = 0; index < count; index++) {
         if (get_connector(fd, connector_ids[index], &conns[index]) < 0) {
+            printf("pa1qscan: connector %u: %s\n", connector_ids[index],
+                   strerror(errno));
             memset(&conns[index], 0, sizeof conns[index]);
             conns[index].id = connector_ids[index];
             continue;
@@ -392,6 +399,17 @@ static int surface_dumb(int fd, const struct drm_mode_modeinfo *mode,
 }
 
 /*
+ * Where the dma-buf heaps live. Overridable so scanout/test.sh can point the
+ * tool at a fake tree; on the phone it is always /dev/dma_heap.
+ */
+static const char *heap_dir(void)
+{
+    const char *dir = getenv("PA1Q_HEAP_DIR");
+
+    return (dir && *dir) ? dir : "/dev/dma_heap";
+}
+
+/*
  * The heap path. A dma-buf heap gives pages the kernel can hand out as one
  * run; the geometry matches what the composer uses (width rounded to 64 px,
  * pitch to 256 bytes), so the DPU accepts the same shape it scans now.
@@ -399,7 +417,7 @@ static int surface_dumb(int fd, const struct drm_mode_modeinfo *mode,
 static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo *mode,
                         struct surface *out)
 {
-    char path[128];
+    char path[256];
     struct dma_heap_allocation_data alloc;
     struct drm_prime_handle prime;
     struct drm_mode_fb_cmd2 fb;
@@ -408,7 +426,7 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
     uint32_t pitch = align_up(width * 4, 256);
     int heap_fd;
 
-    snprintf(path, sizeof path, "/dev/dma_heap/%s", heap);
+    snprintf(path, sizeof path, "%s/%s", heap_dir(), heap);
     heap_fd = open(path, O_RDONLY | O_CLOEXEC);
     if (heap_fd < 0) {
         fprintf(stderr, "pa1qscan: %s: %s\n", path, strerror(errno));
@@ -598,12 +616,12 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
 /* Every heap the kernel exposes, so the next run can name a contiguous one. */
 static void list_heaps(void)
 {
-    DIR *dir = opendir("/dev/dma_heap");
+    DIR *dir = opendir(heap_dir());
     struct dirent *entry;
     unsigned count = 0;
 
     if (!dir) {
-        printf("pa1qscan: /dev/dma_heap: %s\n", strerror(errno));
+        printf("pa1qscan: %s: %s\n", heap_dir(), strerror(errno));
         return;
     }
     printf("pa1qscan: dma-buf heaps:");

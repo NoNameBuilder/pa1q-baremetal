@@ -83,6 +83,24 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
 | `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
 
+## Testing
+
+`scanout/test.sh` runs two layers on the host, both in `test-all.sh`:
+
+* `layout-test.c` pins every struct size and ioctl number against the
+  published DRM UAPI, so a typo cannot reach the phone.
+* `fake-drm.c` is an `LD_PRELOAD` test double for the card, the dma-buf heaps
+  and `/proc/self/pagemap`. It drives every path of the tool without a device:
+  a connected DSI panel and a live CRTC, a scattered dumb buffer, a contiguous
+  heap buffer with the exact `pa1qgo` arguments, a different base address, a
+  missing heap, a busy master, hidden PFNs, a CRTC that rejects the modeset,
+  no connector, no encoder, no mode, `--list-heaps`, `--hold` and a bad
+  argument.
+
+The fake kernel is selected with `FAKE_DRM_MODE`, `FAKE_DRM_PAGES`,
+`FAKE_DRM_PA` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the
+tool talks to the real kernel.
+
 ## Limits
 
 * Nothing outside the buffer this tool allocates is written.

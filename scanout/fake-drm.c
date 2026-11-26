@@ -1,0 +1,561 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * fake-drm.so -- a DRM card, dma-buf heaps and a pagemap, without a kernel.
+ *
+ * scanout/scanout.c talks to four kernel interfaces: the DRM ioctls, the
+ * dma-buf heap ioctls, mmap of a dma-buf, and /proc/self/pagemap. This shim
+ * replaces all four with a table, so scanout/test.sh can drive every branch of
+ * the tool on the host: enumeration, a modeset, a contiguous run, a scattered
+ * run, hidden PFNs, a busy master and a rejected CRTC.
+ *
+ * It is a test double, not an ABI check: the ioctl numbers it dispatches on
+ * come from the same drm-uapi.h the tool uses. scanout/layout-test.c is what
+ * pins those numbers against the published UAPI.
+ *
+ * Knobs, all optional:
+ *
+ *   FAKE_DRM_MODE   dsi (default) | none | nomaster | nomode | setcrtc-fail
+ *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
+ *   FAKE_DRM_PA     base physical address of a buffer (default 0x90000000)
+ *   PA1Q_HEAP_DIR   the directory the tool reads heaps from
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "drm-uapi.h"
+
+#define MAX_FDS 64
+#define MAX_MAPS 8
+#define PAGE_BYTES 4096u
+
+/* The one connector/crtc pair the fake card exposes. */
+#define DSI_CONNECTOR 41u
+#define DP_CONNECTOR 39u
+#define DSI_ENCODER 66u
+#define DSI_CRTC 69u
+#define IDLE_CRTC 70u
+#define LIVE_FB 394u
+#define DUMB_FB 500u
+#define HEAP_FB 501u
+#define PANEL_WIDTH 1080u
+#define PANEL_HEIGHT 2340u
+
+enum kind { K_NONE, K_CARD, K_HEAP, K_HEAPBUF, K_PAGEMAP };
+
+static enum kind kinds[MAX_FDS];
+static char heap_of[MAX_FDS][64];
+
+struct mapping {
+    uintptr_t addr;
+    size_t len;
+};
+
+static struct mapping maps[MAX_MAPS];
+static int map_count;
+
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_ioctl)(int, unsigned long, ...);
+static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+static void *(*real_mmap64)(void *, size_t, int, int, int, off_t);
+static ssize_t (*real_pread)(int, void *, size_t, off_t);
+static ssize_t (*real_pread64)(int, void *, size_t, off_t);
+
+static void resolve(void)
+{
+    if (!real_open) {
+        *(void **)(&real_open) = dlsym(RTLD_NEXT, "open");
+        *(void **)(&real_open64) = dlsym(RTLD_NEXT, "open64");
+        *(void **)(&real_ioctl) = dlsym(RTLD_NEXT, "ioctl");
+        *(void **)(&real_mmap) = dlsym(RTLD_NEXT, "mmap");
+        *(void **)(&real_mmap64) = dlsym(RTLD_NEXT, "mmap64");
+        *(void **)(&real_pread) = dlsym(RTLD_NEXT, "pread");
+        *(void **)(&real_pread64) = dlsym(RTLD_NEXT, "pread64");
+        if (!real_open || !real_ioctl || !real_mmap || !real_pread) {
+            fprintf(stderr, "fake-drm: cannot resolve libc\n");
+            _exit(97);
+        }
+        if (!real_open64) {
+            real_open64 = real_open;
+        }
+        if (!real_mmap64) {
+            real_mmap64 = real_mmap;
+        }
+        if (!real_pread64) {
+            real_pread64 = real_pread;
+        }
+    }
+}
+
+static const char *mode_name(void)
+{
+    const char *value = getenv("FAKE_DRM_MODE");
+
+    return (value && *value) ? value : "dsi";
+}
+
+static const char *pages_name(void)
+{
+    const char *value = getenv("FAKE_DRM_PAGES");
+
+    return (value && *value) ? value : "contiguous";
+}
+
+static uint64_t base_pa(void)
+{
+    const char *value = getenv("FAKE_DRM_PA");
+
+    return value && *value ? strtoull(value, NULL, 0) : 0x90000000ull;
+}
+
+static const char *heap_dir(void)
+{
+    const char *dir = getenv("PA1Q_HEAP_DIR");
+
+    return (dir && *dir) ? dir : "/dev/dma_heap";
+}
+
+static void remember(int fd, enum kind kind, const char *heap)
+{
+    if (fd < 0 || fd >= MAX_FDS) {
+        return;
+    }
+    kinds[fd] = kind;
+    if (heap) {
+        snprintf(heap_of[fd], sizeof heap_of[fd], "%s", heap);
+    }
+}
+
+static void forget(int fd)
+{
+    if (fd >= 0 && fd < MAX_FDS) {
+        kinds[fd] = K_NONE;
+        heap_of[fd][0] = '\0';
+    }
+}
+
+/* ---------------------------------------------------------------- open --- */
+
+static int fake_open(const char *path, int flags, mode_t mode, int use64)
+{
+    size_t prefix = strlen(heap_dir());
+    int (*do_open)(const char *, int, ...) = use64 ? real_open64 : real_open;
+
+    if (!strcmp(path, "/dev/dri/card0")) {
+        int fd = real_open("/dev/zero", O_RDWR);
+
+        if (fd < 0) {
+            return -1;
+        }
+        remember(fd, K_CARD, NULL);
+        return fd;
+    }
+    if (!strcmp(path, "/proc/self/pagemap")) {
+        int fd = do_open(path, flags, mode);
+
+        if (fd < 0) {
+            return -1;
+        }
+        remember(fd, K_PAGEMAP, NULL);
+        return fd;
+    }
+    if (strncmp(path, heap_dir(), prefix) == 0 && path[prefix] == '/') {
+        int fd = do_open(path, O_RDONLY, 0);
+
+        if (fd < 0) {
+            return -1;
+        }
+        remember(fd, K_HEAP, path + prefix + 1);
+        return fd;
+    }
+    return do_open(path, flags, mode);
+}
+
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    va_list ap;
+
+    resolve();
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return fake_open(path, flags, mode, 0);
+}
+
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    va_list ap;
+
+    resolve();
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return fake_open(path, flags, mode, 1);
+}
+
+/* -------------------------------------------------------------- ioctl --- */
+
+static void put_ids(uint64_t ptr, uint32_t capacity, const uint32_t *ids,
+                    uint32_t count, uint32_t *out_count)
+{
+    if (ptr && capacity >= count) {
+        memcpy((void *)(uintptr_t)ptr, ids, count * sizeof(uint32_t));
+    }
+    *out_count = count;
+}
+
+static void fill_mode(struct drm_mode_modeinfo *mode)
+{
+    memset(mode, 0, sizeof *mode);
+    mode->hdisplay = PANEL_WIDTH;
+    mode->hsync_start = PANEL_WIDTH + 8;
+    mode->hsync_end = PANEL_WIDTH + 40;
+    mode->htotal = PANEL_WIDTH + 120;
+    mode->vdisplay = PANEL_HEIGHT;
+    mode->vsync_start = PANEL_HEIGHT + 4;
+    mode->vsync_end = PANEL_HEIGHT + 12;
+    mode->vtotal = PANEL_HEIGHT + 30;
+    mode->vrefresh = 120;
+    mode->type = 0x40; /* DRM_MODE_TYPE_PREFERRED */
+    snprintf(mode->name, sizeof mode->name, "1080x2340");
+}
+
+static int card_resources(struct drm_mode_card_res *res)
+{
+    static const uint32_t connectors[] = {DSI_CONNECTOR, DP_CONNECTOR};
+    static const uint32_t crtcs[] = {DSI_CRTC, IDLE_CRTC};
+    static const uint32_t encoders[] = {DSI_ENCODER};
+
+    put_ids(res->connector_id_ptr, res->count_connectors, connectors, 2,
+            &res->count_connectors);
+    put_ids(res->crtc_id_ptr, res->count_crtcs, crtcs, 2, &res->count_crtcs);
+    put_ids(res->encoder_id_ptr, res->count_encoders, encoders, 1,
+            &res->count_encoders);
+    res->count_fbs = 0;
+    res->min_width = 0;
+    res->min_height = 0;
+    res->max_width = 20480;
+    res->max_height = 8640;
+    return 0;
+}
+
+static int card_connector(struct drm_mode_get_connector *conn)
+{
+    int connected = strcmp(mode_name(), "none") != 0;
+    int no_encoder = strcmp(mode_name(), "noenc") == 0;
+
+    if (conn->connector_id == DP_CONNECTOR) {
+        conn->connector_type = 10; /* DRM_MODE_CONNECTOR_DP */
+        conn->connector_type_id = 1;
+        conn->connection = 2; /* disconnected */
+        conn->encoder_id = 0;
+        conn->count_modes = 0;
+        conn->count_props = 0;
+        return 0;
+    }
+    if (conn->connector_id != DSI_CONNECTOR) {
+        errno = ENOENT;
+        return -1;
+    }
+    conn->connector_type = DRM_MODE_CONNECTOR_DSI;
+    conn->connector_type_id = 1;
+    conn->connection = connected ? DRM_MODE_CONNECTED : 2;
+    conn->encoder_id = (connected && !no_encoder) ? DSI_ENCODER : 0;
+    conn->mm_width = 71;
+    conn->mm_height = 154;
+    conn->count_props = 0;
+    if (conn->modes_ptr && conn->count_modes >= 1) {
+        struct drm_mode_modeinfo mode;
+
+        fill_mode(&mode);
+        memcpy((void *)(uintptr_t)conn->modes_ptr, &mode, sizeof mode);
+    }
+    conn->count_modes = 1;
+    return 0;
+}
+
+static int card_encoder(struct drm_mode_get_encoder *enc)
+{
+    if (enc->encoder_id != DSI_ENCODER) {
+        errno = ENOENT;
+        return -1;
+    }
+    enc->encoder_type = 3; /* DRM_MODE_ENCODER_DSI */
+    enc->crtc_id = DSI_CRTC;
+    enc->possible_crtcs = 1u << 0;
+    return 0;
+}
+
+static int card_crtc(struct drm_mode_crtc *crtc)
+{
+    if (crtc->crtc_id != DSI_CRTC) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strcmp(mode_name(), "nomode") != 0) {
+        crtc->mode_valid = 1;
+        fill_mode(&crtc->mode);
+    }
+    crtc->fb_id = LIVE_FB;
+    crtc->gamma_size = 0;
+    return 0;
+}
+
+static int card_setcrtc(struct drm_mode_crtc *crtc)
+{
+    if (strcmp(mode_name(), "setcrtc-fail") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!crtc->fb_id || !crtc->mode_valid) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+static int card_dumb(struct drm_mode_create_dumb *dumb)
+{
+    dumb->pitch = (dumb->width * dumb->bpp + 7) / 8;
+    dumb->size = (uint64_t)dumb->pitch * dumb->height;
+    dumb->handle = 1;
+    return 0;
+}
+
+static int card_ioctl(unsigned long req, void *arg)
+{
+    /* SET_MASTER and DROP_MASTER take no argument. */
+    switch (req) {
+    case DRM_IOCTL_SET_MASTER:
+        if (strcmp(mode_name(), "nomaster") == 0) {
+            errno = EBUSY;
+            return -1;
+        }
+        return 0;
+    case DRM_IOCTL_DROP_MASTER:
+        return 0;
+    default:
+        break;
+    }
+    if (!arg) {
+        errno = EFAULT;
+        return -1;
+    }
+    switch (req) {
+    case DRM_IOCTL_MODE_GETRESOURCES:
+        return card_resources(arg);
+    case DRM_IOCTL_MODE_GETCONNECTOR:
+        return card_connector(arg);
+    case DRM_IOCTL_MODE_GETENCODER:
+        return card_encoder(arg);
+    case DRM_IOCTL_MODE_GETCRTC:
+        return card_crtc(arg);
+    case DRM_IOCTL_MODE_SETCRTC:
+        return card_setcrtc(arg);
+    case DRM_IOCTL_MODE_CREATE_DUMB:
+        return card_dumb(arg);
+    case DRM_IOCTL_MODE_MAP_DUMB:
+        ((struct drm_mode_map_dumb *)arg)->offset = 0;
+        return 0;
+    case DRM_IOCTL_MODE_ADDFB:
+        ((struct drm_mode_fb_cmd *)arg)->fb_id = DUMB_FB;
+        return 0;
+    case DRM_IOCTL_MODE_ADDFB2:
+        ((struct drm_mode_fb_cmd2 *)arg)->fb_id = HEAP_FB;
+        return 0;
+    case DRM_IOCTL_PRIME_FD_TO_HANDLE:
+        ((struct drm_prime_handle *)arg)->handle = 2;
+        return 0;
+    default:
+        errno = ENOTTY;
+        return -1;
+    }
+}
+
+static int heap_ioctl(int heap_fd, unsigned long req, void *arg)
+{
+    struct dma_heap_allocation_data *alloc = arg;
+    int fd;
+
+    if (req != DMA_HEAP_IOCTL_ALLOC) {
+        errno = ENOTTY;
+        return -1;
+    }
+    fd = memfd_create("fake-heap", 0);
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)alloc->len) < 0) {
+        close(fd);
+        return -1;
+    }
+    /* The tool mmaps this fd; mark it so the pagemap knows the buffer. */
+    {
+        char name[64];
+
+        snprintf(name, sizeof name, "%s", heap_of[heap_fd]);
+        remember(fd, K_HEAPBUF, name);
+    }
+    alloc->fd = (uint32_t)fd;
+    return 0;
+}
+
+int ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    void *arg = NULL;
+
+    resolve();
+    va_start(ap, req);
+    arg = va_arg(ap, void *);
+    va_end(ap);
+    if (fd >= 0 && fd < MAX_FDS) {
+        switch (kinds[fd]) {
+        case K_CARD:
+            return card_ioctl(req, arg);
+        case K_HEAP:
+            return heap_ioctl(fd, req, arg);
+        default:
+            break;
+        }
+    }
+    return real_ioctl(fd, req, arg);
+}
+
+/* --------------------------------------------------------------- mmap --- */
+
+static void remember_map(void *addr, size_t len)
+{
+    if (addr == MAP_FAILED) {
+        return;
+    }
+    if (map_count == MAX_MAPS) {
+        memmove(&maps[0], &maps[1], sizeof maps[0] * (MAX_MAPS - 1));
+        map_count--;
+    }
+    maps[map_count].addr = (uintptr_t)addr;
+    maps[map_count].len = len;
+    map_count++;
+}
+
+static void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd,
+                       off_t offset, int use64)
+{
+    void *result;
+
+    resolve();
+    if (use64) {
+        result = real_mmap64(addr, len, prot, flags, fd, offset);
+    } else {
+        result = real_mmap(addr, len, prot, flags, fd, offset);
+    }
+    if (fd >= 0 && fd < MAX_FDS &&
+        (kinds[fd] == K_CARD || kinds[fd] == K_HEAPBUF)) {
+        remember_map(result, len);
+    }
+    return result;
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+    return fake_mmap(addr, len, prot, flags, fd, offset, 0);
+}
+
+void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+    return fake_mmap(addr, len, prot, flags, fd, offset, 1);
+}
+
+/* ------------------------------------------------------------- pagemap --- */
+
+static int pagemap_entry(uint64_t va, uint64_t *out)
+{
+    int index;
+
+    for (index = 0; index < map_count; index++) {
+        uintptr_t base = maps[index].addr;
+        size_t pages = maps[index].len / PAGE_BYTES;
+
+        if (va < base || va >= base + maps[index].len) {
+            continue;
+        }
+        if (strcmp(pages_name(), "hidden") == 0) {
+            *out = 1ull << 63; /* present, PFN zero */
+            return 1;
+        }
+        {
+            size_t page = (va - base) / PAGE_BYTES;
+            uint64_t pa = base_pa() + page * PAGE_BYTES;
+
+            /* One page of drift in the second half: two runs, not one. */
+            if (strcmp(pages_name(), "scattered") == 0 && page >= pages / 2) {
+                pa += PAGE_BYTES;
+            }
+            *out = (1ull << 63) | (pa / PAGE_BYTES);
+        }
+        return 1;
+    }
+    *out = 0; /* not present */
+    return 1;
+}
+
+static ssize_t fake_pread(int fd, void *buf, size_t count, off_t offset,
+                          int use64)
+{
+    resolve();
+    if (fd >= 0 && fd < MAX_FDS && kinds[fd] == K_PAGEMAP &&
+        count == sizeof(uint64_t) && offset >= 0 && offset % 8 == 0) {
+        uint64_t va = (uint64_t)(offset / 8) * PAGE_BYTES;
+        uint64_t entry = 0;
+
+        pagemap_entry(va, &entry);
+        memcpy(buf, &entry, sizeof entry);
+        return (ssize_t)sizeof entry;
+    }
+    if (use64) {
+        return real_pread64(fd, buf, count, offset);
+    }
+    return real_pread(fd, buf, count, offset);
+}
+
+ssize_t pread(int fd, void *buf, size_t count, off_t offset)
+{
+    return fake_pread(fd, buf, count, offset, 0);
+}
+
+ssize_t pread64(int fd, void *buf, size_t count, off_t offset)
+{
+    return fake_pread(fd, buf, count, offset, 1);
+}
+
+/* --------------------------------------------------------------- close --- */
+
+int close(int fd)
+{
+    static int (*real_close)(int);
+
+    resolve();
+    forget(fd);
+    if (!real_close) {
+        *(void **)(&real_close) = dlsym(RTLD_NEXT, "close");
+    }
+    return real_close(fd);
+}

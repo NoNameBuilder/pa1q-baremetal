@@ -1,12 +1,196 @@
 #!/bin/sh
-# Host test of scanout/drm-uapi.h: sizes and ioctl numbers.
+# Host harness for pa1qscan.
+#
+#   ./scanout/test.sh
+#
+# Two layers:
+#
+#   layout-test.c  every struct size and ioctl number against the published
+#                  DRM UAPI, so a typo cannot reach the phone
+#   fake-drm.c     a DRM card, dma-buf heaps and a pagemap behind LD_PRELOAD,
+#                  so every code path of the tool runs on the host: a
+#                  connected DSI panel, a live CRTC, a dumb buffer that is
+#                  scattered, a heap buffer that is one run, hidden PFNs, a
+#                  busy master and a rejected modeset.
+#
+# Nothing here touches a device. The tool is the same source the phone build
+# compiles; only the kernel behind it is fake.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-out=${TMPDIR:-/dev/shm}
+out=${TMPDIR:-/dev/shm}/pa1qscan-test.$$
+cc=${CC:-cc}
+fail=0
 
 mkdir -p "$out"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -O2 \
-    -o "$out/scanout-layout-test" "$here/layout-test.c"
-"$out/scanout-layout-test"
-rm -f "$out/scanout-layout-test"
+trap 'rm -rf "$out"' EXIT INT TERM
+
+"$cc" -std=c11 -Wall -Wextra -Werror -O2 -o "$out/layout" "$here/layout-test.c"
+"$out/layout" || fail=1
+
+"$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -o "$out/pa1qscan" "$here/scanout.c"
+"$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -shared -o "$out/fake-drm.so" \
+    "$here/fake-drm.c" -ldl
+
+heaps=$out/heaps
+mkdir -p "$heaps"
+for heap in system qcom,system qcom,display qcom,camera; do
+    : > "$heaps/$heap"
+done
+
+# run NAME [ENV=value ...] -- ARGS...
+# The env words are set for the tool only, never for the harness itself.
+run()
+{
+    name=$1
+    shift
+    envs=
+    while [ "$1" != "--" ]; do
+        envs="$envs $1"
+        shift
+    done
+    shift
+    # shellcheck disable=SC2086
+    env LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" $envs \
+        "$out/pa1qscan" "$@" > "$out/$name.log" 2>&1 || true
+}
+
+check()
+{
+    if grep -qF -- "$2" "$out/$1.log"; then
+        echo "scanout: pass: $3"
+    else
+        echo "scanout: FAIL: $3" >&2
+        sed 's/^/    | /' "$out/$1.log" >&2
+        fail=1
+    fi
+}
+
+check_status()
+{
+    want=$2
+    got=$(cat "$out/$1.status")
+    if [ "$got" = "$want" ]; then
+        echo "scanout: pass: $1 exit $want"
+    else
+        echo "scanout: FAIL: $1 exit $got, wanted $want" >&2
+        sed 's/^/    | /' "$out/$1.log" >&2
+        fail=1
+    fi
+}
+
+# run() swallows the status, so re-run the status-sensitive cases through this.
+status_of()
+{
+    name=$1
+    shift
+    envs=
+    while [ "$1" != "--" ]; do
+        envs="$envs $1"
+        shift
+    done
+    shift
+    status=0
+    # shellcheck disable=SC2086
+    env LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" $envs \
+        "$out/pa1qscan" "$@" > "$out/$name.log" 2>&1 || status=$?
+    echo "$status" > "$out/$name.status"
+}
+
+echo "scanout: --- the card answers, the panel is on"
+run query FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
+check query "connector 41 DSI-1 connected mode 1080x2340@120" "query: DSI connector and mode"
+check query "connector 39 DP-1 disconnected" "query: the idle connector is reported"
+check query "panel connector 41 on crtc 69, fb 394, mode 1080x2340" "query: live crtc and fb"
+check query "dma-buf heaps:" "query: heaps are listed"
+check query "qcom,display" "query: qcom,display is listed"
+
+echo "scanout: --- a dumb buffer is linear but scattered"
+run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
+check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4320" "dumb: painted its own buffer"
+check dumb "NOT contiguous" "dumb: reports the scatter"
+check dumb "not one physical run" "dumb: tells the caller XNU cannot use it"
+check dumb "pa1qscan --list-heaps" "dumb: points at the heap path"
+
+echo "scanout: --- a heap buffer is one run, so it is usable"
+status_of heap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status heap 0
+check heap "10183680 bytes, 1088x2340 pitch 4352" "heap: composer geometry"
+check heap "(contiguous)" "heap: one physical run"
+check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
+    "heap: the exact pa1qgo arguments"
+check heap "showing for 0 s" "heap: the timed path runs"
+check heap "the CRTC is released" "heap: says how to get the display back"
+
+echo "scanout: --- a different base address comes back"
+run base FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0x80000000 -- \
+    --paint 0000ff --heap system --seconds 0
+check base "jump with --fb 0x80000000 --fb-row 4352" "base: the PA is the one the heap gave"
+
+echo "scanout: --- a heap that does not exist"
+status_of noheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap nope
+check_status noheap 1
+check noheap "nope: No such file or directory" "noheap: names the missing heap"
+
+echo "scanout: --- SurfaceFlinger still holds master"
+status_of busy FAKE_DRM_MODE=nomaster FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check_status busy 2
+check busy "SET_MASTER: Device or resource busy" "busy: the ioctl error is reported"
+check busy "SurfaceFlinger still owns the display" "busy: the fix is printed"
+
+echo "scanout: --- the PFN is hidden"
+run hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- --paint 0000ff --heap qcom,display
+check hidden "PFNs hidden" "hidden: pagemap is explained"
+check hidden "cannot read the physical address" "hidden: refuses to invent one"
+
+echo "scanout: --- the CRTC refuses a linear primary plane"
+status_of setcrtc FAKE_DRM_MODE=setcrtc-fail FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check_status setcrtc 1
+check setcrtc "SETCRTC: Invalid argument" "setcrtc: the ioctl error is reported"
+
+echo "scanout: --- no connected connector"
+status_of none FAKE_DRM_MODE=none FAKE_DRM_PAGES=contiguous --
+check_status none 1
+check none "connector 41 DSI-1 disconnected" "none: the panel reads disconnected"
+check none "no connected connector with a live CRTC" "none: refuses to modeset"
+
+echo "scanout: --- connected but not bound to an encoder"
+status_of noenc FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous --
+check_status noenc 1
+check noenc "no connected connector with a live CRTC" "noenc: no CRTC to take"
+
+echo "scanout: --- a CRTC with no mode"
+status_of nomode FAKE_DRM_MODE=nomode FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check_status nomode 1
+check nomode "crtc 69 has no mode" "nomode: refuses to invent a mode"
+
+echo "scanout: --- --list-heaps"
+status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
+check_status list 0
+check list "qcom,display" "list: qcom,display"
+check list "qcom,camera" "list: qcom,camera"
+
+echo "scanout: --- --hold keeps the buffer alive"
+LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+    FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+    "$out/pa1qscan" --paint 0000ff --heap qcom,display --hold \
+    > "$out/hold.log" 2>&1 &
+hold_pid=$!
+sleep 2
+kill "$hold_pid" 2>/dev/null || true
+wait "$hold_pid" 2>/dev/null || true
+check hold "holding the scanout; run the jump now" "hold: says it is holding"
+check hold "jump with --fb 0x90000000" "hold: prints the address before holding"
+
+echo "scanout: --- a bad argument"
+status_of badarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --bogus
+check_status badarg 2
+check badarg "unknown argument --bogus" "badarg: rejected"
+
+if [ "$fail" -ne 0 ]; then
+    echo "scanout: FAIL" >&2
+    exit 1
+fi
+echo "scanout: pass"
