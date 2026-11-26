@@ -9,6 +9,7 @@
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees
 # payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C)
 # injector/test-params.sh  the module parameter string pa1qgo builds (host C)
+# scanout/ the DRM UAPI sizes and ioctl numbers pa1qscan sends (host C)
 # kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
 # harness/qemu/test.sh  the real kernel through pa1q_layout(), under QEMU
@@ -26,6 +27,7 @@ fail=0
 "$here/adt/test.sh" || fail=1
 "$here/board/check.sh" || fail=1
 "$here/injector/test-params.sh" || fail=1
+"$here/scanout/test.sh" || fail=1
 "$here/kernel/test.sh" || fail=1
 
 if command -v "${CC:-clang}" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&

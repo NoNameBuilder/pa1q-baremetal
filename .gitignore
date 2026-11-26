@@ -24,3 +24,6 @@ injector/modules.order
 injector/Module.symvers
 injector/.tmp_versions/
 injector/.*.cmd
+
+# The scanout tool (source and build.sh are committed).
+scanout/pa1qscan

@@ -1,0 +1,94 @@
+# scanout: getting XNU's console onto the panel
+
+XNU's arm64 console paints linear pixels through a `Video` block in the
+`boot_args`. On this phone the panel is driven by the DRM/SDE driver, and every
+buffer SurfaceFlinger hands it is UBWC-compressed
+(`modifier=0x0500000000000001` in `/sys/kernel/debug/dri/0/framebuffer`), so
+writing raw pixels into the live scanout would decode as garbage. The tree's
+bootloader splash (`fc800000+45088768`) is not usable either: painting it
+froze the phone on 2026-11-26 and reset it, most likely because the display
+driver had already given those pages back to the allocator.
+
+So the panel needs a buffer that is
+
+1. **linear**, so XNU's 8x16 font decodes, and
+2. **one physically contiguous run**, so XNU's `base + stride` model works,
+3. **owned by the display**, so nothing else writes it,
+4. **not freed** while XNU paints it.
+
+`pa1qscan` builds exactly that. It takes DRM master, allocates a buffer,
+imports it as a framebuffer, points the live CRTC at it, and holds the file
+descriptor open so the pages stay alive across the jump.
+
+## Two buffer sources
+
+* **dumb buffer** (`CREATE_DUMB`): the default. Always accepted, but the pages
+  come from shmem and are almost never contiguous. The tool prints
+  `NOT contiguous` when that happens, which means XNU cannot use it.
+* **dma-buf heap** (`--heap NAME`): the one that matters. A CMA-backed heap
+  returns a single contiguous run. List what the kernel exposes with
+  `--list-heaps`.
+
+The heap geometry copies the composer's own shape (width rounded up to 64 px,
+pitch rounded up to 256 B), which is what the DPU already scans:
+1088x2340, pitch 4352, 10,183,680 bytes.
+
+## Use
+
+```sh
+# 0. what is there (reads only, nothing is changed)
+adb shell su -c '/data/local/tmp/pa1qscan'
+
+# 1. give the display to us: SurfaceFlinger holds DRM master while it runs
+adb shell su -c 'setprop ctl.stop surfaceflinger'
+
+# 2. own the scanout and hold it. The log carries the physical address and the
+#    exact pa1qgo arguments to use. The screen goes blue.
+adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> --hold \
+    >/data/local/tmp/scanout.log 2>&1 &'
+adb shell su -c 'cat /data/local/tmp/scanout.log'
+
+# 3. jump. The module paints the same buffer before it enters the kernel, so a
+#    colour change here proves the address is right.
+adb shell su -c '/data/local/tmp/pa1qgo --image /data/local/tmp/kernel.macho \
+    --adt /data/local/tmp/pa1q.adt --fb <PA> --fb-row <pitch> \
+    --fb-width <width> --fb-height <height> --go'
+```
+
+If the process dies as soon as `adb shell` returns (the pty closing can send
+`SIGHUP`), wrap it in `setsid`:
+
+```sh
+adb shell su -c 'setsid /data/local/tmp/pa1qscan --paint 0000ff --heap <heap> --hold \
+    >/data/local/tmp/scanout.log 2>&1 < /dev/null &'
+```
+
+If the jump never returns (it should not), the recovery is a reboot and a
+reroot, and SurfaceFlinger has to be started again by hand:
+
+```sh
+adb shell su -c 'setprop ctl.start surfaceflinger'
+```
+
+`--seconds N` instead of `--hold` shows the colour for N seconds and then
+exits; it is the no-jump test that the DPU really scans our buffer.
+
+## What each result means
+
+| output | meaning |
+| --- | --- |
+| `SET_MASTER: Device or resource busy` | SurfaceFlinger still owns the display |
+| `SETCRTC: Invalid argument` | SDE refused a linear primary plane at this mode |
+| `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
+| `(NOT contiguous)` | this source cannot be used; try a CMA heap |
+| `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
+
+## Limits
+
+* Nothing outside the buffer this tool allocates is written.
+* The tool never touches the splash region, the window, or any partition.
+* If the CRTC keeps scanning a buffer whose pages were freed, the panel shows
+  whatever the allocator put there. `--hold` is what prevents that, which is
+  why the jump is always made while the process is alive.
+* `scanout/test.sh` checks every struct size and ioctl number against the
+  published DRM UAPI on the host, so a typo cannot reach the phone.
