@@ -310,11 +310,15 @@ static int card_connector(struct drm_mode_get_connector *conn)
     conn->mm_width = 71;
     conn->mm_height = 154;
     conn->count_props = CONNECTOR_PROPS;
+    if (strcmp(mode, "nomode") == 0) {
+        conn->count_modes = 0;
+        return 0;
+    }
     if (conn->modes_ptr && conn->count_modes >= 1) {
-        struct drm_mode_modeinfo mode;
+        struct drm_mode_modeinfo info;
 
-        fill_mode(&mode);
-        memcpy((void *)(uintptr_t)conn->modes_ptr, &mode, sizeof mode);
+        fill_mode(&info);
+        memcpy((void *)(uintptr_t)conn->modes_ptr, &info, sizeof info);
     }
     conn->count_modes = 1;
     return 0;
@@ -340,13 +344,19 @@ static int card_crtc(struct drm_mode_crtc *crtc)
         errno = ENOENT;
         return -1;
     }
-    /* "none" and "nomode" leave every CRTC unusable. */
-    if (strcmp(mode, "nomode") != 0 && strcmp(mode, "none") != 0) {
-        crtc->mode_valid = 1;
-        fill_mode(&crtc->mode);
-    }
-    crtc->fb_id = LIVE_FB;
     crtc->gamma_size = 0;
+    /*
+     * "nomode" and "none" leave the CRTC off with nothing to program;
+     * "crtc-off" is the composer-stopped case: the CRTC is off but the panel
+     * still advertises its mode.
+     */
+    if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
+        strcmp(mode, "crtc-off") == 0) {
+        return 0;
+    }
+    crtc->mode_valid = 1;
+    fill_mode(&crtc->mode);
+    crtc->fb_id = LIVE_FB;
     return 0;
 }
 

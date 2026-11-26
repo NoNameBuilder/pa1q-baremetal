@@ -151,7 +151,7 @@ status_of busy FAKE_DRM_MODE=nomaster FAKE_DRM_PAGES=contiguous -- --paint 0000f
 check_status busy 2
 check busy "SET_MASTER: Device or resource busy" "busy: the ioctl error is reported"
 check busy "another process holds DRM master" "busy: names the real problem"
-check busy "setprop ctl.stop vendor.display.composer" "busy: the composer, not SurfaceFlinger"
+check busy "setprop ctl.stop vendor.qti.hardware.display.composer" "busy: names the composer service"
 
 echo "scanout: --- the PFN is hidden"
 run hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- --paint 0000ff --heap qcom,display
@@ -183,6 +183,18 @@ echo "scanout: --- a CRTC with no mode"
 status_of nomode FAKE_DRM_MODE=nomode FAKE_DRM_PAGES=contiguous -- --paint 0000ff
 check_status nomode 1
 check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refused"
+
+echo "scanout: --- the composer is stopped, so the CRTC is off but the panel is not"
+run crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
+check crtcoffquery "panel connector 41 on crtc 69, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+    "crtcoff: the query borrows the panel's mode"
+status_of crtcoff FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status crtcoff 0
+check crtcoff "crtc 69 is off; programming the panel's mode 1080x2340@120" \
+    "crtcoff: says the CRTC was off"
+check crtcoff "painted 0000ff into fb 501" "crtcoff: the modeset went through"
+check crtcoff "(contiguous)" "crtcoff: the buffer is still usable"
 
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps

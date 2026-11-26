@@ -43,14 +43,29 @@ Taking a CRTC without a connector is legal; `SETCRTC` then leaves the connector
 list alone. `no connector bound; crtc N` in the output means the fallback was
 used.
 
+Stopping the composer turns the display off, so the CRTC comes back with
+`mode_valid = 0`. That is not a dead end: the panel still advertises the timing
+it was built for, and the tool programs that. It says so:
+`crtc 203 is off; programming the panel's mode 1080x2340@120 (…xcmdHS)`.
+
+## Who holds DRM master
+
+`/sys/kernel/debug/dri/0/clients` is the answer on this phone, and it is not
+SurfaceFlinger: `vendor.qti.hard` (the composer HAL,
+`vendor.qti.hardware.display.composer`) keeps master even with SurfaceFlinger
+stopped. `SET_MASTER` therefore needs the composer stopped, which turns the
+panel off until the `SETCRTC` below turns it back on.
+
 ## Use
 
 ```sh
 # 0. what is there (reads only, nothing is changed)
 adb shell su -c '/data/local/tmp/pa1qscan'
 
-# 1. give the display to us: SurfaceFlinger holds DRM master while it runs
+# 1. give the display to us. SurfaceFlinger first, then the composer, which
+#    is the process that actually holds master.
 adb shell su -c 'setprop ctl.stop surfaceflinger'
+adb shell su -c 'setprop ctl.stop vendor.qti.hardware.display.composer'
 
 # 2. own the scanout and hold it. The log carries the physical address and the
 #    exact pa1qgo arguments to use. The screen goes blue.
@@ -74,9 +89,10 @@ adb shell su -c 'setsid /data/local/tmp/pa1qscan --paint 0000ff --heap <heap> --
 ```
 
 If the jump never returns (it should not), the recovery is a reboot and a
-reroot, and SurfaceFlinger has to be started again by hand:
+reroot, and the display has to be started again by hand:
 
 ```sh
+adb shell su -c 'setprop ctl.start vendor.qti.hardware.display.composer'
 adb shell su -c 'setprop ctl.start surfaceflinger'
 ```
 
@@ -87,10 +103,11 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 
 | output | meaning |
 | --- | --- |
-| `SET_MASTER: Device or resource busy` | SurfaceFlinger still owns the display |
-| `SETCRTC: Invalid argument` | SDE refused a linear primary plane at this mode |
-| `no CRTC with a valid mode` | nothing on the display has a mode; the panel is off |
+| `SET_MASTER: Device or resource busy` | the composer HAL still owns the display; see `clients` |
+| `SETCRTC: Invalid argument` | SDE refused a linear primary plane at this mode; nothing changed |
+| `no CRTC with a valid mode` | neither the CRTC nor the panel has a mode; the display is off |
 | `no connector bound; crtc N` | the connector has no encoder, so the CRTC was taken directly |
+| `crtc N is off; programming the panel's mode` | the composer was stopped; the panel's own timing is used |
 | `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
 | `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
@@ -107,7 +124,8 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   connector with no encoder, a scattered dumb buffer, a contiguous heap buffer
   with the exact `pa1qgo` arguments, a different base address, a missing heap,
   a busy master, hidden PFNs, a CRTC that rejects the modeset, no connector, no
-  mode, `--list-heaps`, `--hold` and a bad argument.
+  mode, a CRTC that is off with the panel's mode still advertised (the
+  composer-stopped case), `--list-heaps`, `--hold` and a bad argument.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.

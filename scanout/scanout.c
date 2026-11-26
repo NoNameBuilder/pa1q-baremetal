@@ -16,11 +16,15 @@
  *   pa1qscan --paint 0000ff --hold       ... and stay alive, for the jump
  *   pa1qscan --list-heaps        what /dev/dma_heap offers
  *
- * --paint needs DRM master, which SurfaceFlinger holds while it runs. Stop it
- * first, and start it again afterwards:
+ * --paint needs DRM master. On this phone that is the composer HAL, not
+ * SurfaceFlinger (check /sys/kernel/debug/dri/0/clients), and stopping it
+ * turns the display off. That is fine: the panel keeps its mode, and the
+ * SETCRTC below programs it again.
  *
  *   setprop ctl.stop surfaceflinger
+ *   setprop ctl.stop vendor.qti.hardware.display.composer
  *   pa1qscan --paint 0000ff --heap <cma heap>
+ *   setprop ctl.start vendor.qti.hardware.display.composer
  *   setprop ctl.start surfaceflinger
  *
  * Nothing is written outside the buffer this tool allocates. If the modeset
@@ -76,6 +80,15 @@ static const char *connector_type_name(uint32_t type)
     case 19: return "SPI";
     case 20: return "USB";
     default: return "?";
+    }
+}
+
+static const char *connection_name(uint32_t connection)
+{
+    switch (connection) {
+    case 1: return "connected";
+    case 2: return "disconnected";
+    default: return "unknown";
     }
 }
 
@@ -154,15 +167,18 @@ static int get_encoder_crtc(int fd, uint32_t encoder_id, uint32_t *crtc_id)
 /*
  * What the tool needs is the CRTC that is actually scanning, not a connector
  * record. The connector is the preferred way to find it, but it can be
- * unhelpful: without DRM master its status reads unknown, and a panel that the
- * composer drives with atomic commits may not be bound to an encoder at all.
- * So: prefer the panel's connector, then any CRTC that has a live framebuffer,
- * then any CRTC with a valid mode. Taking a CRTC without a connector is legal;
- * SETCRTC just leaves the connector list alone.
+ * unhelpful: without DRM master its status reads unknown, a panel that the
+ * composer drives with atomic commits may not be bound to an encoder at all,
+ * and with the composer stopped the CRTC is off and reports no mode. In that
+ * last case the panel's own mode list still has the timing, so the CRTC is
+ * programmed with it -- that is the whole point of taking the display over.
+ * Taking a CRTC without a connector is legal; SETCRTC then leaves the
+ * connector list alone.
  */
 struct panel {
     uint32_t connector_id; /* 0 when the CRTC was taken without a connector */
     uint32_t crtc_id;
+    int mode_from_connector; /* the CRTC was off; the panel's mode was used */
     struct drm_mode_crtc crtc;
 };
 
@@ -187,8 +203,19 @@ static int pick_panel(int fd, const struct connector *conns, int count,
         if (get_encoder_crtc(fd, conns[index].encoder_id, &crtc) < 0 || !crtc) {
             continue;
         }
-        if (get_crtc(fd, crtc, &out->crtc) < 0 || !out->crtc.mode_valid) {
+        if (get_crtc(fd, crtc, &out->crtc) < 0) {
             continue;
+        }
+        if (!out->crtc.mode_valid) {
+            /*
+             * The display is off, which is what stopping the composer does.
+             * The panel still advertises the timing it was built for.
+             */
+            if (!conns[index].count_modes) {
+                continue;
+            }
+            out->crtc.mode = conns[index].mode;
+            out->mode_from_connector = 1;
         }
         out->connector_id = conns[index].id;
         out->crtc_id = crtc;
@@ -219,10 +246,48 @@ static int pick_panel(int fd, const struct connector *conns, int count,
     return 0;
 }
 
+/*
+ * A mode name is only worth printing when it says something the numbers do
+ * not: the phone's DSI mode is "1080x2340x120xcmdHS", where "cmdHS" is the
+ * interesting part. A name made only of digits and separators is noise.
+ */
+static int name_adds_info(const char *name)
+{
+    for (; *name; name++) {
+        char c = *name;
+
+        if (!((c >= '0' && c <= '9') || c == 'x' || c == '@' || c == '.')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void print_mode(const struct drm_mode_modeinfo *mode)
 {
-    printf("%ux%u@%u%s", mode->hdisplay, mode->vdisplay, mode->vrefresh,
-           mode->name[0] ? mode->name : "");
+    printf("%ux%u@%u", mode->hdisplay, mode->vdisplay, mode->vrefresh);
+    if (mode->name[0] && name_adds_info(mode->name)) {
+        printf(" (%s)", mode->name);
+    }
+}
+
+static void report_connectors(const struct connector *conns, int count)
+{
+    int index;
+
+    for (index = 0; index < count; index++) {
+        printf("pa1qscan: connector %u %s-%u %s", conns[index].id,
+               connector_type_name(conns[index].type), conns[index].type_id,
+               connection_name(conns[index].connection));
+        if (conns[index].count_modes) {
+            printf(" mode ");
+            print_mode(&conns[index].mode);
+            if (conns[index].count_modes > 1) {
+                printf(" (+%u)", conns[index].count_modes - 1);
+            }
+        }
+        printf("\n");
+    }
 }
 
 static int cmd_query(int fd)
@@ -269,21 +334,9 @@ static int cmd_query(int fd)
                    strerror(errno));
             memset(&conns[index], 0, sizeof conns[index]);
             conns[index].id = connector_ids[index];
-            continue;
         }
-        printf("pa1qscan: connector %u %s-%u %s", conns[index].id,
-               connector_type_name(conns[index].type), conns[index].type_id,
-               conns[index].connection == DRM_MODE_CONNECTED ? "connected"
-                                                             : "disconnected");
-        if (conns[index].count_modes) {
-            printf(" mode ");
-            print_mode(&conns[index].mode);
-            if (conns[index].count_modes > 1) {
-                printf(" (+%u)", conns[index].count_modes - 1);
-            }
-        }
-        printf("\n");
     }
+    report_connectors(conns, count);
 
     if (pick_panel(fd, conns, count, crtc_ids, crtc_count, &panel) < 0) {
         printf("pa1qscan: no CRTC with a valid mode\n");
@@ -297,7 +350,9 @@ static int cmd_query(int fd)
                panel.crtc_id, panel.crtc.fb_id);
     }
     print_mode(&panel.crtc.mode);
-    printf("\n");
+    printf("%s\n", panel.mode_from_connector
+                       ? " (crtc off; the panel's mode would be programmed)"
+                       : "");
     return 0;
 }
 
@@ -564,15 +619,24 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     if (pick_panel(fd, conns, (int)res.count_connectors, crtc_ids,
                    res.count_crtcs, &panel) < 0) {
         fprintf(stderr, "pa1qscan: no CRTC with a valid mode\n");
+        report_connectors(conns, (int)res.count_connectors);
         return 1;
     }
     if (!panel.crtc.mode.hdisplay || !panel.crtc.mode.vdisplay) {
         fprintf(stderr, "pa1qscan: crtc %u has no mode\n", panel.crtc_id);
+        report_connectors(conns, (int)res.count_connectors);
         return 1;
     }
     // The live mode, not the connector's first mode: they can differ, and
-    // SETCRTC must not change the timing under the panel.
+    // SETCRTC must not change the timing under the panel. With the composer
+    // stopped the CRTC is off, so the panel's mode is the only one there is.
     mode = panel.crtc.mode;
+    if (panel.mode_from_connector) {
+        printf("pa1qscan: crtc %u is off; programming the panel's mode ",
+               panel.crtc_id);
+        print_mode(&mode);
+        printf("\n");
+    }
 
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
         fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
@@ -585,9 +649,11 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
             fprintf(stderr,
                     "pa1qscan: another process holds DRM master.\n"
                     "  cat /sys/kernel/debug/dri/0/clients\n"
-                    "  setprop ctl.stop vendor.display.composer\n"
+                    "  setprop ctl.stop surfaceflinger\n"
+                    "  setprop ctl.stop vendor.qti.hardware.display.composer\n"
                     "  pa1qscan --paint %06x%s\n"
-                    "  setprop ctl.start vendor.display.composer\n",
+                    "  setprop ctl.start vendor.qti.hardware.display.composer\n"
+                    "  setprop ctl.start surfaceflinger\n",
                     color, hold ? " --hold" : "");
         }
         return 2;
@@ -616,7 +682,17 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     panel.crtc.mode_valid = 1;
     panel.crtc.mode = mode;
     if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &panel.crtc) < 0) {
-        fprintf(stderr, "pa1qscan: SETCRTC: %s\n", strerror(errno));
+        int error = errno;
+
+        fprintf(stderr, "pa1qscan: SETCRTC: %s\n", strerror(error));
+        fprintf(stderr, "pa1qscan: crtc %u, fb %u, %ux%u pitch %u, "
+                        "XRGB8888 linear\n",
+                panel.crtc_id, surface.fb_id, surface.width, surface.height,
+                surface.pitch);
+        if (error == EINVAL) {
+            fprintf(stderr, "pa1qscan: the CRTC refused a linear primary "
+                            "plane at this mode; the screen was not changed\n");
+        }
         return 1;
     }
 
@@ -656,8 +732,9 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     printf("pa1qscan: showing for %u s\n", seconds);
     fflush(stdout);
     sleep(seconds);
-    printf("pa1qscan: done; the CRTC is released with this process. "
-           "setprop ctl.start surfaceflinger\n");
+    printf("pa1qscan: done; the CRTC is released with this process.\n"
+           "  setprop ctl.start vendor.qti.hardware.display.composer\n"
+           "  setprop ctl.start surfaceflinger\n");
     return 0;
 }
 
