@@ -48,11 +48,12 @@ int main(void)
         .fb_depth = "32",
         .cmdline = "-v",
         .go = 0,
+        .bar = 0,
     };
     const unsigned long values[] = {
         p.image, p.image_len, p.adt, p.adt_len, p.trust, p.trust_len,
         p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_row,
-        p.fb_width, p.fb_height, 0, 0, p.go, /* fb_depth and cmdline below */
+        p.fb_width, p.fb_height, 0, 0, p.go, p.bar, /* fb_depth and cmdline are text */
     };
     char params[900];
     char small[8];

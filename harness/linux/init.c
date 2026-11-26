@@ -1,5 +1,6 @@
 // Minimal init for the Linux-kernel harness. It is PID 1 in a throwaway
-// initramfs: mount the filesystems pa1qgo reads, run the dry run, then print
+// initramfs: mount the filesystems pa1qgo reads, run the dry run (or the
+// no-jump bar test when the kernel command line says pa1q_bar=1), then print
 // the kernel records that matter and power the machine off.
 //
 // It is deliberately small and dependency-free: a static aarch64 binary, no
@@ -36,7 +37,27 @@ static void mount_one(const char *source, const char *target, const char *type)
     }
 }
 
-static int run_dry_run(void)
+static int cmdline_has(const char *needle)
+{
+    char buffer[1024];
+    ssize_t bytes;
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    int found;
+
+    if (fd < 0) {
+        return 0;
+    }
+    bytes = read(fd, buffer, sizeof buffer - 1);
+    close(fd);
+    if (bytes <= 0) {
+        return 0;
+    }
+    buffer[bytes] = '\0';
+    found = strstr(buffer, needle) != NULL;
+    return found;
+}
+
+static int run_loader(int bar)
 {
     pid_t pid = fork();
     int status = 0;
@@ -46,9 +67,16 @@ static int run_dry_run(void)
         return -1;
     }
     if (pid == 0) {
-        char *const argv[] = {
+        char *const dry[] = {
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt", NULL,
         };
+        // A framebuffer inside QEMU's RAM: the phone's splash address is not
+        // backed here. The module still takes the same paint path.
+        char *const paint[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
+            "--fb", "0x50000000", "--bar", NULL,
+        };
+        char *const *argv = bar ? paint : dry;
         char *const envp[] = { "PATH=/", "HOME=/", NULL };
 
         execve(argv[0], argv, envp);
@@ -104,6 +132,7 @@ static void dump_klog(void)
 
 int main(void)
 {
+    int bar;
     int rc;
 
     say("harness: init\n");
@@ -111,8 +140,9 @@ int main(void)
     mount_one("sysfs", "/sys", "sysfs");
     mount_one("devtmpfs", "/dev", "devtmpfs");
 
-    say("harness: dry run begins\n");
-    rc = run_dry_run();
+    bar = cmdline_has("pa1q_bar=1");
+    say(bar ? "harness: bar test begins\n" : "harness: dry run begins\n");
+    rc = run_loader(bar);
     printf("harness: pa1qgo rc=%d\n", rc);
     dump_klog();
     say("harness: done\n");

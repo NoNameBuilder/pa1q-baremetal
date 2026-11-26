@@ -62,7 +62,9 @@ static void usage(const char *program)
             "                      bootloader's splash region, from the tree)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default -v)\n"
-            "  --go                park the CPUs and enter the stub\n",
+            "  --go                park the CPUs and enter the stub\n"
+            "  --bar               paint the framebuffer bar and return; no\n"
+            "                      window, no CPU parked, no jump (no reboot)\n",
             program);
 }
 
@@ -304,6 +306,7 @@ int main(int argc, char **argv)
     const char *fb_depth = NULL;
     const char *cmdline = "-v";
     int go = 0;
+    int bar = 0;
     int status;
     int attempt;
     char params[900];
@@ -315,6 +318,10 @@ int main(int argc, char **argv)
 
         if (!strcmp(arg, "--go")) {
             go = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--bar")) {
+            bar = 1;
             continue;
         }
         if (!value) {
@@ -389,6 +396,7 @@ int main(int argc, char **argv)
             .fb_depth = fb_depth ? fb_depth : "0",
             .cmdline = cmdline,
             .go = (unsigned long)go,
+            .bar = (unsigned long)bar,
         };
 
         if (handoff_params_format(params, sizeof params, &p) < 0) {
@@ -398,7 +406,7 @@ int main(int argc, char **argv)
     }
 
     printf("pa1qgo: %s, image %zu bytes, adt %zu bytes%s\n", MOD_NAME, image.len,
-           adt.len, go ? ", ARMED" : ", dry run");
+           adt.len, go ? ", ARMED" : bar ? ", bar only" : ", dry run");
     fflush(stdout);
 
     meminfo("memory before:");

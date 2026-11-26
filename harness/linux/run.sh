@@ -24,6 +24,7 @@
 #   PA1Q_MODULE       injector/pa1q_handoff.ko with the phone image, else
 #                     out/pa1q_handoff.ko from build-module.sh
 #   PA1Q_MEM          guest RAM in MiB (2048)
+#   PA1Q_BAR          1 runs the no-jump bar test instead of the dry run
 #   LINUX_BOOT_SECONDS  wall clock limit (180)
 #   KEEP              1 keeps out/boot for inspection
 #
@@ -57,6 +58,7 @@ fi
 qemu=${QEMU:-qemu-system-aarch64}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 mem=${PA1Q_MEM:-2048}
+bar=${PA1Q_BAR:-0}
 seconds=${LINUX_BOOT_SECONDS:-180}
 keep=${KEEP:-0}
 out=${OUT:-"$here/out"}
@@ -101,12 +103,16 @@ else
 fi
 echo "linux-boot: image $image (patched=$patch)"
 
+append="console=ttyAMA0 earlycon=pl011,0x9000000 nokaslr rdinit=/init panic=-1"
+if [ "$bar" = 1 ]; then
+    append="$append pa1q_bar=1"
+fi
 set +e
 timeout "$seconds" "$qemu" \
     -M virt,gic-version=3 -cpu max -smp 4 -m "$mem" \
     -kernel "$work/kernel.qemu" -initrd "$work/initramfs.cpio.gz" \
     -nographic -no-reboot \
-    -append "console=ttyAMA0 earlycon=pl011,0x9000000 nokaslr rdinit=/init panic=-1" \
+    -append "$append" \
     > "$work/qemu.log" 2>&1
 set -e
 
@@ -120,18 +126,32 @@ fail()
 
 grep -q 'harness: pa1qgo rc=0' "$work/qemu.log" ||
     fail "the loader did not return 0"
-grep -q 'pa1q: go=0:' "$work/qemu.log" ||
-    fail "the module did not reach its dry-run return"
-grep -q 'nothing written, no CPU parked' "$work/qemu.log" ||
-    fail "the dry run did not report a clean return"
-grep -q 'pa1q: window ' "$work/qemu.log" ||
-    fail "the module did not claim a window"
+if [ "$bar" = 1 ]; then
+    grep -q 'pa1q: bar=1: painted ' "$work/qemu.log" ||
+        fail "the module did not paint the bar"
+    grep -q 'nothing else written, no CPU parked' "$work/qemu.log" ||
+        fail "the bar path did not report a clean return"
+    if grep -q 'pa1q: window ' "$work/qemu.log"; then
+        fail "the bar path claimed a window"
+    fi
+else
+    grep -q 'pa1q: go=0:' "$work/qemu.log" ||
+        fail "the module did not reach its dry-run return"
+    grep -q 'nothing written, no CPU parked' "$work/qemu.log" ||
+        fail "the dry run did not report a clean return"
+    grep -q 'pa1q: window ' "$work/qemu.log" ||
+        fail "the module did not claim a window"
+fi
 if grep -Eq 'Kernel panic|Internal error|BUG:|KASAN:|Call trace:' "$work/qemu.log"; then
     fail "the kernel reported a fault"
 fi
 
-window=$(grep -m1 'pa1q: window ' "$work/qemu.log")
-echo "linux-boot: pass: $window"
+if [ "$bar" = 1 ]; then
+    line=$(grep -m1 'pa1q: bar=1: painted ' "$work/qemu.log")
+else
+    line=$(grep -m1 'pa1q: window ' "$work/qemu.log")
+fi
+echo "linux-boot: pass: $line"
 
 if [ "$keep" = 1 ]; then
     echo "linux-boot: kept $work"

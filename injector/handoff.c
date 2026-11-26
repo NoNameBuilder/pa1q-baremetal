@@ -34,6 +34,11 @@
  *                                  panel)
  *   cmdline="..."                  boot-args (default "-v")
  *   go=1                           park the CPUs and enter the stub
+ *   bar=1                          paint the bar through the framebuffer and
+ *                                  return; no window, no CPU parked, no jump.
+ *                                  This is the scanout test that needs no
+ *                                  reboot: if the panel turns blue, the DPU is
+ *                                  still reading the splash region.
  */
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -80,6 +85,7 @@ static unsigned long fb_height;
 static unsigned long fb_depth;
 static char *cmdline = (char *)"-v";
 static unsigned int go;
+static unsigned int bar;
 
 module_param_named(image, image_ptr, ulong, 0444);
 module_param_named(image_len, image_len, ulong, 0444);
@@ -98,6 +104,7 @@ module_param_named(fb_height, fb_height, ulong, 0444);
 module_param_named(fb_depth, fb_depth, ulong, 0444);
 module_param(cmdline, charp, 0444);
 module_param(go, uint, 0444);
+module_param(bar, uint, 0444);
 
 typedef unsigned long (*kln_t)(const char *);
 
@@ -717,6 +724,17 @@ static void halt(void)
     }
 }
 
+// dcache_clean_inval_poc() is an assembly alias (SYM_FUNC_ALIAS, not
+// SYM_TYPED_FUNC_START) with no kCFI type preamble. Calling it through the
+// kallsyms pointer makes kCFI compare the call site's type against whatever
+// bytes precede the alias and panic: "CFI failure ... target:
+// dcache_clean_inval_poc". The prototype itself is correct (asm/cacheflush.h);
+// __nocfi drops the check for this one call.
+static __nocfi void clean_poc_range(unsigned long start, unsigned long end)
+{
+    clean_poc(start, end);
+}
+
 // Android arms the Gunyah primary-VM watchdog through gh_virt_wdt.ko
 // (qcom_wdt_core.ko: bark 20000 ms, bite 23000 ms, pet every 9360 ms). Once the
 // CPUs are parked and the jump is next, nothing can pet it: a kernel that hangs
@@ -808,6 +826,10 @@ static int __init pa1q_handoff_init(void)
     if (stub_img_len == 0 || stub_img_len > PA1Q_PAGE) {
         pr_err("pa1q: the embedded stub is %u bytes, not 1..%u\n",
                (unsigned)stub_img_len, (unsigned)PA1Q_PAGE);
+        return -EINVAL;
+    }
+    if (bar && go) {
+        pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
     if (register_kprobe(&kp) < 0) {
@@ -929,6 +951,37 @@ static int __init pa1q_handoff_init(void)
         }
         pa1q_video_boot_args(&frame, video);
     }
+
+    // The scanout test: paint the bar and return before any window work, so
+    // the phone keeps running Linux and the user does not have to reroot. If
+    // the panel turns blue, the DPU still scans the splash region, and XNU's
+    // console would be visible there; if it stays as it was, the DPU is
+    // scanning Android's buffer and no amount of XNU painting can show up.
+    if (bar) {
+        if (!fb_pa || !fb_bytes) {
+            pr_err("pa1q: bar=1 but there is no framebuffer\n");
+            status = -ENODEV;
+            goto out;
+        }
+        // WB, not the go path's WC: a harness framebuffer inside System RAM
+        // cannot take a WC mapping, and the clean below makes the writes
+        // visible to the DPU just the same.
+        fb_va = memremap(fb_pa, fb_bytes, MEMREMAP_WB);
+        if (!fb_va) {
+            pr_err("pa1q: framebuffer %lx is not mappable\n", (unsigned long)fb_pa);
+            status = -ENOMEM;
+            goto out;
+        }
+        paint_bar(fb_va, fb_row, fb_height);
+        clean_poc_range((unsigned long)fb_va, (unsigned long)fb_va + fb_bytes);
+        memunmap(fb_va);
+        fb_va = NULL;
+        pr_info("pa1q: bar=1: painted %lx+%llu, nothing else written, no CPU parked\n",
+                (unsigned long)fb_pa, (unsigned long long)fb_bytes);
+        status = 0;
+        goto out;
+    }
+
     if (window_force) {
         base = window_force;
         if (base < start || (base & (PA1Q_BLOCK - 1))) {
@@ -1120,7 +1173,7 @@ static int __init pa1q_handoff_init(void)
     // dirty line the page's previous owner left could be evicted over it once
     // the caches come back on. Zero and clean it here, before the CPUs stop.
     memset(page_address(stack_page), 0, PA1Q_STACK_BYTES);
-    clean_poc((unsigned long)page_address(stack_page),
+    clean_poc_range((unsigned long)page_address(stack_page),
               (unsigned long)page_address(stack_page) + PA1Q_STACK_BYTES);
 
     window_va = memremap(base, size, MEMREMAP_WB);
@@ -1206,8 +1259,8 @@ static int __init pa1q_handoff_init(void)
     // I-cache must not. Clean to the point of coherency and drop every fetched
     // instruction, then the stub only has to keep the MMU on long enough to
     // branch.
-    clean_poc((unsigned long)window_va, (unsigned long)window_va + layout.used);
-    clean_poc((unsigned long)window_va + need - PA1Q_PAGE,
+    clean_poc_range((unsigned long)window_va, (unsigned long)window_va + layout.used);
+    clean_poc_range((unsigned long)window_va + need - PA1Q_PAGE,
               (unsigned long)window_va + need);
     asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
 
