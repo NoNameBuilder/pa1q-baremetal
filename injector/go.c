@@ -292,6 +292,12 @@ static int load_module(const void *image, size_t image_len, const char *params)
 
 int main(int argc, char **argv)
 {
+    // The device can go away mid-load (a kernel oops, a watchdog, a reboot),
+    // and a pipe to adb is block-buffered: without this the last line the
+    // phone printed before it died is lost, which is exactly the line that
+    // says where it died.
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     struct input image = {0}, adt = {0}, trust = {0}, ramdisk = {0};
     unsigned long window = 0, ram_end = 0, fb = 0;
     unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
@@ -403,6 +409,7 @@ int main(int argc, char **argv)
             sleep(1);
         }
         reclaim();
+        printf("pa1qgo: loading the module (attempt %d)\n", attempt + 1);
         status = load_module(go_img, go_img_len, params);
         if (status == 0) {
             printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");

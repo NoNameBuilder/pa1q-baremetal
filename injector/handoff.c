@@ -1022,13 +1022,6 @@ static int __init pa1q_handoff_init(void)
     }
     stack_pa = page_to_phys(stack_page);
     stack_top = stack_pa + PA1Q_STACK_BYTES;
-    // XNU's entry may use this page before it installs its own stack, with the
-    // caches off. Zero it and write the lines back: a dirty line the previous
-    // owner left could otherwise be evicted over the stack once the caches are
-    // on again.
-    memset(page_address(stack_page), 0, PA1Q_STACK_BYTES);
-    clean_poc((unsigned long)page_address(stack_page),
-              (unsigned long)page_address(stack_page) + PA1Q_STACK_BYTES);
 
     // The window is out of the allocator now, so the buffers below cannot
     // fragment it. Copy them in, then lay the whole thing out once in scratch:
