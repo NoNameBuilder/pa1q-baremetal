@@ -577,11 +577,17 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
         fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
         if (errno == EBUSY) {
+            /*
+             * On this phone SurfaceFlinger is not the master: the composer
+             * HAL is, and it keeps it while SurfaceFlinger is stopped. The
+             * clients file names whoever holds it.
+             */
             fprintf(stderr,
-                    "pa1qscan: SurfaceFlinger still owns the display.\n"
-                    "  setprop ctl.stop surfaceflinger\n"
+                    "pa1qscan: another process holds DRM master.\n"
+                    "  cat /sys/kernel/debug/dri/0/clients\n"
+                    "  setprop ctl.stop vendor.display.composer\n"
                     "  pa1qscan --paint %06x%s\n"
-                    "  setprop ctl.start surfaceflinger\n",
+                    "  setprop ctl.start vendor.display.composer\n",
                     color, hold ? " --hold" : "");
         }
         return 2;

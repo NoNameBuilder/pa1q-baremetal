@@ -150,7 +150,8 @@ echo "scanout: --- SurfaceFlinger still holds master"
 status_of busy FAKE_DRM_MODE=nomaster FAKE_DRM_PAGES=contiguous -- --paint 0000ff
 check_status busy 2
 check busy "SET_MASTER: Device or resource busy" "busy: the ioctl error is reported"
-check busy "SurfaceFlinger still owns the display" "busy: the fix is printed"
+check busy "another process holds DRM master" "busy: names the real problem"
+check busy "setprop ctl.stop vendor.display.composer" "busy: the composer, not SurfaceFlinger"
 
 echo "scanout: --- the PFN is hidden"
 run hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- --paint 0000ff --heap qcom,display
