@@ -302,15 +302,19 @@ static void check_window(const struct expected *e)
           args->deviceTreeLength, (unsigned long long)e->adt_size);
 
     // 3. Video is the frame the module painted and the map extended to.
-    CHECK(args->Video.v_baseAddr == e->fb_pa, "Video.v_baseAddr %lx, framebuffer %llx",
+    CHECK((args->Video.v_baseAddr & ~1ul) == e->fb_pa,
+          "Video.v_baseAddr %lx, framebuffer %llx",
           args->Video.v_baseAddr, (unsigned long long)e->fb_pa);
-    CHECK(args->Video.v_display == 1, "Video.v_display %lu", args->Video.v_display);
+    CHECK((args->Video.v_baseAddr & 1) != 0,
+          "Video.v_baseAddr is not marked physical");
+    CHECK(args->Video.v_display == 0, "Video.v_display %lu", args->Video.v_display);
     CHECK(args->Video.v_rowBytes == video->row_bytes, "Video.v_rowBytes %lu, expected %llu",
           args->Video.v_rowBytes, (unsigned long long)video->row_bytes);
     CHECK(args->Video.v_width == video->width, "Video.v_width %lu", args->Video.v_width);
     CHECK(args->Video.v_height == video->height, "Video.v_height %lu", args->Video.v_height);
     CHECK(args->Video.v_depth == video->depth, "Video.v_depth %lu", args->Video.v_depth);
-    CHECK(args->Video.v_baseAddr + args->Video.v_rowBytes * args->Video.v_height <=
+    CHECK((args->Video.v_baseAddr & ~1ul) +
+          args->Video.v_rowBytes * args->Video.v_height <=
           e->fb_pa + e->fb_bytes, "one frame runs past the splash region");
     CHECK(args->machineType == 0, "machineType %u", args->machineType);
     CHECK(args->bootFlags == 0, "bootFlags %llx", (unsigned long long)args->bootFlags);

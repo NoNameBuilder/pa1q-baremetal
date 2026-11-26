@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 
+#include "pa1q_video.h"
 #include "pa1q_window.h"
 
 static uint8_t *read_file(const char *path, uint64_t *size) {
@@ -126,6 +127,7 @@ int main(int argc, char **argv) {
     uint64_t phys_base = 0;
     uint64_t need;
     uint64_t video[6] = { 0, 0, 0, 0, 0, 0 };
+    const char *video_env = getenv("PA1Q_VIDEO");
     const char *command_line = "-v serial=0 debug=0x14e";
     struct pa1q_window layout;
     struct pa1q_kernel parsed;
@@ -149,6 +151,26 @@ int main(int argc, char **argv) {
         parse_size(argv[5], &window_size) != 0) {
         fprintf(stderr, "load: bad window base or size\n");
         return 2;
+    }
+
+    // An optional linear framebuffer, handed to the kernel exactly as the
+    // module does: the Video block the module builds, not a test-only variant.
+    if (video_env && *video_env) {
+        struct pa1q_video_request request;
+        struct pa1q_video frame;
+        uint64_t video_pa;
+
+        if (parse_size(video_env, &video_pa) != 0 || video_pa == 0) {
+            fprintf(stderr, "load: bad PA1Q_VIDEO\n");
+            return 2;
+        }
+        memset(&request, 0, sizeof(request));
+        request.address = video_pa;
+        if (pa1q_video_setup(&request, &frame) != PA1Q_VIDEO_OK) {
+            fprintf(stderr, "load: the video request is invalid\n");
+            return 1;
+        }
+        pa1q_video_boot_args(&frame, video);
     }
 
     image = read_file(kernel_path, &image_size);

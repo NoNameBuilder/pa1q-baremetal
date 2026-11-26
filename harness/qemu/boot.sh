@@ -19,7 +19,8 @@
 # only with sheng-smp=1, so the default run stays on one CPU.
 #
 # Environment: BOOT_SECONDS (30), SMP (1), ADT_CPUS (SMP), CMDLINE
-# ("-v serial=0 debug=0x14e") and KEEP (0; 1 keeps the dump and the logs).
+# ("-v serial=0 debug=0x14e"), VIDEO_PA (0x50000000; 0 disables the framebuffer
+# test) and KEEP (0; 1 keeps the dump and the logs).
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler,
 # qemu-system-aarch64 and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
@@ -37,6 +38,7 @@ boot_seconds=${BOOT_SECONDS:-30}
 smp=${SMP:-1}
 adt_cpus=${ADT_CPUS:-$smp}
 cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
+video_pa=${VIDEO_PA:-0x50000000}
 keep=${KEEP:-0}
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
@@ -54,7 +56,8 @@ cp "$kernel" "$work/kernel.macho"
 python3 "$root/kernel/prepare.py" "$work/kernel.macho" > "$work/prepare.log"
 
 flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
-"$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c"
+"$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c" \
+    "$root/window/pa1q_video.c"
 "$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
 "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
     --cpus "$adt_cpus"
@@ -72,6 +75,9 @@ PY
 
 window_base=0x60000000
 window_size=0x4000000
+if [ "$video_pa" != 0 ]; then
+    export PA1Q_VIDEO=$video_pa
+fi
 "$work/load" "$work/kernel.macho" "$work/virt.adt" "$work" "$window_base" "$window_size" \
     "$cmdline" > "$work/load.log"
 set -a
@@ -103,9 +109,9 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
     > "$work/qemu.stderr" 2>&1 &
 pid=$!
 
-python3 - "$work" "$boot_seconds" "$NEED" <<'PY'
+python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" <<'PY'
 import os, socket, sys, time
-work, seconds, need = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0)
+work, seconds, need, video_pa = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4], 0)
 time.sleep(seconds)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(os.path.join(work, 'mon'))
@@ -122,13 +128,15 @@ def command(line):
     return data.decode('latin1', 'replace')
 
 command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
+if video_pa:
+    command('pmemsave %#x %#x "%s"' % (video_pa, 0x200000, os.path.join(work, 'video.bin')))
 command('quit')
 PY
 wait "$pid" || true
 
-python3 - "$work" <<'PY'
-import re, sys
-work = sys.argv[1]
+python3 - "$work" "$video_pa" <<'PY'
+import array, re, sys
+work, video_pa = sys.argv[1], int(sys.argv[2], 0)
 raw = open(work + '/dump.bin', 'rb').read()
 starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
 if not starts:
@@ -158,11 +166,40 @@ for needle in ('Assertion failed', 'panic(', 'FIPSPOST_KEXT'):
         if needle in line and (needle != 'FIPSPOST_KEXT' or 'FAILED' in line):
             print('qemu-boot: FAIL: %s' % line, file=sys.stderr)
             sys.exit(1)
+# The boot_args Video block is the simple-framebuffer path: XNU maps the
+# physical address the module hands it and paints its console there. The guest
+# RAM starts zero, so white glyph pixels (0xffffffff) on an opaque black
+# background (0xff000000) can only come from the kernel's console.
+#
+# The row check is what proves text mode. On arm64 PE_create_console() runs
+# before kernel_map exists, so initialize_screen() maps the framebuffer whether
+# or not bit 0 marks it physical, and this harness cannot tell the two
+# encodings apart. But v_display is decisive: graphics mode turns the text
+# console off at kPEAcquireScreen (startup.c), so it stops painting after the
+# early lines, while text mode keeps painting every later kprintf. The dump is
+# the first 2 MiB, i.e. 485 rows of the 1080-wide frame; text mode runs off
+# the end of it, graphics mode stops far short.
+if video_pa:
+    words = array.array('I')
+    words.frombytes(open(work + '/video.bin', 'rb').read())
+    white = sum(1 for word in words if word == 0xffffffff)
+    black = sum(1 for word in words if word == 0xff000000)
+    last_row = max((index // 1080 for index, word in enumerate(words)
+                    if word == 0xffffffff), default=-1)
+    if white < 1000 or black < 10000 or last_row < 400:
+        print('qemu-boot: FAIL: the text console stopped painting '
+              '(%d white glyph words on %d background words, last row %d)'
+              % (white, black, last_row), file=sys.stderr)
+        sys.exit(1)
+    print('qemu-boot: pass: text console painted %d white glyph words '
+          'on %d background words, through row %d' % (white, black, last_row))
+
 print('qemu-boot: pass: kalloc, FIPS POST and BSD autoconf reached')
 PY
 
 if [ "$keep" = 1 ]; then
     echo "qemu-boot: kept $work"
 else
-    rm -f "$work/window.bin" "$work/window-prefix.bin" "$work/dump.bin"
+    rm -f "$work/window.bin" "$work/window-prefix.bin" "$work/dump.bin" \
+        "$work/video.bin"
 fi

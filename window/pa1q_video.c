@@ -68,8 +68,18 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
     if (!video || !video->base) {
         return;
     }
-    video_block[0] = video->base;
-    video_block[1] = 1; // v_display: DarwinBoot's "the panel is up", not a size
+    // Mark the address physical. initialize_screen() treats v_baseAddr as an
+    // already-mapped virtual address unless bit 0 is set, in which case it
+    // clears the low bits, takes the rest as physical and maps it itself. The
+    // boot console is created before kernel_map exists, so it maps either way
+    // there; the mark matters when a display driver re-initializes the console
+    // later, after the VM is up.
+    video_block[0] = video->base | 1;
+    // Zero selects kPETextMode: PE_create_console() turns on the built-in 8x16
+    // text console, so every kprintf is painted. Non-zero selects graphics
+    // boot, which draws the logo and progress bar and, with no serial console,
+    // turns text output off -- the panel then shows no logs at all.
+    video_block[1] = 0;
     video_block[2] = video->row_bytes;
     video_block[3] = video->width;
     video_block[4] = video->height;

@@ -45,7 +45,8 @@ rm -f "$out/window.bin" "$out/layout.env" "$out/entry.elf" "$out/entry.o" \
 flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 
 # The layout tool is the injector's arithmetic, built for the host.
-"$cc" $flags -o "$out/load" "$here/load.c" "$root/window/pa1q_window.c"
+"$cc" $flags -o "$out/load" "$here/load.c" "$root/window/pa1q_window.c" \
+    "$root/window/pa1q_video.c"
 "$cc" $flags -o "$out/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
 
 "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size 0x20000000

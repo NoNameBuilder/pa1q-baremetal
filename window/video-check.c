@@ -55,8 +55,8 @@ static void test_explicit_geometry(void)
     CHECK(video.bytes == 5760ull * 3120, "one frame is row_bytes * height");
 
     pa1q_video_boot_args(&video, block);
-    CHECK(block[0] == 0xfc800000, "Video[0] is the base");
-    CHECK(block[1] == 1, "Video[1] is the panel-up flag, as DarwinBoot writes it");
+    CHECK(block[0] == (0xfc800000 | 1), "Video[0] is the base marked physical");
+    CHECK(block[1] == 0, "Video[1] selects the text console");
     CHECK(block[2] == 5760, "Video[2] is the row stride");
     CHECK(block[3] == 1440, "Video[3] is the width");
     CHECK(block[4] == 3120, "Video[4] is the height");
