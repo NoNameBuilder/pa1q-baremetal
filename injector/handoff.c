@@ -1113,6 +1113,16 @@ static int __init pa1q_handoff_init(void)
         goto out;
     }
 
+    // The dry run never reaches the stub, so it must not touch the stack page:
+    // the dry-run path is the one build that has passed on the phone, and it
+    // stays byte-for-byte what that run executed. On the jump, XNU's entry may
+    // use this stack before it installs its own, with the caches off, so a
+    // dirty line the page's previous owner left could be evicted over it once
+    // the caches come back on. Zero and clean it here, before the CPUs stop.
+    memset(page_address(stack_page), 0, PA1Q_STACK_BYTES);
+    clean_poc((unsigned long)page_address(stack_page),
+              (unsigned long)page_address(stack_page) + PA1Q_STACK_BYTES);
+
     window_va = memremap(base, size, MEMREMAP_WB);
     if (!window_va) {
         pr_err("pa1q: cannot map the window\n");
