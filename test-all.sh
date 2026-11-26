@@ -58,16 +58,13 @@ fi
 # unless both are present; PA1Q_KERNEL is the same switch the real-layout
 # checks above use.
 if [ -n "${PA1Q_KERNEL:-}" ] && command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
-   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1; then
+   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
+   command -v python3 >/dev/null 2>&1; then
     "$here/harness/qemu/test.sh" || fail=1
-    if command -v python3 >/dev/null 2>&1; then
-        "$here/harness/qemu/boot.sh" || fail=1
-    else
-        echo "qemu-boot: skipped (no python3)"
-    fi
+    "$here/harness/qemu/boot.sh" || fail=1
 else
-    echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64 and aarch64-linux-gnu-gcc)"
-    echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64 and aarch64-linux-gnu-gcc)"
+    echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
+    echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
 fi
 
 if [ "$fail" -ne 0 ]; then

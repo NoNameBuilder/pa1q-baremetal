@@ -13,11 +13,12 @@
 #   - the bytes pa1q_layout() writes are a valid EL1 entry image,
 #   - boot_args' physBase/virtBase congruence is right (the kernel's bootstrap
 #     page tables map the image it was actually given),
-#   - the kernel executes past the entry and faults (or does not) inside its
-#     own image, which is the same boundary the phone rehearsal reaches.
+#   - the kernel executes past the entry and prints its own boot log, and the
+#     first exception (if any) is taken through the vector table it installed.
 #
-# Needs a host C compiler, an aarch64 cross compiler, qemu-system-aarch64, and
-# PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho). Nothing here touches a phone.
+# Needs a host C compiler, an aarch64 cross compiler, python3,
+# qemu-system-aarch64, and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
+# Nothing here touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,7 +30,7 @@ cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
 
-for tool in "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
+for tool in "$cc" "$cross_cc" "$cross_ld" "$qemu" python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-load: missing $tool" >&2; exit 1; }
 done
 if [ ! -f "$kernel" ]; then
@@ -39,7 +40,7 @@ fi
 
 mkdir -p "$out"
 rm -f "$out/window.bin" "$out/layout.env" "$out/entry.elf" "$out/entry.o" \
-      "$out/serial.log" "$out/trace.log"
+      "$out/serial.log" "$out/trace.log" "$out/dump.bin" "$out/early.log" "$out/mon"
 
 flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 
@@ -67,15 +68,38 @@ set +a
 "$cross_ld" -T "$here/link.ld" -o "$out/entry.elf" "$out/entry.o"
 
 # -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
-# from its own vector table if the fault lands before XNU installs one.
-set +e
-timeout 12 "$qemu" -M virt,virtualization=off,secure=off,gic-version=3 \
+# from its own vector table if the fault lands before XNU installs one. The
+# monitor saves guest RAM after the boot has had time to run, so the kernel's
+# own early log is available without a serial console.
+"$qemu" -M virt,virtualization=on,secure=off,gic-version=3 \
     -accel tcg -cpu cortex-a710 -m 1024 -smp 1 \
-    -display none -monitor none -nic none -no-reboot \
+    -display none -monitor "unix:$out/mon,server,nowait" -nic none -no-reboot \
     -serial "file:$out/serial.log" -d int -D "$out/trace.log" \
     -kernel "$out/entry.elf" \
     -device "loader,file=$out/window.bin,addr=$WINDOW_BASE,force-raw=on" \
-    >"$out/qemu.stderr" 2>&1
+    >"$out/qemu.stderr" 2>&1 &
+pid=$!
+python3 - "$out" 12 "$NEED" <<'PY'
+import os, socket, sys, time
+work, seconds, need = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0)
+time.sleep(seconds)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.path.join(work, 'mon'))
+sock.settimeout(30)
+def command(line):
+    sock.sendall((line + '\n').encode())
+    data = b''
+    while not data.endswith(b'(qemu) '):
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data
+command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
+command('quit')
+PY
+set +e
+wait "$pid"
 status=$?
 set -e
 
@@ -121,6 +145,13 @@ if [ -n "$elr" ]; then
     # installs. A fault through that table means the kernel got past the entry
     # and its bootstrap page tables; a fault through the fixture's table means
     # it did not. If the symbol is absent, fall back to "inside the image".
+    #
+    # The first exception on this image is a single write fault at
+    # _skmem_sysctl_init+0x18 (a level-3 translation fault on the sysctls
+    # region, FAR in the kernel map). The kernel's handler makes the page
+    # present and returns to the same instruction, and the boot continues to
+    # BSD, so it is a normal, recovered exception: what this gate checks is
+    # that it was taken through the kernel's vectors, not that none occurred.
     case "${VECTOR_SYMBOL:-0}" in
         0|0x0) vector_symbol=0 ;;
         *) vector_symbol=1 ;;
@@ -137,9 +168,40 @@ if [ -n "$elr" ]; then
         echo "  ELR $elr, FAR ${far:-none}; trace $out/trace.log" >&2
         exit 1
     fi
-    echo "qemu-load: pass: reached $where $elr (FAR ${far:-none}), vector $vector, entry $ENTRY_PA, used $USED"
-    rm -f "$out/window.bin"
+    reach="$where $elr"
 else
-    echo "qemu-load: pass: no guest exception in 12 s, entry $ENTRY_PA, used $USED (qemu exit $status)"
-    rm -f "$out/window.bin"
+    reach="no guest exception"
 fi
+
+# The dump holds the kernel's early log ring. Its banner is the proof that the
+# bytes pa1q_layout() wrote were not only entered but executed far enough to
+# print through the kernel's own kprintf, which the exception trace alone does
+# not show (a fault inside the image can still be a kernel that never started).
+python3 - "$out" <<'PY'
+import re, sys
+work = sys.argv[1]
+raw = open(work + '/dump.bin', 'rb').read()
+starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
+if not starts:
+    print('qemu-load: FAIL: no kernel early log in the dump', file=sys.stderr)
+    sys.exit(1)
+start = starts[0]
+end = raw.find(b'\0' * 64, start)
+if end < 0:
+    end = len(raw)
+log = raw[start:end].decode('latin1', 'replace')
+open(work + '/early.log', 'w').write(log)
+lines = log.splitlines()
+if not any('Darwin Kernel Version' in line for line in lines):
+    print('qemu-load: FAIL: the early log has no kernel banner', file=sys.stderr)
+    print('\n'.join(lines[:20]), file=sys.stderr)
+    sys.exit(1)
+for line in lines:
+    if 'panic(' in line or 'Assertion failed' in line:
+        print('qemu-load: FAIL: %s' % line, file=sys.stderr)
+        sys.exit(1)
+print('qemu-load: %d boot log lines' % len(lines))
+PY
+
+echo "qemu-load: pass: $reach, vector ${vector:-none}, entry $ENTRY_PA, used $USED"
+rm -f "$out/window.bin" "$out/dump.bin" "$out/mon"
