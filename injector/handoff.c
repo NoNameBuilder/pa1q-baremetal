@@ -1179,6 +1179,13 @@ static int __init pa1q_handoff_init(void)
     pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
             (unsigned long long)stub_pa, (unsigned long long)stack_top);
     local_irq_disable();
+    // smp_send_stop() sends IPI_CPU_STOP and waits up to one second for the
+    // other CPUs to park. The DMA masters the stub's contract names are not
+    // reset here: the display only reads the splash region (reserved in the
+    // ADT, outside the window), and an in-flight UFS/GPU write targets a Linux
+    // buffer, which the window is not, because it was free System RAM when it
+    // was claimed. Resetting those controllers from a module would sleep and
+    // take locks the parked CPUs may hold; the XNU drivers reset them instead.
     stop_cpus();
 
     // From here on the phone is XNU's. Nothing may fail and nothing may block:
