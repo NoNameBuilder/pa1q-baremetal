@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Make a linked pa1q kernel image bootable: two image-level fixes.
+
+    kernel/prepare.py KERNEL [--output PATH] [--check]
+
+The pa1q build is native-only (--skip-prelink), so two things that a prelinked
+kernelcache gets from Apple's own build are missing or wrong in the artifact.
+Both are fixed here, on the linked Mach-O, without touching a source tree:
+
+1. kalloc type views.  The portable builtins fallback
+   (patches/xnu/zzzzzzzzz-portable-kalloc-type-builtins.patch) cannot read the
+   type signatures, so it marks every view KT_DATA_ONLY with an empty
+   kt_signature.  kalloc_type_view_copy() then sends all of them to the data
+   heap, kt_count ends at 0, and kalloc_init() hits
+   "kalloc.c:1318 Assertion failed: c_idx == p_idx".  Clearing KT_DATA_ONLY
+   keeps the views on the normal type heap: one zone per size class instead of
+   one per type (type isolation is lost because the signatures are, too), but
+   every allocation is still the right size and in a type zone.  That is the
+   closest behaviour to a kernel without typed-allocation metadata, and it is
+   what the QEMU harness boots.
+
+2. The source corecrypto POST seal.  With CONFIG_XNU_CRYPTO_BOOTSTRAP=source
+   the kernel runs the real FIPS POST at EARLY_BOOT, and fipspost_post_integrity
+   compares an HMAC-SHA256 of __TEXT,__text (one-byte zero key) with the
+   32-byte field in __TEXT,__fips_hmacs.  scripts/seal-source-crypto-kernel.py
+   fills that field for the build tree's mach.*.unstripped, but the emitted
+   kernel.macho is copied from mach.*.unstripped.noctf, which is made before
+   the seal runs, so the artifact still carries the random placeholder and
+   panics "FIPS Kernel POST Failed (-74)".  This recomputes the field over the
+   final text, exactly as the runtime does.
+
+Order does not matter (the flag bytes are in __DATA_CONST, the seal covers
+__TEXT), but both must happen after the last change to the image.  Run this on
+the artifact that pa1qgo is given, and rerun it after every rebuild.
+
+--check reports what would change and verifies an existing seal without
+writing anything.
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import struct
+import sys
+
+KT_DATA_ONLY = 0x0008
+KT_CHANGED = 0x0020
+KT_CHANGED2 = 0x0040
+
+# struct kalloc_type_view / struct kalloc_type_var_view: the flag word sits at
+# these offsets, and these are the sizes the compiler emits them at.
+KALLOC_SECTIONS = (
+    ('__DATA_CONST', '__kalloc_type', 64, 40),
+    ('__DATA_CONST', '__kalloc_var', 80, 72),
+)
+
+MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 2
+MH_DYLIB_IN_CACHE = 0x80000000
+LC_SEGMENT_64 = 0x19
+LC_SYMTAB = 0x2
+
+
+class MachO:
+    def __init__(self, data, path):
+        self.data = data
+        self.path = path
+        magic, _, _, kind, ncmds, _, flags = struct.unpack_from('<7I', data, 0)
+        if magic != MH_MAGIC_64:
+            raise SystemExit(f'{path}: not a 64-bit Mach-O')
+        if kind == 12:
+            raise SystemExit(f'{path}: a kernel collection, not a bare MH_EXECUTE; '
+                             'seal it with scripts/seal-source-crypto-kernel.py')
+        if kind != MH_EXECUTE:
+            raise SystemExit(f'{path}: not a 64-bit MH_EXECUTE Mach-O')
+        if flags & MH_DYLIB_IN_CACHE:
+            raise SystemExit(f'{path}: a kernelcache member, not a bare MH_EXECUTE; '
+                             'seal it with scripts/seal-source-crypto-kernel.py')
+        self.ncmds = ncmds
+        self.sections = {}       # (segment, section) -> (addr, size, file offset)
+        self.symtab = None
+        self.symbols = {}
+        offset = 32
+        for _ in range(ncmds):
+            cmd, length = struct.unpack_from('<II', data, offset)
+            if cmd == LC_SEGMENT_64:
+                segment = cstr(data, offset + 8, 16)
+                nsects = struct.unpack_from('<I', data, offset + 64)[0]
+                for index in range(nsects):
+                    base = offset + 72 + index * 80
+                    name = cstr(data, base, 16)
+                    addr, size, fileoff = struct.unpack_from('<QQI', data, base + 32)
+                    self.sections[(segment, name)] = (addr, size, fileoff)
+            elif cmd == LC_SYMTAB:
+                self.symtab = struct.unpack_from('<4I', data, offset + 8)
+            offset += length
+        if self.symtab:
+            symoff, nsyms, stroff, _ = self.symtab
+            for index in range(nsyms):
+                strx, kind, _, _, value = struct.unpack_from('<IBBHQ', data, symoff + index * 16)
+                name = cstr(data, stroff + strx, 4096)
+                self.symbols.setdefault(name, set()).add((value, kind))
+
+    def section(self, segment, name):
+        try:
+            return self.sections[(segment, name)]
+        except KeyError:
+            raise SystemExit(f'{self.path}: no {segment},{name} section')
+
+    def has_symbol(self, name):
+        return any(kind & 0x0e == 0x0e for _, kind in self.symbols.get(name, ()))
+
+    def text(self):
+        """The first __text in __TEXT or __TEXT_EXEC, as fipspost_get_hmac picks it."""
+        for (segment, name), (addr, size, fileoff) in self.sections.items():
+            if name == '__text' and segment in ('__TEXT', '__TEXT_EXEC'):
+                return addr, size, fileoff
+        raise SystemExit(f'{self.path}: no __TEXT,__text')
+
+
+def cstr(data, offset, limit):
+    end = data.find(b'\0', offset, offset + limit)
+    if end < 0:
+        end = offset + limit
+    return data[offset:end].decode('latin1')
+
+
+def view_count(macho, addr, size):
+    return sum(1 for values in macho.symbols.values() for value, kind in values
+               if kind & 0x0e and addr <= value < addr + size)
+
+
+def fix_kalloc(macho, data, check):
+    """Clear KT_DATA_ONLY in every parsed view. Returns (views, changed)."""
+    total = changed = 0
+    for segment, name, stride, flag_off in KALLOC_SECTIONS:
+        addr, size, fileoff = macho.section(segment, name)
+        # The view count comes from the symbols the compiler emitted next to
+        # the views, so a struct change is noticed instead of mis-strided.
+        count = view_count(macho, addr, size)
+        if count and size % count == 0 and size // count >= stride:
+            stride = size // count
+        if size % stride:
+            raise SystemExit(f'{name}: {size:#x} bytes is not a whole number of {stride}-byte views')
+        views = size // stride
+        for index in range(views):
+            off = fileoff + index * stride + flag_off
+            flags = struct.unpack_from('<I', data, off)[0]
+            if flags & (KT_CHANGED | KT_CHANGED2) != (KT_CHANGED | KT_CHANGED2):
+                raise SystemExit(f'{name}[{index}]: flags {flags:#x} are not a parsed kalloc_type_view; '
+                                 'the portable builtins fallback changed shape')
+            if flags & KT_DATA_ONLY:
+                if not check:
+                    struct.pack_into('<I', data, off, flags & ~KT_DATA_ONLY)
+                changed += 1
+        total += views
+    return total, changed
+
+
+def fix_seal(macho, data, check):
+    """Fill __TEXT,__fips_hmacs with HMAC-SHA256(key=00, __TEXT,__text)."""
+    if not macho.has_symbol('_source_corecrypto14_bootstrap'):
+        return None
+    if macho.has_symbol('_static_if_tests_setup'):
+        raise SystemExit(f'{macho.path}: the static_if test initializer is present; its boot-time '
+                         'text patches change the sealed bytes. Use scripts/seal-source-crypto-kernel.py, '
+                         'which models those sites, instead of this tool')
+    addr, size, fileoff = macho.text()
+    hmac_addr, hmac_size, hmac_off = macho.section('__TEXT', '__fips_hmacs')
+    if hmac_size != 32:
+        raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
+    if fileoff <= hmac_off < fileoff + size:
+        raise SystemExit('__fips_hmacs is inside the hashed text')
+    digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
+    stored = bytes(data[hmac_off:hmac_off + 32])
+    if not check and stored != digest:
+        data[hmac_off:hmac_off + 32] = digest
+    return {
+        'code_file_offset': hex(fileoff),
+        'code_bytes': size,
+        'hmac_file_offset': hex(hmac_off),
+        'hmac_sha256': digest.hex(),
+        'stored_sha256': stored.hex(),
+        'matched': stored == digest,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('kernel')
+    parser.add_argument('--output', help='write here instead of in place')
+    parser.add_argument('--check', action='store_true',
+                        help='report and verify, do not write')
+    args = parser.parse_args()
+
+    raw = bytearray(open(args.kernel, 'rb').read())
+    macho = MachO(raw, args.kernel)
+
+    views, changed = fix_kalloc(macho, raw, args.check)
+    seal = fix_seal(macho, raw, args.check)
+
+    report = {
+        'kernel_sha256': hashlib.sha256(raw).hexdigest(),
+        'kalloc_views': views,
+        'kalloc_data_only_cleared': changed,
+        'fips_seal': seal,
+    }
+    if not args.check:
+        path = args.output or args.kernel
+        open(path, 'wb').write(raw)
+        report['kernel_sha256'] = hashlib.sha256(raw).hexdigest()
+        if path != args.kernel:
+            print(f'prepare: wrote {path} ({len(raw)} bytes, sha256 {report["kernel_sha256"]})')
+    print(f'prepare: {views} kalloc views, {changed} still KT_DATA_ONLY')
+    if seal is None:
+        print('prepare: no source corecrypto bootstrap; POST seal not needed')
+    else:
+        print(f'prepare: POST HMAC {"matches" if seal["matched"] else "did not match"} '
+              f'({seal["hmac_sha256"]})')
+    if args.check and (changed or (seal is not None and not seal['matched'])):
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

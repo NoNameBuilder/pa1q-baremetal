@@ -1,0 +1,143 @@
+#!/bin/sh
+# Boot the real kernel through the real stub, under QEMU, and assert how far it
+# gets. This is the firmware-faithful companion to test.sh:
+#
+#   test.sh   entry fixture -> kernel entry -> first fault through the kernel's
+#             own vector table (proves the layout and the bootstrap pmap)
+#   boot.sh   real stub/entry.S -> pa1q_enter -> kernel -> early boot log
+#             (proves the kernel runs its own startup, kalloc, the source
+#             corecrypto POST and BSD autoconf)
+#
+# The image is prepared the way the phone's must be: kernel/prepare.py clears
+# the portable kalloc fallback's KT_DATA_ONLY and refills the corecrypto POST
+# HMAC over the final text. A failure here is a failure the phone would hit.
+#
+# What it cannot model: the SM8750 GIC/UART, Gunyah, the watchdog, the phone's
+# ADT and secondary CPUs. It runs -smp 1 at EL1 with PSCI serviced at EL2,
+# which is what makes the kernel's own PSCI/SMC probe succeed.
+#
+# Needs: python3, a host C compiler, an aarch64 cross compiler,
+# qemu-system-aarch64 and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+out=${OUT:-"$here/out"}
+cc=${CC:-cc}
+cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
+cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
+qemu=${QEMU:-qemu-system-aarch64}
+kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
+boot_seconds=${BOOT_SECONDS:-30}
+
+for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
+done
+[ -f "$kernel" ] || { echo "qemu-boot: missing kernel $kernel" >&2; exit 1; }
+
+mkdir -p "$out"
+rm -rf "$out/boot"
+mkdir -p "$out/boot"
+work=$out/boot
+
+# The artifact as pa1qgo should receive it.
+cp "$kernel" "$work/kernel.macho"
+python3 "$root/kernel/prepare.py" "$work/kernel.macho" > "$work/prepare.log"
+
+flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
+"$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c"
+"$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
+"$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000
+
+window_base=0x60000000
+window_size=0x4000000
+"$work/load" "$work/kernel.macho" "$work/virt.adt" "$work" "$window_base" "$window_size" \
+    > "$work/load.log"
+set -a
+. "$work/layout.env"
+set +a
+
+# Only the used part of the claim is loaded; the stub is the claim's last page.
+prefix=$((NEED - 0x1000))
+stub_pa=$((WINDOW_BASE + NEED - 0x1000))
+head -c "$prefix" "$work/window.bin" > "$work/window-prefix.bin"
+cp "$root/injector/stub.bin" "$work/stub.bin"
+
+"$cross_cc" -c -nostdlib -ffreestanding -fno-pic -fno-stack-protector \
+    "-DBOOT_ARGS_PA=$ARGS_PA" "-DENTRY_PA=$ENTRY_PA" \
+    "-DWINDOW_VA=$WINDOW_BASE" "-DSTUB_PA=$stub_pa" \
+    -o "$work/host.o" "$here/host.S"
+"$cross_ld" -T "$here/host.ld" -o "$work/host.elf" "$work/host.o"
+
+# The monitor saves guest RAM after the boot has had time to reach BSD. QEMU
+# writes the file relative to its own cwd, and its HMP parser trips over an
+# unquoted path, so the path is absolute and quoted.
+"$qemu" -M virt,virtualization=on,secure=off,gic-version=3 \
+    -accel tcg -cpu cortex-a710 -m 1024 -smp 1 \
+    -display none -monitor "unix:$work/mon,server,nowait" -nic none -no-reboot \
+    -serial "file:$work/serial.log" -d int -D "$work/trace.log" \
+    -kernel "$work/host.elf" \
+    -device "loader,file=$work/window-prefix.bin,addr=$WINDOW_BASE,force-raw=on" \
+    -device "loader,file=$work/stub.bin,addr=$stub_pa,force-raw=on" \
+    > "$work/qemu.stderr" 2>&1 &
+pid=$!
+
+python3 - "$work" "$boot_seconds" "$NEED" <<'PY'
+import os, socket, sys, time
+work, seconds, need = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0)
+time.sleep(seconds)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.path.join(work, 'mon'))
+sock.settimeout(30)
+
+def command(line):
+    sock.sendall((line + '\n').encode())
+    data = b''
+    while not data.endswith(b'(qemu) '):
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data.decode('latin1', 'replace')
+
+command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
+command('quit')
+PY
+wait "$pid" || true
+
+python3 - "$work" <<'PY'
+import re, sys
+work = sys.argv[1]
+raw = open(work + '/dump.bin', 'rb').read()
+starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
+if not starts:
+    print('qemu-boot: FAIL: no kernel early log in the dump', file=sys.stderr)
+    sys.exit(1)
+start = starts[0]
+end = raw.find(b'\0' * 64, start)
+if end < 0:
+    end = len(raw)
+log = raw[start:end].decode('latin1', 'replace')
+open(work + '/early.log', 'w').write(log)
+print(log)
+
+required = [
+    ('Darwin Kernel Version', 'the kernel printed its banner'),
+    ('corecrypto_kext_start completed successfully', 'the source corecrypto bootstrap finished'),
+    ('all tests PASSED', 'the FIPS POST passed every KAT'),
+    ('bsd_autoconf: calling kminit', 'BSD autoconf ran'),
+]
+for needle, why in required:
+    if needle not in log:
+        print('qemu-boot: FAIL: missing %r (%s)' % (needle, why), file=sys.stderr)
+        sys.exit(1)
+
+for needle in ('Assertion failed', 'panic(', 'FIPSPOST_KEXT'):
+    for line in log.splitlines():
+        if needle in line and (needle != 'FIPSPOST_KEXT' or 'FAILED' in line):
+            print('qemu-boot: FAIL: %s' % line, file=sys.stderr)
+            sys.exit(1)
+print('qemu-boot: pass: kalloc, FIPS POST and BSD autoconf reached')
+PY
+
+rm -f "$work/window.bin" "$work/window-prefix.bin" "$work/dump.bin"

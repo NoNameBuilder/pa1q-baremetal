@@ -9,9 +9,12 @@
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees
 # payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C)
 # injector/test-params.sh  the module parameter string pa1qgo builds (host C)
+# kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
 # harness/qemu/test.sh  the real kernel through pa1q_layout(), under QEMU
 #          (needs PA1Q_KERNEL and an aarch64 cross compiler; skipped otherwise)
+# harness/qemu/boot.sh  the real kernel through the real stub, to BSD autoconf
+#          (same switches; needs python3 too)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,6 +24,7 @@ fail=0
 "$here/adt/test.sh" || fail=1
 "$here/board/check.sh" || fail=1
 "$here/injector/test-params.sh" || fail=1
+"$here/kernel/test.sh" || fail=1
 
 if command -v "${CC:-clang}" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&
    command -v "${OBJCOPY:-llvm-objcopy}" >/dev/null 2>&1; then
@@ -56,8 +60,14 @@ fi
 if [ -n "${PA1Q_KERNEL:-}" ] && command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1; then
     "$here/harness/qemu/test.sh" || fail=1
+    if command -v python3 >/dev/null 2>&1; then
+        "$here/harness/qemu/boot.sh" || fail=1
+    else
+        echo "qemu-boot: skipped (no python3)"
+    fi
 else
     echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64 and aarch64-linux-gnu-gcc)"
+    echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64 and aarch64-linux-gnu-gcc)"
 fi
 
 if [ "$fail" -ne 0 ]; then

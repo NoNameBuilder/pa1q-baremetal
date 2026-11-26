@@ -1,6 +1,6 @@
 // Host tool: lay the real kernel into a window the way the injector does.
 //
-//   load KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE
+//   load KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE [CMDLINE]
 //
 // It calls the same window/pa1q_window.c the module calls, writes the bytes it
 // produced to OUTDIR/window.bin (loaded at WINDOW_BASE by QEMU), and writes
@@ -135,13 +135,16 @@ int main(int argc, char **argv) {
     FILE *file;
     int status;
 
-    if (argc != 6) {
-        fprintf(stderr, "usage: %s KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE\n", argv[0]);
+    if (argc != 6 && argc != 7) {
+        fprintf(stderr, "usage: %s KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE [CMDLINE]\n", argv[0]);
         return 2;
     }
     kernel_path = argv[1];
     adt_path = argv[2];
     output_dir = argv[3];
+    if (argc == 7) {
+        command_line = argv[6];
+    }
     if (parse_size(argv[4], &window_base) != 0 ||
         parse_size(argv[5], &window_size) != 0) {
         fprintf(stderr, "load: bad window base or size\n");
