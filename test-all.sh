@@ -88,10 +88,12 @@ if [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v xxd >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     "$here/harness/linux/run.sh" || fail=1
     # The phone image is paired with the shipped module, which has the
-    # no-jump bar path. The built-image module may predate it, so this gate
-    # only runs against the phone image.
+    # no-jump bar path. The built-image module may predate it, so these gates
+    # only run against the phone image: paint an address, and refuse to paint
+    # when none is named.
     if [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
         PA1Q_BAR=1 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=2 "$here/harness/linux/run.sh" || fail=1
     fi
 else
     echo "linux-boot: skipped (run harness/linux/build-kernel.sh and build-module.sh,"

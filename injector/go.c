@@ -58,13 +58,15 @@ static void usage(const char *program)
             "  --ramdisk FILE      dense ramdisk the tree names\n"
             "  --window ADDR       force a 2 MiB aligned window base\n"
             "  --ram-end ADDR      DRAM end (default: the kernel's System RAM)\n"
-            "  --fb ADDR           framebuffer physical address (default: the\n"
-            "                      bootloader's splash region, from the tree)\n"
+            "  --fb ADDR           framebuffer physical address to paint; only\n"
+            "                      an address named here is written (default:\n"
+            "                      none -- the tree's splash region is never\n"
+            "                      painted, the display driver owns it)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default -v)\n"
             "  --go                park the CPUs and enter the stub\n"
-            "  --bar               paint the framebuffer bar and return; no\n"
-            "                      window, no CPU parked, no jump (no reboot)\n",
+            "  --bar               paint the --fb region and return; no window,\n"
+            "                      no CPU parked, no jump (no reboot)\n",
             program);
 }
 

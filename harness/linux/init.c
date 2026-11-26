@@ -76,7 +76,14 @@ static int run_loader(int bar)
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
             "--fb", "0x50000000", "--bar", NULL,
         };
-        char *const *argv = bar ? paint : dry;
+        // --bar with no --fb: the module must report and write nothing. This
+        // is the phone's default path, and the one that froze the phone on
+        // 2026-11-26 when it still painted the tree's splash region.
+        char *const report[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
+            "--bar", NULL,
+        };
+        char *const *argv = bar == 1 ? paint : bar == 2 ? report : dry;
         char *const envp[] = { "PATH=/", "HOME=/", NULL };
 
         execve(argv[0], argv, envp);
@@ -140,8 +147,10 @@ int main(void)
     mount_one("sysfs", "/sys", "sysfs");
     mount_one("devtmpfs", "/dev", "devtmpfs");
 
-    bar = cmdline_has("pa1q_bar=1");
-    say(bar ? "harness: bar test begins\n" : "harness: dry run begins\n");
+    bar = cmdline_has("pa1q_bar=2") ? 2 : cmdline_has("pa1q_bar=1") ? 1 : 0;
+    say(bar == 1 ? "harness: bar test begins\n"
+                 : bar == 2 ? "harness: bar report test begins\n"
+                            : "harness: dry run begins\n");
     rc = run_loader(bar);
     printf("harness: pa1qgo rc=%d\n", rc);
     dump_klog();

@@ -28,17 +28,19 @@
  *   window=ADDR                    force a window base (0: choose the top)
  *   ram_end=ADDR                   DRAM end (0: the kernel's System RAM)
  *   fb=ADDR fb_row=N fb_width=N fb_height=N fb_depth=N
- *                                  the framebuffer, for the bar and boot_args
- *                                  (0: the bootloader's splash region, read from
- *                                  the live tree; the geometry defaults to the
- *                                  panel)
+ *                                  the framebuffer, for the bar and boot_args.
+ *                                  Only an address named here is written; the
+ *                                  tree's splash region is reported, never
+ *                                  painted (Android's display driver owns the
+ *                                  panel by the time a module loads, and may
+ *                                  have taken the region back). The geometry
+ *                                  defaults to the panel.
  *   cmdline="..."                  boot-args (default "-v")
  *   go=1                           park the CPUs and enter the stub
- *   bar=1                          paint the bar through the framebuffer and
- *                                  return; no window, no CPU parked, no jump.
- *                                  This is the scanout test that needs no
- *                                  reboot: if the panel turns blue, the DPU is
- *                                  still reading the splash region.
+ *   bar=1                          paint the fb= region and return; no window,
+ *                                  no CPU parked, no jump. This is the scanout
+ *                                  test that needs no reboot: if the panel
+ *                                  turns blue, the DPU is reading that buffer.
  */
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -46,6 +48,7 @@
 #include <linux/kprobes.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
+#include <linux/page-flags.h>
 #include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -194,6 +197,30 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     *pa = (uint64_t)resource.start;
     *size = (uint64_t)resource.end - (uint64_t)resource.start + 1;
     return 0;
+}
+
+// Is every page of [pa, pa + bytes) still a reservation? A reserved-memory
+// child carries PG_reserved on its pages while the region is still reserved.
+// The display driver is free to hand the splash back to the page allocator
+// once it owns the panel, and then those pages are ordinary System RAM:
+// painting the bar there corrupts whatever took them. On 2026-11-26 the bar
+// wrote the tree's splash region, the module returned 0, and the phone froze
+// and reset a moment later -- this is the check that must have refused it.
+static int range_is_reserved(uint64_t pa, uint64_t bytes)
+{
+    uint64_t page;
+
+    if (!bytes || (pa & (PA1Q_PAGE - 1)) || (bytes & (PA1Q_PAGE - 1))) {
+        return 0;
+    }
+    for (page = pa; page < pa + bytes; page += PA1Q_PAGE) {
+        unsigned long pfn = page >> PAGE_SHIFT;
+
+        if (!pfn_valid(pfn) || !PageReserved(pfn_to_page(pfn))) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // The live /memory ranges, highest first. A vendor map is not one block: this
@@ -921,11 +948,18 @@ static int __init pa1q_handoff_init(void)
             uint64_t splash = 0;
             uint64_t splash_size = 0;
 
+            // Reported, never written. Android's display driver owns the
+            // panel by the time a module loads, and the splash region the
+            // bootloader left may already have been given back to the page
+            // allocator. Painting it froze this phone on 2026-11-26. A
+            // framebuffer is used only when the caller names one (fb=ADDR),
+            // which is how the live scanout buffer is passed.
             if (find_splash(&splash, &splash_size) == 0) {
-                pr_info("pa1q: splash region %lx+%llu from the tree\n",
-                        (unsigned long) splash, (unsigned long long)splash_size);
-                request.address = splash;
-                request.region_bytes = splash_size;
+                pr_info("pa1q: splash region %lx+%llu from the tree: %s\n",
+                        (unsigned long) splash, (unsigned long long)splash_size,
+                        range_is_reserved(splash, splash_size) ?
+                            "still reserved, not written" :
+                            "not reserved any more, the display driver owns it");
             }
         }
         fb_pa = 0;
@@ -952,15 +986,16 @@ static int __init pa1q_handoff_init(void)
         pa1q_video_boot_args(&frame, video);
     }
 
-    // The scanout test: paint the bar and return before any window work, so
-    // the phone keeps running Linux and the user does not have to reroot. If
-    // the panel turns blue, the DPU still scans the splash region, and XNU's
-    // console would be visible there; if it stays as it was, the DPU is
-    // scanning Android's buffer and no amount of XNU painting can show up.
+    // The scanout test: paint the fb= region and return before any window
+    // work, so the phone keeps running Linux and the user does not have to
+    // reroot. If the panel turns blue, the DPU is scanning that buffer, and
+    // XNU's console would be visible there. With no fb= there is nothing safe
+    // to paint -- the tree's splash region is not written any more -- so this
+    // reports and returns.
     if (bar) {
         if (!fb_pa || !fb_bytes) {
-            pr_err("pa1q: bar=1 but there is no framebuffer\n");
-            status = -ENODEV;
+            pr_info("pa1q: bar=1: no framebuffer named, nothing painted (pass fb=ADDR)\n");
+            status = 0;
             goto out;
         }
         // WB, not the go path's WC: a harness framebuffer inside System RAM

@@ -106,13 +106,16 @@ the phone was 14,328 bytes, sha256
    lay the window out again into the real range, copy the stub to the last page
    of the claim, clean to the point of coherency, and call `pa1q_enter`.
 
-The framebuffer is the bootloader's: with no `fb=`, the module looks up
-`/reserved-memory/cont_splash_region` in the live tree (the node the vendor's
-`sde` driver maps for continuous splash; the bootloader adds it, so it is in no
-static DTB) and paints the bar through a write-combining mapping. The geometry
-defaults to the panel (1080x2340, 32 bpp) and the region has to hold one frame;
-a region that overlaps the window is dropped rather than painted over the
-payload.
+The framebuffer is only the one the caller names. With no `fb=`, the module
+reports `/reserved-memory/cont_splash_region` from the live tree (the node the
+vendor's `sde` driver maps for continuous splash; the bootloader adds it, so it
+is in no static DTB) and its page state, and writes nothing: on 2026-11-26
+painting that region froze the phone and reset it, because the display driver
+owns the panel by then and may have taken the region back. `fb=ADDR` (the live
+scanout buffer, found in `/sys/class/graphics/fb0/smem_start`) is painted
+through a write-combining mapping. The geometry defaults to the panel
+(1080x2340, 32 bpp) and the region has to hold one frame; a region that
+overlaps the window is dropped rather than painted over the payload.
 
 `pa1q_enter` (`enter.S`) writes TTBR0 and `TCR.T0SZ` in the order
 `machine_kexec` uses, loads the six contract registers, points SP at the top of

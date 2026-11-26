@@ -24,7 +24,8 @@
 #   PA1Q_MODULE       injector/pa1q_handoff.ko with the phone image, else
 #                     out/pa1q_handoff.ko from build-module.sh
 #   PA1Q_MEM          guest RAM in MiB (2048)
-#   PA1Q_BAR          1 runs the no-jump bar test instead of the dry run
+#   PA1Q_BAR          0 dry run (default), 1 paint the bar at --fb, 2 --bar
+#                     with no address (must report and write nothing)
 #   LINUX_BOOT_SECONDS  wall clock limit (180)
 #   KEEP              1 keeps out/boot for inspection
 #
@@ -104,8 +105,8 @@ fi
 echo "linux-boot: image $image (patched=$patch)"
 
 append="console=ttyAMA0 earlycon=pl011,0x9000000 nokaslr rdinit=/init panic=-1"
-if [ "$bar" = 1 ]; then
-    append="$append pa1q_bar=1"
+if [ "$bar" != 0 ]; then
+    append="$append pa1q_bar=$bar"
 fi
 set +e
 timeout "$seconds" "$qemu" \
@@ -134,6 +135,15 @@ if [ "$bar" = 1 ]; then
     if grep -q 'pa1q: window ' "$work/qemu.log"; then
         fail "the bar path claimed a window"
     fi
+elif [ "$bar" = 2 ]; then
+    grep -q 'pa1q: bar=1: no framebuffer named, nothing painted' "$work/qemu.log" ||
+        fail "the bar path did not refuse to paint without an address"
+    if grep -q 'pa1q: bar=1: painted ' "$work/qemu.log"; then
+        fail "the bar path painted with no framebuffer named"
+    fi
+    if grep -q 'pa1q: window ' "$work/qemu.log"; then
+        fail "the bar path claimed a window"
+    fi
 else
     grep -q 'pa1q: go=0:' "$work/qemu.log" ||
         fail "the module did not reach its dry-run return"
@@ -148,6 +158,8 @@ fi
 
 if [ "$bar" = 1 ]; then
     line=$(grep -m1 'pa1q: bar=1: painted ' "$work/qemu.log")
+elif [ "$bar" = 2 ]; then
+    line=$(grep -m1 'pa1q: bar=1: no framebuffer named' "$work/qemu.log")
 else
     line=$(grep -m1 'pa1q: window ' "$work/qemu.log")
 fi
