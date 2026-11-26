@@ -1157,19 +1157,25 @@ static int __init pa1q_handoff_init(void)
         }
     }
 
-    pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
-            (unsigned long long)stub_pa, (unsigned long long)stack_top);
-    local_irq_disable();
-    stop_cpus();
-
-    // From here on the phone is XNU's. Nothing may fail: the inputs were laid
-    // out once already, and this call cannot reject what that one accepted.
+    // Lay the window out before the other CPUs are parked. The first layout
+    // above proved the inputs; this one writes the same bytes into the window,
+    // which is reserved and mapped, and it can still allocate or take a lock.
+    // After stop_cpus() the path must not, because a lock another CPU held when
+    // it stopped would never be released.
     if (pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
                     trust, trust_len, base, size, video, cmdline, window_va,
                     &layout) != PA1Q_OK) {
         pr_err("pa1q: the second layout failed; halted\n");
         halt();
     }
+
+    pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
+            (unsigned long long)stub_pa, (unsigned long long)stack_top);
+    local_irq_disable();
+    stop_cpus();
+
+    // From here on the phone is XNU's. Nothing may fail and nothing may block:
+    // every input is already in the window.
     memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
     if (fb_va) {
         // The module paints through a write-combining mapping, so the stub has
