@@ -210,6 +210,9 @@ def main():
         path = args.output or args.kernel
         open(path, 'wb').write(raw)
         report['kernel_sha256'] = hashlib.sha256(raw).hexdigest()
+        with open(path + '.prepare.json', 'w') as stream:
+            json.dump(report, stream, indent=2)
+            stream.write('\n')
         if path != args.kernel:
             print(f'prepare: wrote {path} ({len(raw)} bytes, sha256 {report["kernel_sha256"]})')
     print(f'prepare: {views} kalloc views, {changed} still KT_DATA_ONLY')
