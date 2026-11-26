@@ -51,6 +51,8 @@
 #define HEAP_FB 501u
 #define PANEL_WIDTH 1080u
 #define PANEL_HEIGHT 2340u
+/* How many properties the panel's connector has on the phone. */
+#define CONNECTOR_PROPS 33u
 
 enum kind { K_NONE, K_CARD, K_HEAP, K_HEAPBUF, K_PAGEMAP };
 
@@ -259,8 +261,34 @@ static int card_resources(struct drm_mode_card_res *res)
 
 static int card_connector(struct drm_mode_get_connector *conn)
 {
-    int connected = strcmp(mode_name(), "none") != 0;
-    int no_encoder = strcmp(mode_name(), "noenc") == 0;
+    const char *mode = mode_name();
+    int connection = DRM_MODE_CONNECTED;
+    int no_encoder = strcmp(mode, "noenc") == 0;
+
+    if (strcmp(mode, "none") == 0) {
+        connection = 2; /* disconnected */
+    } else if (strcmp(mode, "unknown") == 0) {
+        connection = 0; /* DRM_MODE_UNKNOWNCONNECTION */
+    }
+
+    /*
+     * The kernel writes one property entry per count_props it reported, to
+     * props_ptr. A caller that reuses the reply struct without clearing
+     * count_props hands it a NULL pointer and gets EFAULT before the modes are
+     * copied -- the failure the phone showed as "Bad address". Reproduce that
+     * here so the harness cannot miss it again.
+     */
+    if (conn->count_props && !conn->props_ptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (conn->count_props >= CONNECTOR_PROPS && conn->props_ptr) {
+        uint32_t ids[CONNECTOR_PROPS] = {0};
+        uint64_t values[CONNECTOR_PROPS] = {0};
+
+        memcpy((void *)(uintptr_t)conn->props_ptr, ids, sizeof ids);
+        memcpy((void *)(uintptr_t)conn->prop_values_ptr, values, sizeof values);
+    }
 
     if (conn->connector_id == DP_CONNECTOR) {
         conn->connector_type = 10; /* DRM_MODE_CONNECTOR_DP */
@@ -268,7 +296,7 @@ static int card_connector(struct drm_mode_get_connector *conn)
         conn->connection = 2; /* disconnected */
         conn->encoder_id = 0;
         conn->count_modes = 0;
-        conn->count_props = 0;
+        conn->count_props = CONNECTOR_PROPS;
         return 0;
     }
     if (conn->connector_id != DSI_CONNECTOR) {
@@ -277,11 +305,11 @@ static int card_connector(struct drm_mode_get_connector *conn)
     }
     conn->connector_type = DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
-    conn->connection = connected ? DRM_MODE_CONNECTED : 2;
-    conn->encoder_id = (connected && !no_encoder) ? DSI_ENCODER : 0;
+    conn->connection = connection;
+    conn->encoder_id = (connection != 2 && !no_encoder) ? DSI_ENCODER : 0;
     conn->mm_width = 71;
     conn->mm_height = 154;
-    conn->count_props = 0;
+    conn->count_props = CONNECTOR_PROPS;
     if (conn->modes_ptr && conn->count_modes >= 1) {
         struct drm_mode_modeinfo mode;
 
@@ -306,11 +334,14 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
 
 static int card_crtc(struct drm_mode_crtc *crtc)
 {
+    const char *mode = mode_name();
+
     if (crtc->crtc_id != DSI_CRTC) {
         errno = ENOENT;
         return -1;
     }
-    if (strcmp(mode_name(), "nomode") != 0) {
+    /* "none" and "nomode" leave every CRTC unusable. */
+    if (strcmp(mode, "nomode") != 0 && strcmp(mode, "none") != 0) {
         crtc->mode_valid = 1;
         fill_mode(&crtc->mode);
     }

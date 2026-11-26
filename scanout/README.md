@@ -33,6 +33,16 @@ The heap geometry copies the composer's own shape (width rounded up to 64 px,
 pitch rounded up to 256 B), which is what the DPU already scans:
 1088x2340, pitch 4352, 10,183,680 bytes.
 
+## Which CRTC it takes
+
+The tool needs the CRTC that is scanning, not a connector record. It prefers the
+DSI connector when it is not explicitly disconnected (an `unknown` status is
+tried, because without DRM master that is all the kernel will say), then falls
+back to any CRTC with a live framebuffer, then any CRTC with a valid mode.
+Taking a CRTC without a connector is legal; `SETCRTC` then leaves the connector
+list alone. `no connector bound; crtc N` in the output means the fallback was
+used.
+
 ## Use
 
 ```sh
@@ -79,6 +89,8 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | --- | --- |
 | `SET_MASTER: Device or resource busy` | SurfaceFlinger still owns the display |
 | `SETCRTC: Invalid argument` | SDE refused a linear primary plane at this mode |
+| `no CRTC with a valid mode` | nothing on the display has a mode; the panel is off |
+| `no connector bound; crtc N` | the connector has no encoder, so the CRTC was taken directly |
 | `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
 | `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
@@ -91,11 +103,14 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   published DRM UAPI, so a typo cannot reach the phone.
 * `fake-drm.c` is an `LD_PRELOAD` test double for the card, the dma-buf heaps
   and `/proc/self/pagemap`. It drives every path of the tool without a device:
-  a connected DSI panel and a live CRTC, a scattered dumb buffer, a contiguous
-  heap buffer with the exact `pa1qgo` arguments, a different base address, a
-  missing heap, a busy master, hidden PFNs, a CRTC that rejects the modeset,
-  no connector, no encoder, no mode, `--list-heaps`, `--hold` and a bad
-  argument.
+  a connected DSI panel and a live CRTC, an `unknown` connector status, a
+  connector with no encoder, a scattered dumb buffer, a contiguous heap buffer
+  with the exact `pa1qgo` arguments, a different base address, a missing heap,
+  a busy master, hidden PFNs, a CRTC that rejects the modeset, no connector, no
+  mode, `--list-heaps`, `--hold` and a bad argument.
+* The fake reproduces the kernel's property contract: a caller that reuses a
+  `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
+  failure the phone showed as `Bad address`, and it is asserted absent.
 
 The fake kernel is selected with `FAKE_DRM_MODE`, `FAKE_DRM_PAGES`,
 `FAKE_DRM_PA` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the

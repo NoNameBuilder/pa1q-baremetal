@@ -79,6 +79,17 @@ check_status()
     fi
 }
 
+check_absent()
+{
+    if grep -qF -- "$2" "$out/$1.log"; then
+        echo "scanout: FAIL: $3" >&2
+        grep -F -- "$2" "$out/$1.log" | sed 's/^/    | /' >&2
+        fail=1
+    else
+        echo "scanout: pass: $3"
+    fi
+}
+
 # run() swallows the status, so re-run the status-sensitive cases through this.
 status_of()
 {
@@ -104,6 +115,7 @@ check query "connector 39 DP-1 disconnected" "query: the idle connector is repor
 check query "panel connector 41 on crtc 69, fb 394, mode 1080x2340" "query: live crtc and fb"
 check query "dma-buf heaps:" "query: heaps are listed"
 check query "qcom,display" "query: qcom,display is listed"
+check_absent query "Bad address" "query: the reply struct is cleared before the second call"
 
 echo "scanout: --- a dumb buffer is linear but scattered"
 run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
@@ -150,21 +162,26 @@ status_of setcrtc FAKE_DRM_MODE=setcrtc-fail FAKE_DRM_PAGES=contiguous -- --pain
 check_status setcrtc 1
 check setcrtc "SETCRTC: Invalid argument" "setcrtc: the ioctl error is reported"
 
-echo "scanout: --- no connected connector"
+echo "scanout: --- no connector, but a CRTC that is still scanning"
 status_of none FAKE_DRM_MODE=none FAKE_DRM_PAGES=contiguous --
 check_status none 1
 check none "connector 41 DSI-1 disconnected" "none: the panel reads disconnected"
-check none "no connected connector with a live CRTC" "none: refuses to modeset"
+check none "no CRTC with a valid mode" "none: nothing to take"
+
+echo "scanout: --- the connector reads unknown without master"
+status_of unknown FAKE_DRM_MODE=unknown FAKE_DRM_PAGES=contiguous --
+check_status unknown 0
+check unknown "panel connector 41 on crtc 69" "unknown: an unknown status is still tried"
 
 echo "scanout: --- connected but not bound to an encoder"
 status_of noenc FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous --
-check_status noenc 1
-check noenc "no connected connector with a live CRTC" "noenc: no CRTC to take"
+check_status noenc 0
+check noenc "no connector bound; crtc 69, fb 394" "noenc: falls back to the live CRTC"
 
 echo "scanout: --- a CRTC with no mode"
 status_of nomode FAKE_DRM_MODE=nomode FAKE_DRM_PAGES=contiguous -- --paint 0000ff
 check_status nomode 1
-check nomode "crtc 69 has no mode" "nomode: refuses to invent a mode"
+check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refused"
 
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps

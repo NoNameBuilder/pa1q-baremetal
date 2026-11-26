@@ -102,6 +102,15 @@ static int get_connector(int fd, uint32_t id, struct connector *out)
     }
     memset(modes, 0, sizeof modes);
     memset(encoders, 0, sizeof encoders);
+    /*
+     * Start the second call from a clean struct. The first call returns the
+     * real count_props, and drm_mode_object_get_properties() writes that many
+     * entries to props_ptr whenever the count is non-zero. Reusing the struct
+     * with props_ptr still NULL makes the ioctl fail with EFAULT before it
+     * ever gets to the modes (this is what the phone showed as "Bad address").
+     */
+    memset(&conn, 0, sizeof conn);
+    conn.connector_id = id;
     conn.modes_ptr = (uint64_t)(uintptr_t)modes;
     conn.count_modes = 8;
     conn.encoders_ptr = (uint64_t)(uintptr_t)encoders;
@@ -142,41 +151,72 @@ static int get_encoder_crtc(int fd, uint32_t encoder_id, uint32_t *crtc_id)
     return 0;
 }
 
-/* The connector whose CRTC is live, preferring the panel. */
-static int pick_connector(int fd, const struct connector *conns, int count,
-                          struct connector *chosen, uint32_t *crtc_id)
+/*
+ * What the tool needs is the CRTC that is actually scanning, not a connector
+ * record. The connector is the preferred way to find it, but it can be
+ * unhelpful: without DRM master its status reads unknown, and a panel that the
+ * composer drives with atomic commits may not be bound to an encoder at all.
+ * So: prefer the panel's connector, then any CRTC that has a live framebuffer,
+ * then any CRTC with a valid mode. Taking a CRTC without a connector is legal;
+ * SETCRTC just leaves the connector list alone.
+ */
+struct panel {
+    uint32_t connector_id; /* 0 when the CRTC was taken without a connector */
+    uint32_t crtc_id;
+    struct drm_mode_crtc crtc;
+};
+
+static int pick_panel(int fd, const struct connector *conns, int count,
+                      const uint32_t *crtc_ids, uint32_t crtc_count,
+                      struct panel *out)
 {
     int index;
-    int fallback = -1;
+    int best = -1;
 
+    memset(out, 0, sizeof *out);
     for (index = 0; index < count; index++) {
         uint32_t crtc = 0;
 
-        if (conns[index].connection != DRM_MODE_CONNECTED ||
-            !conns[index].count_modes) {
+        if (conns[index].type != DRM_MODE_CONNECTOR_DSI) {
             continue;
         }
-        if (conns[index].encoder_id &&
-            get_encoder_crtc(fd, conns[index].encoder_id, &crtc) == 0 && crtc) {
-            if (conns[index].type == DRM_MODE_CONNECTOR_DSI) {
-                *chosen = conns[index];
-                *crtc_id = crtc;
-                return 0;
-            }
-            if (fallback < 0) {
-                fallback = index;
-            }
+        /* 2 is disconnected; 0 (unknown) is good enough to try. */
+        if (conns[index].connection == 2 || !conns[index].encoder_id) {
+            continue;
         }
-    }
-    if (fallback >= 0) {
-        uint32_t crtc = 0;
-
-        (void)get_encoder_crtc(fd, conns[fallback].encoder_id, &crtc);
-        *chosen = conns[fallback];
-        *crtc_id = crtc;
+        if (get_encoder_crtc(fd, conns[index].encoder_id, &crtc) < 0 || !crtc) {
+            continue;
+        }
+        if (get_crtc(fd, crtc, &out->crtc) < 0 || !out->crtc.mode_valid) {
+            continue;
+        }
+        out->connector_id = conns[index].id;
+        out->crtc_id = crtc;
         return 0;
     }
-    return -1;
+
+    for (index = 0; index < (int)crtc_count; index++) {
+        struct drm_mode_crtc crtc;
+
+        if (get_crtc(fd, crtc_ids[index], &crtc) < 0 || !crtc.mode_valid) {
+            continue;
+        }
+        if (best < 0) {
+            best = index;
+        }
+        if (crtc.fb_id) {
+            best = index;
+            break;
+        }
+    }
+    if (best < 0) {
+        return -1;
+    }
+    if (get_crtc(fd, crtc_ids[best], &out->crtc) < 0) {
+        return -1;
+    }
+    out->crtc_id = crtc_ids[best];
+    return 0;
 }
 
 static void print_mode(const struct drm_mode_modeinfo *mode)
@@ -191,10 +231,9 @@ static int cmd_query(int fd)
     uint32_t connector_ids[32];
     uint32_t crtc_ids[32];
     struct connector conns[32];
-    struct connector chosen;
-    uint32_t crtc_id = 0;
-    struct drm_mode_crtc crtc;
+    struct panel panel;
     int count;
+    uint32_t crtc_count;
     int index;
 
     if (get_resources(fd, &res) < 0) {
@@ -218,6 +257,7 @@ static int cmd_query(int fd)
     }
 
     count = (int)res.count_connectors;
+    crtc_count = res.count_crtcs;
     printf("pa1qscan: connector ids:");
     for (index = 0; index < count; index++) {
         printf(" %u", connector_ids[index]);
@@ -245,16 +285,18 @@ static int cmd_query(int fd)
         printf("\n");
     }
 
-    if (pick_connector(fd, conns, count, &chosen, &crtc_id) < 0) {
-        printf("pa1qscan: no connected connector with a live CRTC\n");
+    if (pick_panel(fd, conns, count, crtc_ids, crtc_count, &panel) < 0) {
+        printf("pa1qscan: no CRTC with a valid mode\n");
         return 1;
     }
-    if (get_crtc(fd, crtc_id, &crtc) < 0) {
-        die("GETCRTC");
+    if (panel.connector_id) {
+        printf("pa1qscan: panel connector %u on crtc %u, fb %u, mode ",
+               panel.connector_id, panel.crtc_id, panel.crtc.fb_id);
+    } else {
+        printf("pa1qscan: no connector bound; crtc %u, fb %u, mode ",
+               panel.crtc_id, panel.crtc.fb_id);
     }
-    printf("pa1qscan: panel connector %u on crtc %u, fb %u, mode ",
-           chosen.id, crtc_id, crtc.fb_id);
-    print_mode(&crtc.mode);
+    print_mode(&panel.crtc.mode);
     printf("\n");
     return 0;
 }
@@ -488,11 +530,10 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
 {
     struct drm_mode_card_res res;
     uint32_t connector_ids[32];
+    uint32_t crtc_ids[32];
     struct connector conns[32];
-    struct connector chosen;
+    struct panel panel;
     struct drm_mode_modeinfo mode;
-    uint32_t crtc_id = 0;
-    struct drm_mode_crtc crtc;
     struct surface surface;
     uint32_t *words;
     size_t index;
@@ -502,13 +543,15 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     if (get_resources(fd, &res) < 0) {
         die("GETRESOURCES");
     }
-    if (res.count_connectors > 32) {
-        fprintf(stderr, "pa1qscan: too many connectors\n");
+    if (res.count_connectors > 32 || res.count_crtcs > 32) {
+        fprintf(stderr, "pa1qscan: too many connectors or crtcs\n");
         return 1;
     }
     memset(&res, 0, sizeof res);
     res.connector_id_ptr = (uint64_t)(uintptr_t)connector_ids;
     res.count_connectors = 32;
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
+    res.count_crtcs = 32;
     if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
         die("GETRESOURCES ids");
     }
@@ -518,21 +561,18 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
             conns[index].id = connector_ids[index];
         }
     }
-    if (pick_connector(fd, conns, (int)res.count_connectors, &chosen,
-                       &crtc_id) < 0) {
-        fprintf(stderr, "pa1qscan: no connected connector with a live CRTC\n");
+    if (pick_panel(fd, conns, (int)res.count_connectors, crtc_ids,
+                   res.count_crtcs, &panel) < 0) {
+        fprintf(stderr, "pa1qscan: no CRTC with a valid mode\n");
         return 1;
     }
-    if (get_crtc(fd, crtc_id, &crtc) < 0) {
-        die("GETCRTC");
-    }
-    if (!crtc.mode_valid || !crtc.mode.hdisplay || !crtc.mode.vdisplay) {
-        fprintf(stderr, "pa1qscan: crtc %u has no mode\n", crtc_id);
+    if (!panel.crtc.mode.hdisplay || !panel.crtc.mode.vdisplay) {
+        fprintf(stderr, "pa1qscan: crtc %u has no mode\n", panel.crtc_id);
         return 1;
     }
     // The live mode, not the connector's first mode: they can differ, and
     // SETCRTC must not change the timing under the panel.
-    mode = crtc.mode;
+    mode = panel.crtc.mode;
 
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
         fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
@@ -560,14 +600,16 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
         words[index] = color;
     }
 
-    memset(&crtc, 0, sizeof crtc);
-    crtc.crtc_id = crtc_id;
-    crtc.fb_id = surface.fb_id;
-    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&chosen.id;
-    crtc.count_connectors = 1;
-    crtc.mode_valid = 1;
-    crtc.mode = mode;
-    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+    memset(&panel.crtc, 0, sizeof panel.crtc);
+    panel.crtc.crtc_id = panel.crtc_id;
+    panel.crtc.fb_id = surface.fb_id;
+    if (panel.connector_id) {
+        panel.crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&panel.connector_id;
+        panel.crtc.count_connectors = 1;
+    }
+    panel.crtc.mode_valid = 1;
+    panel.crtc.mode = mode;
+    if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &panel.crtc) < 0) {
         fprintf(stderr, "pa1qscan: SETCRTC: %s\n", strerror(errno));
         return 1;
     }
