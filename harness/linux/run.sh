@@ -15,10 +15,14 @@
 # and the phone's partitions are never touched.
 #
 # Inputs (environment):
-#   PA1Q_LINUX_IMAGE  the phone's Image (required)
+#   PA1Q_LINUX_IMAGE  the kernel Image; defaults to out/Image from build-kernel.sh
+#   PA1Q_LINUX_PATCH  1 applies patch-image.sh to a phone DZIF image (default
+#                     when PA1Q_LINUX_IMAGE is set), 0 boots the image as built
+#                     (default for out/Image)
 #   PA1Q_KERNEL       out/kernel/pa1q-kernel.macho
 #   PA1Q_ADT          adt/out/pa1q.adt
-#   PA1Q_MODULE       injector/pa1q_handoff.ko
+#   PA1Q_MODULE       injector/pa1q_handoff.ko with the phone image, else
+#                     out/pa1q_handoff.ko from build-module.sh
 #   PA1Q_MEM          guest RAM in MiB (2048)
 #   LINUX_BOOT_SECONDS  wall clock limit (180)
 #   KEEP              1 keeps out/boot for inspection
@@ -28,10 +32,28 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-image=${PA1Q_LINUX_IMAGE:-}
+if [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
+    image=$PA1Q_LINUX_IMAGE
+    patch=${PA1Q_LINUX_PATCH:-1}
+    phone=1
+else
+    image=$here/out/Image
+    patch=${PA1Q_LINUX_PATCH:-0}
+    phone=0
+fi
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
 adt=${PA1Q_ADT:-"$root/adt/out/pa1q.adt"}
-module=${PA1Q_MODULE:-"$root/injector/pa1q_handoff.ko"}
+module=${PA1Q_MODULE:-}
+if [ -z "$module" ]; then
+    # The phone image is the fidelity check, so pair it with the shipped
+    # module. A built image is a different build, so pair it with the module
+    # built against it.
+    if [ "$phone" = 0 ] && [ -f "$here/out/pa1q_handoff.ko" ]; then
+        module=$here/out/pa1q_handoff.ko
+    else
+        module=$root/injector/pa1q_handoff.ko
+    fi
+fi
 qemu=${QEMU:-qemu-system-aarch64}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 mem=${PA1Q_MEM:-2048}
@@ -40,7 +62,7 @@ keep=${KEEP:-0}
 out=${OUT:-"$here/out"}
 work=$out/boot
 
-[ -n "$image" ] || { echo "linux-boot: set PA1Q_LINUX_IMAGE to the phone's Image" >&2; exit 1; }
+[ -n "$image" ] || { echo "linux-boot: missing $image; run build-kernel.sh or set PA1Q_LINUX_IMAGE" >&2; exit 1; }
 for tool in "$qemu" "$cross_cc" cpio gzip xxd timeout; do
     command -v "$tool" >/dev/null 2>&1 || { echo "linux-boot: missing $tool" >&2; exit 1; }
 done
@@ -72,7 +94,12 @@ chmod 0755 "$work/rootfs/init" "$work/rootfs/pa1qgo"
 ( cd "$work/rootfs" && find . | cpio -o -H newc --quiet 2>/dev/null | gzip -9 ) \
     > "$work/initramfs.cpio.gz"
 
-"$here/patch-image.sh" "$image" "$work/kernel.qemu"
+if [ "$patch" = 1 ]; then
+    "$here/patch-image.sh" "$image" "$work/kernel.qemu"
+else
+    cp "$image" "$work/kernel.qemu"
+fi
+echo "linux-boot: image $image (patched=$patch)"
 
 set +e
 timeout "$seconds" "$qemu" \

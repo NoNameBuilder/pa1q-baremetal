@@ -1,0 +1,59 @@
+#!/bin/sh
+# Build a QEMU-bootable Image from the module's kernel source tree.
+#
+#   PA1Q_KERNEL_SRC=/path/android15-6.6 ./harness/linux/build-kernel.sh
+#
+# The source tree on this machine already carries a .config and module-build
+# artifacts, and kbuild refuses O= for a tree with a .config. Build in a
+# throwaway git worktree at the same commit instead: the phone tree and its
+# Module.symvers (the DZIF one the phone module is linked against) stay
+# untouched, and the build tree is left at out/kernel for build-module.sh.
+#
+# Environment: JOBS (10), OUT (harness/linux/out), NDK_BIN.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+src=${PA1Q_KERNEL_SRC:-}
+out=${OUT:-"$here/out"}
+jobs=${JOBS:-10}
+ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
+build=$out/kernel
+
+[ -n "$src" ] || { echo "build-kernel: set PA1Q_KERNEL_SRC to the android15-6.6 tree" >&2; exit 1; }
+[ -d "$src" ] || { echo "build-kernel: missing $src" >&2; exit 1; }
+[ -f "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
+for tool in make git; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
+done
+[ -x "$ndk/clang" ] || { echo "build-kernel: missing $ndk/clang" >&2; exit 1; }
+
+git -C "$src" rev-parse --git-dir >/dev/null 2>&1 ||
+    { echo "build-kernel: $src is not a git tree" >&2; exit 1; }
+
+mkdir -p "$out"
+if [ -e "$build/.git" ]; then
+    git -C "$src" worktree remove --force "$build" 2>/dev/null || rm -rf "$build"
+fi
+rm -rf "$build"
+git -C "$src" worktree add --detach "$build" HEAD
+cp "$src/.config" "$build/.config"
+
+# The phone config enables GKI module signing and trims unused ksymtab entries
+# against Kleaf's abi_symbollist.raw. A plain `make Image` generates neither,
+# and its host extract-cert uses OpenSSL ENGINE calls that OpenSSL 4 removed.
+# None of it affects the exported symbol CRCs, so the harness kernel turns
+# signing off, keeps every ksymtab entry, and loads the rebuilt module unsigned.
+"$build/scripts/config" --file "$build/.config" \
+    -d MODULE_SIG_PROTECT -d MODULE_SIG -d MODULE_SIG_ALL \
+    -d SYSTEM_TRUSTED_KEYRING -d SYSTEM_REVOCATION_LIST \
+    -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST ""
+
+export PATH=$ndk:$PATH
+make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
+# `modules` is not for the modules: it is what writes the complete
+# Module.symvers, including the built-in exports a module links against.
+make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
+cp "$build/arch/arm64/boot/Image" "$out/Image"
+
+echo "build-kernel: $out/Image ($(wc -c < "$out/Image") bytes)"
+echo "build-kernel: module tree $build"

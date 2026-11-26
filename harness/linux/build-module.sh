@@ -1,0 +1,46 @@
+#!/bin/sh
+# Build the harness's pa1q_handoff.ko against a kernel built by build-kernel.sh.
+#
+#   KERNEL_BUILD=harness/linux/out/kernel ./harness/linux/build-module.sh
+#
+# The phone's own module is linked against the DZIF kernel's symbol CRCs. This
+# kernel is a different build, so the module must be rebuilt against this tree's
+# Module.symvers; the source is the same injector/handoff.c. The build happens
+# in out/module so the phone artifacts in injector/ are not overwritten.
+#
+# Environment: KERNEL_BUILD (out/kernel), OUT (harness/linux/out), NDK_BIN.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+out=${OUT:-"$here/out"}
+build=${KERNEL_BUILD:-"$out/kernel"}
+ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
+scratch=$out/module
+
+[ -f "$build/Module.symvers" ] ||
+    { echo "build-module: $build has no Module.symvers; run build-kernel.sh first" >&2; exit 1; }
+[ -f "$build/include/generated/autoconf.h" ] ||
+    { echo "build-module: $build is not prepared; run build-kernel.sh first" >&2; exit 1; }
+[ -x "$ndk/clang" ] || { echo "build-module: missing $ndk/clang" >&2; exit 1; }
+
+rm -rf "$scratch"
+mkdir -p "$scratch"
+cp -a "$root/injector" "$root/window" "$root/stub" "$scratch/"
+rm -f "$scratch/injector/"*.o "$scratch/injector/"*.ko "$scratch/injector/"*.mod \
+      "$scratch/injector/"*.mod.c "$scratch/injector/"*.cmd \
+      "$scratch/injector/modules.order" "$scratch/injector/Module.symvers" \
+      "$scratch/injector/stub_img.h" "$scratch/injector/ko_img.h" \
+      "$scratch/injector/go_img.h" 2>/dev/null || true
+
+# build.sh copies SYMVERS over $KERNEL_DIR/Module.symvers; passing the tree's
+# own file would be a same-file copy, so stage a copy under out/ first.
+symvers=$out/Module.symvers
+cp "$build/Module.symvers" "$symvers"
+
+PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
+    "$scratch/injector/build.sh"
+
+cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko"
+cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko"
+echo "build-module: $out/pa1q_handoff.ko ($(wc -c < "$out/pa1q_handoff.ko") bytes)"

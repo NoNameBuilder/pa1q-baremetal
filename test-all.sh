@@ -69,19 +69,28 @@ else
     echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
 fi
 
-# The phone's Linux kernel, running the real module's dry run. It needs the
-# kernel image, the built module and a small tool set, so it skips cleanly
-# when any of them is absent.
-linux_module=${PA1Q_MODULE:-$here/injector/pa1q_handoff.ko}
-if [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ -f "$linux_module" ] &&
+# The phone's Linux kernel (or the one build-kernel.sh built), running the real
+# module's dry run. It needs an image, a module built against that kernel and a
+# small tool set, so it skips cleanly when any of them is absent.
+linux_image=${PA1Q_LINUX_IMAGE:-$here/harness/linux/out/Image}
+if [ -n "${PA1Q_MODULE:-}" ]; then
+    linux_module=$PA1Q_MODULE
+elif [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
+    linux_module=$here/injector/pa1q_handoff.ko
+else
+    linux_module=$here/harness/linux/out/pa1q_handoff.ko
+    [ -f "$linux_module" ] || linux_module=$here/injector/pa1q_handoff.ko
+fi
+if [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
    command -v cpio >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 &&
    command -v xxd >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     "$here/harness/linux/run.sh" || fail=1
 else
-    echo "linux-boot: skipped (set PA1Q_LINUX_IMAGE and build injector/pa1q_handoff.ko;"
-    echo "             needs qemu-system-aarch64, aarch64-linux-gnu-gcc, cpio, gzip, xxd and timeout)"
+    echo "linux-boot: skipped (run harness/linux/build-kernel.sh and build-module.sh,"
+    echo "             or set PA1Q_LINUX_IMAGE; needs qemu-system-aarch64,"
+    echo "             aarch64-linux-gnu-gcc, cpio, gzip, xxd and timeout)"
 fi
 
 if [ "$fail" -ne 0 ]; then
