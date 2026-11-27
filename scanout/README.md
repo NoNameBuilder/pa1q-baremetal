@@ -66,6 +66,15 @@ display was already using. `--crtc N` remains as an explicit override for the
 case where no plan was recorded; a wrong id is rejected by the DRM core's
 connector-mask check and does not touch the panel.
 
+The physical address is a separate question. On this phone `/proc/self/pagemap`
+hides PFNs even from KernelSU's root (the kernel's capability check is against
+the init user namespace), so `pa1qscan` may print `PFNs hidden` even though the
+panel is scanning the buffer. `--hold` therefore prints the buffer's pid and
+virtual address. `pa1qgo --fb-pid/--fb-va` has the module walk that mapping and
+turn it into one physical run; the module refuses a normal or PFNMAP mapping
+that is scattered, not System RAM, or not covered by one VMA. The address is
+resolved before the window is claimed and before any CPU is parked.
+
 Before any modeset the tool reads the CRTC primary plane's format list and
 `IN_FORMATS` blob -- the same table `drm_plane_check_pixel_format()` consults --
 and refuses with the reason if XRGB8888 with the linear modifier is not there.
@@ -98,8 +107,8 @@ adb shell su -c '/data/local/tmp/pa1qscan --plan /data/local/tmp/plan.txt'
 adb shell su -c 'setprop ctl.stop surfaceflinger'
 adb shell su -c 'setprop ctl.stop vendor.qti.hardware.display.composer'
 
-# 2. own the scanout and hold it. The log carries the physical address and the
-#    exact pa1qgo arguments to use. The screen goes blue.
+# 2. own the scanout and hold it. The log names the live mapping (pid and
+#    VA) and the exact pa1qgo arguments to use. The screen goes blue.
 adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> \
     --plan-file /data/local/tmp/plan.txt --hold >/data/local/tmp/scanout.log 2>&1 &'
 adb shell su -c 'cat /data/local/tmp/scanout.log'
@@ -108,12 +117,18 @@ adb shell su -c 'cat /data/local/tmp/scanout.log'
 adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> \
     --crtc 203 --seconds 15'
 
-# 3. jump. The module paints the same buffer before it enters the kernel, so a
-#    colour change here proves the address is right.
+# 3. jump. The module resolves the held mapping to a physical run, paints the
+#    same buffer before it enters the kernel, so a colour change here proves
+#    the address is right.
 adb shell su -c '/data/local/tmp/pa1qgo --image /data/local/tmp/kernel.macho \
-    --adt /data/local/tmp/pa1q.adt --fb <PA> --fb-row <pitch> \
-    --fb-width <width> --fb-height <height> --go'
+    --adt /data/local/tmp/pa1q.adt --fb-pid <pid> --fb-va <va> \
+    --fb-row <pitch> --fb-width <width> --fb-height <height> --go'
 ```
+
+The module refuses a mapping that is not one contiguous System RAM run, so
+`--go` is never reached with a buffer XNU cannot use. If the address is already
+known (for example from a kernel-side source), `--fb <PA>` still works and is
+exclusive with `--fb-pid`/`--fb-va`.
 
 If the process dies as soon as `adb shell` returns (the pty closing can send
 `SIGHUP`), wrap it in `setsid`:
@@ -147,9 +162,10 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | `the card no longer has that CRTC` | the plan predates a driver reload; record a new one with `--plan` |
 | `asked for crtc N` + `no CRTC with a valid mode` | `--crtc` named a CRTC that is not there |
 | `does not list XRGB8888` | the primary plane rejects the format; do not set a mode |
-| `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
+| `(contiguous)` + `jump with --fb ...` | `pagemap` answered; the address is usable |
+| `live mapping pid N va 0x...` | `pagemap` did not answer; use `--fb-pid N --fb-va 0x...` and let the module resolve it |
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
-| `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
+| `PFNs hidden` | not a dead end: keep `--hold`, and pass the printed pid/VA to `pa1qgo` |
 
 ## Testing
 
