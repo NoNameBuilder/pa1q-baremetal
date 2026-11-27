@@ -1099,7 +1099,9 @@ static void screen_redraw(void)
         pixels[index] = 0xff000000;
     }
     glyphs = (const unsigned char *)screen_font->data;
-    y = bar_bytes + 8;
+    // y is a row index, not a byte offset: the bar's height in rows, then a
+    // few pixels of margin. Using bar_bytes here walks past the frame.
+    y = bar_rows + 8;
     for (index = 0; index < (unsigned long)screen.count; index++) {
         const char *text = screen.lines[index];
         unsigned long x = 8;
