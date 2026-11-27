@@ -136,6 +136,24 @@ check planes "plane 138: formats 34325258 34325241" \
     "planes: XRGB8888 and ARGB8888 are listed"
 check_absent planes "SET_MASTER" "planes: no master is taken"
 
+echo "scanout: --- SDE marks every plane overlay, so the bound plane is used"
+run sdeplanes FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- --planes
+check sdeplanes "12 planes, 8 crtcs" "sdeplanes: the phone's plane count"
+check sdeplanes "crtc[0] 203: fb 0, mode 1080x2340@120" \
+    "sdeplanes: GETCRTC reports fb 0 while scanning"
+check sdeplanes "connector 68: DSI-1, encoder 67, 1 possible encoders" \
+    "sdeplanes: the panel's encoder"
+check sdeplanes "plane 154: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
+    "sdeplanes: the scanning plane and its fb"
+check sdeplanes "plane 154: type 0 (?)" \
+    "sdeplanes: no plane is marked primary"
+run sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/sde.plan"
+check sdeplan "primary plane 154: ok (plane 154: XRGB8888 linear)" \
+    "sdeplan: the bound plane's table is checked"
+check sdeplan "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120" \
+    "sdeplan: the live CRTC still reports fb 0"
+
 echo "scanout: --- a dumb buffer is linear but scattered"
 run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
 check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4320" "dumb: painted its own buffer"

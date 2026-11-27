@@ -27,12 +27,21 @@ Hardware fidelity is a third thing and is listed separately. It is well below
 | Panel geometry | 1080x2340 at 120 Hz | exact |
 | Panel timing | the mode `--plan` recorded from the phone on 2026-11-27 (`scanout/recorded/pa1q-2026-11-27.plan`): 336349 kHz, 1080x2340, htotal 1164, vtotal 2408, hfp/hbp/hpw 28, vfp 12, vpw 28, vbp 28, type 8, name `1080x2340x120xcmdHS` | recorded from GETCRTC; the vendor overlay agrees |
 | DRM ids | CRTC 203, DSI connector 68 (`scanout/fake-drm.c`) | exact ids |
+| Plane topology | 8 CRTCs and 12 planes, all of them `type 0` (overlay); planes 154 and 158 are bound to CRTC 203 with `fb 399`, while `GETCRTC` reports `fb 0` | recorded with `--planes` on 2026-11-27 |
 | GIC and timebase | SM8750 addresses from the 13T's live tree | SoC-level |
 
 The memory map is the important one. `pa1q_choose_window()` is run against the
 phone's own bank and reserved-region list, not a synthetic shape: the 264 MiB
 hole, the 76 MiB fallback, and the 32-entry-cap regression are all the live
 numbers.
+
+The phone's display driver does not expose `DRM_PLANE_TYPE_PRIMARY`: `--planes`
+shows `type 0` (overlay) on all twelve planes. The format check therefore uses
+the plane the composer bound to the CRTC (`GETPLANE.crtc_id`), which is the one
+actually scanning, instead of guessing plane order. On the phone that is plane
+154 with `fb 399`, even though `GETCRTC` reports `fb 0`. A fake mode named
+`sde` reproduces that topology, and a test requires the check to reach plane
+154's table through it.
 
 The staged `pa1q.adt` is still a one-CPU tree on purpose. `adtgen --cpus 8`
 produces the phone's eight-core shape and the QEMU boot runs against an

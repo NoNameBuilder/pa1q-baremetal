@@ -14,7 +14,7 @@
  *
  * Knobs, all optional:
  *
- *   FAKE_DRM_MODE   dsi (default) | none | nodsi | nomaster | nomode |
+ *   FAKE_DRM_MODE   dsi (default) | sde | none | nodsi | nomaster | nomode |
  *                   noenc | unknown | crtc-off | unbound | setcrtc-fail |
  *                   nofmt | nomod | noblob
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
@@ -64,6 +64,47 @@
 #define IN_FORMATS_BLOB 300u
 #define FORMATS_OFFSET 24u
 #define MODIFIERS_OFFSET 40u
+
+/*
+ * The phone's own display topology, recorded with --planes on 2026-11-27.
+ * SDE exposes eight CRTCs and twelve planes, and every plane reports type 0
+ * (DRM_PLANE_TYPE_OVERLAY): no plane carries DRM_PLANE_TYPE_PRIMARY. Planes
+ * 154 and 158 are bound to CRTC 203 with fb 399, which is what is scanning
+ * the panel even though GETCRTC reports fb 0.
+ */
+#define SDE_CRTC_COUNT 8
+#define SDE_PLANE_COUNT 12
+#define SDE_LIVE_FB 399u
+#define SDE_CONNECTOR_VIRTUAL1 33u
+#define SDE_CONNECTOR_VIRTUAL2 65u
+#define SDE_CONNECTOR_DP 86u
+#define SDE_ENCODER_VIRTUAL1 32u
+#define SDE_ENCODER_VIRTUAL2 64u
+#define SDE_ENCODER_DSI 67u
+#define SDE_ENCODER_DP 83u
+static const uint32_t sde_crtcs[SDE_CRTC_COUNT] = {
+    203, 281, 294, 307, 320, 333, 346, 359
+};
+static const uint32_t sde_crtc_fb[SDE_CRTC_COUNT] = {
+    0, 0, 0, 0, 396, 396, 400, 400
+};
+static const uint32_t sde_planes[SDE_PLANE_COUNT] = {
+    154, 158, 162, 167, 171, 175, 179, 183, 187, 191, 195, 199
+};
+static const uint32_t sde_plane_fb[SDE_PLANE_COUNT] = {
+    SDE_LIVE_FB, SDE_LIVE_FB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+/* The 40 formats plane 154 listed, in the order the phone printed them. */
+static const uint32_t sde_formats[] = {
+    0x34325241, 0x34324241, 0x34324152, 0x34324241, 0x34324142,
+    0x34325258, 0x34325852, 0x34325842, 0x34324258, 0x34324752,
+    0x34324742, 0x36314752, 0x36314742, 0x35315241, 0x35314241,
+    0x35314152, 0x35314142, 0x35315258, 0x35314258, 0x35315852,
+    0x35315842, 0x32315241, 0x32314241, 0x32314152, 0x32314142,
+    0x32315258, 0x32314258, 0x32315852, 0x32315842, 0x30334142,
+    0x30335842, 0x30334152, 0x30335852, 0x30334241, 0x30334258,
+    0x30335241, 0x30335258, 0x48345241, 0x48344241, 0x34324241
+};
 
 enum kind { K_NONE, K_CARD, K_HEAP, K_HEAPBUF, K_PAGEMAP };
 
@@ -117,6 +158,11 @@ static const char *mode_name(void)
     const char *value = getenv("FAKE_DRM_MODE");
 
     return (value && *value) ? value : "dsi";
+}
+
+static int is_sde(void)
+{
+    return strcmp(mode_name(), "sde") == 0;
 }
 
 static const char *pages_name(void)
@@ -262,6 +308,30 @@ static int card_resources(struct drm_mode_card_res *res)
     static const uint32_t crtcs[] = {DSI_CRTC, IDLE_CRTC};
     static const uint32_t encoders[] = {DSI_ENCODER};
 
+    if (is_sde()) {
+        static const uint32_t sde_connectors[] = {
+            SDE_CONNECTOR_VIRTUAL1, SDE_CONNECTOR_VIRTUAL2, DSI_CONNECTOR,
+            SDE_CONNECTOR_DP
+        };
+        static const uint32_t sde_encoders[] = {
+            SDE_ENCODER_VIRTUAL1, SDE_ENCODER_VIRTUAL2, SDE_ENCODER_DSI,
+            SDE_ENCODER_DP
+        };
+
+        put_ids(res->connector_id_ptr, res->count_connectors, sde_connectors,
+                4, &res->count_connectors);
+        put_ids(res->crtc_id_ptr, res->count_crtcs, sde_crtcs, SDE_CRTC_COUNT,
+                &res->count_crtcs);
+        put_ids(res->encoder_id_ptr, res->count_encoders, sde_encoders, 4,
+                &res->count_encoders);
+        res->count_fbs = 0;
+        res->min_width = 0;
+        res->min_height = 0;
+        res->max_width = 20480;
+        res->max_height = 8640;
+        return 0;
+    }
+
     put_ids(res->connector_id_ptr, res->count_connectors, connectors, 2,
             &res->count_connectors);
     put_ids(res->crtc_id_ptr, res->count_crtcs, crtcs, 2, &res->count_crtcs);
@@ -305,6 +375,60 @@ static int card_connector(struct drm_mode_get_connector *conn)
 
         memcpy((void *)(uintptr_t)conn->props_ptr, ids, sizeof ids);
         memcpy((void *)(uintptr_t)conn->prop_values_ptr, values, sizeof values);
+    }
+
+    if (is_sde()) {
+        uint32_t encoder;
+        uint32_t encoders[1];
+
+        switch (conn->connector_id) {
+        case SDE_CONNECTOR_VIRTUAL1:
+            conn->connector_type = 15; /* DRM_MODE_CONNECTOR_Virtual */
+            conn->connector_type_id = 1;
+            conn->connection = 1;
+            encoder = SDE_ENCODER_VIRTUAL1;
+            break;
+        case SDE_CONNECTOR_VIRTUAL2:
+            conn->connector_type = 15;
+            conn->connector_type_id = 2;
+            conn->connection = 1;
+            encoder = SDE_ENCODER_VIRTUAL2;
+            break;
+        case DSI_CONNECTOR:
+            conn->connector_type = DRM_MODE_CONNECTOR_DSI;
+            conn->connector_type_id = 1;
+            conn->connection = 1;
+            encoder = SDE_ENCODER_DSI;
+            break;
+        case SDE_CONNECTOR_DP:
+            conn->connector_type = 10;
+            conn->connector_type_id = 1;
+            conn->connection = 2; /* disconnected */
+            encoder = SDE_ENCODER_DP;
+            break;
+        default:
+            errno = ENOENT;
+            return -1;
+        }
+        /* Only the panel's encoder is attached; DP-1 has none. */
+        conn->encoder_id = conn->connection == 1 ? encoder : 0;
+        conn->count_props = CONNECTOR_PROPS;
+        encoders[0] = encoder;
+        put_ids(conn->encoders_ptr, conn->count_encoders, encoders, 1,
+                &conn->count_encoders);
+        if (conn->connector_id == DSI_CONNECTOR) {
+            if (conn->modes_ptr && conn->count_modes >= 1) {
+                struct drm_mode_modeinfo info;
+
+                fill_mode(&info);
+                memcpy((void *)(uintptr_t)conn->modes_ptr, &info,
+                       sizeof info);
+            }
+            conn->count_modes = 1;
+        } else {
+            conn->count_modes = 0;
+        }
+        return 0;
     }
 
     if (conn->connector_id == DP_CONNECTOR) {
@@ -358,6 +482,38 @@ static int card_connector(struct drm_mode_get_connector *conn)
 
 static int card_encoder(struct drm_mode_get_encoder *enc)
 {
+    if (is_sde()) {
+        uint64_t clones;
+
+        switch (enc->encoder_id) {
+        case SDE_ENCODER_VIRTUAL1:
+            enc->encoder_type = 15;
+            enc->crtc_id = 0;
+            clones = 0x3d;
+            break;
+        case SDE_ENCODER_VIRTUAL2:
+            enc->encoder_type = 15;
+            enc->crtc_id = 0;
+            clones = 0x3e;
+            break;
+        case SDE_ENCODER_DSI:
+            enc->encoder_type = 3; /* DRM_MODE_ENCODER_DSI */
+            enc->crtc_id = DSI_CRTC;
+            clones = 0x7;
+            break;
+        case SDE_ENCODER_DP:
+            enc->encoder_type = 10;
+            enc->crtc_id = 0;
+            clones = 0xb;
+            break;
+        default:
+            errno = ENOENT;
+            return -1;
+        }
+        enc->possible_crtcs = 0xff;
+        enc->possible_clones = (uint32_t)clones;
+        return 0;
+    }
     if (enc->encoder_id != DSI_ENCODER) {
         errno = ENOENT;
         return -1;
@@ -373,6 +529,11 @@ static int card_plane_res(struct drm_mode_get_plane_res *res)
 {
     static const uint32_t planes[] = {PRIMARY_PLANE, OVERLAY_PLANE};
 
+    if (is_sde()) {
+        put_ids(res->plane_id_ptr, res->count_planes, sde_planes,
+                SDE_PLANE_COUNT, &res->count_planes);
+        return 0;
+    }
     put_ids(res->plane_id_ptr, res->count_planes, planes, 2,
             &res->count_planes);
     return 0;
@@ -382,6 +543,25 @@ static int card_plane(struct drm_mode_get_plane *plane)
 {
     static const uint32_t both[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888};
     static const uint32_t argb[] = {DRM_FORMAT_ARGB8888};
+    uint32_t index;
+
+    if (is_sde()) {
+        for (index = 0; index < SDE_PLANE_COUNT; index++) {
+            if (plane->plane_id == sde_planes[index]) {
+                plane->possible_crtcs = 0xff;
+                plane->crtc_id = sde_plane_fb[index] ? DSI_CRTC : 0;
+                plane->fb_id = sde_plane_fb[index];
+                plane->gamma_size = 0;
+                put_ids(plane->format_type_ptr, plane->count_format_types,
+                        sde_formats,
+                        (uint32_t)(sizeof sde_formats / sizeof sde_formats[0]),
+                        &plane->count_format_types);
+                return 0;
+            }
+        }
+        errno = ENOENT;
+        return -1;
+    }
 
     if (plane->plane_id != PRIMARY_PLANE && plane->plane_id != OVERLAY_PLANE) {
         errno = ENOENT;
@@ -420,6 +600,30 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
     if (props->obj_type != DRM_MODE_OBJECT_PLANE) {
         errno = EINVAL;
         return -1;
+    }
+    if (is_sde()) {
+        uint32_t index;
+
+        for (index = 0; index < SDE_PLANE_COUNT; index++) {
+            if (props->obj_id == sde_planes[index]) {
+                break;
+            }
+        }
+        if (index == SDE_PLANE_COUNT) {
+            errno = ENOENT;
+            return -1;
+        }
+        /* Every SDE plane reports type 0 (overlay); the blob is id + 1. */
+        values[0] = 0;
+        values[1] = props->obj_id + 1;
+        if (props->props_ptr && props->count_props >= count) {
+            memcpy((void *)(uintptr_t)props->props_ptr, ids,
+                   count * sizeof(uint32_t));
+            memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
+                   count * sizeof(uint64_t));
+        }
+        props->count_props = count;
+        return 0;
     }
     if (props->obj_id == OVERLAY_PLANE) {
         /* No IN_FORMATS: the tool has to skip this plane on type alone. */
@@ -471,6 +675,49 @@ static int card_blob(struct drm_mode_get_blob *blob)
     uint32_t count_modifiers;
     uint32_t length;
 
+    if (is_sde()) {
+        static struct {
+            struct drm_format_modifier_blob head;
+            uint32_t formats[sizeof sde_formats / sizeof sde_formats[0]];
+            struct drm_format_modifier mod;
+        } wide;
+        uint32_t count =
+            (uint32_t)(sizeof sde_formats / sizeof sde_formats[0]);
+        uint32_t index;
+        int found = 0;
+
+        for (index = 0; index < SDE_PLANE_COUNT; index++) {
+            if (blob->blob_id == sde_planes[index] + 1) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            errno = ENOENT;
+            return -1;
+        }
+        /*
+         * The phone's table lists all 40 formats with the linear modifier.
+         * The blob has to say the same thing the format list does, so the
+         * check is against the recorded table, not a two-entry stand-in.
+         */
+        memset(&wide, 0, sizeof wide);
+        wide.head.version = FORMAT_BLOB_CURRENT;
+        wide.head.count_formats = count;
+        wide.head.formats_offset = FORMATS_OFFSET;
+        wide.head.count_modifiers = 1;
+        wide.head.modifiers_offset = FORMATS_OFFSET + count * sizeof(uint32_t);
+        memcpy(wide.formats, sde_formats, sizeof sde_formats);
+        wide.mod.formats = count >= 64 ? ~0ull : ((1ull << count) - 1);
+        wide.mod.offset = 0;
+        wide.mod.modifier = DRM_FORMAT_MOD_LINEAR;
+        length = wide.head.modifiers_offset + (uint32_t)sizeof wide.mod;
+        if (blob->data && blob->length >= length) {
+            memcpy((void *)(uintptr_t)blob->data, &wide, length);
+        }
+        blob->length = length;
+        return 0;
+    }
     if (blob->blob_id != IN_FORMATS_BLOB) {
         errno = ENOENT;
         return -1;
@@ -500,6 +747,24 @@ static int card_blob(struct drm_mode_get_blob *blob)
 static int card_crtc(struct drm_mode_crtc *crtc)
 {
     const char *mode = mode_name();
+    uint32_t index;
+
+    if (is_sde()) {
+        for (index = 0; index < SDE_CRTC_COUNT; index++) {
+            if (crtc->crtc_id != sde_crtcs[index]) {
+                continue;
+            }
+            crtc->gamma_size = 0;
+            crtc->fb_id = sde_crtc_fb[index];
+            if (crtc->crtc_id == DSI_CRTC) {
+                crtc->mode_valid = 1;
+                fill_mode(&crtc->mode);
+            }
+            return 0;
+        }
+        errno = ENOENT;
+        return -1;
+    }
 
     if (crtc->crtc_id != DSI_CRTC) {
         errno = ENOENT;

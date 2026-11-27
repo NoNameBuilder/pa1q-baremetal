@@ -668,11 +668,18 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
     uint32_t planes[64];
     uint32_t count = 0;
     uint32_t index;
+    uint32_t primary_plane = 0;
+    uint32_t primary_blob = 0;
+    uint32_t bound_plane = 0;
+    uint32_t bound_blob = 0;
+    uint32_t chosen_blob;
+    uint32_t formats[64];
+    uint32_t prop;
 
     memset(out, 0, sizeof *out);
     out->state = FORMAT_UNKNOWN;
-    snprintf(out->detail, sizeof out->detail, "no primary plane for crtc %u",
-             crtc_id);
+    snprintf(out->detail, sizeof out->detail,
+             "crtc %u: no plane is marked primary and none is bound", crtc_id);
 
     if (get_plane_ids(fd, planes, 64, &count) < 0) {
         snprintf(out->detail, sizeof out->detail, "GETPLANERESOURCES: %s",
@@ -684,10 +691,8 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
         struct drm_mode_obj_get_properties props;
         uint32_t ids[64];
         uint64_t values[64];
-        uint32_t formats[64];
         uint32_t type = 0;
         uint32_t in_formats = 0;
-        uint32_t prop;
 
         memset(&plane, 0, sizeof plane);
         plane.plane_id = planes[index];
@@ -725,11 +730,37 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
                 in_formats = (uint32_t)values[prop];
             }
         }
-        if (type != DRM_PLANE_TYPE_PRIMARY) {
-            continue;
+        /*
+         * Upstream drivers mark the scanout plane DRM_PLANE_TYPE_PRIMARY.
+         * SDE does not: on the phone every plane reports type 0 (overlay),
+         * so the type alone finds nothing. The plane the composer bound to
+         * this CRTC is the one scanning the panel, and its table is the one
+         * drm_plane_check_pixel_format() will consult. That binding is a
+         * recorded fact (GETPLANE.crtc_id), not a guess about plane order.
+         */
+        if (type == DRM_PLANE_TYPE_PRIMARY && !primary_plane) {
+            primary_plane = planes[index];
+            primary_blob = in_formats;
         }
+        if (crtc_id && plane.crtc_id == crtc_id && !bound_plane) {
+            bound_plane = planes[index];
+            bound_blob = in_formats;
+        }
+    }
+    if (primary_plane) {
+        out->plane_id = primary_plane;
+        chosen_blob = primary_blob;
+    } else if (bound_plane) {
+        out->plane_id = bound_plane;
+        chosen_blob = bound_blob;
+    } else {
+        return;
+    }
 
-        out->plane_id = planes[index];
+    memset(&formats, 0, sizeof formats);
+    {
+        struct drm_mode_get_plane plane;
+
         memset(&plane, 0, sizeof plane);
         plane.plane_id = out->plane_id;
         plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
@@ -750,67 +781,66 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
                      "plane %u does not list XRGB8888", out->plane_id);
             return;
         }
-        if (!in_formats) {
-            out->state = FORMAT_UNKNOWN;
+    }
+    if (!chosen_blob) {
+        out->state = FORMAT_UNKNOWN;
+        snprintf(out->detail, sizeof out->detail,
+                 "plane %u has no IN_FORMATS", out->plane_id);
+        return;
+    }
+    {
+        struct drm_mode_get_blob blob;
+        uint8_t *data;
+        int length;
+
+        memset(&blob, 0, sizeof blob);
+        blob.blob_id = chosen_blob;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
             snprintf(out->detail, sizeof out->detail,
-                     "plane %u has no IN_FORMATS", out->plane_id);
+                     "GETPROPBLOB: %s", strerror(errno));
             return;
         }
-        {
-            struct drm_mode_get_blob blob;
-            uint8_t *data;
-            int length;
-
-            memset(&blob, 0, sizeof blob);
-            blob.blob_id = in_formats;
-            if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
-                snprintf(out->detail, sizeof out->detail,
-                         "GETPROPBLOB: %s", strerror(errno));
-                return;
-            }
-            length = (int)blob.length;
-            if (length <= 0 || length > 65536) {
-                snprintf(out->detail, sizeof out->detail,
-                         "IN_FORMATS blob is %d bytes", length);
-                return;
-            }
-            data = malloc((size_t)length);
-            if (!data) {
-                snprintf(out->detail, sizeof out->detail, "out of memory");
-                return;
-            }
-            memset(&blob, 0, sizeof blob);
-            blob.blob_id = in_formats;
-            blob.length = (uint32_t)length;
-            blob.data = (uint64_t)(uintptr_t)data;
-            if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
-                snprintf(out->detail, sizeof out->detail,
-                         "GETPROPBLOB data: %s", strerror(errno));
-                free(data);
-                return;
-            }
-            switch (blob_supports(data, (size_t)length, DRM_FORMAT_XRGB8888,
-                                  DRM_FORMAT_MOD_LINEAR)) {
-            case 1:
-                out->state = FORMAT_OK;
-                snprintf(out->detail, sizeof out->detail,
-                         "plane %u: XRGB8888 linear", out->plane_id);
-                break;
-            case 0:
-                out->state = FORMAT_NO_MODIFIER;
-                snprintf(out->detail, sizeof out->detail,
-                         "plane %u does not list XRGB8888 linear",
-                         out->plane_id);
-                break;
-            default:
-                out->state = FORMAT_UNKNOWN;
-                snprintf(out->detail, sizeof out->detail,
-                         "plane %u IN_FORMATS is unreadable", out->plane_id);
-                break;
-            }
-            free(data);
+        length = (int)blob.length;
+        if (length <= 0 || length > 65536) {
+            snprintf(out->detail, sizeof out->detail,
+                     "IN_FORMATS blob is %d bytes", length);
+            return;
         }
-        return;
+        data = malloc((size_t)length);
+        if (!data) {
+            snprintf(out->detail, sizeof out->detail, "out of memory");
+            return;
+        }
+        memset(&blob, 0, sizeof blob);
+        blob.blob_id = chosen_blob;
+        blob.length = (uint32_t)length;
+        blob.data = (uint64_t)(uintptr_t)data;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
+            snprintf(out->detail, sizeof out->detail,
+                     "GETPROPBLOB data: %s", strerror(errno));
+            free(data);
+            return;
+        }
+        switch (blob_supports(data, (size_t)length, DRM_FORMAT_XRGB8888,
+                              DRM_FORMAT_MOD_LINEAR)) {
+        case 1:
+            out->state = FORMAT_OK;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u: XRGB8888 linear", out->plane_id);
+            break;
+        case 0:
+            out->state = FORMAT_NO_MODIFIER;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u does not list XRGB8888 linear",
+                     out->plane_id);
+            break;
+        default:
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u IN_FORMATS is unreadable", out->plane_id);
+            break;
+        }
+        free(data);
     }
 }
 
