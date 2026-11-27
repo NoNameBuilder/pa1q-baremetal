@@ -228,6 +228,8 @@ static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
     int status = 0;
 
     *pa_out = 0;
+    pr_info("pa1q: fb pid %lu va %lx: normal mapping, using get_user_pages\n",
+            pid, va);
     pages = kmalloc_array(FB_GUP_PAGES, sizeof(*pages), GFP_KERNEL);
     if (!pages) {
         return -ENOMEM;
@@ -367,6 +369,8 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         return status;
     }
 
+    pr_info("pa1q: fb pid %lu va %lx: PFNMAP, walking the page tables\n",
+            pid, va);
     for (offset = 0; offset < span; offset += PAGE_SIZE) {
         status = follow_pfn(vma, va + offset, &pfn);
         if (status) {

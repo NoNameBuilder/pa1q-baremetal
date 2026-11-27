@@ -30,7 +30,9 @@
 #                     3 geometry that wraps 64 bits (must be refused),
 #                     4 a stride shorter than the row (must be refused),
 #                     5 fb_pid/fb_va on a normal anonymous mapping (must
-#                     resolve through get_user_pages_remote)
+#                     resolve through get_user_pages_remote),
+#                     6 fb_pid/fb_va on a dma-buf PFNMAP mapping (must
+#                     resolve through follow_pfn)
 #   LINUX_BOOT_SECONDS  wall clock limit (180)
 #   KEEP              1 keeps out/boot for inspection
 #
@@ -168,9 +170,16 @@ elif [ "$bar" = 0 ]; then
         fail "the dry run did not report a clean return"
     grep -q 'pa1q: window ' "$work/qemu.log" ||
         fail "the module did not claim a window"
-elif [ "$bar" = 5 ]; then
+elif [ "$bar" = 5 ] || [ "$bar" = 6 ]; then
+    if [ "$bar" = 5 ]; then
+        grep -q 'normal mapping, using get_user_pages' "$work/qemu.log" ||
+            fail "the module did not take the get_user_pages path"
+    else
+        grep -q 'PFNMAP, walking the page tables' "$work/qemu.log" ||
+            fail "the module did not take the follow_pfn path"
+    fi
     grep -q 'pa1q: fb pid .* one run' "$work/qemu.log" ||
-        fail "the module did not resolve the normal mapping"
+        fail "the module did not resolve the framebuffer mapping"
     grep -q 'pa1q: go=0:' "$work/qemu.log" ||
         fail "the module did not reach its dry-run return after resolving"
     grep -q 'pa1q: window ' "$work/qemu.log" ||
@@ -186,7 +195,7 @@ elif [ "$bar" = 2 ]; then
     line=$(grep -m1 'pa1q: bar=1: no framebuffer named' "$work/qemu.log")
 elif [ "$bar" = 3 ] || [ "$bar" = 4 ]; then
     line=$(grep -m1 'pa1q: framebuffer geometry is inconsistent' "$work/qemu.log")
-elif [ "$bar" = 5 ]; then
+elif [ "$bar" = 5 ] || [ "$bar" = 6 ]; then
     line=$(grep -m1 'pa1q: fb pid ' "$work/qemu.log")
 else
     line=$(grep -m1 'pa1q: window ' "$work/qemu.log")

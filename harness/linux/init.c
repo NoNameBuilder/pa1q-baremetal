@@ -9,14 +9,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,6 +74,106 @@ static int map_fb(void)
 
     if (map == MAP_FAILED) {
         printf("harness: mmap fb: %s\n", strerror(errno));
+        return -1;
+    }
+    memset(map, 0x5a, 4096);
+    fb_pid = (unsigned long)getpid();
+    fb_va = (unsigned long)map;
+    return 0;
+}
+
+// A dma-buf PFNMAP mapping: a memfd exported through /dev/udmabuf. This is the
+// same VMA shape the phone's scanout has -- VM_PFNMAP over System RAM pages,
+// faulted in with vmf_insert_pfn() -- so the module must take its follow_pfn()
+// walk, not get_user_pages_remote(). The page is written first so the PFN PTE
+// exists when the module looks; the module only reads page tables.
+struct pa1q_udmabuf_create {
+    uint32_t memfd;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t size;
+};
+
+#define PA1Q_UDMABUF_CREATE _IOW('u', 0x42, struct pa1q_udmabuf_create)
+
+// The phone kernel has no devtmpfs, and the harness boots that kernel, so the
+// misc device has no node. sysfs still publishes its dynamic major:minor, so
+// init can make the node itself. This is what Android's ueventd does.
+static int make_udmabuf_node(void)
+{
+    char buffer[64];
+    unsigned int major;
+    unsigned int minor;
+    ssize_t bytes;
+    int fd;
+
+    fd = open("/sys/class/misc/udmabuf/dev", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        printf("harness: no udmabuf sysfs node: %s\n", strerror(errno));
+        return -1;
+    }
+    bytes = read(fd, buffer, sizeof buffer - 1);
+    close(fd);
+    if (bytes <= 0) {
+        printf("harness: read udmabuf dev: %s\n",
+               bytes < 0 ? strerror(errno) : "empty");
+        return -1;
+    }
+    buffer[bytes] = '\0';
+    if (sscanf(buffer, "%u:%u", &major, &minor) != 2) {
+        printf("harness: bad udmabuf dev '%s'\n", buffer);
+        return -1;
+    }
+    (void)unlink("/dev/udmabuf");
+    if (mknod("/dev/udmabuf", S_IFCHR | 0600, makedev(major, minor)) < 0) {
+        printf("harness: mknod /dev/udmabuf: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int map_fb_pfnmap(void)
+{
+    struct pa1q_udmabuf_create create;
+    void *map;
+    int memfd;
+    int udmabuf;
+    int dmabuf;
+
+    if (make_udmabuf_node() != 0) {
+        return -1;
+    }
+    memfd = memfd_create("pa1q-fb", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (memfd < 0) {
+        printf("harness: memfd_create: %s\n", strerror(errno));
+        return -1;
+    }
+    if (ftruncate(memfd, 4096) < 0) {
+        printf("harness: ftruncate fb: %s\n", strerror(errno));
+        return -1;
+    }
+    // udmabuf refuses a memfd that can still shrink or be written through.
+    if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
+        printf("harness: seal fb: %s\n", strerror(errno));
+        return -1;
+    }
+    udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (udmabuf < 0) {
+        printf("harness: open /dev/udmabuf: %s\n", strerror(errno));
+        return -1;
+    }
+    create.memfd = (uint32_t)memfd;
+    create.flags = 0;
+    create.offset = 0;
+    create.size = 4096;
+    dmabuf = ioctl(udmabuf, PA1Q_UDMABUF_CREATE, &create);
+    if (dmabuf < 0) {
+        printf("harness: UDMABUF_CREATE: %s\n", strerror(errno));
+        return -1;
+    }
+    map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf, 0);
+    if (map == MAP_FAILED) {
+        printf("harness: mmap udmabuf: %s\n", strerror(errno));
         return -1;
     }
     memset(map, 0x5a, 4096);
@@ -136,6 +239,7 @@ static int run_loader(int bar)
                             : bar == 3 ? huge
                             : bar == 4 ? shortrow
                             : bar == 5 ? gup
+                            : bar == 6 ? gup
                                        : dry;
         char *const envp[] = { "PATH=/", "HOME=/", NULL };
 
@@ -200,7 +304,8 @@ int main(void)
     mount_one("sysfs", "/sys", "sysfs");
     mount_one("devtmpfs", "/dev", "devtmpfs");
 
-    bar = cmdline_has("pa1q_bar=5") ? 5
+    bar = cmdline_has("pa1q_bar=6") ? 6
+          : cmdline_has("pa1q_bar=5") ? 5
           : cmdline_has("pa1q_bar=4") ? 4
           : cmdline_has("pa1q_bar=3") ? 3
           : cmdline_has("pa1q_bar=2") ? 2
@@ -210,11 +315,16 @@ int main(void)
         printf("harness: cannot create the normal framebuffer mapping\n");
         return 1;
     }
+    if (bar == 6 && map_fb_pfnmap() != 0) {
+        printf("harness: cannot create the PFNMAP framebuffer mapping\n");
+        return 1;
+    }
     say(bar == 1   ? "harness: bar test begins\n"
         : bar == 2 ? "harness: bar report test begins\n"
         : bar == 3 ? "harness: bad geometry test begins\n"
         : bar == 4 ? "harness: short stride test begins\n"
         : bar == 5 ? "harness: normal mapping test begins\n"
+        : bar == 6 ? "harness: PFNMAP mapping test begins\n"
                    : "harness: dry run begins\n");
     rc = run_loader(bar);
     printf("harness: pa1qgo rc=%d\n", rc);
