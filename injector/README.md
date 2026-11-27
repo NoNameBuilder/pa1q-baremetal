@@ -106,14 +106,17 @@ the phone was 14,328 bytes, sha256
    lay the window out again into the real range, copy the stub to the last page
    of the claim, clean to the point of coherency, and call `pa1q_enter`.
 
-The go path paints the panel at each step and writes a line there: red when the
-framebuffer is mapped, orange after the window layout, yellow after
+The go path fills the whole panel at each step and writes the log over it: red
+when the framebuffer is mapped, orange after the window layout, yellow after
 `smp_send_stop()`, green after the stub is copied, cyan after the cache clean,
-blue before the branch. The kernel's own 8x16 VGA font is resolved by name, so
-the panel also carries the module's log (`fb`, `window`, `entry` and the six
-steps); a kernel without the font still gets the colour bar. A panel stuck on
-one colour is stuck at that step. XNU's own boot stages are inside the kernel,
-not in this module, so they are not painted here.
+blue before the branch. A full-frame colour is used, not a strip, so a colour
+change is unmistakable on a phone held at arm's length. The kernel's own 8x16
+VGA font is resolved by name, so the panel also carries the module's log (`fb`,
+`window`, `entry` and the six steps); a kernel without the font still gets the
+colour. The framebuffer is mapped and painted first, before the window and the
+identity map, so a panel that never turns red means the mapping itself hung. A
+panel stuck on one colour is stuck at that step. XNU's own boot stages are
+inside the kernel, not in this module, so they are not painted here.
 
 The framebuffer is only the one the caller names. With no `fb=`, the module
 reports `/reserved-memory/cont_splash_region` from the live tree (the node the

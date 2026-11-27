@@ -1075,68 +1075,81 @@ struct pa1q_screen {
 static struct pa1q_screen screen;
 static const struct font_desc *screen_font;
 
+// Black text on the bright stages (yellow, cyan, green), white on the dark
+// ones (red, blue). The weights are the usual perceived-luminance ones.
+static uint32_t screen_text_color(uint32_t bar)
+{
+    unsigned int r = (bar >> 16) & 0xff;
+    unsigned int g = (bar >> 8) & 0xff;
+    unsigned int b = bar & 0xff;
+
+    return (r * 299 + g * 587 + b * 114) / 1000 > 128 ?
+           0xff000000u : 0xffffffffu;
+}
+
 static void screen_redraw(void)
 {
-    const unsigned char *glyphs;
-    unsigned long bar_rows;
-    unsigned long bar_bytes;
     unsigned long y;
     unsigned long index;
     uint32_t *pixels;
+    uint32_t ink;
 
-    if (!screen.fb || !screen_font || !screen.row_bytes || !screen.height) {
+    if (!screen.fb || !screen.row_bytes || !screen.height) {
         return;
     }
-    bar_rows = screen.height / 16 ? screen.height / 16 : 1;
-    bar_bytes = bar_rows * screen.row_bytes;
+    // Fill the whole frame, not just a strip: a full-screen colour change is
+    // unmistakable on a phone held at arm's length, and it still says which
+    // step was reached when the font is missing. The count is the pitch times
+    // the height, so the fill never leaves the mapping.
     pixels = (uint32_t *)screen.fb;
-    for (index = 0; index < bar_bytes / 4; index++) {
+    for (index = 0; index < screen.row_bytes * screen.height / 4; index++) {
         pixels[index] = screen.bar;
     }
-    // Clear everything below the bar so a line that got shorter disappears.
-    for (index = bar_bytes / 4;
-         index < screen.row_bytes * screen.height / 4; index++) {
-        pixels[index] = 0xff000000;
-    }
-    glyphs = (const unsigned char *)screen_font->data;
-    // y is a row index, not a byte offset: the bar's height in rows, then a
-    // few pixels of margin. Using bar_bytes here walks past the frame.
-    y = bar_rows + 8;
-    for (index = 0; index < (unsigned long)screen.count; index++) {
-        const char *text = screen.lines[index];
-        unsigned long x = 8;
-        unsigned long column;
+    if (screen_font) {
+        const unsigned char *glyphs =
+            (const unsigned char *)screen_font->data;
 
-        for (column = 0; text[column]; column++) {
-            const unsigned char *glyph;
-            unsigned int row;
+        ink = screen_text_color(screen.bar);
+        // y is a row index, not a byte offset. A few pixels of margin, then
+        // one text line per row of the log.
+        y = 8;
+        for (index = 0; index < (unsigned long)screen.count; index++) {
+            const char *text = screen.lines[index];
+            unsigned long x = 8;
+            unsigned long column;
 
-            if (x + screen_font->width * PA1Q_SCREEN_SCALE >
-                screen.row_bytes / 4) {
-                break;
-            }
-            glyph = glyphs + (unsigned char)text[column] * screen_font->height;
-            for (row = 0; row < screen_font->height; row++) {
-                unsigned int bit;
+            for (column = 0; text[column]; column++) {
+                const unsigned char *glyph;
+                unsigned int row;
 
-                for (bit = 0; bit < screen_font->width; bit++) {
-                    uint32_t color = (glyph[row] & (0x80 >> bit)) ?
-                                     0xffffffffu : 0xff000000u;
-                    unsigned int dy, dx;
+                if (x + screen_font->width * PA1Q_SCREEN_SCALE >
+                    screen.row_bytes / 4) {
+                    break;
+                }
+                glyph = glyphs + (unsigned char)text[column] *
+                                 screen_font->height;
+                for (row = 0; row < screen_font->height; row++) {
+                    unsigned int bit;
 
-                    for (dy = 0; dy < PA1Q_SCREEN_SCALE; dy++) {
-                        for (dx = 0; dx < PA1Q_SCREEN_SCALE; dx++) {
-                            unsigned long px = x + bit * PA1Q_SCREEN_SCALE + dx;
-                            unsigned long py = y + row * PA1Q_SCREEN_SCALE + dy;
+                    for (bit = 0; bit < screen_font->width; bit++) {
+                        uint32_t color = (glyph[row] & (0x80 >> bit)) ?
+                                         ink : screen.bar;
+                        unsigned int dy, dx;
 
-                            ((uint32_t *)(screen.fb + py * screen.row_bytes))[px] = color;
+                        for (dy = 0; dy < PA1Q_SCREEN_SCALE; dy++) {
+                            for (dx = 0; dx < PA1Q_SCREEN_SCALE; dx++) {
+                                unsigned long px = x + bit * PA1Q_SCREEN_SCALE + dx;
+                                unsigned long py = y + row * PA1Q_SCREEN_SCALE + dy;
+
+                                ((uint32_t *)(screen.fb + py * screen.row_bytes))[px] = color;
+                            }
                         }
                     }
                 }
+                x += screen_font->width * PA1Q_SCREEN_SCALE;
             }
-            x += screen_font->width * PA1Q_SCREEN_SCALE;
+            y += screen_font->height * PA1Q_SCREEN_SCALE + 4;
         }
-        y += screen_font->height * PA1Q_SCREEN_SCALE + 4;
     }
     if (screen.ram) {
         clean_poc_range((unsigned long)screen.fb,
@@ -1664,6 +1677,36 @@ static int __init pa1q_handoff_init(void)
         goto out;
     }
 
+    // Map the panel first and paint it red before any other go-path work: if
+    // the panel never turns red, the hang is in this mapping and not in the
+    // window, the identity map or the second layout below. The colour is the
+    // stage marker; the text is the log.
+    if (fb_pa) {
+        // A dma-buf framebuffer is System RAM: MEMREMAP_WC would alias normal
+        // memory with a different attribute. Use WB and clean the frame, exactly
+        // like the bar path. A real device framebuffer keeps WC and needs no
+        // clean.
+        fb_ram = pfn_valid(fb_pa >> PAGE_SHIFT) &&
+                 pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT);
+        pr_info("pa1q: mapping the framebuffer %lx+%llu (%s)\n",
+                (unsigned long)fb_pa, (unsigned long long)fb_bytes,
+                fb_ram ? "WB" : "WC");
+        fb_va = memremap(fb_pa, fb_bytes, fb_ram ? MEMREMAP_WB : MEMREMAP_WC);
+        if (!fb_va) {
+            pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
+        }
+        screen.fb = fb_va;
+        screen.row_bytes = fb_row;
+        screen.height = fb_height;
+        screen.ram = fb_ram;
+        // Red: the framebuffer is mapped. Everything before this (the resolve,
+        // the window claim, the first layout) leaves the scanout as the tool
+        // painted it.
+        screen_stage(PA1Q_STAGE_FB, "[1] fb %lx +%llu", (unsigned long)fb_pa,
+                     (unsigned long long)fb_bytes);
+        pr_info("pa1q: framebuffer mapped at %px\n", fb_va);
+    }
+
     // The dry run never reaches the stub, so it must not touch the stack page:
     // the dry-run path is the one build that has passed on the phone, and it
     // stays byte-for-byte what that run executed. On the jump, XNU's entry may
@@ -1674,6 +1717,8 @@ static int __init pa1q_handoff_init(void)
     clean_poc_range((unsigned long)page_address(stack_page),
               (unsigned long)page_address(stack_page) + PA1Q_STACK_BYTES);
 
+    pr_info("pa1q: mapping the window %llx+%llu\n",
+            (unsigned long long)base, (unsigned long long)size);
     window_va = memremap(base, size, MEMREMAP_WB);
     if (!window_va) {
         pr_err("pa1q: cannot map the window\n");
@@ -1687,11 +1732,14 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    pr_info("pa1q: window mapped at %px\n", window_va);
     // The stub is the last page of the claim, above the bytes the layout
     // writes. The stack was allocated separately and needs no window address.
     stub_pa = base + need - PA1Q_PAGE;
 
     idmap_count = 0;
+    pr_info("pa1q: building the identity map for %llx\n",
+            (unsigned long long)stub_pa);
     status = idmap_page(&info, &ttbr0, &t0sz,
                         (char *)window_va + need - PA1Q_PAGE);
     if (status) {
@@ -1711,27 +1759,7 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
     }
-    if (fb_pa) {
-        // A dma-buf framebuffer is System RAM: MEMREMAP_WC would alias normal
-        // memory with a different attribute. Use WB and clean the bar, exactly
-        // like the bar path. A real device framebuffer keeps WC and needs no
-        // clean.
-        fb_ram = pfn_valid(fb_pa >> PAGE_SHIFT) &&
-                 pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT);
-        fb_va = memremap(fb_pa, fb_bytes, fb_ram ? MEMREMAP_WB : MEMREMAP_WC);
-        if (!fb_va) {
-            pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
-        }
-        screen.fb = fb_va;
-        screen.row_bytes = fb_row;
-        screen.height = fb_height;
-        screen.ram = fb_ram;
-        // Red: the framebuffer is mapped. Everything before this (the resolve,
-        // the window claim, the identity map) leaves the scanout as the tool
-        // painted it.
-        screen_stage(PA1Q_STAGE_FB, "[1] fb %lx +%llu", (unsigned long)fb_pa,
-                     (unsigned long long)fb_bytes);
-    }
+    pr_info("pa1q: identity map built (%d pages)\n", idmap_count);
 
     // Lay the window out before the other CPUs are parked. The first layout
     // above proved the inputs; this one writes the same bytes into the window,
@@ -1744,6 +1772,7 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: the second layout failed; halted\n");
         halt();
     }
+    pr_info("pa1q: second layout done\n");
     // Orange: the payload, boot_args, ADT and stub contract are in the window.
     screen_stage(PA1Q_STAGE_LAYOUT, "[2] window laid out");
 
