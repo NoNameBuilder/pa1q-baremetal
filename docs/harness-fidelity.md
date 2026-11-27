@@ -24,7 +24,7 @@ Hardware fidelity is a third thing and is listed separately. It is well below
 | Kernel Mach-O | the real 19 MB image, parsed by the injector's own parser | exact |
 | Memory map | the 21 `/memory` banks and 57 `reserved-memory` children the phone printed in the 2026-11-26 dry run (`window/check-map.c`) | exact |
 | CPU count | 8, the phone's cores, in both QEMU guests (XNU's ADT and the Linux guest's `-smp`); the staged `pa1q.adt` still names one boot CPU, and `adtgen --cpus 8` emits the phone's split | count exact |
-| Panel geometry | 1080x2340 at 120 Hz | exact |
+| Panel geometry | 1080x2340; LTPS idles at 24, 60 or 120 Hz, never an in-between rate | geometry exact; rate is a snapshot |
 | Panel timing | the two modes `--plan` recorded from the phone on 2026-11-27: 120 Hz (`336349 kHz`, vtotal 2408, vfp 12, type 8) and 60 Hz (`168314 kHz`, vtotal 2410, vfp 14, type 0), both 1080x2340 with 28-pixel horizontal porches | recorded from GETCRTC; the vendor overlay agrees with the 120 Hz porches |
 | DRM ids | CRTC 203, DSI connector 68 (`scanout/fake-drm.c`) | exact ids |
 | Plane topology | 8 CRTCs and 12 planes, all of them `type 0` (overlay); planes 154 and 158 are bound to CRTC 203 with `fb 399`, while `GETCRTC` reports `fb 0` | recorded with `--planes` on 2026-11-27 |
@@ -44,12 +44,15 @@ actually scanning, instead of guessing plane order. On the phone that is plane
 154's table through it.
 
 The panel is LTPS, and the refresh rate the phone programs is not a single
-constant. The same phone returned a 120 Hz mode and, minutes later, a 60 Hz
-mode with a different clock, vtotal, vertical front porch, type and name. A
-plan is therefore a snapshot: `--plan` has to be run immediately before the
-takeover, and `--plan-file` replays that snapshot byte for byte. Both
-recordings are kept, and both are replayed by tests (`FAKE_DRM_REFRESH` picks
-which one the fake reports).
+constant. It idles at one of a few discrete rates -- 24, 60 or 120 Hz on this
+phone, never an in-between value -- so an idle panel can be at 24 Hz while the
+connector still advertises 120. The same phone has returned a 120 Hz mode, a
+60 Hz mode, and a 24 Hz idle mode, each with its own clock, vtotal, vertical
+front porch, type and name. A plan is therefore a snapshot: `--plan` has to be
+run immediately before the takeover, and `--plan-file` replays that snapshot
+byte for byte. Nothing interpolates a rate; a 24 Hz recording is as valid as a
+120 Hz one. The 120 Hz and 60 Hz recordings are kept and replayed by tests
+(`FAKE_DRM_REFRESH` picks which one the fake reports).
 
 The staged `pa1q.adt` is still a one-CPU tree on purpose. `adtgen --cpus 8`
 produces the phone's eight-core shape and the QEMU boot runs against an
