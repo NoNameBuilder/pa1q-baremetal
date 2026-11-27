@@ -1282,6 +1282,12 @@ static int __init pa1q_handoff_init(void)
     int status;
     int index;
 
+    // The first line the module prints, before anything that can block. If the
+    // next boot's log has no "init" line, the hang is in the kernel's module
+    // loader, not in this function.
+    pr_info("pa1q: init go=%u bar=%u image %lu bytes adt %lu bytes\n",
+            go, bar, image_len, adt_len);
+
     // The stub is embedded at build time. One page holds it (it goes in the
     // last page of the pageblock-aligned claim, above the layout's bytes), and
     // an empty blob would leave the caller jumping into whatever was there.
@@ -1294,12 +1300,14 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
+    pr_info("pa1q: registering the kallsyms kprobe\n");
     if (register_kprobe(&kp) < 0) {
         pr_err("pa1q: kprobe registration failed\n");
         return -EINVAL;
     }
     kln = (kln_t)kp.addr;
     unregister_kprobe(&kp);
+    pr_info("pa1q: kallsyms kprobe resolved\n");
     if (!kln) {
         return -EINVAL;
     }
