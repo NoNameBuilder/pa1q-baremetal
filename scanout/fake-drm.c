@@ -19,6 +19,7 @@
  *                   nofmt | nomod | noblob
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
  *   FAKE_DRM_PA     base physical address of a buffer (default 0x90000000)
+ *   FAKE_DRM_REFRESH  120 (default) | 60, the panel's recorded LTPS refresh snapshots
  *   PA1Q_HEAP_DIR   the directory the tool reads heaps from
  */
 #define _GNU_SOURCE
@@ -281,25 +282,50 @@ static void put_ids(uint64_t ptr, uint32_t capacity, const uint32_t *ids,
     *out_count = count;
 }
 
-static void fill_mode(struct drm_mode_modeinfo *mode)
+static int fake_refresh(void)
 {
-    // The phone's own mode, recorded by --plan on 2026-11-27 while the
-    // composer was running: 336349 kHz, 1080x2340, htotal 1164, vtotal 2408,
-    // vfp 12, vpw 28, vbp 28, type 8 (driver), name "1080x2340x120xcmdHS".
-    // The vendor overlay's porches agree; the recording is the authority.
+    const char *value = getenv("FAKE_DRM_REFRESH");
+
+    return (value && strcmp(value, "60") == 0) ? 60 : 120;
+}
+
+/*
+ * Two modes recorded from the phone on 2026-11-27. The panel is LTPS, and the
+ * refresh rate the phone programs is not fixed: the same panel was seen at
+ * 120 Hz (clock 336349, vtotal 2408, vfp 12, type 8) and later at 60 Hz
+ * (clock 168314, vtotal 2410, vfp 14, type 0). A plan is a snapshot, so both
+ * are replayable; FAKE_DRM_REFRESH picks which one GETCRTC reports.
+ */
+static void fill_mode_refresh(struct drm_mode_modeinfo *mode, int refresh)
+{
     memset(mode, 0, sizeof *mode);
     mode->hdisplay = PANEL_WIDTH;
     mode->hsync_start = PANEL_WIDTH + 28;
     mode->hsync_end = PANEL_WIDTH + 56;
     mode->htotal = PANEL_WIDTH + 84;
     mode->vdisplay = PANEL_HEIGHT;
-    mode->vsync_start = PANEL_HEIGHT + 12;
-    mode->vsync_end = PANEL_HEIGHT + 40;
-    mode->vtotal = PANEL_HEIGHT + 68;
-    mode->clock = 336349; /* 1164 x 2408 x 120 Hz, in kHz */
-    mode->vrefresh = 120;
-    mode->type = 8; /* DRM_MODE_TYPE_DRIVER, as GETCRTC reported it */
-    snprintf(mode->name, sizeof mode->name, "1080x2340x120xcmdHS");
+    if (refresh == 60) {
+        mode->vsync_start = PANEL_HEIGHT + 14;
+        mode->vsync_end = PANEL_HEIGHT + 42;
+        mode->vtotal = PANEL_HEIGHT + 70;
+        mode->clock = 168314; /* 1164 x 2410 x 60 Hz, in kHz */
+        mode->vrefresh = 60;
+        mode->type = 0; /* the recorded 60 Hz mode carries no type bits */
+        snprintf(mode->name, sizeof mode->name, "1080x2340x60xcmdHS");
+    } else {
+        mode->vsync_start = PANEL_HEIGHT + 12;
+        mode->vsync_end = PANEL_HEIGHT + 40;
+        mode->vtotal = PANEL_HEIGHT + 68;
+        mode->clock = 336349; /* 1164 x 2408 x 120 Hz, in kHz */
+        mode->vrefresh = 120;
+        mode->type = 8; /* DRM_MODE_TYPE_DRIVER, as GETCRTC reported it */
+        snprintf(mode->name, sizeof mode->name, "1080x2340x120xcmdHS");
+    }
+}
+
+static void fill_mode(struct drm_mode_modeinfo *mode)
+{
+    fill_mode_refresh(mode, fake_refresh());
 }
 
 static int card_resources(struct drm_mode_card_res *res)

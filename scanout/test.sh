@@ -313,6 +313,20 @@ check_status phoneplan 0
 check phoneplan "crtc 203, connector 68, mode 1080x2340@120" \
     "phoneplan: the recorded ids and mode replay"
 check phoneplan "painted 0000ff into fb" "phoneplan: the recorded mode reaches SETCRTC"
+
+# The panel is LTPS, and the refresh rate is not fixed: the same phone was
+# recorded at 60 Hz minutes later, with a different clock, vtotal, vfp, type
+# and name. Both snapshots must replay byte for byte; SETCRTC's memcmp is what
+# proves it.
+echo "scanout: --- the 60 Hz recording replays too"
+phoneplan60=$here/recorded/pa1q-2026-11-27-60hz.plan
+status_of phoneplan60 FAKE_DRM_MODE=crtc-off FAKE_DRM_REFRESH=60 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$phoneplan60" --seconds 0
+check_status phoneplan60 0
+check phoneplan60 "crtc 203, connector 68, mode 1080x2340@60" \
+    "phoneplan60: the 60 Hz snapshot replays"
+check phoneplan60 "painted 0000ff into fb" \
+    "phoneplan60: SETCRTC accepted the 60 Hz mode"
 status_of badplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/nope.txt"
 check_status badplan 1

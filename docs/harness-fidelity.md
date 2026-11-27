@@ -25,7 +25,7 @@ Hardware fidelity is a third thing and is listed separately. It is well below
 | Memory map | the 21 `/memory` banks and 57 `reserved-memory` children the phone printed in the 2026-11-26 dry run (`window/check-map.c`) | exact |
 | CPU count | 8, the phone's cores, in both QEMU guests (XNU's ADT and the Linux guest's `-smp`); the staged `pa1q.adt` still names one boot CPU, and `adtgen --cpus 8` emits the phone's split | count exact |
 | Panel geometry | 1080x2340 at 120 Hz | exact |
-| Panel timing | the mode `--plan` recorded from the phone on 2026-11-27 (`scanout/recorded/pa1q-2026-11-27.plan`): 336349 kHz, 1080x2340, htotal 1164, vtotal 2408, hfp/hbp/hpw 28, vfp 12, vpw 28, vbp 28, type 8, name `1080x2340x120xcmdHS` | recorded from GETCRTC; the vendor overlay agrees |
+| Panel timing | the two modes `--plan` recorded from the phone on 2026-11-27: 120 Hz (`336349 kHz`, vtotal 2408, vfp 12, type 8) and 60 Hz (`168314 kHz`, vtotal 2410, vfp 14, type 0), both 1080x2340 with 28-pixel horizontal porches | recorded from GETCRTC; the vendor overlay agrees with the 120 Hz porches |
 | DRM ids | CRTC 203, DSI connector 68 (`scanout/fake-drm.c`) | exact ids |
 | Plane topology | 8 CRTCs and 12 planes, all of them `type 0` (overlay); planes 154 and 158 are bound to CRTC 203 with `fb 399`, while `GETCRTC` reports `fb 0` | recorded with `--planes` on 2026-11-27 |
 | GIC and timebase | SM8750 addresses from the 13T's live tree | SoC-level |
@@ -42,6 +42,14 @@ actually scanning, instead of guessing plane order. On the phone that is plane
 154 with `fb 399`, even though `GETCRTC` reports `fb 0`. A fake mode named
 `sde` reproduces that topology, and a test requires the check to reach plane
 154's table through it.
+
+The panel is LTPS, and the refresh rate the phone programs is not a single
+constant. The same phone returned a 120 Hz mode and, minutes later, a 60 Hz
+mode with a different clock, vtotal, vertical front porch, type and name. A
+plan is therefore a snapshot: `--plan` has to be run immediately before the
+takeover, and `--plan-file` replays that snapshot byte for byte. Both
+recordings are kept, and both are replayed by tests (`FAKE_DRM_REFRESH` picks
+which one the fake reports).
 
 The staged `pa1q.adt` is still a one-CPU tree on purpose. `adtgen --cpus 8`
 produces the phone's eight-core shape and the QEMU boot runs against an
