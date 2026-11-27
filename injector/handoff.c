@@ -1693,7 +1693,12 @@ static int __init pa1q_handoff_init(void)
                 fb_ram ? "WB" : "WC");
         fb_va = memremap(fb_pa, fb_bytes, fb_ram ? MEMREMAP_WB : MEMREMAP_WC);
         if (!fb_va) {
-            pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
+            // Jumping without a console would leave the panel as the tool
+            // painted it, with no way to tell where the jump stopped. Stay in
+            // Linux instead, with interrupts on, so dmesg explains it.
+            pr_err("pa1q: framebuffer %lx is not mappable: halted before the jump\n",
+                   (unsigned long)fb_pa);
+            halt();
         }
         screen.fb = fb_va;
         screen.row_bytes = fb_row;
