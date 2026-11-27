@@ -32,14 +32,16 @@ fi
 
 # The module maps exactly three physical regions: a framebuffer named with
 # fb= in the bar path (WB), the claimed window (WB), and the same framebuffer
-# in the jump path (WC). Anything else would be a new blast radius.
+# in the jump path (WB for System RAM, WC for a device mapping). Anything else
+# would be a new blast radius.
 count=$(grep -c 'memremap(' "$root/injector/handoff.c" || true)
 if [ "$count" != "3" ]; then
     echo "safety: FAIL: injector/handoff.c has $count memremap() calls, wanted 3" >&2
     fail=1
 elif ! grep -q 'memremap(base, size, MEMREMAP_WB)' "$root/injector/handoff.c" ||
      ! grep -q 'memremap(fb_pa, fb_bytes, MEMREMAP_WB)' "$root/injector/handoff.c" ||
-     ! grep -q 'memremap(fb_pa, fb_bytes, MEMREMAP_WC)' "$root/injector/handoff.c"; then
+     ! grep -q 'memremap(fb_pa, fb_bytes, fb_ram ? MEMREMAP_WB : MEMREMAP_WC)' \
+           "$root/injector/handoff.c"; then
     echo "safety: FAIL: the memremap() calls are not the window and fb=" >&2
     fail=1
 else

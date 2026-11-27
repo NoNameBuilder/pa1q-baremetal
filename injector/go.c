@@ -62,6 +62,10 @@ static void usage(const char *program)
             "                      an address named here is written (default:\n"
             "                      none -- the tree's splash region is never\n"
             "                      painted, the display driver owns it)\n"
+            "  --fb-pid N --fb-va ADDR\n"
+            "                      resolve the framebuffer from a live mapping\n"
+            "                      of process N (one physically contiguous\n"
+            "                      run required; exclusive with --fb)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default -v)\n"
             "  --go                park the CPUs and enter the stub\n"
@@ -304,6 +308,7 @@ int main(int argc, char **argv)
 
     struct input image = {0}, adt = {0}, trust = {0}, ramdisk = {0};
     unsigned long window = 0, ram_end = 0, fb = 0;
+    unsigned long fb_pid = 0, fb_va = 0;
     unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
     const char *fb_depth = NULL;
     const char *cmdline = "-v";
@@ -344,6 +349,10 @@ int main(int argc, char **argv)
             ram_end = number(value);
         } else if (!strcmp(arg, "--fb")) {
             fb = number(value);
+        } else if (!strcmp(arg, "--fb-pid")) {
+            fb_pid = number(value);
+        } else if (!strcmp(arg, "--fb-va")) {
+            fb_va = number(value);
         } else if (!strcmp(arg, "--fb-row")) {
             fb_row = number(value);
         } else if (!strcmp(arg, "--fb-width")) {
@@ -371,6 +380,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: --cmdline must not contain spaces or commas\n");
         return 2;
     }
+    if (!!fb_pid != !!fb_va) {
+        fprintf(stderr, "pa1qgo: --fb-pid and --fb-va must be given together\n");
+        return 2;
+    }
+    if (fb && fb_pid) {
+        fprintf(stderr, "pa1qgo: --fb is exclusive with --fb-pid/--fb-va\n");
+        return 2;
+    }
     if (is_loaded()) {
         fprintf(stderr, "%s is already loaded; rmmod it first\n", MOD_NAME);
         return 1;
@@ -392,6 +409,8 @@ int main(int argc, char **argv)
             .window = window,
             .ram_end = ram_end,
             .fb = fb,
+            .fb_pid = fb_pid,
+            .fb_va = fb_va,
             .fb_row = fb_row,
             .fb_width = fb_width,
             .fb_height = fb_height,

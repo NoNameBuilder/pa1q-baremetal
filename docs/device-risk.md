@@ -18,7 +18,8 @@ command that depends on it is wrong too.
 * The only memory writes are: the tool's own dma-buf; the module's `vmalloc`
   copies of the payload, its scratch buffer, the window it claimed from free
   System RAM, a stack page and identity-map tables the kernel allocated for
-  the jump, and the framebuffer region only when it is named with `fb=`.
+  the jump, and the framebuffer region only when it is named with `fb=`. With
+  `fb_pid=`/`fb_va=` the module only reads that process's page tables.
 * `--go` is different in kind: it stops the other CPUs and transfers the SoC
   to XNU. After that branch nothing in this tree runs, and nothing in this
   tree bounds what XNU's drivers do. That step is unbounded by construction.
@@ -86,6 +87,16 @@ changed.
 Kernel paths: kprobe registration to resolve `kallsyms_lookup_name`, the page
 allocator, memblock, CMA. No CPU is parked, no cache is cleaned, no stub is
 copied, no hypervisor call is made.
+
+With `fb_pid=N fb_va=ADDR`, the dry run also reads process `N`'s page tables
+under `mmap_lock` and calls `follow_pfn()` page by page to turn the live
+scanout mapping into one physical base. It checks that one VMA covers the
+frame, that the VMA is `VM_IO|VM_PFNMAP`, that every page is System RAM, and
+that the PFNs are one contiguous run; anything else is refused before the
+window is claimed. It reads PTEs only: it does not pin, map, clean or write
+the buffer. This exists because the phone's `pagemap` hides PFNs from root
+(KernelSU's capability check is against the init user namespace), while the
+page tables still name them.
 
 ### `pa1qgo --bar` (paint test)
 
@@ -168,7 +179,9 @@ that no host test can reach.
    a modeset.
 2. The composer's live `drm_mode_modeinfo` round-trips through `SETCRTC`
    unchanged.
-3. A `/dev/dma_heap` heap returns one physically contiguous run.
+3. A `/dev/dma_heap` heap returns one physically contiguous run. `pa1qscan`'s
+   pagemap read could not answer on the phone (PFNs hidden from root), so the
+   module now resolves `fb_pid`/`fb_va` instead; no phone run has used it yet.
 4. The window claim picks a hole no DMA master writes into. The allocator path
    itself has run on the phone: the 2026-11-25 dry run claimed
    `0xae0c00000 + 256 MiB` from `0x980000000..0xb00000000` after 123 probes.

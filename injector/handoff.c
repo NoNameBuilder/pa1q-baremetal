@@ -35,6 +35,11 @@
  *                                  panel by the time a module loads, and may
  *                                  have taken the region back). The geometry
  *                                  defaults to the panel.
+ *   fb_pid=N fb_va=ADDR            resolve the framebuffer from a live userspace
+ *                                  mapping instead of fb=. The page-table walk
+ *                                  refuses a mapping that is not one physically
+ *                                  contiguous PFN run. Both are required
+ *                                  together, and they are exclusive with fb=.
  *   cmdline="..."                  boot-args (default "-v")
  *   go=1                           park the CPUs and enter the stub
  *   bar=1                          paint the fb= region and return; no window,
@@ -48,6 +53,8 @@
 #include <linux/kprobes.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
+#include <linux/sched/mm.h>
+#include <linux/pid.h>
 #include <linux/page-flags.h>
 #include <linux/uaccess.h>
 #include <linux/io.h>
@@ -82,6 +89,8 @@ static unsigned long ramdisk_len;
 static unsigned long window_force;
 static unsigned long ram_end_param;
 static unsigned long fb_pa;
+static unsigned long fb_pid;
+static unsigned long fb_user_va;
 static unsigned long fb_row;
 static unsigned long fb_width;
 static unsigned long fb_height;
@@ -101,6 +110,8 @@ module_param_named(ramdisk_len, ramdisk_len, ulong, 0444);
 module_param_named(window, window_force, ulong, 0444);
 module_param_named(ram_end, ram_end_param, ulong, 0444);
 module_param_named(fb, fb_pa, ulong, 0444);
+module_param_named(fb_pid, fb_pid, ulong, 0444);
+module_param_named(fb_va, fb_user_va, ulong, 0444);
 module_param_named(fb_row, fb_row, ulong, 0444);
 module_param_named(fb_width, fb_width, ulong, 0444);
 module_param_named(fb_height, fb_height, ulong, 0444);
@@ -197,6 +208,113 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     *pa = (uint64_t)resource.start;
     *size = (uint64_t)resource.end - (uint64_t)resource.start + 1;
     return 0;
+}
+
+// Resolve a live userspace mapping to one physical run. The scanout buffer is
+// a dma-buf mmap: remap_pfn_range() makes it VM_PFNMAP, so get_user_pages()
+// cannot walk it and pagemap hides the PFNs even from root when the opener is
+// not capable in the init user namespace. The page tables themselves still say
+// which PFN each page is, and follow_pfn() is the read-only way to ask. The
+// caller names both the pid and the address; the mapping must cover the whole
+// frame and be one run, because XNU's console takes a physical base, not a
+// scatter-gather list.
+static int resolve_fb_mapping(unsigned long pid, unsigned long va,
+                              uint64_t bytes, unsigned long *pa_out)
+{
+    struct task_struct *task;
+    struct mm_struct *mm;
+    struct vm_area_struct *vma;
+    unsigned long first = 0;
+    unsigned long previous = 0;
+    unsigned long pfn;
+    uint64_t span;
+    uint64_t offset;
+    unsigned int runs = 0;
+    int status = 0;
+
+    *pa_out = 0;
+    if (!pid || !va || !bytes || bytes > PA1Q_VIDEO_MAX_BYTES) {
+        pr_err("pa1q: fb_pid=%lu fb_va=%lx: bad mapping request (%llu bytes)\n",
+               pid, va, (unsigned long long)bytes);
+        return -EINVAL;
+    }
+    span = PAGE_ALIGN(bytes);
+    if (span < bytes || va > ULONG_MAX - span) {
+        pr_err("pa1q: fb_va=%lx+%llu wraps\n", va,
+               (unsigned long long)span);
+        return -EINVAL;
+    }
+
+    rcu_read_lock();
+    task = find_task_by_vpid((pid_t)pid);
+    if (task) {
+        get_task_struct(task);
+    }
+    rcu_read_unlock();
+    if (!task) {
+        pr_err("pa1q: fb_pid=%lu: no such task\n", pid);
+        return -ESRCH;
+    }
+    mm = get_task_mm(task);
+    put_task_struct(task);
+    if (!mm) {
+        pr_err("pa1q: fb_pid=%lu: the task has no user mm\n", pid);
+        return -EINVAL;
+    }
+
+    down_read(&mm->mmap_lock);
+    vma = find_vma(mm, va);
+    if (!vma || vma->vm_start > va || va + span > vma->vm_end) {
+        pr_err("pa1q: fb_pid=%lu fb_va=%lx+%llu: no one mapping covers it\n",
+               pid, va, (unsigned long long)span);
+        status = -EINVAL;
+        goto unlock;
+    }
+    if (!(vma->vm_flags & (VM_IO | VM_PFNMAP))) {
+        pr_err("pa1q: fb_va=%lx is not a PFN mapping (flags %lx)\n", va,
+               vma->vm_flags);
+        status = -EINVAL;
+        goto unlock;
+    }
+
+    for (offset = 0; offset < span; offset += PAGE_SIZE) {
+        status = follow_pfn(vma, va + offset, &pfn);
+        if (status) {
+            pr_err("pa1q: fb_va=%lx+%llu: follow_pfn failed (%d)\n", va,
+                   (unsigned long long)offset, status);
+            goto unlock;
+        }
+        if (offset == 0) {
+            first = pfn;
+            runs = 1;
+        } else if (pfn != previous + 1) {
+            runs++;
+        }
+        previous = pfn;
+    }
+
+    if (runs != 1) {
+        pr_err("pa1q: fb_va=%lx+%llu: %u physical runs, not one; XNU has no "
+               "scatter-gather framebuffer\n", va, (unsigned long long)span,
+               runs);
+        status = -EINVAL;
+        goto unlock;
+    }
+    if (!pfn_valid(first) || !pfn_valid(previous)) {
+        pr_err("pa1q: fb_va=%lx: PFNs %lx..%lx are not System RAM\n", va,
+               first, previous);
+        status = -EINVAL;
+        goto unlock;
+    }
+    *pa_out = (unsigned long)__pfn_to_phys(first);
+    pr_info("pa1q: fb pid %lu va %lx: %llu bytes -> pa %lx, %llu pages, one run\n",
+            pid, va, (unsigned long long)bytes, *pa_out,
+            (unsigned long long)(span >> PAGE_SHIFT));
+
+unlock:
+    up_read(&mm->mmap_lock);
+    mmput(mm);
+    return status;
 }
 
 // Is every page of [pa, pa + bytes) still a reservation? A reserved-memory
@@ -836,6 +954,7 @@ static int __init pa1q_handoff_init(void)
     uint64_t video[6] = {0};
     struct pa1q_video frame = {0};
     uint64_t fb_bytes = 0;
+    int fb_ram = 0;
     uint64_t stub_pa;
     uint64_t stack_pa;
     uint64_t stack_top;
@@ -944,6 +1063,34 @@ static int __init pa1q_handoff_init(void)
         request.width = fb_width;
         request.height = fb_height;
         request.depth = fb_depth;
+        if (fb_pid || fb_user_va) {
+            struct pa1q_video probe = {0};
+
+            if (!fb_pid || !fb_user_va) {
+                pr_err("pa1q: fb_pid and fb_va must be given together\n");
+                status = -EINVAL;
+                goto out;
+            }
+            if (fb_pa) {
+                pr_err("pa1q: fb= and fb_pid/fb_va are exclusive\n");
+                status = -EINVAL;
+                goto out;
+            }
+            // The geometry is already in the request; a nonzero placeholder
+            // makes pa1q_video_setup() compute the frame's byte count without
+            // claiming an address.
+            request.address = 1;
+            if (pa1q_video_setup(&request, &probe) != PA1Q_VIDEO_OK) {
+                pr_err("pa1q: the framebuffer geometry is inconsistent\n");
+                status = -EINVAL;
+                goto out;
+            }
+            status = resolve_fb_mapping(fb_pid, fb_user_va, probe.bytes, &fb_pa);
+            if (status) {
+                goto out;
+            }
+            request.address = fb_pa;
+        }
         if (!fb_pa) {
             uint64_t splash = 0;
             uint64_t splash_size = 0;
@@ -1249,7 +1396,13 @@ static int __init pa1q_handoff_init(void)
         }
     }
     if (fb_pa) {
-        fb_va = memremap(fb_pa, fb_bytes, MEMREMAP_WC);
+        // A dma-buf framebuffer is System RAM: MEMREMAP_WC would alias normal
+        // memory with a different attribute. Use WB and clean the bar, exactly
+        // like the bar path. A real device framebuffer keeps WC and needs no
+        // clean.
+        fb_ram = pfn_valid(fb_pa >> PAGE_SHIFT) &&
+                 pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT);
+        fb_va = memremap(fb_pa, fb_bytes, fb_ram ? MEMREMAP_WB : MEMREMAP_WC);
         if (!fb_va) {
             pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
         }
@@ -1283,9 +1436,15 @@ static int __init pa1q_handoff_init(void)
     // every input is already in the window.
     memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
     if (fb_va) {
-        // The module paints through a write-combining mapping, so the stub has
-        // nothing to write and nothing to clean: x4 stays 0.
+        // The module paints the bar itself, so the stub has nothing to write:
+        // x4 stays 0. A WB mapping (System RAM) also needs the clean, which is
+        // done here with the MMU still on; a WC device mapping has nothing to
+        // clean.
         paint_bar(fb_va, fb_row, fb_height);
+        if (fb_ram) {
+            clean_poc_range((unsigned long)fb_va,
+                            (unsigned long)fb_va + fb_bytes);
+        }
         x4 = 0;
         x5 = 0;
     }

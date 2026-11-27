@@ -1516,6 +1516,12 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     printf("pa1qscan: painted %06x into fb %u, %ux%u pitch %u size %zu\n",
            color, surface.fb_id, surface.width, surface.height, surface.pitch,
            surface.bytes);
+    printf("pa1qscan: live mapping pid %d va %#lx; resolve it with "
+           "--fb-pid %d --fb-va %#lx --fb-row %u --fb-width %u "
+           "--fb-height %u\n",
+           (int)getpid(), (unsigned long)(uintptr_t)surface.pixels,
+           (int)getpid(), (unsigned long)(uintptr_t)surface.pixels,
+           surface.pitch, mode.hdisplay, mode.vdisplay);
     {
         uint64_t pa = 0;
 

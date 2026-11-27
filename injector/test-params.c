@@ -42,6 +42,8 @@ int main(void)
         .window = 0x370000000UL,
         .ram_end = 0x380000000UL,
         .fb = 0x47000000,
+        .fb_pid = 4242,
+        .fb_va = 0x7f0000000000UL,
         .fb_row = 4320,
         .fb_width = 1080,
         .fb_height = 2340,
@@ -52,8 +54,9 @@ int main(void)
     };
     const unsigned long values[] = {
         p.image, p.image_len, p.adt, p.adt_len, p.trust, p.trust_len,
-        p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_row,
-        p.fb_width, p.fb_height, 0, 0, p.go, p.bar, /* fb_depth and cmdline are text */
+        p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_pid,
+        p.fb_va, p.fb_row, p.fb_width, p.fb_height, 0, 0, p.go, p.bar,
+        /* fb_depth and cmdline are text */
     };
     char params[900];
     char small[8];
