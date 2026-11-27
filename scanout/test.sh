@@ -338,6 +338,52 @@ status_of planfilenopaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status planfilenopaint 2
 check planfilenopaint "needs --paint" "planfilenopaint: --plan-file alone is rejected"
 
+echo "scanout: --- the same paths under ASan/UBSan"
+# The tool parses a plan file and a heap directory as root; an out-of-bounds
+# read there is a crash on the phone. Leaks are off: the fake card keeps its
+# allocations for the life of the process, which is the point of the double.
+san="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
+asan_lib=$("$cc" -print-file-name=libasan.so 2>/dev/null || true)
+if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $san \
+        -o "$out/san-probe" 2>/dev/null; then
+    rm -f "$out/san-probe"
+    "$cc" -std=gnu11 $san -Wall -Wextra -Werror \
+        -o "$out/pa1qscan-san" "$here/scanout.c"
+    # The runtime has to be first in the initial library list, and the double
+    # is preloaded, so the runtime is preloaded ahead of it.
+    san_run()
+    {
+        name=$1
+        shift
+        envs=
+        while [ "$1" != "--" ]; do
+            envs="$envs $1"
+            shift
+        done
+        shift
+        # shellcheck disable=SC2086
+        env LD_PRELOAD="$asan_lib:$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+            ASAN_OPTIONS=detect_leaks=0 $envs "$out/pa1qscan-san" "$@" \
+            > "$out/$name.log" 2>&1 || true
+    }
+    san_run sanquery FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
+    san_run sanplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+        --plan "$out/plan-san.txt"
+    san_run sanpaint FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+        --paint 0000ff --heap qcom,display --plan-file "$out/plan-san.txt" \
+        --seconds 0
+    san_run sanbad FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+        --paint 0000ff --plan-file "$out/badmode.txt"
+    check sanquery "panel connector 41 on crtc 69" "asan: query runs clean"
+    check sanplan "plan written" "asan: plan write runs clean"
+    check sanpaint "painted 0000ff into fb 501" "asan: replay runs clean"
+    check sanbad "not a plan file" "asan: a truncated plan is rejected"
+    check_absent sanquery "AddressSanitizer" "asan: no report in the query"
+    check_absent sanpaint "runtime error" "asan: no UBSan report in the replay"
+else
+    echo "scanout: sanitizers skipped (no ASan/UBSan runtime)"
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "scanout: FAIL" >&2
     exit 1

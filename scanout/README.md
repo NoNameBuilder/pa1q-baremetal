@@ -174,6 +174,9 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.
+* The same paths run again under ASan/UBSan, including a truncated plan file,
+  so an out-of-bounds read in the parser is a host failure, not a crash on the
+  phone.
 
 The fake kernel is selected with `FAKE_DRM_MODE`, `FAKE_DRM_PAGES`,
 `FAKE_DRM_PA` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the

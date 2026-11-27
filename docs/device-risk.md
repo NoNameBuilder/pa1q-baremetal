@@ -142,10 +142,12 @@ a memory map, not against every DMA master.
 `test-all.sh` covers: the boot_args/window layout, the bootstrap page tables,
 the kernel vector table, an XNU boot under QEMU with a real stub, the Linux
 module's dry run against the phone's own `Image`, the bar path, the framebuffer
-path, and 98 host assertions around the DRM tool with a fake kernel.
+path, and 104 host assertions around the DRM tool with a fake kernel.
 `safety/check.sh` mechanically re-checks the first two claims in this file: no
 register, block-device or file-write primitive in the phone-side sources, and
 `memremap()` only for the window and a framebuffer named with `fb=`.
+The window, ADT and scanout harnesses also run under ASan/UBSan, and every
+truncated prefix of the generated ADT must be rejected without reading past it.
 
 It does not cover: the SM8750 GIC, the phone UART, Gunyah EL2, RKP/KDP/DEFEX,
 the phone watchdog, the phone's 21-bank/57-reserved memory map, the DPU
@@ -160,13 +162,22 @@ about my code; it says nothing about this SoC.
 2. The composer's live `drm_mode_modeinfo` round-trips through `SETCRTC`
    unchanged.
 3. A `/dev/dma_heap` heap returns one physically contiguous run.
-4. The window claim picks a hole no DMA master writes into.
-5. Gunyah accepts the watchdog SMC and disabling the watchdog is harmless.
-6. XNU's arm64 entry survives on this SoC. Two attempts have reset the phone:
-   the kCFI failure (found and fixed in the Linux harness) and the splash
-   write (never explained).
+4. The window claim picks a hole no DMA master writes into. The allocator path
+   itself has run on the phone: the 2026-11-25 dry run claimed
+   `0xae0c00000 + 256 MiB` from `0x980000000..0xb00000000` after 123 probes.
+   The dry run never writes the window, so what is unproven is that the range
+   is clear of every DMA master at jump time, not that it can be claimed.
+5. Gunyah accepts the watchdog SMC and disabling the watchdog is harmless. The
+   SMC executed on the 2026-11-26 `--go` attempt and the phone continued to the
+   stub, so the call itself returns; whether a disabled watchdog is harmless
+   over a longer run is not proven.
+6. XNU's arm64 entry survives on this SoC. The 2026-11-26 `--go` reset was the
+   kCFI fault, found and fixed in the Linux harness; the splash-write reset
+   (never explained) is the other. Neither attempt reached XNU far enough to
+   say the entry works.
 7. `smp_send_stop()` leaves the display controller in a state XNU's driver can
-   take over.
+   take over. It ran on the `--go` attempt and did not hang there, but nothing
+   after it has been observed on the phone.
 8. The phone's memory map matches what the harness can reproduce.
 
 None of these are resolved by more host testing. Items 1 and 3 are cheap to

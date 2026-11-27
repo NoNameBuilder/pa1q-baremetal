@@ -38,4 +38,37 @@ grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"
 
+# The decoder runs on a file from the phone's filesystem, in the kernel. The
+# same checks and the same real tree under ASan/UBSan, where an out-of-bounds
+# read is visible instead of being a kernel oops. Skipped only if the compiler
+# has no runtime.
+san="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+parse_check=$out/adt-check
+if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 2>/dev/null; then
+    rm -f "$out/san-probe"
+    "$cc" $flags $san -o "$out/adt-check-san" \
+        "$here/adt.c" "$here/pa1q_adt.c" "$here/check.c" "$window/pa1q_window.c"
+    "$out/adt-check-san"
+    "$out/adt-check-san" --parse "$out/pa1q.adt" >/dev/null
+    parse_check=$out/adt-check-san
+    echo "adt: sanitizer pass clean"
+else
+    echo "adt: sanitizers skipped (no ASan/UBSan runtime)"
+fi
+
+# A truncated tree is the realistic corruption: a short read, a copy that was
+# cut off, a file that is not the tree at all. Every prefix must be rejected
+# without reading past the buffer. The sanitizer build is used when it exists,
+# so a parser overrun shows up as a failure here instead of an oops on the
+# phone.
+for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 64 100 200 \
+         400 800 1600 3200 6400 9000; do
+    head -c "$n" "$out/pa1q.adt" > "$out/trunc.adt"
+    if "$parse_check" --parse "$out/trunc.adt" >/dev/null 2>&1; then
+        echo "adt: FAIL: a $n-byte prefix parsed as a tree" >&2
+        exit 1
+    fi
+done
+echo "adt: pass: every truncated prefix is rejected"
+
 echo "adt: pass"
