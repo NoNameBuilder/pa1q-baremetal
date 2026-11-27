@@ -99,6 +99,11 @@ clean or write the buffer. This exists because the phone's `pagemap` hides PFNs
 from root (KernelSU's capability check is against the init user namespace),
 while the page tables still name them.
 
+On success the module keeps one `mm_users` reference until it returns. If
+`pa1qscan` dies after the resolve, `exit_mmap()` is deferred, so the VMA and
+its dma-buf cannot be freed and reused before the stub runs. A dry run drops
+the reference on the way out; the jump never returns.
+
 Once resolved, the frame is added to the window search's exclusion list. The
 buffer is ordinary System RAM by then, so it is not in the tree's
 reserved-memory list; without this, the largest hole could put XNU's image on

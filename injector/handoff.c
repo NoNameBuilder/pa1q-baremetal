@@ -300,6 +300,14 @@ static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
     return 0;
 }
 
+// The resolved mapping's address space is held until the module returns. If
+// pa1qscan dies after the resolve (a SIGHUP from the adb pty is the common
+// one), exit_mmap() would normally free the dma-buf and the console would
+// point at reused pages by the time the stub runs. mm_users is what defers
+// exit_mmap(), so one reference keeps the VMA and its dma-buf alive across the
+// jump. A dry run drops it on the way out; the jump never returns.
+static struct mm_struct *held_mm;
+
 // Resolve a live userspace mapping to one physical run. The scanout buffer is
 // a dma-buf mmap: remap_pfn_range() makes it VM_PFNMAP, so get_user_pages()
 // cannot walk it and pagemap hides the PFNs even from root when the opener is
@@ -365,7 +373,11 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         // mmap_lock, so drop ours first; the VMA coverage was checked above.
         up_read(&mm->mmap_lock);
         status = resolve_fb_pages(pid, mm, va, span, pa_out);
-        mmput(mm);
+        if (status == 0) {
+            held_mm = mm;
+        } else {
+            mmput(mm);
+        }
         return status;
     }
 
@@ -407,8 +419,22 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
 
 unlock:
     up_read(&mm->mmap_lock);
-    mmput(mm);
+    if (status == 0) {
+        held_mm = mm;
+    } else {
+        mmput(mm);
+    }
     return status;
+}
+
+// Drop the address-space reference a dry run took. The jump path never
+// returns, so it never calls this; the reference is the point.
+static void release_fb_mm(void)
+{
+    if (held_mm) {
+        mmput(held_mm);
+        held_mm = NULL;
+    }
 }
 
 // Is every page of [pa, pa + bytes) still a reservation? A reserved-memory
@@ -1610,6 +1636,7 @@ static int __init pa1q_handoff_init(void)
     halt();
 
 out:
+    release_fb_mm();
     release_reservations();
     if (stack_page) {
         __free_pages(stack_page, stack_order);

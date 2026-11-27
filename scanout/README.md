@@ -138,6 +138,11 @@ adb shell su -c 'setsid /data/local/tmp/pa1qscan --paint 0000ff --heap <heap> --
     >/data/local/tmp/scanout.log 2>&1 < /dev/null &'
 ```
 
+It only has to be alive when `pa1qgo` resolves the mapping. The module then
+keeps the address space referenced until it jumps, so a signal after the
+resolve cannot free the buffer; but a process that is already gone cannot be
+resolved at all.
+
 If the jump never returns (it should not), the recovery is a reboot and a
 reroot, and the display has to be started again by hand:
 
