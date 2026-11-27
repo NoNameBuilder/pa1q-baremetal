@@ -25,7 +25,7 @@ Hardware fidelity is a third thing and is listed separately. It is well below
 | Memory map | the 21 `/memory` banks and 57 `reserved-memory` children the phone printed in the 2026-11-26 dry run (`window/check-map.c`) | exact |
 | CPU count | 8, the phone's cores, in both QEMU guests (XNU's ADT and the Linux guest's `-smp`); the staged `pa1q.adt` still names one boot CPU, and `adtgen --cpus 8` emits the phone's split | count exact |
 | Panel geometry | 1080x2340 at 120 Hz | exact |
-| Panel timing | hfp/hbp/hpw 28, vfp 12, vbp/vpw 28 from `board/pa1q-overlay.dts` | vendor values; the composer's GETCRTC has not been recorded |
+| Panel timing | the mode `--plan` recorded from the phone on 2026-11-27 (`scanout/recorded/pa1q-2026-11-27.plan`): 336349 kHz, 1080x2340, htotal 1164, vtotal 2408, hfp/hbp/hpw 28, vfp 12, vpw 28, vbp 28, type 8, name `1080x2340x120xcmdHS` | recorded from GETCRTC; the vendor overlay agrees |
 | DRM ids | CRTC 203, DSI connector 68 (`scanout/fake-drm.c`) | exact ids |
 | GIC and timebase | SM8750 addresses from the 13T's live tree | SoC-level |
 
@@ -92,15 +92,18 @@ covers the dry-run and bar paths end to end.
 ## The honest bottom line
 
 - The inputs the tool consumes are the phone's own wherever a recorded value
-  exists. Where no value exists, the tool refuses instead of guessing: no
-  `IN_FORMATS` table means no modeset, a stale plan id means no `SETCRTC`, and
-  no `fb=` means no paint.
+  exists. Where no value exists, the tool refuses instead of guessing: a format
+  absent from the plane's table, or no linear modifier, means no modeset; a
+  stale plan id means no `SETCRTC`; and no `fb=` means no paint. A plane with no
+  `IN_FORMATS` table is still tried, because that is legal.
 - 97.9% of the host-testable kernel code is executed by the harness.
 - Hardware fidelity is not 95%. The missing part is the SoC, the hypervisor,
   the display controller and the cache, and the only test for those is the
   phone.
 
-If a future run records the phone's `GETCRTC` mode, its `IN_FORMATS` blob and
-its live memblock list, those files can be replayed the same way the 21-bank
-map already is. Until then, treating the harness as "95% of the phone" would be
-exactly the guess this project does not act on.
+The panel mode is now recorded rather than borrowed from the overlay:
+`scanout/recorded/pa1q-2026-11-27.plan` holds the exact `GETCRTC` bytes the
+phone returned, and a test replays them. The primary plane's `IN_FORMATS` blob
+and the live memblock list can be replayed the same way once they are recorded.
+Until the remaining inputs are recorded, treating the harness as "95% of the
+phone" would be exactly the guess this project does not act on.
