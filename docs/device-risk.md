@@ -142,7 +142,10 @@ a memory map, not against every DMA master.
 `test-all.sh` covers: the boot_args/window layout, the bootstrap page tables,
 the kernel vector table, an XNU boot under QEMU with a real stub, the Linux
 module's dry run against the phone's own `Image`, the bar path, the framebuffer
-path, and 87 host assertions around the DRM tool with a fake kernel.
+path, and 98 host assertions around the DRM tool with a fake kernel.
+`safety/check.sh` mechanically re-checks the first two claims in this file: no
+register, block-device or file-write primitive in the phone-side sources, and
+`memremap()` only for the window and a framebuffer named with `fb=`.
 
 It does not cover: the SM8750 GIC, the phone UART, Gunyah EL2, RKP/KDP/DEFEX,
 the phone watchdog, the phone's 21-bank/57-reserved memory map, the DPU

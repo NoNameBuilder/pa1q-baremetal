@@ -104,6 +104,39 @@ static int get_resources(int fd, struct drm_mode_card_res *res)
     return 0;
 }
 
+#define MAX_IDS 32
+
+/*
+ * The id arrays from GETRESOURCES, in one place. The second call must start
+ * from a zeroed struct: the kernel reuses count_* as the capacity, and a
+ * stale value with a NULL pointer is the EFAULT the connector code already
+ * had to learn about.
+ */
+static int get_ids(int fd, uint32_t *connectors, uint32_t *crtcs,
+                   uint32_t *connector_count, uint32_t *crtc_count)
+{
+    struct drm_mode_card_res res;
+
+    if (get_resources(fd, &res) < 0) {
+        return -1;
+    }
+    if (res.count_connectors > MAX_IDS || res.count_crtcs > MAX_IDS) {
+        errno = E2BIG;
+        return -1;
+    }
+    memset(&res, 0, sizeof res);
+    res.connector_id_ptr = (uint64_t)(uintptr_t)connectors;
+    res.count_connectors = MAX_IDS;
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+    res.count_crtcs = MAX_IDS;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+        return -1;
+    }
+    *connector_count = res.count_connectors;
+    *crtc_count = res.count_crtcs;
+    return 0;
+}
+
 static int get_connector(int fd, uint32_t id, struct connector *out)
 {
     struct drm_mode_get_connector conn;
@@ -1091,6 +1124,43 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
                panel.crtc_id, panel.connector_id);
         print_mode(&panel.crtc.mode);
         printf("\n");
+        {
+            uint32_t conn_count = 0;
+            uint32_t crtc_count = 0;
+            int found_crtc = 0;
+            int found_connector = 0;
+
+            /*
+             * The plan was recorded against an earlier display state. If the
+             * driver reloaded, the ids can be gone; say so instead of letting
+             * SETCRTC fail with ENOENT and no explanation.
+             */
+            if (get_ids(fd, connector_ids, crtc_ids, &conn_count,
+                        &crtc_count) < 0) {
+                fprintf(stderr, "pa1qscan: GETRESOURCES: %s\n",
+                        strerror(errno));
+                return 1;
+            }
+            for (index = 0; index < crtc_count; index++) {
+                if (crtc_ids[index] == panel.crtc_id) {
+                    found_crtc = 1;
+                }
+            }
+            for (index = 0; index < conn_count; index++) {
+                if (connector_ids[index] == panel.connector_id) {
+                    found_connector = 1;
+                }
+            }
+            if (!found_crtc || !found_connector) {
+                fprintf(stderr,
+                        "pa1qscan: plan %s names crtc %u, connector %u; the "
+                        "card no longer has %s. Record a new plan with "
+                        "--plan\n",
+                        plan_file, panel.crtc_id, panel.connector_id,
+                        !found_crtc ? "that CRTC" : "that connector");
+                return 1;
+            }
+        }
         if (format.state != FORMAT_OK && format.state != FORMAT_UNKNOWN) {
             fprintf(stderr,
                     "pa1qscan: the plan says this modeset cannot work: %s\n",

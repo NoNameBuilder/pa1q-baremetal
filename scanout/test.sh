@@ -276,6 +276,37 @@ check_status nomodreplay 1
 check nomodreplay "the plan says this modeset cannot work" \
     "nomodreplay: a refused plan is not replayed"
 
+echo "scanout: --- a plan that no longer matches the card"
+sed 's/^crtc 69$/crtc 999/' "$out/plan.txt" > "$out/stale.txt"
+status_of staleplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/stale.txt"
+check_status staleplan 1
+check staleplan "no longer has that CRTC" "staleplan: a stale CRTC is named"
+check staleplan "Record a new plan with --plan" "staleplan: says how to fix it"
+sed 's/^connector 41$/connector 42/' "$out/plan.txt" > "$out/staleconn.txt"
+status_of staleconn FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/staleconn.txt"
+check_status staleconn 1
+check staleconn "no longer has that connector" "staleconn: a stale connector is named"
+
+echo "scanout: --- malformed plans"
+: > "$out/empty.txt"
+status_of emptyplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/empty.txt"
+check_status emptyplan 1
+check emptyplan "not a plan file" "emptyplan: an empty file is refused"
+printf 'pa1qscan plan 1\ncrtc 69\nconnector 41\n' > "$out/nomode.txt"
+status_of nomodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/nomode.txt"
+check_status nomodeplan 1
+check nomodeplan "not a plan file" "nomodeplan: a plan without a mode is refused"
+printf 'pa1qscan plan 1\ncrtc 69\nconnector 41\nplane 138\nformat 0\nmode zz\n' \
+    > "$out/badmode.txt"
+status_of badmodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/badmode.txt"
+check_status badmodeplan 1
+check badmodeplan "not a plan file" "badmodeplan: a short mode is refused"
+
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0

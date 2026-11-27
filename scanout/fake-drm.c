@@ -518,6 +518,11 @@ static int card_crtc(struct drm_mode_crtc *crtc)
 
 static int card_setcrtc(struct drm_mode_crtc *crtc)
 {
+    if (crtc->crtc_id != DSI_CRTC) {
+        /* drm_mode_setcrtc() looks the CRTC up first; a stale id is ENOENT. */
+        errno = ENOENT;
+        return -1;
+    }
     if (strcmp(mode_name(), "setcrtc-fail") == 0) {
         errno = EINVAL;
         return -1;

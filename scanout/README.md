@@ -144,6 +144,7 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | `crtc N is off; programming the panel's mode` | the composer was stopped; the panel's own timing is used |
 | `plan ...: crtc N, connector M, mode ...` | the recorded values are being replayed |
 | `the plan says this modeset cannot work` | the plan recorded a plane format refusal; nothing was tried |
+| `the card no longer has that CRTC` | the plan predates a driver reload; record a new one with `--plan` |
 | `asked for crtc N` + `no CRTC with a valid mode` | `--crtc` named a CRTC that is not there |
 | `does not list XRGB8888` | the primary plane rejects the format; do not set a mode |
 | `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
@@ -167,7 +168,9 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   encoder mask, a primary plane that does and does not list XRGB8888, one that
   lists the format but not the linear modifier, one with no `IN_FORMATS` blob,
   a plan recorded live and replayed after the composer is stopped, a plan that
-  recorded a refusal, `--crtc`, `--list-heaps`, `--hold` and a bad argument.
+  recorded a refusal, a plan whose CRTC or connector no longer exists, an empty
+  plan, a plan with no mode and a plan with a truncated mode, `--crtc`,
+  `--list-heaps`, `--hold` and a bad argument.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.
