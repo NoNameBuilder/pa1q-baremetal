@@ -114,8 +114,13 @@ painting that region froze the phone and reset it, because the display driver
 owns the panel by then and may have taken the region back. `fb=ADDR` (the live
 scanout buffer, found in `/sys/class/graphics/fb0/smem_start`) is painted
 through a write-combining mapping. The geometry defaults to the panel
-(1080x2340, 32 bpp) and the region has to hold one frame; a region that
-overlaps the window is dropped rather than painted over the payload.
+(1080x2340, 32 bpp) and the region has to hold one frame. With
+`fb_pid=N fb_va=ADDR` the module resolves that live mapping to one physical run
+first (page tables for a `VM_PFNMAP` dma-buf, `get_user_pages` for a normal
+mapping) and refuses anything scattered or not System RAM. A resolved frame is
+added to the window search's exclusions, so the window is placed around it and
+the frame stays in the boot args; a forced `window=` that still overlaps it is
+dropped rather than painted over the payload.
 
 `pa1q_enter` (`enter.S`) writes TTBR0 and `TCR.T0SZ` in the order
 `machine_kexec` uses, loads the six contract registers, points SP at the top of
