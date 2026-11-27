@@ -99,6 +99,13 @@ clean or write the buffer. This exists because the phone's `pagemap` hides PFNs
 from root (KernelSU's capability check is against the init user namespace),
 while the page tables still name them.
 
+Once resolved, the frame is added to the window search's exclusion list. The
+buffer is ordinary System RAM by then, so it is not in the tree's
+reserved-memory list; without this, the largest hole could put XNU's image on
+top of the pixels the DPU is scanning. If the list is full the search proceeds
+unexcluded, and the guard after the layout refuses to hand XNU a frame that
+overlaps the window.
+
 ### `pa1qgo --bar` (paint test)
 
 With no `fb=`: prints the splash region and returns 0. It does not write it.

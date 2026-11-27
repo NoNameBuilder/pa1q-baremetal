@@ -180,6 +180,13 @@ elif [ "$bar" = 5 ] || [ "$bar" = 6 ]; then
     fi
     grep -q 'pa1q: fb pid .* one run' "$work/qemu.log" ||
         fail "the module did not resolve the framebuffer mapping"
+    grep -q 'excluded from the window search' "$work/qemu.log" ||
+        fail "the module did not exclude the framebuffer from the window"
+    if grep -q 'overlaps the window: no bar' "$work/qemu.log"; then
+        fail "the window still overlapped the framebuffer"
+    fi
+    grep -q 'handoff entry .* fb [1-9a-f]' "$work/qemu.log" ||
+        fail "the framebuffer was dropped from the boot args"
     grep -q 'pa1q: go=0:' "$work/qemu.log" ||
         fail "the module did not reach its dry-run return after resolving"
     grep -q 'pa1q: window ' "$work/qemu.log" ||

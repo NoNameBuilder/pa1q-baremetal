@@ -92,7 +92,7 @@ thing per command.
 | `window/pa1q_video.c` | 98.08% | runs in the phone kernel; the framebuffer decision |
 | `adt/pa1q_adt.c` | 100.00% | host-side tree builder |
 | `adt/adt.c` | 92.97% | host-side encoder; the missing lines are allocation/limit failures |
-| `scanout/scanout.c` | 83.81% | host tool; the missing lines are ioctl and allocation failures |
+| `scanout/scanout.c` | 83.06% | host tool; the missing lines are ioctl and allocation failures |
 
 The kernel code that runs on the phone and can be built on the host is at
 **97.9% line coverage**. The two lower rows are host tools, not code that runs
@@ -104,7 +104,11 @@ decisions the phone makes.
 `injector/handoff.c` itself cannot be compiled on the host (it needs the
 kernel's headers and symbols), so it has no gcov number. It is exercised by
 running the **real module** against the **phone's own Image** under QEMU, which
-covers the dry-run and bar paths end to end.
+covers the dry-run and bar paths end to end. It also covers both framebuffer
+resolvers: a normal anonymous page takes `get_user_pages_remote()`, and a
+`udmabuf` mapping takes `follow_pfn()` over the same `VM_PFNMAP` VMA shape the
+phone's scanout has. The PFNMAP run also proves the resolved frame is kept out
+of the window search, so the boot args still name it.
 
 ## The honest bottom line
 

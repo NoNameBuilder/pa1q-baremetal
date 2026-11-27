@@ -459,6 +459,7 @@ static struct pa1q_ram_range {
 static int ram_range_count;
 static struct pa1q_exclude *reserved_ranges;
 static int reserved_count;
+static int reserved_capacity;
 static int reserve_warnings = 8;
 static int describe_budget = 32;
 static int cma_probes;
@@ -588,17 +589,15 @@ static int collect_reserved(void)
             count++;
         }
     }
-    if (count == 0) {
-        of_node_put(parent);
-        return 0;
-    }
     if (count > PA1Q_RESERVED_MAX) {
         pr_err("pa1q: %u reserved regions, more than the %d tracked\n",
                count, PA1Q_RESERVED_MAX);
         of_node_put(parent);
         return -ENOSPC;
     }
-    ranges = kvmalloc_array(count, sizeof(*ranges), GFP_KERNEL);
+    // One spare slot: the live framebuffer is added once it is resolved, so the
+    // window search can place the window around it instead of dropping it.
+    ranges = kvmalloc_array(count + 1, sizeof(*ranges), GFP_KERNEL);
     if (!ranges) {
         of_node_put(parent);
         return -ENOMEM;
@@ -620,7 +619,43 @@ static int collect_reserved(void)
     of_node_put(parent);
     reserved_ranges = ranges;
     reserved_count = index;
+    reserved_capacity = (int)count + 1;
     pr_info("pa1q: %u reserved regions from the live tree\n", reserved_count);
+    return 0;
+}
+
+// The live scanout buffer is ordinary System RAM by the time the module runs,
+// so it is not in the tree's reserved-memory list and the window search would
+// happily place XNU's image on top of the panel's pixels. Add the resolved
+// frame to the exclusion list before the search: the window then goes around
+// it. If the list is full the search proceeds unexcluded, and the overlap guard
+// before the jump still refuses to hand XNU a framebuffer it would overwrite.
+static int exclude_framebuffer(uint64_t pa, uint64_t bytes)
+{
+    if (!pa || !bytes) {
+        return 0;
+    }
+    if (reserved_count >= PA1Q_MAX_EXCLUDE) {
+        pr_warn("pa1q: %d reserved regions already, the framebuffer is not excluded\n",
+                reserved_count);
+        return -ENOSPC;
+    }
+    if (!reserved_ranges) {
+        reserved_ranges = kvmalloc_array(1, sizeof(*reserved_ranges), GFP_KERNEL);
+        if (!reserved_ranges) {
+            return -ENOMEM;
+        }
+        reserved_capacity = 1;
+    }
+    if (reserved_count >= reserved_capacity) {
+        pr_warn("pa1q: the reserved list has no room for the framebuffer\n");
+        return -ENOSPC;
+    }
+    reserved_ranges[reserved_count].start = pa;
+    reserved_ranges[reserved_count].end = pa + bytes;
+    reserved_count++;
+    pr_info("pa1q: framebuffer %lx+%llu excluded from the window search\n",
+            (unsigned long)pa, (unsigned long long)bytes);
     return 0;
 }
 
@@ -1330,6 +1365,10 @@ static int __init pa1q_handoff_init(void)
                 (unsigned long long)used, (unsigned long long)need,
                 (unsigned long long)size,
                 (unsigned long long)start, (unsigned long long)end);
+        // Keep XNU off the panel buffer. This is only a placement hint: the
+        // guard after the layout still refuses to hand XNU a frame that
+        // overlaps the window.
+        (void)exclude_framebuffer(fb_pa, fb_bytes);
         status = place_window(used, size, start, end, &base, &size);
         if (status) {
             pr_err("pa1q: no %llu-byte claim for a %llu-byte window in %llx..%llx (%d)\n",
@@ -1578,6 +1617,7 @@ out:
     kvfree(reserved_ranges);
     reserved_ranges = NULL;
     reserved_count = 0;
+    reserved_capacity = 0;
     vfree(scratch);
     vfree(ramdisk);
     vfree(trust);
