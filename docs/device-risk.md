@@ -1,8 +1,9 @@
 # What each device step can touch
 
-Written 2026-11-27, from the source in this tree. No device command has been
-run by the author since 2026-11-26; everything below is a reading of the code,
-not a measurement of the phone.
+Written 2026-11-27, from the source in this tree. The author has run no device
+command since 2026-11-26; the owner ran the 2026-11-27 resolver dry run and its
+log is recorded below. Everything else is a reading of the code, not a
+measurement of the phone.
 
 This file exists because "the tests pass" is not a safety argument. It lists,
 per command, exactly what is written, which kernel paths are entered, what
@@ -194,7 +195,10 @@ that no host test can reach.
    unchanged.
 3. A `/dev/dma_heap` heap returns one physically contiguous run. `pa1qscan`'s
    pagemap read could not answer on the phone (PFNs hidden from root), so the
-   module now resolves `fb_pid`/`fb_va` instead; no phone run has used it yet.
+   module resolves `fb_pid`/`fb_va` instead. The owner's 2026-11-27 dry run
+   resolved the held `qcom,display` buffer to `0xc8400000`, 10,183,680 bytes,
+   2,487 pages, **one run**; the module refused nothing and the dry run wrote
+   nothing.
 4. The window claim picks a hole no DMA master writes into. The allocator path
    itself has run on the phone: the 2026-11-25 dry run claimed
    `0xae0c00000 + 256 MiB` from `0x980000000..0xb00000000` after 123 probes.
