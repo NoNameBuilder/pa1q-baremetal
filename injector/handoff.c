@@ -64,6 +64,9 @@
 #include <linux/irqflags.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/font.h>
+#include <linux/stdarg.h>
+#include <linux/string.h>
 #include <asm/memory.h>
 #include <asm/trans_pgd.h>
 
@@ -1005,7 +1008,12 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
     return -EBUSY;
 }
 
-static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height)
+// The top sixteenth of the frame, in ARGB. The go path repaints it at each
+// stage before the branch, so the colour left on the panel says how far the
+// module got. The stub paints the same strip blue if it is asked to; the
+// module paints its own, so the stub's x4 is 0.
+static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height,
+                      uint32_t color)
 {
     unsigned long rows = height / 16 ? height / 16 : 1;
     unsigned long words = rows * (row_bytes / 4);
@@ -1013,9 +1021,20 @@ static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height
     unsigned long index;
 
     for (index = 0; index < words; index++) {
-        pixels[index] = 0xff0000ff;
+        pixels[index] = color;
     }
 }
+
+// Progress breadcrumbs, in jump order. Red is the framebuffer mapped, orange
+// the window laid out, yellow the other CPUs parked, green the stub copied,
+// cyan the caches clean, blue the watchdog off and the branch next. A panel
+// stuck on one of these is stuck at that step; text means XNU's console ran.
+#define PA1Q_STAGE_FB     0xffff0000u
+#define PA1Q_STAGE_LAYOUT 0xffff8000u
+#define PA1Q_STAGE_STOP   0xffffff00u
+#define PA1Q_STAGE_STUB   0xff00ff00u
+#define PA1Q_STAGE_CLEAN  0xff00ffffu
+#define PA1Q_STAGE_JUMP   0xff0000ffu
 
 static void halt(void)
 {
@@ -1033,6 +1052,133 @@ static void halt(void)
 static __nocfi void clean_poc_range(unsigned long start, unsigned long end)
 {
     clean_poc(start, end);
+}
+
+// The on-screen log. The go path maps the framebuffer WB, so every draw is
+// followed by a clean to the point of coherency; a device mapping needs none.
+// The font is the kernel's own 8x16 VGA font, resolved by name, so nothing is
+// embedded. A missing font leaves the colour bar and no text.
+#define PA1Q_SCREEN_LINES 24
+#define PA1Q_SCREEN_COLS  96
+#define PA1Q_SCREEN_SCALE 2
+
+struct pa1q_screen {
+    uint8_t *fb;
+    unsigned long row_bytes;
+    unsigned long height;
+    int ram;
+    uint32_t bar;
+    char lines[PA1Q_SCREEN_LINES][PA1Q_SCREEN_COLS];
+    int count;
+};
+
+static struct pa1q_screen screen;
+static const struct font_desc *screen_font;
+
+static void screen_redraw(void)
+{
+    const unsigned char *glyphs;
+    unsigned long bar_rows;
+    unsigned long bar_bytes;
+    unsigned long y;
+    unsigned long index;
+    uint32_t *pixels;
+
+    if (!screen.fb || !screen_font || !screen.row_bytes || !screen.height) {
+        return;
+    }
+    bar_rows = screen.height / 16 ? screen.height / 16 : 1;
+    bar_bytes = bar_rows * screen.row_bytes;
+    pixels = (uint32_t *)screen.fb;
+    for (index = 0; index < bar_bytes / 4; index++) {
+        pixels[index] = screen.bar;
+    }
+    // Clear everything below the bar so a line that got shorter disappears.
+    for (index = bar_bytes / 4;
+         index < screen.row_bytes * screen.height / 4; index++) {
+        pixels[index] = 0xff000000;
+    }
+    glyphs = (const unsigned char *)screen_font->data;
+    y = bar_bytes + 8;
+    for (index = 0; index < (unsigned long)screen.count; index++) {
+        const char *text = screen.lines[index];
+        unsigned long x = 8;
+        unsigned long column;
+
+        for (column = 0; text[column]; column++) {
+            const unsigned char *glyph;
+            unsigned int row;
+
+            if (x + screen_font->width * PA1Q_SCREEN_SCALE >
+                screen.row_bytes / 4) {
+                break;
+            }
+            glyph = glyphs + (unsigned char)text[column] * screen_font->height;
+            for (row = 0; row < screen_font->height; row++) {
+                unsigned int bit;
+
+                for (bit = 0; bit < screen_font->width; bit++) {
+                    uint32_t color = (glyph[row] & (0x80 >> bit)) ?
+                                     0xffffffffu : 0xff000000u;
+                    unsigned int dy, dx;
+
+                    for (dy = 0; dy < PA1Q_SCREEN_SCALE; dy++) {
+                        for (dx = 0; dx < PA1Q_SCREEN_SCALE; dx++) {
+                            unsigned long px = x + bit * PA1Q_SCREEN_SCALE + dx;
+                            unsigned long py = y + row * PA1Q_SCREEN_SCALE + dy;
+
+                            ((uint32_t *)(screen.fb + py * screen.row_bytes))[px] = color;
+                        }
+                    }
+                }
+            }
+            x += screen_font->width * PA1Q_SCREEN_SCALE;
+        }
+        y += screen_font->height * PA1Q_SCREEN_SCALE + 4;
+    }
+    if (screen.ram) {
+        clean_poc_range((unsigned long)screen.fb,
+                        (unsigned long)screen.fb +
+                        screen.row_bytes * screen.height);
+    }
+}
+
+static void screen_add(const char *fmt, va_list ap)
+{
+    int line;
+
+    if (screen.count >= PA1Q_SCREEN_LINES) {
+        for (line = 0; line < PA1Q_SCREEN_LINES - 1; line++) {
+            memcpy(screen.lines[line], screen.lines[line + 1],
+                   PA1Q_SCREEN_COLS);
+        }
+        screen.count = PA1Q_SCREEN_LINES - 1;
+    }
+    vsnprintf(screen.lines[screen.count], PA1Q_SCREEN_COLS, fmt, ap);
+    screen.count++;
+}
+
+// Append a line and repaint. Before the framebuffer is mapped the line is only
+// buffered; the first screen_stage() after the map draws the whole backlog.
+static void screen_log(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    screen_add(fmt, ap);
+    va_end(ap);
+    screen_redraw();
+}
+
+static void screen_stage(uint32_t color, const char *fmt, ...)
+{
+    va_list ap;
+
+    screen.bar = color;
+    va_start(ap, fmt);
+    screen_add(fmt, ap);
+    va_end(ap);
+    screen_redraw();
 }
 
 // Android arms the Gunyah primary-VM watchdog through gh_virt_wdt.ko
@@ -1146,6 +1292,9 @@ static int __init pa1q_handoff_init(void)
         kln("trans_pgd_idmap_page");
     stop_cpus = (void (*)(void))kln("smp_send_stop");
     clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
+    // The on-screen log uses the kernel's 8x16 font. It is optional: a kernel
+    // without it still gets the colour bar, just no text.
+    screen_font = (const struct font_desc *)kln("font_vga_8x16");
     if (!idmap_page || !stop_cpus || !clean_poc) {
         pr_err("pa1q: missing kernel symbols (idmap %px stop %px clean %px)\n",
                (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);
@@ -1286,6 +1435,9 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
         pa1q_video_boot_args(&frame, video);
+        screen_log("pa1q handoff");
+        screen_log("fb %lx +%llu", (unsigned long)fb_pa,
+                   (unsigned long long)fb_bytes);
     }
 
     // The scanout test: paint the fb= region and return before any window
@@ -1309,7 +1461,7 @@ static int __init pa1q_handoff_init(void)
             status = -ENOMEM;
             goto out;
         }
-        paint_bar(fb_va, fb_row, fb_height);
+        paint_bar(fb_va, fb_row, fb_height, PA1Q_STAGE_JUMP);
         clean_poc_range((unsigned long)fb_va, (unsigned long)fb_va + fb_bytes);
         memunmap(fb_va);
         fb_va = NULL;
@@ -1402,6 +1554,8 @@ static int __init pa1q_handoff_init(void)
                    (unsigned long long)start, (unsigned long long)end, status);
             goto out;
         }
+        screen_log("window %llx +%llu", (unsigned long long)base,
+                   (unsigned long long)size);
     }
 
     // The stub's stack is ordinary RAM. The stub never touches SP and XNU
@@ -1474,6 +1628,7 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    screen_log("entry %llx", (unsigned long long)layout.entry);
 
     // The bar is painted through its own mapping; a splash region that overlaps
     // the window would be painted into the payload instead of the panel. There
@@ -1565,6 +1720,15 @@ static int __init pa1q_handoff_init(void)
         if (!fb_va) {
             pr_warn("pa1q: framebuffer %lx is not mappable: no bar\n", fb_pa);
         }
+        screen.fb = fb_va;
+        screen.row_bytes = fb_row;
+        screen.height = fb_height;
+        screen.ram = fb_ram;
+        // Red: the framebuffer is mapped. Everything before this (the resolve,
+        // the window claim, the identity map) leaves the scanout as the tool
+        // painted it.
+        screen_stage(PA1Q_STAGE_FB, "[1] fb %lx +%llu", (unsigned long)fb_pa,
+                     (unsigned long long)fb_bytes);
     }
 
     // Lay the window out before the other CPUs are parked. The first layout
@@ -1578,6 +1742,8 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: the second layout failed; halted\n");
         halt();
     }
+    // Orange: the payload, boot_args, ADT and stub contract are in the window.
+    screen_stage(PA1Q_STAGE_LAYOUT, "[2] window laid out");
 
     pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
             (unsigned long long)stub_pa, (unsigned long long)stack_top);
@@ -1590,23 +1756,18 @@ static int __init pa1q_handoff_init(void)
     // was claimed. Resetting those controllers from a module would sleep and
     // take locks the parked CPUs may hold; the XNU drivers reset them instead.
     stop_cpus();
+    // Yellow: the other CPUs are parked. A hang before this leaves orange.
+    screen_stage(PA1Q_STAGE_STOP, "[3] cpus parked");
 
     // From here on the phone is XNU's. Nothing may fail and nothing may block:
     // every input is already in the window.
     memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
-    if (fb_va) {
-        // The module paints the bar itself, so the stub has nothing to write:
-        // x4 stays 0. A WB mapping (System RAM) also needs the clean, which is
-        // done here with the MMU still on; a WC device mapping has nothing to
-        // clean.
-        paint_bar(fb_va, fb_row, fb_height);
-        if (fb_ram) {
-            clean_poc_range((unsigned long)fb_va,
-                            (unsigned long)fb_va + fb_bytes);
-        }
-        x4 = 0;
-        x5 = 0;
-    }
+    // The module paints the breadcrumb itself, so the stub has nothing to
+    // write: x4 stays 0.
+    x4 = 0;
+    x5 = 0;
+    // Green: the stub is in the window.
+    screen_stage(PA1Q_STAGE_STUB, "[4] stub copied");
 
     // The D-cache holds the payload, the args and the stub; the panel and the
     // I-cache must not. Clean to the point of coherency and drop every fetched
@@ -1615,6 +1776,8 @@ static int __init pa1q_handoff_init(void)
     clean_poc_range((unsigned long)window_va, (unsigned long)window_va + layout.used);
     clean_poc_range((unsigned long)window_va + need - PA1Q_PAGE,
               (unsigned long)window_va + need);
+    // Cyan: the window and the stub are clean to the point of coherency.
+    screen_stage(PA1Q_STAGE_CLEAN, "[5] cache clean");
     asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
 
     // Linux is about to cease to exist; the hypervisor's watchdog is the last
@@ -1622,6 +1785,9 @@ static int __init pa1q_handoff_init(void)
     // fallible step, so an XNU that hangs before it can arm its own watchdog
     // stays on the screen instead of rebooting 23 s later.
     gunyah_watchdog_disable();
+    // Blue: the watchdog is off and the branch is next. If the panel stays
+    // blue, the module reached the stub and the hang is in the stub or XNU.
+    screen_stage(PA1Q_STAGE_JUMP, "[6] watchdog off, jumping");
 
     jump.args = layout.args;
     jump.entry = layout.entry;

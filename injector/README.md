@@ -106,6 +106,15 @@ the phone was 14,328 bytes, sha256
    lay the window out again into the real range, copy the stub to the last page
    of the claim, clean to the point of coherency, and call `pa1q_enter`.
 
+The go path paints the panel at each step and writes a line there: red when the
+framebuffer is mapped, orange after the window layout, yellow after
+`smp_send_stop()`, green after the stub is copied, cyan after the cache clean,
+blue before the branch. The kernel's own 8x16 VGA font is resolved by name, so
+the panel also carries the module's log (`fb`, `window`, `entry` and the six
+steps); a kernel without the font still gets the colour bar. A panel stuck on
+one colour is stuck at that step. XNU's own boot stages are inside the kernel,
+not in this module, so they are not painted here.
+
 The framebuffer is only the one the caller names. With no `fb=`, the module
 reports `/reserved-memory/cont_splash_region` from the live tree (the node the
 vendor's `sde` driver maps for continuous splash; the bootloader adds it, so it

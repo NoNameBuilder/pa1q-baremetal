@@ -132,6 +132,13 @@ Writes: the claimed window (free System RAM at claim time), the stack page,
 the identity-map tables, the `fb=` region if given, and the hypervisor's
 watchdog state via the SMC.
 
+At each step the module paints the panel a different colour and writes the step
+to the panel with the kernel's 8x16 font: red (framebuffer mapped), orange
+(window laid out), yellow (CPUs parked), green (stub copied), cyan (cache
+clean), blue (watchdog off, branch next). The colour left on the panel is the
+last step reached; text means XNU's console took over. XNU's own stages are
+inside the kernel and are not painted by this module.
+
 Failure modes: the window claim is wrong and the payload lands in live memory
 (the one path from this code to persistent corruption); the jump faults and
 the phone hangs until the watchdog or a manual reset; XNU starts and then
