@@ -14,7 +14,9 @@
  *
  * Knobs, all optional:
  *
- *   FAKE_DRM_MODE   dsi (default) | none | nomaster | nomode | setcrtc-fail
+ *   FAKE_DRM_MODE   dsi (default) | none | nodsi | nomaster | nomode |
+ *                   noenc | unknown | crtc-off | unbound | setcrtc-fail |
+ *                   nofmt | nomod | noblob
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
  *   FAKE_DRM_PA     base physical address of a buffer (default 0x90000000)
  *   PA1Q_HEAP_DIR   the directory the tool reads heaps from
@@ -53,6 +55,15 @@
 #define PANEL_HEIGHT 2340u
 /* How many properties the panel's connector has on the phone. */
 #define CONNECTOR_PROPS 33u
+
+/* The planes the fake card exposes, and the properties the tool asks about. */
+#define PRIMARY_PLANE 138u
+#define OVERLAY_PLANE 139u
+#define PLANE_TYPE_PROP 200u
+#define PLANE_IN_FORMATS_PROP 201u
+#define IN_FORMATS_BLOB 300u
+#define FORMATS_OFFSET 24u
+#define MODIFIERS_OFFSET 40u
 
 enum kind { K_NONE, K_CARD, K_HEAP, K_HEAPBUF, K_PAGEMAP };
 
@@ -353,6 +364,134 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
     return 0;
 }
 
+static int card_plane_res(struct drm_mode_get_plane_res *res)
+{
+    static const uint32_t planes[] = {PRIMARY_PLANE, OVERLAY_PLANE};
+
+    put_ids(res->plane_id_ptr, res->count_planes, planes, 2,
+            &res->count_planes);
+    return 0;
+}
+
+static int card_plane(struct drm_mode_get_plane *plane)
+{
+    static const uint32_t both[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888};
+    static const uint32_t argb[] = {DRM_FORMAT_ARGB8888};
+
+    if (plane->plane_id != PRIMARY_PLANE && plane->plane_id != OVERLAY_PLANE) {
+        errno = ENOENT;
+        return -1;
+    }
+    plane->possible_crtcs = 1u << 0;
+    plane->gamma_size = 0;
+    if (plane->plane_id == OVERLAY_PLANE) {
+        plane->crtc_id = 0;
+        plane->fb_id = 0;
+        put_ids(plane->format_type_ptr, plane->count_format_types, argb, 1,
+                &plane->count_format_types);
+        return 0;
+    }
+    /*
+     * "nofmt" takes XRGB8888 out of the primary plane's list, which is the
+     * exact condition drm_plane_check_pixel_format() rejects before SETCRTC
+     * ever reaches the driver.
+     */
+    if (strcmp(mode_name(), "nofmt") == 0) {
+        put_ids(plane->format_type_ptr, plane->count_format_types, argb, 1,
+                &plane->count_format_types);
+    } else {
+        put_ids(plane->format_type_ptr, plane->count_format_types, both, 2,
+                &plane->count_format_types);
+    }
+    return 0;
+}
+
+static int card_obj_props(struct drm_mode_obj_get_properties *props)
+{
+    uint32_t ids[2] = {PLANE_TYPE_PROP, PLANE_IN_FORMATS_PROP};
+    uint64_t values[2] = {DRM_PLANE_TYPE_PRIMARY, IN_FORMATS_BLOB};
+    uint32_t count = 2;
+
+    if (props->obj_type != DRM_MODE_OBJECT_PLANE) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (props->obj_id == OVERLAY_PLANE) {
+        /* No IN_FORMATS: the tool has to skip this plane on type alone. */
+        values[0] = 0; /* DRM_PLANE_TYPE_OVERLAY */
+        count = 1;
+    } else if (props->obj_id == PRIMARY_PLANE) {
+        /* "noblob" is a plane whose format list has no modifier table. */
+        if (strcmp(mode_name(), "noblob") == 0) {
+            count = 1;
+        }
+    } else {
+        errno = ENOENT;
+        return -1;
+    }
+    if (props->props_ptr && props->count_props >= count) {
+        memcpy((void *)(uintptr_t)props->props_ptr, ids,
+               count * sizeof(uint32_t));
+        memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
+               count * sizeof(uint64_t));
+    }
+    props->count_props = count;
+    return 0;
+}
+
+static int card_property(struct drm_mode_get_property *prop)
+{
+    if (prop->prop_id == PLANE_TYPE_PROP) {
+        snprintf(prop->name, sizeof prop->name, "type");
+    } else if (prop->prop_id == PLANE_IN_FORMATS_PROP) {
+        snprintf(prop->name, sizeof prop->name, "IN_FORMATS");
+    } else {
+        errno = ENOENT;
+        return -1;
+    }
+    prop->flags = 0;
+    prop->count_values = 0;
+    prop->count_enum_blobs = 0;
+    return 0;
+}
+
+static int card_blob(struct drm_mode_get_blob *blob)
+{
+    static struct {
+        struct drm_format_modifier_blob head;
+        uint32_t formats[2];
+        uint32_t pad;
+        struct drm_format_modifier mod;
+    } data;
+    uint32_t count_modifiers;
+    uint32_t length;
+
+    if (blob->blob_id != IN_FORMATS_BLOB) {
+        errno = ENOENT;
+        return -1;
+    }
+    /* "nomod" lists the format but not the linear modifier. */
+    count_modifiers = strcmp(mode_name(), "nomod") == 0 ? 0 : 1;
+    memset(&data, 0, sizeof data);
+    data.head.version = FORMAT_BLOB_CURRENT;
+    data.head.count_formats = 2;
+    data.head.formats_offset = FORMATS_OFFSET;
+    data.head.count_modifiers = count_modifiers;
+    data.head.modifiers_offset = MODIFIERS_OFFSET;
+    data.formats[0] = DRM_FORMAT_XRGB8888;
+    data.formats[1] = DRM_FORMAT_ARGB8888;
+    data.mod.formats = 0x3;
+    data.mod.offset = 0;
+    data.mod.modifier = DRM_FORMAT_MOD_LINEAR;
+    length = MODIFIERS_OFFSET +
+             (count_modifiers ? (uint32_t)sizeof data.mod : 0u);
+    if (blob->data && blob->length >= length) {
+        memcpy((void *)(uintptr_t)blob->data, &data, length);
+    }
+    blob->length = length;
+    return 0;
+}
+
 static int card_crtc(struct drm_mode_crtc *crtc)
 {
     const char *mode = mode_name();
@@ -428,6 +567,16 @@ static int card_ioctl(unsigned long req, void *arg)
         return card_crtc(arg);
     case DRM_IOCTL_MODE_SETCRTC:
         return card_setcrtc(arg);
+    case DRM_IOCTL_MODE_GETPLANERESOURCES:
+        return card_plane_res(arg);
+    case DRM_IOCTL_MODE_GETPLANE:
+        return card_plane(arg);
+    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
+        return card_obj_props(arg);
+    case DRM_IOCTL_MODE_GETPROPERTY:
+        return card_property(arg);
+    case DRM_IOCTL_MODE_GETPROPBLOB:
+        return card_blob(arg);
     case DRM_IOCTL_MODE_CREATE_DUMB:
         return card_dumb(arg);
     case DRM_IOCTL_MODE_MAP_DUMB:

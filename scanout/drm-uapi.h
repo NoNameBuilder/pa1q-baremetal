@@ -136,6 +136,66 @@ struct drm_prime_handle {
     int32_t fd;
 };
 
+struct drm_mode_get_plane {
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t possible_crtcs;
+    uint32_t gamma_size;
+    uint32_t count_format_types;
+    uint64_t format_type_ptr;
+};
+
+struct drm_mode_get_plane_res {
+    uint64_t plane_id_ptr;
+    uint32_t count_planes;
+};
+
+#define DRM_PROP_NAME_LEN 32
+
+struct drm_mode_get_property {
+    uint64_t values_ptr;
+    uint64_t enum_blob_ptr;
+    uint32_t prop_id;
+    uint32_t flags;
+    char name[DRM_PROP_NAME_LEN];
+    uint32_t count_values;
+    uint32_t count_enum_blobs;
+};
+
+struct drm_mode_get_blob {
+    uint32_t blob_id;
+    uint32_t length;
+    uint64_t data;
+};
+
+struct drm_mode_obj_get_properties {
+    uint64_t props_ptr;
+    uint64_t prop_values_ptr;
+    uint32_t count_props;
+    uint32_t obj_id;
+    uint32_t obj_type;
+};
+
+/* The IN_FORMATS blob: the exact table drm_plane_check_pixel_format() uses. */
+struct drm_format_modifier_blob {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t count_formats;
+    uint32_t formats_offset;
+    uint32_t count_modifiers;
+    uint32_t modifiers_offset;
+};
+
+struct drm_format_modifier {
+    uint64_t formats;
+    uint32_t offset;
+    uint32_t pad;
+    uint64_t modifier;
+};
+
+#define FORMAT_BLOB_CURRENT 1
+
 #define DRM_IOCTL_SET_MASTER DRM_IO(0x1e)
 #define DRM_IOCTL_DROP_MASTER DRM_IO(0x1f)
 #define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2e, struct drm_prime_handle)
@@ -145,10 +205,17 @@ struct drm_prime_handle {
 #define DRM_IOCTL_MODE_SETCRTC DRM_IOWR(0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_GETENCODER DRM_IOWR(0xA6, struct drm_mode_get_encoder)
 #define DRM_IOCTL_MODE_GETCONNECTOR DRM_IOWR(0xA7, struct drm_mode_get_connector)
+#define DRM_IOCTL_MODE_GETPROPERTY DRM_IOWR(0xAA, struct drm_mode_get_property)
+#define DRM_IOCTL_MODE_GETPROPBLOB DRM_IOWR(0xAC, struct drm_mode_get_blob)
 #define DRM_IOCTL_MODE_ADDFB DRM_IOWR(0xAE, struct drm_mode_fb_cmd)
 #define DRM_IOCTL_MODE_CREATE_DUMB DRM_IOWR(0xB2, struct drm_mode_create_dumb)
 #define DRM_IOCTL_MODE_MAP_DUMB DRM_IOWR(0xB3, struct drm_mode_map_dumb)
+#define DRM_IOCTL_MODE_GETPLANERESOURCES                                       \
+    DRM_IOWR(0xB5, struct drm_mode_get_plane_res)
+#define DRM_IOCTL_MODE_GETPLANE DRM_IOWR(0xB6, struct drm_mode_get_plane)
 #define DRM_IOCTL_MODE_ADDFB2 DRM_IOWR(0xB8, struct drm_mode_fb_cmd2)
+#define DRM_IOCTL_MODE_OBJ_GETPROPERTIES                                       \
+    DRM_IOWR(0xB9, struct drm_mode_obj_get_properties)
 
 /* Values from drm_mode.h / drm.h. */
 #define DRM_MODE_CONNECTED 1
@@ -158,6 +225,8 @@ struct drm_prime_handle {
 #define DRM_FORMAT_MOD_LINEAR 0ull
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u
+#define DRM_PLANE_TYPE_PRIMARY 1
+#define DRM_MODE_OBJECT_PLANE 0xeeeeeeeeu
 
 /*
  * dma-buf heaps (include/uapi/linux/dma-heap.h). A heap allocation is what

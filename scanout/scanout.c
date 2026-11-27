@@ -325,6 +325,282 @@ static void print_mode(const struct drm_mode_modeinfo *mode)
     }
 }
 
+/*
+ * SETCRTC runs drm_plane_check_pixel_format() on the CRTC's primary plane:
+ * the pixel format has to be in the plane's format list, and the modifier has
+ * to be accepted by the driver. Both are visible to userspace -- the format
+ * list through GETPLANE, the modifier table through the plane's IN_FORMATS
+ * blob -- so the answer is known before the ioctl instead of inferred from a
+ * failed modeset.
+ */
+enum format_state {
+    FORMAT_OK = 0,
+    FORMAT_NOT_LISTED = 1,
+    FORMAT_NO_MODIFIER = 2,
+    FORMAT_UNKNOWN = 3
+};
+
+struct plane_check {
+    uint32_t plane_id;
+    enum format_state state;
+    char detail[96];
+};
+
+static const char *format_state_name(enum format_state state)
+{
+    switch (state) {
+    case FORMAT_OK: return "ok";
+    case FORMAT_NOT_LISTED: return "XRGB8888 not listed";
+    case FORMAT_NO_MODIFIER: return "linear modifier not listed";
+    default: return "unknown";
+    }
+}
+
+static int get_plane_ids(int fd, uint32_t *ids, uint32_t capacity,
+                         uint32_t *count)
+{
+    struct drm_mode_get_plane_res res;
+
+    memset(&res, 0, sizeof res);
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) < 0) {
+        return -1;
+    }
+    if (res.count_planes > capacity) {
+        return -1;
+    }
+    memset(&res, 0, sizeof res);
+    res.plane_id_ptr = (uint64_t)(uintptr_t)ids;
+    res.count_planes = capacity;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) < 0) {
+        return -1;
+    }
+    *count = res.count_planes;
+    return 0;
+}
+
+static int property_name(int fd, uint32_t id, char *name, size_t size)
+{
+    struct drm_mode_get_property prop;
+    size_t length;
+
+    memset(&prop, 0, sizeof prop);
+    prop.prop_id = id;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) < 0) {
+        return -1;
+    }
+    length = strnlen(prop.name, sizeof prop.name);
+    if (length >= size) {
+        length = size - 1;
+    }
+    memcpy(name, prop.name, length);
+    name[length] = 0;
+    return 0;
+}
+
+/* 1 supported, 0 not, -1 the blob is not one we understand. */
+static int blob_supports(const uint8_t *data, size_t length, uint32_t format,
+                         uint64_t modifier)
+{
+    struct drm_format_modifier_blob head;
+    const struct drm_format_modifier *mods;
+    const uint32_t *formats;
+    uint32_t index;
+    uint32_t i;
+
+    if (length < sizeof head) {
+        return -1;
+    }
+    memcpy(&head, data, sizeof head);
+    if (head.version != FORMAT_BLOB_CURRENT) {
+        return -1;
+    }
+    if (head.formats_offset > length ||
+        head.count_formats >
+            (length - head.formats_offset) / sizeof(uint32_t)) {
+        return -1;
+    }
+    if (head.modifiers_offset > length ||
+        head.count_modifiers >
+            (length - head.modifiers_offset) / sizeof *mods) {
+        return -1;
+    }
+    formats = (const uint32_t *)(const void *)(data + head.formats_offset);
+    for (index = 0; index < head.count_formats; index++) {
+        if (formats[index] == format) {
+            break;
+        }
+    }
+    if (index == head.count_formats) {
+        return 0;
+    }
+    mods = (const struct drm_format_modifier *)(const void *)(
+        data + head.modifiers_offset);
+    for (i = 0; i < head.count_modifiers; i++) {
+        uint32_t bit;
+
+        if (mods[i].modifier != modifier || index < mods[i].offset) {
+            continue;
+        }
+        bit = index - mods[i].offset;
+        if (bit < 64 && (mods[i].formats & (1ull << bit))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
+                                 struct plane_check *out)
+{
+    uint32_t planes[64];
+    uint32_t count = 0;
+    uint32_t index;
+
+    memset(out, 0, sizeof *out);
+    out->state = FORMAT_UNKNOWN;
+    snprintf(out->detail, sizeof out->detail, "no primary plane for crtc %u",
+             crtc_id);
+
+    if (get_plane_ids(fd, planes, 64, &count) < 0) {
+        snprintf(out->detail, sizeof out->detail, "GETPLANERESOURCES: %s",
+                 strerror(errno));
+        return;
+    }
+    for (index = 0; index < count; index++) {
+        struct drm_mode_get_plane plane;
+        struct drm_mode_obj_get_properties props;
+        uint32_t ids[64];
+        uint64_t values[64];
+        uint32_t formats[64];
+        uint32_t type = 0;
+        uint32_t in_formats = 0;
+        uint32_t prop;
+
+        memset(&plane, 0, sizeof plane);
+        plane.plane_id = planes[index];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
+            continue;
+        }
+        if (!(plane.possible_crtcs & (1u << crtc_index))) {
+            continue;
+        }
+        memset(&props, 0, sizeof props);
+        props.obj_id = planes[index];
+        props.obj_type = DRM_MODE_OBJECT_PLANE;
+        if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) < 0 ||
+            props.count_props > 64) {
+            continue;
+        }
+        memset(&props, 0, sizeof props);
+        props.props_ptr = (uint64_t)(uintptr_t)ids;
+        props.prop_values_ptr = (uint64_t)(uintptr_t)values;
+        props.count_props = 64;
+        props.obj_id = planes[index];
+        props.obj_type = DRM_MODE_OBJECT_PLANE;
+        if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) < 0) {
+            continue;
+        }
+        for (prop = 0; prop < props.count_props && prop < 64; prop++) {
+            char name[DRM_PROP_NAME_LEN];
+
+            if (property_name(fd, ids[prop], name, sizeof name) < 0) {
+                continue;
+            }
+            if (!strcmp(name, "type")) {
+                type = (uint32_t)values[prop];
+            } else if (!strcmp(name, "IN_FORMATS")) {
+                in_formats = (uint32_t)values[prop];
+            }
+        }
+        if (type != DRM_PLANE_TYPE_PRIMARY) {
+            continue;
+        }
+
+        out->plane_id = planes[index];
+        memset(&plane, 0, sizeof plane);
+        plane.plane_id = out->plane_id;
+        plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
+        plane.count_format_types = 64;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
+            snprintf(out->detail, sizeof out->detail, "GETPLANE formats: %s",
+                     strerror(errno));
+            return;
+        }
+        for (prop = 0; prop < plane.count_format_types && prop < 64; prop++) {
+            if (formats[prop] == DRM_FORMAT_XRGB8888) {
+                break;
+            }
+        }
+        if (prop == plane.count_format_types || prop == 64) {
+            out->state = FORMAT_NOT_LISTED;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u does not list XRGB8888", out->plane_id);
+            return;
+        }
+        if (!in_formats) {
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u has no IN_FORMATS", out->plane_id);
+            return;
+        }
+        {
+            struct drm_mode_get_blob blob;
+            uint8_t *data;
+            int length;
+
+            memset(&blob, 0, sizeof blob);
+            blob.blob_id = in_formats;
+            if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
+                snprintf(out->detail, sizeof out->detail,
+                         "GETPROPBLOB: %s", strerror(errno));
+                return;
+            }
+            length = (int)blob.length;
+            if (length <= 0 || length > 65536) {
+                snprintf(out->detail, sizeof out->detail,
+                         "IN_FORMATS blob is %d bytes", length);
+                return;
+            }
+            data = malloc((size_t)length);
+            if (!data) {
+                snprintf(out->detail, sizeof out->detail, "out of memory");
+                return;
+            }
+            memset(&blob, 0, sizeof blob);
+            blob.blob_id = in_formats;
+            blob.length = (uint32_t)length;
+            blob.data = (uint64_t)(uintptr_t)data;
+            if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
+                snprintf(out->detail, sizeof out->detail,
+                         "GETPROPBLOB data: %s", strerror(errno));
+                free(data);
+                return;
+            }
+            switch (blob_supports(data, (size_t)length, DRM_FORMAT_XRGB8888,
+                                  DRM_FORMAT_MOD_LINEAR)) {
+            case 1:
+                out->state = FORMAT_OK;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u: XRGB8888 linear", out->plane_id);
+                break;
+            case 0:
+                out->state = FORMAT_NO_MODIFIER;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u does not list XRGB8888 linear",
+                         out->plane_id);
+                break;
+            default:
+                out->state = FORMAT_UNKNOWN;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u IN_FORMATS is unreadable", out->plane_id);
+                break;
+            }
+            free(data);
+        }
+        return;
+    }
+}
+
 static void report_connectors(const struct connector *conns, int count)
 {
     int index;
@@ -344,7 +620,126 @@ static void report_connectors(const struct connector *conns, int count)
     }
 }
 
-static int cmd_query(int fd)
+/*
+ * The plan records what the display is doing while it is still running: the
+ * CRTC, the connector, the exact mode struct GETCRTC returned, and whether the
+ * primary plane's own format table accepts the buffer. --plan-file replays it
+ * after the composer is stopped, so the modeset uses recorded values and
+ * nothing is derived from a mask or guessed.
+ */
+#define PLAN_HEADER "pa1qscan plan 1"
+
+static int hex_to_mode(const char *hex, struct drm_mode_modeinfo *mode)
+{
+    size_t index;
+
+    if (strlen(hex) != sizeof *mode * 2) {
+        return -1;
+    }
+    for (index = 0; index < sizeof *mode; index++) {
+        unsigned value;
+
+        if (sscanf(hex + index * 2, "%2x", &value) != 1) {
+            return -1;
+        }
+        ((unsigned char *)mode)[index] = (unsigned char)value;
+    }
+    return 0;
+}
+
+static int plan_write(const char *path, const struct panel *panel,
+                      const struct plane_check *format)
+{
+    FILE *file;
+    size_t index;
+    int status = 0;
+
+    file = fopen(path, "w");
+    if (!file) {
+        fprintf(stderr, "pa1qscan: %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    fprintf(file, "%s\n", PLAN_HEADER);
+    fprintf(file, "crtc %u\n", panel->crtc_id);
+    fprintf(file, "connector %u\n", panel->connector_id);
+    fprintf(file, "plane %u\n", format->plane_id);
+    fprintf(file, "format %d\n", (int)format->state);
+    fprintf(file, "detail %s\n", format->detail);
+    fprintf(file, "mode ");
+    for (index = 0; index < sizeof panel->crtc.mode; index++) {
+        fprintf(file, "%02x",
+                ((const unsigned char *)&panel->crtc.mode)[index]);
+    }
+    fprintf(file, "\n");
+    if (ferror(file) || fclose(file) != 0) {
+        status = -1;
+    }
+    if (status) {
+        fprintf(stderr, "pa1qscan: %s: write failed\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+static int plan_read(const char *path, struct panel *panel,
+                     struct plane_check *format)
+{
+    FILE *file;
+    char line[512];
+    int header = 0;
+    int mode = 0;
+
+    memset(panel, 0, sizeof *panel);
+    memset(format, 0, sizeof *format);
+    format->state = FORMAT_UNKNOWN;
+    snprintf(format->detail, sizeof format->detail, "no detail recorded");
+
+    file = fopen(path, "r");
+    if (!file) {
+        fprintf(stderr, "pa1qscan: %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    while (fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, PLAN_HEADER)) {
+            header = 1;
+        } else if (!strncmp(line, "crtc ", 5)) {
+            panel->crtc_id = (uint32_t)strtoul(line + 5, NULL, 0);
+        } else if (!strncmp(line, "connector ", 10)) {
+            panel->connector_id = (uint32_t)strtoul(line + 10, NULL, 0);
+        } else if (!strncmp(line, "plane ", 6)) {
+            format->plane_id = (uint32_t)strtoul(line + 6, NULL, 0);
+        } else if (!strncmp(line, "format ", 7)) {
+            format->state = (enum format_state)strtol(line + 7, NULL, 0);
+        } else if (!strncmp(line, "detail ", 7)) {
+            size_t length = strlen(line + 7);
+
+            if (length >= sizeof format->detail) {
+                length = sizeof format->detail - 1;
+            }
+            memcpy(format->detail, line + 7, length);
+            format->detail[length] = 0;
+        } else if (!strncmp(line, "mode ", 5)) {
+            if (hex_to_mode(line + 5, &panel->crtc.mode) == 0) {
+                mode = 1;
+            }
+        }
+    }
+    fclose(file);
+    if (!header || !panel->crtc_id || !panel->connector_id || !mode) {
+        fprintf(stderr,
+                "pa1qscan: %s: not a plan file (write one with --plan)\n",
+                path);
+        return -1;
+    }
+    if (format->state < FORMAT_OK || format->state > FORMAT_UNKNOWN) {
+        format->state = FORMAT_UNKNOWN;
+    }
+    panel->crtc.mode_valid = 1;
+    return 0;
+}
+
+static int cmd_query(int fd, const char *plan_path)
 {
     struct drm_mode_card_res res;
     uint32_t connector_ids[32];
@@ -407,6 +802,35 @@ static int cmd_query(int fd)
     printf("%s\n", panel.mode_from_connector
                        ? " (crtc off; the panel's mode would be programmed)"
                        : "");
+
+    if (plan_path) {
+        struct plane_check format;
+        uint32_t crtc_index = 0;
+        int found = 0;
+
+        for (index = 0; index < (int)crtc_count; index++) {
+            if (crtc_ids[index] == panel.crtc_id) {
+                crtc_index = (uint32_t)index;
+                found = 1;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "pa1qscan: crtc %u is not in the resource list\n",
+                    panel.crtc_id);
+            return 1;
+        }
+        check_primary_format(fd, panel.crtc_id, crtc_index, &format);
+        printf("pa1qscan: primary plane %u: %s (%s)\n", format.plane_id,
+               format_state_name(format.state), format.detail);
+        if (plan_write(plan_path, &panel, &format) < 0) {
+            return 1;
+        }
+        printf("pa1qscan: plan written to %s\n", plan_path);
+        if (format.state != FORMAT_OK && format.state != FORMAT_UNKNOWN) {
+            printf("pa1qscan: the modeset would be refused: %s\n",
+                   format.detail);
+        }
+    }
     return 0;
 }
 
@@ -635,77 +1059,120 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
 }
 
 static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
-                     const char *heap, uint32_t crtc_arg)
+                     const char *heap, uint32_t crtc_arg,
+                     const char *plan_file)
 {
     struct drm_mode_card_res res;
     uint32_t connector_ids[32];
     uint32_t crtc_ids[32];
     struct connector conns[32];
     struct panel panel;
+    struct plane_check format;
     struct drm_mode_modeinfo mode;
     struct surface surface;
+    uint32_t crtc_index = 0;
     uint32_t *words;
     size_t index;
 
     memset(&surface, 0, sizeof surface);
+    memset(&panel, 0, sizeof panel);
+    memset(&format, 0, sizeof format);
+    format.state = FORMAT_UNKNOWN;
 
-    if (get_resources(fd, &res) < 0) {
-        die("GETRESOURCES");
-    }
-    if (res.count_connectors > 32 || res.count_crtcs > 32) {
-        fprintf(stderr, "pa1qscan: too many connectors or crtcs\n");
-        return 1;
-    }
-    memset(&res, 0, sizeof res);
-    res.connector_id_ptr = (uint64_t)(uintptr_t)connector_ids;
-    res.count_connectors = 32;
-    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
-    res.count_crtcs = 32;
-    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
-        die("GETRESOURCES ids");
-    }
-    for (index = 0; index < res.count_connectors; index++) {
-        if (get_connector(fd, connector_ids[index], &conns[index]) < 0) {
-            memset(&conns[index], 0, sizeof conns[index]);
-            conns[index].id = connector_ids[index];
-        }
-    }
-    if (pick_panel(fd, conns, (int)res.count_connectors, crtc_ids,
-                   res.count_crtcs, crtc_arg, &panel) < 0) {
-        if (crtc_arg) {
-            fprintf(stderr, "pa1qscan: asked for crtc %u\n", crtc_arg);
-        }
-        fprintf(stderr, "pa1qscan: no CRTC with a valid mode\n");
-        report_connectors(conns, (int)res.count_connectors);
-        return 1;
-    }
-    if (!panel.crtc.mode.hdisplay || !panel.crtc.mode.vdisplay) {
-        fprintf(stderr, "pa1qscan: crtc %u has no mode\n", panel.crtc_id);
-        report_connectors(conns, (int)res.count_connectors);
-        return 1;
-    }
-    // The live mode, not the connector's first mode: they can differ, and
-    // SETCRTC must not change the timing under the panel. With the composer
-    // stopped the CRTC is off, so the panel's mode is the only one there is.
-    mode = panel.crtc.mode;
-    if (panel.mode_from_connector) {
-        printf("pa1qscan: crtc %u is off; programming the panel's mode ",
-               panel.crtc_id);
-        print_mode(&mode);
-        printf("\n");
-    }
-    if (crtc_arg) {
-        printf("pa1qscan: using crtc %u as asked\n", panel.crtc_id);
-    }
-    if (!panel.connector_id) {
+    if (plan_file) {
         /*
-         * drm_mode_setcrtc() rejects a mode with no connector, so there is
-         * nothing to program: say that instead of letting it look like a
-         * plane-format problem.
+         * Recorded while the composer was still running, so the CRTC, the
+         * connector and the mode are facts, not a derivation.
          */
-        fprintf(stderr, "pa1qscan: no connector to attach; refusing to set a "
-                        "mode without one\n");
-        return 1;
+        if (plan_read(plan_file, &panel, &format) < 0) {
+            return 1;
+        }
+        printf("pa1qscan: plan %s: crtc %u, connector %u, mode ", plan_file,
+               panel.crtc_id, panel.connector_id);
+        print_mode(&panel.crtc.mode);
+        printf("\n");
+        if (format.state != FORMAT_OK && format.state != FORMAT_UNKNOWN) {
+            fprintf(stderr,
+                    "pa1qscan: the plan says this modeset cannot work: %s\n",
+                    format.detail);
+            return 1;
+        }
+        mode = panel.crtc.mode;
+    } else {
+        if (get_resources(fd, &res) < 0) {
+            die("GETRESOURCES");
+        }
+        if (res.count_connectors > 32 || res.count_crtcs > 32) {
+            fprintf(stderr, "pa1qscan: too many connectors or crtcs\n");
+            return 1;
+        }
+        memset(&res, 0, sizeof res);
+        res.connector_id_ptr = (uint64_t)(uintptr_t)connector_ids;
+        res.count_connectors = 32;
+        res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
+        res.count_crtcs = 32;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+            die("GETRESOURCES ids");
+        }
+        for (index = 0; index < res.count_connectors; index++) {
+            if (get_connector(fd, connector_ids[index], &conns[index]) < 0) {
+                memset(&conns[index], 0, sizeof conns[index]);
+                conns[index].id = connector_ids[index];
+            }
+        }
+        if (pick_panel(fd, conns, (int)res.count_connectors, crtc_ids,
+                       res.count_crtcs, crtc_arg, &panel) < 0) {
+            if (crtc_arg) {
+                fprintf(stderr, "pa1qscan: asked for crtc %u\n", crtc_arg);
+            }
+            fprintf(stderr, "pa1qscan: no CRTC with a valid mode\n");
+            report_connectors(conns, (int)res.count_connectors);
+            return 1;
+        }
+        if (!panel.crtc.mode.hdisplay || !panel.crtc.mode.vdisplay) {
+            fprintf(stderr, "pa1qscan: crtc %u has no mode\n", panel.crtc_id);
+            report_connectors(conns, (int)res.count_connectors);
+            return 1;
+        }
+        // The live mode, not the connector's first mode: they can differ, and
+        // SETCRTC must not change the timing under the panel. With the
+        // composer stopped the CRTC is off, so the panel's mode is the only
+        // one there is.
+        mode = panel.crtc.mode;
+        if (panel.mode_from_connector) {
+            printf("pa1qscan: crtc %u is off; programming the panel's mode ",
+                   panel.crtc_id);
+            print_mode(&mode);
+            printf("\n");
+        }
+        if (crtc_arg) {
+            printf("pa1qscan: using crtc %u as asked\n", panel.crtc_id);
+        }
+        if (!panel.connector_id) {
+            /*
+             * drm_mode_setcrtc() rejects a mode with no connector, so there
+             * is nothing to program: say that instead of letting it look
+             * like a plane-format problem.
+             */
+            fprintf(stderr, "pa1qscan: no connector to attach; refusing to "
+                            "set a mode without one\n");
+            return 1;
+        }
+        for (index = 0; index < res.count_crtcs; index++) {
+            if (crtc_ids[index] == panel.crtc_id) {
+                crtc_index = (uint32_t)index;
+                break;
+            }
+        }
+        check_primary_format(fd, panel.crtc_id, crtc_index, &format);
+        printf("pa1qscan: primary plane %u: %s (%s)\n", format.plane_id,
+               format_state_name(format.state), format.detail);
+        if (format.state == FORMAT_NOT_LISTED ||
+            format.state == FORMAT_NO_MODIFIER) {
+            fprintf(stderr, "pa1qscan: refusing the modeset: %s\n",
+                    format.detail);
+            return 1;
+        }
     }
 
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
@@ -836,6 +1303,8 @@ int main(int argc, char **argv)
     const char *card = "/dev/dri/card0";
     const char *paint = NULL;
     const char *heap = NULL;
+    const char *plan_path = NULL;
+    const char *plan_file = NULL;
     uint32_t crtc_arg = 0;
     int list_only = 0;
     int hold = 0;
@@ -852,6 +1321,10 @@ int main(int argc, char **argv)
             heap = argv[++index];
         } else if (!strcmp(argv[index], "--crtc") && index + 1 < argc) {
             crtc_arg = (uint32_t)strtoul(argv[++index], NULL, 0);
+        } else if (!strcmp(argv[index], "--plan") && index + 1 < argc) {
+            plan_path = argv[++index];
+        } else if (!strcmp(argv[index], "--plan-file") && index + 1 < argc) {
+            plan_file = argv[++index];
         } else if (!strcmp(argv[index], "--list-heaps")) {
             list_only = 1;
         } else if (!strcmp(argv[index], "--hold")) {
@@ -870,6 +1343,16 @@ int main(int argc, char **argv)
         list_heaps();
         return 0;
     }
+    if (paint && plan_path) {
+        fprintf(stderr, "pa1qscan: --plan records a plan; it is not used with "
+                        "--paint (use --plan-file to replay one)\n");
+        return 2;
+    }
+    if (!paint && plan_file) {
+        fprintf(stderr, "pa1qscan: --plan-file replays a plan; it needs "
+                        "--paint\n");
+        return 2;
+    }
 
     fd = open(card, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
@@ -877,10 +1360,10 @@ int main(int argc, char **argv)
     }
 
     if (!paint) {
-        int status = cmd_query(fd);
+        int status = cmd_query(fd, plan_path);
         list_heaps();
         return status;
     }
     return cmd_paint(fd, (uint32_t)strtoul(paint, NULL, 16), hold, seconds,
-                     heap, crtc_arg);
+                     heap, crtc_arg, plan_file);
 }

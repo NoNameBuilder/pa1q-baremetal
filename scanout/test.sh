@@ -231,6 +231,51 @@ status_of noconn FAKE_DRM_MODE=nodsi FAKE_DRM_PAGES=contiguous -- \
 check_status noconn 1
 check noconn "no connector to attach" "noconn: refuses a modeset without a connector"
 
+echo "scanout: --- the primary plane's format table"
+run fmtok FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check fmtok "primary plane 138: ok (plane 138: XRGB8888 linear)" \
+    "fmtok: the plane's own table accepts the buffer"
+status_of nofmt FAKE_DRM_MODE=nofmt FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display
+check_status nofmt 1
+check nofmt "does not list XRGB8888" "nofmt: the format is refused before SETCRTC"
+check nofmt "refusing the modeset" "nofmt: says why it stopped"
+status_of nomod FAKE_DRM_MODE=nomod FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display
+check_status nomod 1
+check nomod "does not list XRGB8888 linear" "nomod: the linear modifier is refused"
+status_of noblob FAKE_DRM_MODE=noblob FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status noblob 0
+check noblob "has no IN_FORMATS" "noblob: a plane with no table is still tried"
+check noblob "painted 0000ff into fb 501" "noblob: the modeset goes through"
+
+echo "scanout: --- a plan recorded while the display still runs"
+status_of planq FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/plan.txt"
+check_status planq 0
+check planq "primary plane 138: ok" "plan: the live plane is checked"
+check planq "plan written to $out/plan.txt" "plan: written"
+status_of planpaint FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
+check_status planpaint 0
+check planpaint "plan $out/plan.txt: crtc 69, connector 41, mode 1080x2340@120" \
+    "planpaint: the recorded CRTC, connector and mode are replayed"
+check planpaint "painted 0000ff into fb 501" "planpaint: the modeset goes through"
+check planpaint "(contiguous)" "planpaint: the buffer is usable"
+status_of badplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/nope.txt"
+check_status badplan 1
+check badplan "No such file or directory" "badplan: a missing plan is reported"
+status_of nomodplan FAKE_DRM_MODE=nomod FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/nomod.txt"
+check nomodplan "the modeset would be refused" "nomodplan: the plan records the refusal"
+status_of nomodreplay FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/nomod.txt"
+check_status nomodreplay 1
+check nomodreplay "the plan says this modeset cannot work" \
+    "nomodreplay: a refused plan is not replayed"
+
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0
@@ -253,6 +298,14 @@ echo "scanout: --- a bad argument"
 status_of badarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --bogus
 check_status badarg 2
 check badarg "unknown argument --bogus" "badarg: rejected"
+status_of planpaintmix FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan "$out/x.txt"
+check_status planpaintmix 2
+check planpaintmix "not used with --paint" "planpaintmix: --plan with --paint is rejected"
+status_of planfilenopaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --plan-file "$out/plan.txt"
+check_status planfilenopaint 2
+check planfilenopaint "needs --paint" "planfilenopaint: --plan-file alone is rejected"
 
 if [ "$fail" -ne 0 ]; then
     echo "scanout: FAIL" >&2

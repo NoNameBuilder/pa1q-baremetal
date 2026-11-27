@@ -39,24 +39,42 @@ The tool needs the CRTC that is scanning, not a connector record. It prefers the
 DSI connector when it is not explicitly disconnected (an `unknown` status is
 tried, because without DRM master that is all the kernel will say), then falls
 back to any CRTC with a live framebuffer, then any CRTC with a valid mode.
-Taking a CRTC without a connector is legal; `SETCRTC` then leaves the connector
-list alone. `no connector bound; crtc N` in the output means the fallback was
-used.
 
-Stopping the composer turns the display off, so the CRTC comes back with
-`mode_valid = 0`, and it also unbinds the connector: `encoder_id` becomes 0.
-Neither is a dead end. The panel still advertises the timing it was built for,
-and the connector's *possible* encoder list is static, so the CRTC is recovered
-from that encoder's `possible_crtcs` mask. The tool says which path it took:
+Stopping the composer turns the display off: the CRTC comes back with
+`mode_valid = 0` and the connector is unbound, `encoder_id = 0`. The panel still
+advertises the timing it was built for, and the connector's *possible* encoder
+list is static, so a CRTC can be recovered from that encoder's `possible_crtcs`
+mask. That derivation works, but it is still a derivation. The reliable path is
+to record the live display **before** stopping anything:
+
+```sh
+# composer still running, reads only, changes nothing
+adb shell su -c '/data/local/tmp/pa1qscan --plan /data/local/tmp/plan.txt'
+```
+
+The plan holds the CRTC id, the connector id, the exact `drm_mode_modeinfo`
+`GETCRTC` returned, and the verdict from the primary plane's own format table.
+After the composer is stopped, replay it:
+
+```sh
+adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap qcom,display \
+    --plan-file /data/local/tmp/plan.txt --hold'
+```
+
+Nothing is inferred: the CRTC, the connector and the timing are the values the
+display was already using. `--crtc N` remains as an explicit override for the
+case where no plan was recorded; a wrong id is rejected by the DRM core's
+connector-mask check and does not touch the panel.
+
+Before any modeset the tool reads the CRTC primary plane's format list and
+`IN_FORMATS` blob -- the same table `drm_plane_check_pixel_format()` consults --
+and refuses with the reason if XRGB8888 with the linear modifier is not there.
+That turns a possible `SETCRTC: Invalid argument` into a sentence:
 
 ```
-pa1qscan: crtc 203 is off; programming the panel's mode 1080x2340@120 (…xcmdHS)
+pa1qscan: primary plane 138: XRGB8888 not listed (plane 138 does not list XRGB8888)
+pa1qscan: refusing the modeset: plane 138 does not list XRGB8888
 ```
-
-`--crtc N` skips all of that and programs the CRTC you name, with the panel's
-mode if the CRTC is off. Use it only with the CRTC the composer was using
-(`panel connector 68 on crtc 203` in the query output); a wrong one is rejected
-by the DRM core's connector-mask check, it does not touch the panel.
 
 ## Who holds DRM master
 
@@ -72,6 +90,9 @@ panel off until the `SETCRTC` below turns it back on.
 # 0. what is there (reads only, nothing is changed)
 adb shell su -c '/data/local/tmp/pa1qscan'
 
+# 0b. record the live CRTC, connector and mode while the composer still runs
+adb shell su -c '/data/local/tmp/pa1qscan --plan /data/local/tmp/plan.txt'
+
 # 1. give the display to us. SurfaceFlinger first, then the composer, which
 #    is the process that actually holds master.
 adb shell su -c 'setprop ctl.stop surfaceflinger'
@@ -79,8 +100,8 @@ adb shell su -c 'setprop ctl.stop vendor.qti.hardware.display.composer'
 
 # 2. own the scanout and hold it. The log carries the physical address and the
 #    exact pa1qgo arguments to use. The screen goes blue.
-adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> --hold \
-    >/data/local/tmp/scanout.log 2>&1 &'
+adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> \
+    --plan-file /data/local/tmp/plan.txt --hold >/data/local/tmp/scanout.log 2>&1 &'
 adb shell su -c 'cat /data/local/tmp/scanout.log'
 
 # if it says "no CRTC with a valid mode", pin the CRTC the composer used:
@@ -120,9 +141,11 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | `SET_MASTER: Device or resource busy` | the composer HAL still owns the display; see `clients` |
 | `SETCRTC: Invalid argument` | SDE refused a linear primary plane at this mode; nothing changed |
 | `no CRTC with a valid mode` | neither the CRTC nor the panel has a mode; the display is off |
-| `no connector bound; crtc N` | the connector has no encoder, so the CRTC was taken directly |
 | `crtc N is off; programming the panel's mode` | the composer was stopped; the panel's own timing is used |
+| `plan ...: crtc N, connector M, mode ...` | the recorded values are being replayed |
+| `the plan says this modeset cannot work` | the plan recorded a plane format refusal; nothing was tried |
 | `asked for crtc N` + `no CRTC with a valid mode` | `--crtc` named a CRTC that is not there |
+| `does not list XRGB8888` | the primary plane rejects the format; do not set a mode |
 | `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
 | `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
@@ -141,7 +164,10 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   a busy master, hidden PFNs, a CRTC that rejects the modeset, no connector, no
   mode, a CRTC that is off with the panel's mode still advertised (the
   composer-stopped case), an unbound connector whose CRTC comes from the
-  encoder mask, `--crtc`, `--list-heaps`, `--hold` and a bad argument.
+  encoder mask, a primary plane that does and does not list XRGB8888, one that
+  lists the format but not the linear modifier, one with no `IN_FORMATS` blob,
+  a plan recorded live and replayed after the composer is stopped, a plan that
+  recorded a refusal, `--crtc`, `--list-heaps`, `--hold` and a bad argument.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.
