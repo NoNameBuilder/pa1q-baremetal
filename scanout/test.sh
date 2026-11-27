@@ -110,9 +110,9 @@ status_of()
 
 echo "scanout: --- the card answers, the panel is on"
 run query FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
-check query "connector 41 DSI-1 connected mode 1080x2340@120" "query: DSI connector and mode"
+check query "connector 68 DSI-1 connected mode 1080x2340@120" "query: DSI connector and mode"
 check query "connector 39 DP-1 disconnected" "query: the idle connector is reported"
-check query "panel connector 41 on crtc 69, fb 394, mode 1080x2340" "query: live crtc and fb"
+check query "panel connector 68 on crtc 203, fb 394, mode 1080x2340" "query: live crtc and fb"
 check query "dma-buf heaps:" "query: heaps are listed"
 check query "qcom,display" "query: qcom,display is listed"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
@@ -166,18 +166,18 @@ check setcrtc "SETCRTC: Invalid argument" "setcrtc: the ioctl error is reported"
 echo "scanout: --- no connector, but a CRTC that is still scanning"
 status_of none FAKE_DRM_MODE=none FAKE_DRM_PAGES=contiguous --
 check_status none 1
-check none "connector 41 DSI-1 disconnected" "none: the panel reads disconnected"
+check none "connector 68 DSI-1 disconnected" "none: the panel reads disconnected"
 check none "no CRTC with a valid mode" "none: nothing to take"
 
 echo "scanout: --- the connector reads unknown without master"
 status_of unknown FAKE_DRM_MODE=unknown FAKE_DRM_PAGES=contiguous --
 check_status unknown 0
-check unknown "panel connector 41 on crtc 69" "unknown: an unknown status is still tried"
+check unknown "panel connector 68 on crtc 203" "unknown: an unknown status is still tried"
 
 echo "scanout: --- connected but not bound to an encoder"
 status_of noenc FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous --
 check_status noenc 0
-check noenc "panel connector 41 on crtc 69, fb 394" "noenc: the live CRTC is used and the panel attached"
+check noenc "panel connector 68 on crtc 203, fb 394" "noenc: the live CRTC is used and the panel attached"
 status_of noencpaint FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status noencpaint 0
@@ -190,32 +190,32 @@ check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refus
 
 echo "scanout: --- the composer is stopped, so the CRTC is off but the panel is not"
 run crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
-check crtcoffquery "panel connector 41 on crtc 69, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+check crtcoffquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
     "crtcoff: the query borrows the panel's mode"
 status_of crtcoff FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status crtcoff 0
-check crtcoff "crtc 69 is off; programming the panel's mode 1080x2340@120" \
+check crtcoff "crtc 203 is off; programming the panel's mode 1080x2340@120" \
     "crtcoff: says the CRTC was off"
 check crtcoff "painted 0000ff into fb 501" "crtcoff: the modeset went through"
 check crtcoff "(contiguous)" "crtcoff: the buffer is still usable"
 
 echo "scanout: --- the composer stopped, so the connector is unbound"
 run unboundquery FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous --
-check unboundquery "panel connector 41 on crtc 69, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+check unboundquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
     "unbound: the CRTC comes from the possible-encoder mask"
 status_of unbound FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status unbound 0
-check unbound "crtc 69 is off; programming the panel's mode 1080x2340@120" \
+check unbound "crtc 203 is off; programming the panel's mode 1080x2340@120" \
     "unbound: borrows the panel's mode"
 check unbound "(contiguous)" "unbound: the buffer is usable"
 
 echo "scanout: --- --crtc pins the CRTC"
 status_of crtcarg FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
-    --paint 0000ff --heap qcom,display --crtc 69 --seconds 0
+    --paint 0000ff --heap qcom,display --crtc 203 --seconds 0
 check_status crtcarg 0
-check crtcarg "using crtc 69 as asked" "crtcarg: the override is used"
+check crtcarg "using crtc 203 as asked" "crtcarg: the override is used"
 check crtcarg "painted 0000ff into fb 501" "crtcarg: the modeset went through"
 
 echo "scanout: --- --crtc with an id that does not exist"
@@ -259,7 +259,7 @@ check planq "plan written to $out/plan.txt" "plan: written"
 status_of planpaint FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status planpaint 0
-check planpaint "plan $out/plan.txt: crtc 69, connector 41, mode 1080x2340@120" \
+check planpaint "plan $out/plan.txt: crtc 203, connector 68, mode 1080x2340@120" \
     "planpaint: the recorded CRTC, connector and mode are replayed"
 check planpaint "painted 0000ff into fb 501" "planpaint: the modeset goes through"
 check planpaint "(contiguous)" "planpaint: the buffer is usable"
@@ -277,23 +277,24 @@ check nomodreplay "the plan says this modeset cannot work" \
     "nomodreplay: a refused plan is not replayed"
 
 echo "scanout: --- a plan that no longer matches the card"
-sed 's/^crtc 69$/crtc 999/' "$out/plan.txt" > "$out/stale.txt"
+sed 's/^crtc 203$/crtc 999/' "$out/plan.txt" > "$out/stale.txt"
 status_of staleplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/stale.txt"
 check_status staleplan 1
 check staleplan "no longer has that CRTC" "staleplan: a stale CRTC is named"
 check staleplan "Record a new plan with --plan" "staleplan: says how to fix it"
-sed 's/^connector 41$/connector 42/' "$out/plan.txt" > "$out/staleconn.txt"
+sed 's/^connector 68$/connector 42/' "$out/plan.txt" > "$out/staleconn.txt"
 status_of staleconn FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/staleconn.txt"
 check_status staleconn 1
 check staleconn "no longer has that connector" "staleconn: a stale connector is named"
 
 echo "scanout: --- a plan is replayed, not rebuilt"
-# One bit in the recorded clock: the tool must forward the plan's bytes, and
+# One byte in the recorded mode: the tool must forward the plan's bytes, and
 # the fake rejects anything that is not the mode it handed out. A pass here
-# means the modeset carried the recording unchanged.
-sed 's/^mode 00/mode 01/' "$out/plan.txt" > "$out/altered.txt"
+# means the modeset carried the recording unchanged. The mode's trailing name
+# padding is always 00, so this is the byte the test flips.
+sed 's/^\(mode .*\)00$/\1ff/' "$out/plan.txt" > "$out/altered.txt"
 if cmp -s "$out/altered.txt" "$out/plan.txt"; then
     echo "scanout: FAIL: could not alter the plan's mode" >&2
     fail=1
@@ -310,12 +311,12 @@ status_of emptyplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/empty.txt"
 check_status emptyplan 1
 check emptyplan "not a plan file" "emptyplan: an empty file is refused"
-printf 'pa1qscan plan 1\ncrtc 69\nconnector 41\n' > "$out/nomode.txt"
+printf 'pa1qscan plan 1\ncrtc 203\nconnector 68\n' > "$out/nomode.txt"
 status_of nomodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/nomode.txt"
 check_status nomodeplan 1
 check nomodeplan "not a plan file" "nomodeplan: a plan without a mode is refused"
-printf 'pa1qscan plan 1\ncrtc 69\nconnector 41\nplane 138\nformat 0\nmode zz\n' \
+printf 'pa1qscan plan 1\ncrtc 203\nconnector 68\nplane 138\nformat 0\nmode zz\n' \
     > "$out/badmode.txt"
 status_of badmodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/badmode.txt"
@@ -389,7 +390,7 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
         --seconds 0
     san_run sanbad FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
         --paint 0000ff --plan-file "$out/badmode.txt"
-    check sanquery "panel connector 41 on crtc 69" "asan: query runs clean"
+    check sanquery "panel connector 68 on crtc 203" "asan: query runs clean"
     check sanplan "plan written" "asan: plan write runs clean"
     check sanpaint "painted 0000ff into fb 501" "asan: replay runs clean"
     check sanbad "not a plan file" "asan: a truncated plan is rejected"

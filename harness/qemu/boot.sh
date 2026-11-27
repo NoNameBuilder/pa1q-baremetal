@@ -14,11 +14,11 @@
 #
 # What it cannot model: the SM8750 GIC/UART, Gunyah, the watchdog and the
 # phone's ADT. It runs at EL1 with PSCI serviced at EL2, which is what makes the
-# kernel's own PSCI/SMC probe succeed. SMP is opt-in in both the kernel and this
-# harness: the synthetic ADT names N CPUs, but the kernel brings a secondary up
-# only with sheng-smp=1, so the default run stays on one CPU.
+# kernel's own PSCI/SMC probe succeed. SMP is opt-in in the kernel: the
+# synthetic ADT names eight CPUs, the phone's count, but the kernel brings a
+# secondary up only with sheng-smp=1, so the default run still executes on one.
 #
-# Environment: BOOT_SECONDS (30), SMP (1), ADT_CPUS (SMP), CMDLINE
+# Environment: BOOT_SECONDS (30), SMP (8), ADT_CPUS (SMP), CMDLINE
 # ("-v serial=0 debug=0x14e"), VIDEO_PA (0x50000000; 0 disables the framebuffer
 # test) and KEEP (0; 1 keeps the dump and the logs).
 #
@@ -35,7 +35,7 @@ cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
 boot_seconds=${BOOT_SECONDS:-30}
-smp=${SMP:-1}
+smp=${SMP:-8}
 adt_cpus=${ADT_CPUS:-$smp}
 cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
 video_pa=${VIDEO_PA:-0x50000000}

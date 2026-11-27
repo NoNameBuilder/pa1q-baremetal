@@ -25,6 +25,13 @@
 #define PA1Q_PANEL_HEIGHT 2340u
 #define PA1Q_PANEL_DEPTH  32u
 
+// Sanity bounds for a frame described on the command line. The panel is
+// 1080x2340; anything past these is a bad parameter, not a bigger screen, and
+// the multiply that computes one frame's size must not wrap.
+#define PA1Q_VIDEO_MAX_DIM   16384u
+#define PA1Q_VIDEO_MAX_ROW   65536u
+#define PA1Q_VIDEO_MAX_BYTES (256ull << 20)
+
 struct pa1q_video_request {
     uint64_t address;      // physical; 0: the caller has no framebuffer
     uint64_t region_bytes; // the reserved region's size, 0 when it is not known
@@ -46,7 +53,8 @@ struct pa1q_video {
 enum pa1q_video_result {
     PA1Q_VIDEO_OK = 0,
     PA1Q_VIDEO_NONE,         // no address: no bar, and that is not an error
-    PA1Q_VIDEO_BAD_GEOMETRY, // a row too short for its width, or no height
+    PA1Q_VIDEO_BAD_GEOMETRY, // no height, a row too short or too wide, or a
+                             // frame larger than PA1Q_VIDEO_MAX_BYTES
     PA1Q_VIDEO_TOO_SMALL,    // the region cannot hold one frame
 };
 

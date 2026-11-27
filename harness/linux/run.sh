@@ -24,8 +24,11 @@
 #   PA1Q_MODULE       injector/pa1q_handoff.ko with the phone image, else
 #                     out/pa1q_handoff.ko from build-module.sh
 #   PA1Q_MEM          guest RAM in MiB (2048)
+#   PA1Q_SMP          guest CPUs (8, the phone's count)
 #   PA1Q_BAR          0 dry run (default), 1 paint the bar at --fb, 2 --bar
-#                     with no address (must report and write nothing)
+#                     with no address (must report and write nothing),
+#                     3 geometry that wraps 64 bits (must be refused),
+#                     4 a stride shorter than the row (must be refused)
 #   LINUX_BOOT_SECONDS  wall clock limit (180)
 #   KEEP              1 keeps out/boot for inspection
 #
@@ -59,6 +62,7 @@ fi
 qemu=${QEMU:-qemu-system-aarch64}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 mem=${PA1Q_MEM:-2048}
+smp=${PA1Q_SMP:-8}
 bar=${PA1Q_BAR:-0}
 seconds=${LINUX_BOOT_SECONDS:-180}
 keep=${KEEP:-0}
@@ -110,7 +114,7 @@ if [ "$bar" != 0 ]; then
 fi
 set +e
 timeout "$seconds" "$qemu" \
-    -M virt,gic-version=3 -cpu max -smp 4 -m "$mem" \
+    -M virt,gic-version=3 -cpu max -smp "$smp" -m "$mem" \
     -kernel "$work/kernel.qemu" -initrd "$work/initramfs.cpio.gz" \
     -nographic -no-reboot \
     -append "$append" \
@@ -125,8 +129,19 @@ fail()
     exit 1
 }
 
-grep -q 'harness: pa1qgo rc=0' "$work/qemu.log" ||
-    fail "the loader did not return 0"
+if [ "$bar" = 3 ] || [ "$bar" = 4 ]; then
+    if grep -q 'harness: pa1qgo rc=0' "$work/qemu.log"; then
+        fail "the loader accepted a bad geometry"
+    fi
+    grep -q 'pa1q: framebuffer geometry is inconsistent' "$work/qemu.log" ||
+        fail "the module did not refuse the geometry"
+    if grep -q 'pa1q: bar=1: painted ' "$work/qemu.log"; then
+        fail "the bar was painted with a bad geometry"
+    fi
+else
+    grep -q 'harness: pa1qgo rc=0' "$work/qemu.log" ||
+        fail "the loader did not return 0"
+fi
 if [ "$bar" = 1 ]; then
     grep -q 'pa1q: bar=1: painted ' "$work/qemu.log" ||
         fail "the module did not paint the bar"
@@ -144,7 +159,7 @@ elif [ "$bar" = 2 ]; then
     if grep -q 'pa1q: window ' "$work/qemu.log"; then
         fail "the bar path claimed a window"
     fi
-else
+elif [ "$bar" = 0 ]; then
     grep -q 'pa1q: go=0:' "$work/qemu.log" ||
         fail "the module did not reach its dry-run return"
     grep -q 'nothing written, no CPU parked' "$work/qemu.log" ||
@@ -160,6 +175,8 @@ if [ "$bar" = 1 ]; then
     line=$(grep -m1 'pa1q: bar=1: painted ' "$work/qemu.log")
 elif [ "$bar" = 2 ]; then
     line=$(grep -m1 'pa1q: bar=1: no framebuffer named' "$work/qemu.log")
+elif [ "$bar" = 3 ] || [ "$bar" = 4 ]; then
+    line=$(grep -m1 'pa1q: framebuffer geometry is inconsistent' "$work/qemu.log")
 else
     line=$(grep -m1 'pa1q: window ' "$work/qemu.log")
 fi

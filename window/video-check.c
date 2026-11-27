@@ -123,6 +123,47 @@ static void test_bad_stride(void)
     CHECK(pa1q_video_setup(&request, NULL) == PA1Q_VIDEO_BAD_GEOMETRY, "a missing output is refused");
 }
 
+// The geometry arrives as module parameters, so every field can be any 64-bit
+// value. None of these may produce a nonzero "frame" whose size wrapped.
+static void test_bounds(void)
+{
+    struct pa1q_video_request request;
+    struct pa1q_video video;
+
+    memset(&request, 0, sizeof(request));
+    request.address = 0xf0000000;
+    request.width = 1ull << 40;
+    request.height = 2340;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "a huge width is refused");
+
+    request.width = 1080;
+    request.height = 1ull << 40;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "a huge height is refused");
+
+    request.height = 0x100000000ull;
+    request.row_bytes = 0x100000000ull;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "a 2^32 stride is refused");
+
+    request.row_bytes = 1080 * 4 + 1;
+    request.height = 2340;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "a stride that is not whole pixels is refused");
+
+    request.row_bytes = 5760;
+    request.height = 0x100000000ull;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "a frame larger than the ceiling is refused");
+    CHECK(video.base == 0 && video.bytes == 0, "a refused frame is left empty");
+
+    // The largest accepted shape: 16K x 16K at 64 KiB stride is 1 GiB, which
+    // is over the ceiling; 16K x 4K is 256 MiB, which is exactly it.
+    request.width = 16384;
+    request.row_bytes = 65536;
+    request.height = 4096;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK, "a frame at the ceiling is accepted");
+    CHECK(video.bytes == PA1Q_VIDEO_MAX_BYTES, "the ceiling frame is exactly the ceiling");
+    request.height = 4097;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY, "one row over the ceiling is refused");
+}
+
 static void test_overlap(void)
 {
     struct pa1q_video_request request;
@@ -166,6 +207,7 @@ int main(void)
     test_panel_defaults();
     test_region_too_small();
     test_bad_stride();
+    test_bounds();
     test_overlap();
 
     if (failures) {

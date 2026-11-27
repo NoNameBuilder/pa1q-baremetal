@@ -26,6 +26,7 @@ PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./test-all.sh   # ... and the real kern
 | `board/` | the pa1q overlay (panel, touch, rails) measured from the phone's own firmware, and a `dtc` check |
 | `window/` | the Mach-O window layout, `boot_args` and ADT placeholders, with a host test |
 | `docs/pa1q.md` | the track: what is proven, what the phone's kernel allows, the milestones |
+| `docs/harness-fidelity.md` | what the host harness takes from the phone, what it only models, and the measured code coverage |
 
 ## The stub contract
 

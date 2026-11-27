@@ -1,7 +1,7 @@
 // Host tool: write a pa1q Apple device tree to a file.
 //
-//   adtgen --output pa1q.adt [--memory 0x10000000] [--trust] [--ramdisk [--packed]]
-//          [--seed HEX128] [--random]
+//   adtgen --output pa1q.adt [--memory 0x10000000] [--cpus 8] [--trust]
+//          [--ramdisk [--packed]] [--seed HEX128] [--random]
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
@@ -53,8 +53,8 @@ static int parse_size(const char *text, uint64_t *value) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--trust] "
-                    "[--ramdisk [--packed]] [--seed HEX128] [--random]\n");
+    fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] "
+                    "[--trust] [--ramdisk [--packed]] [--seed HEX128] [--random]\n");
 }
 
 int main(int argc, char **argv) {
@@ -79,6 +79,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "adtgen: bad --memory\n");
                 return 2;
             }
+        } else if (strcmp(argv[index], "--cpus") == 0 && index + 1 < argc) {
+            uint64_t count;
+
+            if (parse_size(argv[++index], &count) != 0 || count == 0 || count > 64) {
+                fprintf(stderr, "adtgen: bad --cpus\n");
+                return 2;
+            }
+            params.cpu_count = (uint32_t)count;
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
         } else if (strcmp(argv[index], "--model") == 0 && index + 1 < argc) {
@@ -135,13 +143,19 @@ int main(int argc, char **argv) {
     }
     fclose(file);
 
-    printf("adtgen: %llu bytes, %llu MiB window, seed %02x%02x%02x%02x..., "
-           "%s, %s\n",
-           (unsigned long long)size,
-           (unsigned long long)(params.memory_size >> 20), seed[0], seed[1],
-           seed[2], seed[3], params.trust_cache ? "trust cache" : "no trust cache",
-           params.ramdisk ? (params.packed_ramdisk ? "packed ramdisk" : "ramdisk")
-                          : "no ramdisk");
+    {
+        uint32_t count = params.cpu_count == 0 ? 1 : params.cpu_count;
+
+        printf("adtgen: %llu bytes, %llu MiB window, %u cpu%s, seed %02x%02x%02x%02x..., "
+               "%s, %s\n",
+               (unsigned long long)size,
+               (unsigned long long)(params.memory_size >> 20),
+               count, count == 1 ? "" : "s",
+               seed[0], seed[1],
+               seed[2], seed[3], params.trust_cache ? "trust cache" : "no trust cache",
+               params.ramdisk ? (params.packed_ramdisk ? "packed ramdisk" : "ramdisk")
+                              : "no ramdisk");
+    }
     free(buffer);
     return 0;
 }

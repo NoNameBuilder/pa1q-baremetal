@@ -1,0 +1,106 @@
+# How close the host harness is to the phone
+
+The question this answers is not "does QEMU emulate an SM8750" (it does not, and
+it cannot). It is "when `test-all.sh` passes, how much of what the phone will do
+has actually been exercised, and how much of the input was the phone's own?"
+
+Two numbers are reported, because one number would be dishonest:
+
+- **Inputs**: the phone's own artifacts and recorded values that the harness
+  feeds the same code the phone runs.
+- **Code**: line coverage of the phone-side C that can be built and run on the
+  host, measured with `gcov`.
+
+Hardware fidelity is a third thing and is listed separately. It is well below
+95%, and no host change can move it.
+
+## What is the phone's own data
+
+| Input | Source | Status |
+|---|---|---|
+| Kernel image | the phone's `Image`, patched by the same `kernel/prepare.py` | exact |
+| Handoff module | built against the phone's 6.6 kernel tree and `Module.symvers`; vermagic checked | exact |
+| Stub and payload | the same `stub/entry.S` and payload binaries | exact |
+| Kernel Mach-O | the real 19 MB image, parsed by the injector's own parser | exact |
+| Memory map | the 21 `/memory` banks and 57 `reserved-memory` children the phone printed in the 2026-11-26 dry run (`window/check-map.c`) | exact |
+| CPU count | 8, the phone's cores, in both QEMU guests (XNU's ADT and the Linux guest's `-smp`); the staged `pa1q.adt` still names one boot CPU, and `adtgen --cpus 8` emits the phone's split | count exact |
+| Panel geometry | 1080x2340 at 120 Hz | exact |
+| Panel timing | hfp/hbp/hpw 28, vfp 12, vbp/vpw 28 from `board/pa1q-overlay.dts` | vendor values; the composer's GETCRTC has not been recorded |
+| DRM ids | CRTC 203, DSI connector 68 (`scanout/fake-drm.c`) | exact ids |
+| GIC and timebase | SM8750 addresses from the 13T's live tree | SoC-level |
+
+The memory map is the important one. `pa1q_choose_window()` is run against the
+phone's own bank and reserved-region list, not a synthetic shape: the 264 MiB
+hole, the 76 MiB fallback, and the 32-entry-cap regression are all the live
+numbers.
+
+The staged `pa1q.adt` is still a one-CPU tree on purpose. `adtgen --cpus 8`
+produces the phone's eight-core shape and the QEMU boot runs against an
+eight-CPU tree, but switching the staged tree is a device-side decision that
+should follow a first successful boot, not a host change.
+
+## What QEMU models
+
+- Eight ARMv9 CPUs under TCG, GICv3, PSCI at EL2, a PL011 console and a
+  contiguous RAM. The phone's kernel and module run unmodified.
+- The XNU boot names eight CPUs in its ADT (one running, seven waiting), which
+  is the split the phone's tree will use; XNU parses that tree on every boot.
+- The Linux module run also has eight CPUs, matching the phone's topology. The
+  dry run does not park or start CPUs, so this changes the machine the module
+  loads on, not a path inside the dry run; `--go` is not executed.
+
+## What is absent, and why it caps hardware fidelity
+
+| Block | Why it cannot be host-tested |
+|---|---|
+| SM8750 GIC, UART, timer | QEMU's virt machine has its own; the phone's addresses are not backed |
+| Gunyah EL2 | the hypervisor and its watchdog SMC are not emulated |
+| RKP / KDP / DEFEX | Samsung secure boot and kernel protections |
+| Watchdog | the reset path is a phone PMIC/hypervisor behaviour |
+| SDE / DPU scanout | the display controller and its format/modifier tables |
+| Data cache | `dc civac` is a no-op under TCG |
+| The live memblock state | the map is recorded, but the allocator's free lists are not |
+
+These are the blocks a `--go` failure would most likely come from, so a green
+host suite is not a statement about them. `docs/device-risk.md` says the same
+thing per command.
+
+## The measured code coverage
+
+`gcov` over the host harnesses, at `-O0`, with the union of every test binary:
+
+| File | Lines | Note |
+|---|---|---|
+| `window/pa1q_window.c` | 97.88% | runs in the phone kernel; layout, window choice, boot_args |
+| `window/pa1q_video.c` | 98.08% | runs in the phone kernel; the framebuffer decision |
+| `adt/pa1q_adt.c` | 100.00% | host-side tree builder |
+| `adt/adt.c` | 92.97% | host-side encoder; the missing lines are allocation/limit failures |
+| `scanout/scanout.c` | 83.81% | host tool; the missing lines are ioctl and allocation failures |
+
+The kernel code that runs on the phone and can be built on the host is at
+**97.9% line coverage**. The two lower rows are host tools, not code that runs
+in the phone kernel: the ADT is generated on the host, and `pa1qscan` is a
+user-space DRM tool. Their uncovered lines are failure branches (a failed
+`ioctl`, a failed `malloc`) that a fault-injecting fake could reach, not
+decisions the phone makes.
+
+`injector/handoff.c` itself cannot be compiled on the host (it needs the
+kernel's headers and symbols), so it has no gcov number. It is exercised by
+running the **real module** against the **phone's own Image** under QEMU, which
+covers the dry-run and bar paths end to end.
+
+## The honest bottom line
+
+- The inputs the tool consumes are the phone's own wherever a recorded value
+  exists. Where no value exists, the tool refuses instead of guessing: no
+  `IN_FORMATS` table means no modeset, a stale plan id means no `SETCRTC`, and
+  no `fb=` means no paint.
+- 97.9% of the host-testable kernel code is executed by the harness.
+- Hardware fidelity is not 95%. The missing part is the SoC, the hypervisor,
+  the display controller and the cache, and the only test for those is the
+  phone.
+
+If a future run records the phone's `GETCRTC` mode, its `IN_FORMATS` blob and
+its live memblock list, those files can be replayed the same way the 21-bank
+map already is. Until then, treating the harness as "95% of the phone" would be
+exactly the guess this project does not act on.

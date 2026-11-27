@@ -43,10 +43,10 @@
 #define PAGE_BYTES 4096u
 
 /* The one connector/crtc pair the fake card exposes. */
-#define DSI_CONNECTOR 41u
+#define DSI_CONNECTOR 68u
 #define DP_CONNECTOR 39u
 #define DSI_ENCODER 66u
-#define DSI_CRTC 69u
+#define DSI_CRTC 203u
 #define IDLE_CRTC 70u
 #define LIVE_FB 394u
 #define DUMB_FB 500u
@@ -237,15 +237,20 @@ static void put_ids(uint64_t ptr, uint32_t capacity, const uint32_t *ids,
 
 static void fill_mode(struct drm_mode_modeinfo *mode)
 {
+    // The panel's own 120 Hz timing from board/pa1q-overlay.dts: hfp/hbp/hpw
+    // 28 and vfp 12, vbp/vpw 28 at 1080x2340. The composer's GETCRTC has not
+    // been recorded, so the porches are the panel's vendor values rather than
+    // a guess; a recorded plan still replays whatever the phone hands out.
     memset(mode, 0, sizeof *mode);
     mode->hdisplay = PANEL_WIDTH;
-    mode->hsync_start = PANEL_WIDTH + 8;
-    mode->hsync_end = PANEL_WIDTH + 40;
-    mode->htotal = PANEL_WIDTH + 120;
+    mode->hsync_start = PANEL_WIDTH + 28;
+    mode->hsync_end = PANEL_WIDTH + 56;
+    mode->htotal = PANEL_WIDTH + 84;
     mode->vdisplay = PANEL_HEIGHT;
-    mode->vsync_start = PANEL_HEIGHT + 4;
-    mode->vsync_end = PANEL_HEIGHT + 12;
-    mode->vtotal = PANEL_HEIGHT + 30;
+    mode->vsync_start = PANEL_HEIGHT + 12;
+    mode->vsync_end = PANEL_HEIGHT + 40;
+    mode->vtotal = PANEL_HEIGHT + 68;
+    mode->clock = 336349; /* 1164 x 2408 x 120 Hz, in kHz */
     mode->vrefresh = 120;
     mode->type = 0x40; /* DRM_MODE_TYPE_PREFERRED */
     snprintf(mode->name, sizeof mode->name, "1080x2340");

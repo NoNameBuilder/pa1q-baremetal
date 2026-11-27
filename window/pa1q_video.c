@@ -28,11 +28,30 @@ int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video
     video->width = request->width ? request->width : PA1Q_PANEL_WIDTH;
     video->height = request->height ? request->height : PA1Q_PANEL_HEIGHT;
     video->depth = request->depth ? request->depth : PA1Q_PANEL_DEPTH;
+
+    // These are module parameters. Bound the geometry before any multiply: a
+    // stride times a height wraps 64 bits into a small "frame" that the panel
+    // and the boot_args then disagree about, and XNU would map one size and
+    // paint another. No real panel is anywhere near these limits.
+    if (!video->width || !video->height ||
+        video->width > PA1Q_VIDEO_MAX_DIM ||
+        video->height > PA1Q_VIDEO_MAX_DIM) {
+        zero_video(video);
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
     video->row_bytes = request->row_bytes ? request->row_bytes : video->width * 4;
 
     // A row shorter than its own pixels is a wrong stride, not a narrow screen:
-    // painting through it would write the bar skewed across the frame.
-    if (!video->height || video->row_bytes < video->width * 4) {
+    // painting through it would write the bar skewed across the frame. A row
+    // that is not a whole number of pixels also leaves the word fill ragged.
+    if (video->row_bytes > PA1Q_VIDEO_MAX_ROW || (video->row_bytes & 3) ||
+        video->row_bytes < video->width * 4) {
+        zero_video(video);
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
+    // row_bytes is nonzero here, so the division is safe and the multiply
+    // below cannot overflow.
+    if (video->height > PA1Q_VIDEO_MAX_BYTES / video->row_bytes) {
         zero_video(video);
         return PA1Q_VIDEO_BAD_GEOMETRY;
     }

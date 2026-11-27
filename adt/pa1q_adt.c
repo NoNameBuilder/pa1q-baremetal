@@ -3,6 +3,8 @@
 
 #include "adt.h"
 
+#include <stdio.h>
+
 static const char default_model[] = "Samsung Galaxy S25 (SM-S931B)";
 static const char default_product[] = "SM-S931B";
 
@@ -95,15 +97,24 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
     return adt_end(tree);
 }
 
-static int cpus(struct adt_builder *tree) {
+static int cpus(struct adt_builder *tree, uint32_t count) {
+    if (count == 0) { count = 1; }
     if (adt_begin(tree, "cpus") != 0) { return -1; }
-    if (adt_begin(tree, "cpu0") != 0) { return -1; }
-    if (adt_string(tree, "state", "running") != 0) { return -1; }
-    if (adt_u32(tree, "reg", 0) != 0) { return -1; }
-    if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
-    if (adt_string(tree, "compatible", "arm,armv8") != 0) { return -1; }
-    if (adt_u32(tree, "timebase-frequency", PA1Q_TIMEBASE) != 0) { return -1; }
-    if (adt_end(tree) != 0) { return -1; }
+    for (uint32_t index = 0; index < count; index++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "cpu%u", index);
+        if (adt_begin(tree, name) != 0) { return -1; }
+        // XNU treats every "running" node as a boot CPU; the rest are started
+        // through the platform's PSCI hook. That is the same split the 13T's
+        // tree conversion made, and the shape the QEMU boot already proved.
+        if (adt_string(tree, "state", index == 0 ? "running" : "waiting") != 0) { return -1; }
+        if (adt_u32(tree, "reg", index) != 0) { return -1; }
+        if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
+        if (adt_string(tree, "compatible", "arm,armv8") != 0) { return -1; }
+        if (adt_u32(tree, "timebase-frequency", PA1Q_TIMEBASE) != 0) { return -1; }
+        if (adt_end(tree) != 0) { return -1; }
+    }
     return adt_end(tree);
 }
 
@@ -174,7 +185,7 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) { return -1; }
 
     if (chosen(&tree, params, bank) != 0) { return -1; }
-    if (cpus(&tree) != 0) { return -1; }
+    if (cpus(&tree, params->cpu_count) != 0) { return -1; }
     if (arm_io(&tree) != 0) { return -1; }
 
     if (adt_begin(&tree, "defaults") != 0) { return -1; }

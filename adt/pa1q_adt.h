@@ -31,6 +31,9 @@ struct pa1q_adt_params {
     int trust_cache;
     int ramdisk;
     int packed_ramdisk; // requires ramdisk
+    // 0 means one boot CPU. The phone has eight; a count above 1 marks cpu0
+    // "running" and the rest "waiting", the split XNU's arm64 platform reads.
+    uint32_t cpu_count;
     // Defaults: "Samsung Galaxy S25 (SM-S931B)" and "SM-S931B".
     const char *model;
     const char *product;

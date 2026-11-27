@@ -285,6 +285,47 @@ static void check_tree(void) {
     CHECK(string_is(property(&tree, ROOT "/product", "model"), "SM-S931B"), "product model");
 }
 
+static void check_cpus(void) {
+    uint8_t buffer[65536];
+    uint8_t seed[PA1Q_SEED_BYTES];
+    struct pa1q_adt_params params;
+    struct tree tree;
+    uint64_t size = 0;
+
+    for (uint32_t index = 0; index < PA1Q_SEED_BYTES; index++) {
+        seed[index] = (uint8_t)index;
+    }
+    memset(&params, 0, sizeof(params));
+    params.memory_size = 0x10000000;
+    params.random_seed = seed;
+    params.cpu_count = 8;
+    memset(buffer, 0x5a, sizeof(buffer));
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+          "the eight-CPU tree builds");
+    CHECK(parse(buffer, size, &tree) == 0, "the eight-CPU tree parses back");
+
+    // The phone has eight cores, and XNU treats one running node as the boot
+    // CPU and starts the rest through PSCI. This is the same split the QEMU
+    // boot has already run against an eight-CPU ADT.
+    for (uint32_t index = 0; index < 8; index++) {
+        char path[64];
+
+        snprintf(path, sizeof(path), ROOT "/cpus/cpu%u", index);
+        CHECK(find(&tree, path) != NULL, path);
+        CHECK(u32_of(property(&tree, path, "reg")) == index, "cpuN reg is N");
+        CHECK(string_is(property(&tree, path, "state"),
+                        index == 0 ? "running" : "waiting"),
+              "one running CPU, the rest waiting");
+    }
+    CHECK(find(&tree, ROOT "/cpus/cpu8") == NULL, "there is no ninth CPU");
+
+    params.cpu_count = 0;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+          "the default tree builds");
+    CHECK(parse(buffer, size, &tree) == 0, "the default tree parses back");
+    CHECK(find(&tree, ROOT "/cpus/cpu1") == NULL, "the default is one CPU");
+}
+
 static void check_determinism(void) {
     uint8_t first[65536];
     uint8_t second[65536];
@@ -436,6 +477,7 @@ int main(int argc, char **argv) {
     }
 
     check_tree();
+    check_cpus();
     check_determinism();
     check_scan();
     check_rejections();

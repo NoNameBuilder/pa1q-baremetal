@@ -98,6 +98,11 @@ if [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
     if [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
         PA1Q_BAR=1 "$here/harness/linux/run.sh" || fail=1
         PA1Q_BAR=2 "$here/harness/linux/run.sh" || fail=1
+        # Geometry arrives as module parameters, so it can be any 64-bit value.
+        # These two are the shapes that would wrap the frame size or skew the
+        # bar; the module must refuse them before it maps anything.
+        PA1Q_BAR=3 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=4 "$here/harness/linux/run.sh" || fail=1
     fi
 else
     echo "linux-boot: skipped (run harness/linux/build-kernel.sh and build-module.sh,"

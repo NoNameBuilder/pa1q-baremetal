@@ -142,7 +142,10 @@ a memory map, not against every DMA master.
 `test-all.sh` covers: the boot_args/window layout, the bootstrap page tables,
 the kernel vector table, an XNU boot under QEMU with a real stub, the Linux
 module's dry run against the phone's own `Image`, the bar path, the framebuffer
-path, and 106 host assertions around the DRM tool with a fake kernel.
+path, and 106 host assertions around the DRM tool with a fake kernel. The
+framebuffer geometry is a set of module parameters, so QEMU also feeds it a
+2^32x2^32 frame and a stride shorter than the row: both must be refused before
+anything is mapped or painted.
 `safety/check.sh` mechanically re-checks the first two claims in this file: no
 register, block-device or file-write primitive in the phone-side sources, and
 `memremap()` only for the window and a framebuffer named with `fb=`.
@@ -154,7 +157,9 @@ that is not the one it handed out, so a replayed plan cannot change a timing.
 It does not cover: the SM8750 GIC, the phone UART, Gunyah EL2, RKP/KDP/DEFEX,
 the phone watchdog, the phone's 21-bank/57-reserved memory map, the DPU
 scanout, the data cache, or any electrical behaviour. QEMU answers questions
-about my code; it says nothing about this SoC.
+about my code; it says nothing about this SoC. `docs/harness-fidelity.md`
+separates the phone's own inputs and the measured code coverage from the blocks
+that no host test can reach.
 
 ## Unproven, in order of how much a device run depends on it
 

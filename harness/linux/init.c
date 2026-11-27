@@ -83,7 +83,24 @@ static int run_loader(int bar)
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
             "--bar", NULL,
         };
-        char *const *argv = bar == 1 ? paint : bar == 2 ? report : dry;
+        // Geometry that wraps 64 bits: 2^32 x 2^32 at a 2^32 stride. The
+        // module must refuse it before it maps or paints anything.
+        char *const huge[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
+            "--fb", "0x50000000", "--fb-row", "0x100000000",
+            "--fb-height", "0x100000000", "--bar", NULL,
+        };
+        // A stride shorter than 1080 pixels: the bar would be skewed, so this
+        // is a wrong geometry, not a narrow screen.
+        char *const shortrow[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
+            "--fb", "0x50000000", "--fb-row", "1024", "--bar", NULL,
+        };
+        char *const *argv = bar == 1   ? paint
+                            : bar == 2 ? report
+                            : bar == 3 ? huge
+                            : bar == 4 ? shortrow
+                                       : dry;
         char *const envp[] = { "PATH=/", "HOME=/", NULL };
 
         execve(argv[0], argv, envp);
@@ -147,10 +164,16 @@ int main(void)
     mount_one("sysfs", "/sys", "sysfs");
     mount_one("devtmpfs", "/dev", "devtmpfs");
 
-    bar = cmdline_has("pa1q_bar=2") ? 2 : cmdline_has("pa1q_bar=1") ? 1 : 0;
-    say(bar == 1 ? "harness: bar test begins\n"
-                 : bar == 2 ? "harness: bar report test begins\n"
-                            : "harness: dry run begins\n");
+    bar = cmdline_has("pa1q_bar=4") ? 4
+          : cmdline_has("pa1q_bar=3") ? 3
+          : cmdline_has("pa1q_bar=2") ? 2
+          : cmdline_has("pa1q_bar=1") ? 1
+                                      : 0;
+    say(bar == 1   ? "harness: bar test begins\n"
+        : bar == 2 ? "harness: bar report test begins\n"
+        : bar == 3 ? "harness: bad geometry test begins\n"
+        : bar == 4 ? "harness: short stride test begins\n"
+                   : "harness: dry run begins\n");
     rc = run_loader(bar);
     printf("harness: pa1qgo rc=%d\n", rc);
     dump_klog();
