@@ -378,6 +378,12 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
                    (unsigned long long)offset, status);
             goto unlock;
         }
+        if (!pfn_valid(pfn)) {
+            pr_err("pa1q: fb_va=%lx+%llu: pfn %lx is not System RAM\n", va,
+                   (unsigned long long)offset, pfn);
+            status = -EINVAL;
+            goto unlock;
+        }
         if (offset == 0) {
             first = pfn;
             runs = 1;
@@ -391,12 +397,6 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         pr_err("pa1q: fb_va=%lx+%llu: %u physical runs, not one; XNU has no "
                "scatter-gather framebuffer\n", va, (unsigned long long)span,
                runs);
-        status = -EINVAL;
-        goto unlock;
-    }
-    if (!pfn_valid(first) || !pfn_valid(previous)) {
-        pr_err("pa1q: fb_va=%lx: PFNs %lx..%lx are not System RAM\n", va,
-               first, previous);
         status = -EINVAL;
         goto unlock;
     }
