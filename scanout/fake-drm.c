@@ -237,10 +237,10 @@ static void put_ids(uint64_t ptr, uint32_t capacity, const uint32_t *ids,
 
 static void fill_mode(struct drm_mode_modeinfo *mode)
 {
-    // The panel's own 120 Hz timing from board/pa1q-overlay.dts: hfp/hbp/hpw
-    // 28 and vfp 12, vbp/vpw 28 at 1080x2340. The composer's GETCRTC has not
-    // been recorded, so the porches are the panel's vendor values rather than
-    // a guess; a recorded plan still replays whatever the phone hands out.
+    // The phone's own mode, recorded by --plan on 2026-11-27 while the
+    // composer was running: 336349 kHz, 1080x2340, htotal 1164, vtotal 2408,
+    // vfp 12, vpw 28, vbp 28, type 8 (driver), name "1080x2340x120xcmdHS".
+    // The vendor overlay's porches agree; the recording is the authority.
     memset(mode, 0, sizeof *mode);
     mode->hdisplay = PANEL_WIDTH;
     mode->hsync_start = PANEL_WIDTH + 28;
@@ -252,8 +252,8 @@ static void fill_mode(struct drm_mode_modeinfo *mode)
     mode->vtotal = PANEL_HEIGHT + 68;
     mode->clock = 336349; /* 1164 x 2408 x 120 Hz, in kHz */
     mode->vrefresh = 120;
-    mode->type = 0x40; /* DRM_MODE_TYPE_PREFERRED */
-    snprintf(mode->name, sizeof mode->name, "1080x2340");
+    mode->type = 8; /* DRM_MODE_TYPE_DRIVER, as GETCRTC reported it */
+    snprintf(mode->name, sizeof mode->name, "1080x2340x120xcmdHS");
 }
 
 static int card_resources(struct drm_mode_card_res *res)

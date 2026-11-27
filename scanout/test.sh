@@ -117,6 +117,19 @@ check query "dma-buf heaps:" "query: heaps are listed"
 check query "qcom,display" "query: qcom,display is listed"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
 
+echo "scanout: --- the plane list is readable without master"
+run planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
+check planes "2 planes, 2 crtcs" "planes: the list is read"
+check planes "crtc[0] 203: fb 394, mode 1080x2340@120" \
+    "planes: the live CRTC and its fb are reported"
+check planes "plane 138: possible_crtcs 0x1, crtc 0, fb 0, 2 formats" \
+    "planes: the mask is reported"
+check planes "plane 138: type 1 (primary), IN_FORMATS 300" \
+    "planes: the primary type and blob are read"
+check planes "plane 138: formats 34325258 34325241" \
+    "planes: XRGB8888 and ARGB8888 are listed"
+check_absent planes "SET_MASTER" "planes: no master is taken"
+
 echo "scanout: --- a dumb buffer is linear but scattered"
 run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
 check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4320" "dumb: painted its own buffer"
@@ -190,7 +203,7 @@ check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refus
 
 echo "scanout: --- the composer is stopped, so the CRTC is off but the panel is not"
 run crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
-check crtcoffquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+check crtcoffquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" \
     "crtcoff: the query borrows the panel's mode"
 status_of crtcoff FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
@@ -202,7 +215,7 @@ check crtcoff "(contiguous)" "crtcoff: the buffer is still usable"
 
 echo "scanout: --- the composer stopped, so the connector is unbound"
 run unboundquery FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous --
-check unboundquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+check unboundquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" \
     "unbound: the CRTC comes from the possible-encoder mask"
 status_of unbound FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
@@ -263,6 +276,19 @@ check planpaint "plan $out/plan.txt: crtc 203, connector 68, mode 1080x2340@120"
     "planpaint: the recorded CRTC, connector and mode are replayed"
 check planpaint "painted 0000ff into fb 501" "planpaint: the modeset goes through"
 check planpaint "(contiguous)" "planpaint: the buffer is usable"
+
+# The plan the phone wrote on 2026-11-27, replayed byte for byte. The fake's
+# mode is now the recorded one (including the vfp 20 / vpw 20 that differ from
+# the vendor overlay), so SETCRTC accepting it proves the recording survives
+# the round trip unchanged.
+echo "scanout: --- the phone's recorded plan replays byte for byte"
+phoneplan=$here/recorded/pa1q-2026-11-27.plan
+status_of phoneplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$phoneplan" --seconds 0
+check_status phoneplan 0
+check phoneplan "crtc 203, connector 68, mode 1080x2340@120" \
+    "phoneplan: the recorded ids and mode replay"
+check phoneplan "painted 0000ff into fb" "phoneplan: the recorded mode reaches SETCRTC"
 status_of badplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/nope.txt"
 check_status badplan 1

@@ -430,6 +430,145 @@ static int property_name(int fd, uint32_t id, char *name, size_t size)
     return 0;
 }
 
+static const char *plane_type_name(uint32_t type)
+{
+    switch (type) {
+    case DRM_PLANE_TYPE_PRIMARY: return "primary";
+    case 2: return "cursor";
+    case 3: return "overlay";
+    default: return "?";
+    }
+}
+
+/*
+ * Read-only: every plane, the CRTC mask the kernel reports, and the two
+ * properties the primary-plane check reads. The phone answered "no primary
+ * plane for crtc 203", so the next step is the raw list, not a guess about
+ * SDE's plane layout. Nothing here sets a property or a CRTC.
+ */
+static int list_planes(int fd)
+{
+    uint32_t planes[64];
+    uint32_t crtcs[MAX_IDS];
+    uint32_t connectors[MAX_IDS];
+    uint32_t plane_count = 0;
+    uint32_t crtc_count = 0;
+    uint32_t connector_count = 0;
+    uint32_t index;
+
+    if (get_ids(fd, connectors, crtcs, &connector_count, &crtc_count) < 0) {
+        fprintf(stderr, "pa1qscan: GETRESOURCES: %s\n", strerror(errno));
+        return 1;
+    }
+    if (get_plane_ids(fd, planes, 64, &plane_count) < 0) {
+        fprintf(stderr, "pa1qscan: GETPLANERESOURCES: %s\n", strerror(errno));
+        return 1;
+    }
+    printf("pa1qscan: %u planes, %u crtcs\n", plane_count, crtc_count);
+    printf("pa1qscan: crtc ids:");
+    for (index = 0; index < crtc_count; index++) {
+        printf(" %u", crtcs[index]);
+    }
+    printf("\n");
+    for (index = 0; index < crtc_count; index++) {
+        struct drm_mode_crtc crtc;
+
+        if (get_crtc(fd, crtcs[index], &crtc) < 0) {
+            printf("pa1qscan: crtc[%u] %u: GETCRTC: %s\n", index,
+                   crtcs[index], strerror(errno));
+            continue;
+        }
+        printf("pa1qscan: crtc[%u] %u: fb %u, mode %s", index, crtcs[index],
+               crtc.fb_id, crtc.mode_valid ? "" : "invalid");
+        if (crtc.mode_valid) {
+            print_mode(&crtc.mode);
+        }
+        printf("\n");
+    }
+
+    for (index = 0; index < plane_count; index++) {
+        struct drm_mode_get_plane plane;
+        struct drm_mode_obj_get_properties props;
+        uint32_t ids[64];
+        uint64_t values[64];
+        uint32_t formats[64];
+        uint32_t type = 0;
+        uint32_t in_formats = 0;
+        uint32_t prop;
+        int named = 1;
+
+        memset(&plane, 0, sizeof plane);
+        plane.plane_id = planes[index];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
+            printf("pa1qscan: plane %u: GETPLANE: %s\n", planes[index],
+                   strerror(errno));
+            continue;
+        }
+        printf("pa1qscan: plane %u: possible_crtcs %#x, crtc %u, fb %u, %u formats\n",
+               planes[index], plane.possible_crtcs, plane.crtc_id,
+               plane.fb_id, plane.count_format_types);
+
+        memset(&props, 0, sizeof props);
+        props.obj_id = planes[index];
+        props.obj_type = DRM_MODE_OBJECT_PLANE;
+        if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) < 0) {
+            printf("pa1qscan: plane %u: GETPROPERTIES: %s\n", planes[index],
+                   strerror(errno));
+            continue;
+        }
+        if (props.count_props > 64) {
+            printf("pa1qscan: plane %u: %u properties (cap 64)\n",
+                   planes[index], props.count_props);
+            continue;
+        }
+        memset(&props, 0, sizeof props);
+        props.props_ptr = (uint64_t)(uintptr_t)ids;
+        props.prop_values_ptr = (uint64_t)(uintptr_t)values;
+        props.count_props = 64;
+        props.obj_id = planes[index];
+        props.obj_type = DRM_MODE_OBJECT_PLANE;
+        if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) < 0) {
+            printf("pa1qscan: plane %u: GETPROPERTIES values: %s\n",
+                   planes[index], strerror(errno));
+            continue;
+        }
+        for (prop = 0; prop < props.count_props && prop < 64; prop++) {
+            char name[DRM_PROP_NAME_LEN];
+
+            if (property_name(fd, ids[prop], name, sizeof name) < 0) {
+                named = 0;
+                continue;
+            }
+            if (!strcmp(name, "type")) {
+                type = (uint32_t)values[prop];
+            } else if (!strcmp(name, "IN_FORMATS")) {
+                in_formats = (uint32_t)values[prop];
+            }
+        }
+        printf("pa1qscan: plane %u: type %u (%s), IN_FORMATS %u%s\n",
+               planes[index], type, plane_type_name(type), in_formats,
+               named ? "" : ", a property name was unreadable");
+
+        memset(&plane, 0, sizeof plane);
+        plane.plane_id = planes[index];
+        plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
+        plane.count_format_types = 64;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
+            printf("pa1qscan: plane %u: GETPLANE formats: %s\n", planes[index],
+                   strerror(errno));
+            continue;
+        }
+        if (plane.count_format_types) {
+            printf("pa1qscan: plane %u: formats", planes[index]);
+            for (prop = 0; prop < plane.count_format_types && prop < 64; prop++) {
+                printf(" %08x", formats[prop]);
+            }
+            printf("%s\n", plane.count_format_types > 64 ? " ..." : "");
+        }
+    }
+    return 0;
+}
+
 /* 1 supported, 0 not, -1 the blob is not one we understand. */
 static int blob_supports(const uint8_t *data, size_t length, uint32_t format,
                          uint64_t modifier)
@@ -1377,6 +1516,7 @@ int main(int argc, char **argv)
     const char *plan_file = NULL;
     uint32_t crtc_arg = 0;
     int list_only = 0;
+    int planes_only = 0;
     int hold = 0;
     unsigned seconds = 8;
     int fd;
@@ -1397,6 +1537,8 @@ int main(int argc, char **argv)
             plan_file = argv[++index];
         } else if (!strcmp(argv[index], "--list-heaps")) {
             list_only = 1;
+        } else if (!strcmp(argv[index], "--planes")) {
+            planes_only = 1;
         } else if (!strcmp(argv[index], "--hold")) {
             hold = 1;
         } else if (!strcmp(argv[index], "--seconds") && index + 1 < argc) {
@@ -1427,6 +1569,10 @@ int main(int argc, char **argv)
     fd = open(card, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         die(card);
+    }
+
+    if (planes_only) {
+        return list_planes(fd);
     }
 
     if (!paint) {
