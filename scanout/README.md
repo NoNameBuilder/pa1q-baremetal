@@ -185,3 +185,5 @@ tool talks to the real kernel.
   why the jump is always made while the process is alive.
 * `scanout/test.sh` checks every struct size and ioctl number against the
   published DRM UAPI on the host, so a typo cannot reach the phone.
+* What this tool and the module can write, what they cannot, and what is still
+  unproven is in `docs/device-risk.md`.
