@@ -122,6 +122,12 @@ run planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
 check planes "2 planes, 2 crtcs" "planes: the list is read"
 check planes "crtc[0] 203: fb 394, mode 1080x2340@120" \
     "planes: the live CRTC and its fb are reported"
+check planes "connector 68: DSI-1, encoder 66, 1 possible encoders" \
+    "planes: the panel's encoder is reported"
+check planes "encoder 66: crtc 203, possible_crtcs 0x1" \
+    "planes: the encoder's CRTC mask is decoded"
+check planes "plane 138: possible crtc ids 203" \
+    "planes: the plane mask is decoded to CRTC ids"
 check planes "plane 138: possible_crtcs 0x1, crtc 0, fb 0, 2 formats" \
     "planes: the mask is reported"
 check planes "plane 138: type 1 (primary), IN_FORMATS 300" \

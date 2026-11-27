@@ -485,6 +485,36 @@ static int list_planes(int fd)
         }
         printf("\n");
     }
+    for (index = 0; index < connector_count; index++) {
+        struct connector conn;
+        uint32_t enc;
+
+        if (get_connector(fd, connectors[index], &conn) < 0) {
+            printf("pa1qscan: connector %u: GETCONNECTOR: %s\n",
+                   connectors[index], strerror(errno));
+            continue;
+        }
+        printf("pa1qscan: connector %u: %s-%u, encoder %u, %u possible encoders\n",
+               conn.id, connector_type_name(conn.type), conn.type_id,
+               conn.encoder_id, conn.count_encoders);
+        for (enc = 0; enc < conn.count_encoders; enc++) {
+            struct drm_mode_get_encoder e;
+
+            if (!conn.encoders[enc]) {
+                continue;
+            }
+            memset(&e, 0, sizeof e);
+            e.encoder_id = conn.encoders[enc];
+            if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &e) < 0) {
+                printf("pa1qscan:   encoder %u: GETENCODER: %s\n",
+                       conn.encoders[enc], strerror(errno));
+                continue;
+            }
+            printf("pa1qscan:   encoder %u: crtc %u, possible_crtcs %#x, possible_clones %#x\n",
+                   e.encoder_id, e.crtc_id, e.possible_crtcs,
+                   e.possible_clones);
+        }
+    }
 
     for (index = 0; index < plane_count; index++) {
         struct drm_mode_get_plane plane;
@@ -507,6 +537,17 @@ static int list_planes(int fd)
         printf("pa1qscan: plane %u: possible_crtcs %#x, crtc %u, fb %u, %u formats\n",
                planes[index], plane.possible_crtcs, plane.crtc_id,
                plane.fb_id, plane.count_format_types);
+        if (plane.possible_crtcs) {
+            uint32_t bit;
+
+            printf("pa1qscan: plane %u: possible crtc ids", planes[index]);
+            for (bit = 0; bit < crtc_count && bit < 32; bit++) {
+                if (plane.possible_crtcs & (1u << bit)) {
+                    printf(" %u", crtcs[bit]);
+                }
+            }
+            printf("\n");
+        }
 
         memset(&props, 0, sizeof props);
         props.obj_id = planes[index];
