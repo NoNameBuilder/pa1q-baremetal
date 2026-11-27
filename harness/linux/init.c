@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -57,6 +58,27 @@ static int cmdline_has(const char *needle)
     return found;
 }
 
+static unsigned long fb_pid;
+static unsigned long fb_va;
+
+// A normal anonymous mapping, not a dma-buf PFNMAP. The module's
+// get_user_pages_remote() path is what resolves it; one page is enough to
+// prove the path without depending on physical contiguity across pages.
+static int map_fb(void)
+{
+    void *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (map == MAP_FAILED) {
+        printf("harness: mmap fb: %s\n", strerror(errno));
+        return -1;
+    }
+    memset(map, 0x5a, 4096);
+    fb_pid = (unsigned long)getpid();
+    fb_va = (unsigned long)map;
+    return 0;
+}
+
 static int run_loader(int bar)
 {
     pid_t pid = fork();
@@ -67,6 +89,8 @@ static int run_loader(int bar)
         return -1;
     }
     if (pid == 0) {
+        char pid_arg[32];
+        char va_arg[32];
         char *const dry[] = {
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt", NULL,
         };
@@ -96,10 +120,22 @@ static int run_loader(int bar)
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
             "--fb", "0x50000000", "--fb-row", "1024", "--bar", NULL,
         };
+        // The framebuffer is init's normal anonymous mapping, not a PFNMAP.
+        // The module must resolve it through get_user_pages_remote(), see one
+        // System RAM page, and then take the ordinary dry-run path.
+        snprintf(pid_arg, sizeof pid_arg, "%lu", fb_pid);
+        snprintf(va_arg, sizeof va_arg, "0x%lx", fb_va);
+        char *const gup[] = {
+            "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
+            "--fb-pid", pid_arg, "--fb-va", va_arg,
+            "--fb-row", "16", "--fb-width", "4", "--fb-height", "1",
+            "--fb-depth", "32", NULL,
+        };
         char *const *argv = bar == 1   ? paint
                             : bar == 2 ? report
                             : bar == 3 ? huge
                             : bar == 4 ? shortrow
+                            : bar == 5 ? gup
                                        : dry;
         char *const envp[] = { "PATH=/", "HOME=/", NULL };
 
@@ -164,15 +200,21 @@ int main(void)
     mount_one("sysfs", "/sys", "sysfs");
     mount_one("devtmpfs", "/dev", "devtmpfs");
 
-    bar = cmdline_has("pa1q_bar=4") ? 4
+    bar = cmdline_has("pa1q_bar=5") ? 5
+          : cmdline_has("pa1q_bar=4") ? 4
           : cmdline_has("pa1q_bar=3") ? 3
           : cmdline_has("pa1q_bar=2") ? 2
           : cmdline_has("pa1q_bar=1") ? 1
                                       : 0;
+    if (bar == 5 && map_fb() != 0) {
+        printf("harness: cannot create the normal framebuffer mapping\n");
+        return 1;
+    }
     say(bar == 1   ? "harness: bar test begins\n"
         : bar == 2 ? "harness: bar report test begins\n"
         : bar == 3 ? "harness: bad geometry test begins\n"
         : bar == 4 ? "harness: short stride test begins\n"
+        : bar == 5 ? "harness: normal mapping test begins\n"
                    : "harness: dry run begins\n");
     rc = run_loader(bar);
     printf("harness: pa1qgo rc=%d\n", rc);

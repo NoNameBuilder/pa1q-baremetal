@@ -103,6 +103,9 @@ if [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
         # bar; the module must refuse them before it maps anything.
         PA1Q_BAR=3 "$here/harness/linux/run.sh" || fail=1
         PA1Q_BAR=4 "$here/harness/linux/run.sh" || fail=1
+        # fb_pid/fb_va on a normal anonymous mapping: the module must take the
+        # get_user_pages_remote() path, not follow_pfn(), and still dry-run.
+        PA1Q_BAR=5 "$here/harness/linux/run.sh" || fail=1
     fi
 else
     echo "linux-boot: skipped (run harness/linux/build-kernel.sh and build-module.sh,"

@@ -88,15 +88,16 @@ Kernel paths: kprobe registration to resolve `kallsyms_lookup_name`, the page
 allocator, memblock, CMA. No CPU is parked, no cache is cleaned, no stub is
 copied, no hypervisor call is made.
 
-With `fb_pid=N fb_va=ADDR`, the dry run also reads process `N`'s page tables
-under `mmap_lock` and calls `follow_pfn()` page by page to turn the live
-scanout mapping into one physical base. It checks that one VMA covers the
-frame, that the VMA is `VM_IO|VM_PFNMAP`, that every page is System RAM, and
-that the PFNs are one contiguous run; anything else is refused before the
-window is claimed. It reads PTEs only: it does not pin, map, clean or write
-the buffer. This exists because the phone's `pagemap` hides PFNs from root
-(KernelSU's capability check is against the init user namespace), while the
-page tables still name them.
+With `fb_pid=N fb_va=ADDR`, the dry run also resolves the live scanout
+mapping. For a `VM_IO|VM_PFNMAP` VMA it reads process `N`'s page tables under
+`mmap_lock` and calls `follow_pfn()` page by page; for a normal mapping it
+briefly gets the pages with `get_user_pages_remote()` and drops the references.
+Either way it checks that one VMA covers the frame, that every page is System
+RAM, and that the PFNs are one contiguous run; anything else is refused before
+the window is claimed. It reads PTEs and page metadata only: it does not map,
+clean or write the buffer. This exists because the phone's `pagemap` hides PFNs
+from root (KernelSU's capability check is against the init user namespace),
+while the page tables still name them.
 
 ### `pa1qgo --bar` (paint test)
 

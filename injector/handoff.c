@@ -210,6 +210,94 @@ static int find_splash(uint64_t *pa, uint64_t *size)
     return 0;
 }
 
+// A normal (non-PFNMAP) mapping -- a dma-buf heap that used vm_insert_page()
+// instead of remap_pfn_range() -- is walked with get_user_pages_remote(). The
+// pages are pinned only for the duration of the walk: the PA is recorded and
+// the references are dropped. This path is not used for the scanout mapping
+// unless the VMA says it is normal; a PFNMAP VMA takes follow_pfn() above.
+#define FB_GUP_PAGES 64
+static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
+                            unsigned long va, uint64_t span,
+                            unsigned long *pa_out)
+{
+    struct page **pages;
+    unsigned long first_pa = 0;
+    unsigned long previous = 0;
+    uint64_t offset = 0;
+    unsigned int runs = 0;
+    int status = 0;
+
+    *pa_out = 0;
+    pages = kmalloc_array(FB_GUP_PAGES, sizeof(*pages), GFP_KERNEL);
+    if (!pages) {
+        return -ENOMEM;
+    }
+    while (offset < span) {
+        unsigned long want = (unsigned long)((span - offset) >> PAGE_SHIFT);
+        int got;
+        int index;
+
+        if (want > FB_GUP_PAGES) {
+            want = FB_GUP_PAGES;
+        }
+        got = (int)get_user_pages_remote(mm, va + offset, want, FOLL_GET,
+                                         pages, NULL);
+        if (got <= 0) {
+            pr_err("pa1q: fb_va=%lx+%llu: get_user_pages_remote failed (%d)\n",
+                   va, (unsigned long long)offset, got ? got : -EFAULT);
+            status = got ? got : -EFAULT;
+            break;
+        }
+        for (index = 0; index < got; index++) {
+            unsigned long pfn = page_to_pfn(pages[index]);
+            unsigned long pa;
+
+            if (!pfn_valid(pfn)) {
+                pr_err("pa1q: fb_va=%lx+%llu: page %d is not System RAM\n",
+                       va, (unsigned long long)offset, index);
+                status = -EINVAL;
+                break;
+            }
+            pa = (unsigned long)page_to_phys(pages[index]);
+            if (!runs) {
+                first_pa = pa;
+                runs = 1;
+            } else if (pa != previous + PAGE_SIZE) {
+                runs++;
+            }
+            previous = pa;
+        }
+        for (index = 0; index < got; index++) {
+            put_page(pages[index]);
+        }
+        if (status) {
+            break;
+        }
+        offset += (uint64_t)got << PAGE_SHIFT;
+        if ((unsigned long)got < want) {
+            pr_err("pa1q: fb_va=%lx+%llu: only %d of %lu pages resolved\n",
+                   va, (unsigned long long)offset, got, want);
+            status = -EFAULT;
+            break;
+        }
+    }
+    kfree(pages);
+    if (status) {
+        return status;
+    }
+    if (runs != 1) {
+        pr_err("pa1q: fb_va=%lx+%llu: %u physical runs, not one; XNU has no "
+               "scatter-gather framebuffer\n", va, (unsigned long long)span,
+               runs);
+        return -EINVAL;
+    }
+    *pa_out = first_pa;
+    pr_info("pa1q: fb pid %lu va %lx: %llu bytes -> pa %lx, %llu pages, one run\n",
+            pid, va, (unsigned long long)span, *pa_out,
+            (unsigned long long)(span >> PAGE_SHIFT));
+    return 0;
+}
+
 // Resolve a live userspace mapping to one physical run. The scanout buffer is
 // a dma-buf mmap: remap_pfn_range() makes it VM_PFNMAP, so get_user_pages()
 // cannot walk it and pagemap hides the PFNs even from root when the opener is
@@ -271,10 +359,12 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         goto unlock;
     }
     if (!(vma->vm_flags & (VM_IO | VM_PFNMAP))) {
-        pr_err("pa1q: fb_va=%lx is not a PFN mapping (flags %lx)\n", va,
-               vma->vm_flags);
-        status = -EINVAL;
-        goto unlock;
+        // A normal mapping, not a remap_pfn_range() one. GUP takes its own
+        // mmap_lock, so drop ours first; the VMA coverage was checked above.
+        up_read(&mm->mmap_lock);
+        status = resolve_fb_pages(pid, mm, va, span, pa_out);
+        mmput(mm);
+        return status;
     }
 
     for (offset = 0; offset < span; offset += PAGE_SIZE) {
