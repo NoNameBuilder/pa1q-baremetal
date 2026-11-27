@@ -177,7 +177,11 @@ check unknown "panel connector 41 on crtc 69" "unknown: an unknown status is sti
 echo "scanout: --- connected but not bound to an encoder"
 status_of noenc FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous --
 check_status noenc 0
-check noenc "no connector bound; crtc 69, fb 394" "noenc: falls back to the live CRTC"
+check noenc "panel connector 41 on crtc 69, fb 394" "noenc: the live CRTC is used and the panel attached"
+status_of noencpaint FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status noencpaint 0
+check noencpaint "painted 0000ff into fb 501" "noenc: the modeset still goes through"
 
 echo "scanout: --- a CRTC with no mode"
 status_of nomode FAKE_DRM_MODE=nomode FAKE_DRM_PAGES=contiguous -- --paint 0000ff
@@ -195,6 +199,37 @@ check crtcoff "crtc 69 is off; programming the panel's mode 1080x2340@120" \
     "crtcoff: says the CRTC was off"
 check crtcoff "painted 0000ff into fb 501" "crtcoff: the modeset went through"
 check crtcoff "(contiguous)" "crtcoff: the buffer is still usable"
+
+echo "scanout: --- the composer stopped, so the connector is unbound"
+run unboundquery FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous --
+check unboundquery "panel connector 41 on crtc 69, fb 0, mode 1080x2340@120 (crtc off; the panel's mode would be programmed)" \
+    "unbound: the CRTC comes from the possible-encoder mask"
+status_of unbound FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status unbound 0
+check unbound "crtc 69 is off; programming the panel's mode 1080x2340@120" \
+    "unbound: borrows the panel's mode"
+check unbound "(contiguous)" "unbound: the buffer is usable"
+
+echo "scanout: --- --crtc pins the CRTC"
+status_of crtcarg FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --crtc 69 --seconds 0
+check_status crtcarg 0
+check crtcarg "using crtc 69 as asked" "crtcarg: the override is used"
+check crtcarg "painted 0000ff into fb 501" "crtcarg: the modeset went through"
+
+echo "scanout: --- --crtc with an id that does not exist"
+status_of badcrtc FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --crtc 999
+check_status badcrtc 1
+check badcrtc "asked for crtc 999" "badcrtc: says what was asked for"
+check badcrtc "no CRTC with a valid mode" "badcrtc: refuses"
+
+echo "scanout: --- no connector to attach to a live CRTC"
+status_of noconn FAKE_DRM_MODE=nodsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display
+check_status noconn 1
+check noconn "no connector to attach" "noconn: refuses a modeset without a connector"
 
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps

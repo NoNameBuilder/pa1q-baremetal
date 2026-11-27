@@ -14,6 +14,7 @@
  *   pa1qscan --paint 0000ff      own the CRTC and show that colour
  *   pa1qscan --paint 0000ff --heap cma   ... from a contiguous dma-buf heap
  *   pa1qscan --paint 0000ff --hold       ... and stay alive, for the jump
+ *   pa1qscan --paint 0000ff --crtc 203   ... on this CRTC, without asking
  *   pa1qscan --list-heaps        what /dev/dma_heap offers
  *
  * --paint needs DRM master. On this phone that is the composer HAL, not
@@ -55,6 +56,8 @@ struct connector {
     uint32_t type_id;
     uint32_t connection;
     uint32_t encoder_id;
+    uint32_t count_encoders;
+    uint32_t encoders[8]; /* every encoder that can drive this connector */
     uint32_t count_modes;
     struct drm_mode_modeinfo mode; /* the first mode */
 };
@@ -137,6 +140,11 @@ static int get_connector(int fd, uint32_t id, struct connector *out)
     out->type_id = conn.connector_type_id;
     out->connection = conn.connection;
     out->encoder_id = conn.encoder_id;
+    out->count_encoders = conn.count_encoders;
+    if (conn.count_encoders > 8) {
+        out->count_encoders = 8;
+    }
+    memcpy(out->encoders, encoders, sizeof(uint32_t) * out->count_encoders);
     out->count_modes = conn.count_modes;
     if (conn.count_modes) {
         out->mode = modes[0];
@@ -182,56 +190,95 @@ struct panel {
     struct drm_mode_crtc crtc;
 };
 
+/*
+ * The CRTC a connector can be driven by. When the composer stops, the
+ * connector is unbound: encoder_id is 0 and its CRTC is off. The list of
+ * encoders that can drive it is static, and each encoder's possible_crtcs
+ * mask indexes the CRTC id array from GETRESOURCES, so the CRTC is still
+ * recoverable without guessing.
+ */
+static uint32_t connector_crtc(int fd, const struct connector *conn,
+                               const uint32_t *crtc_ids, uint32_t crtc_count)
+{
+    uint32_t crtc = 0;
+    uint32_t index;
+
+    if (conn->encoder_id &&
+        get_encoder_crtc(fd, conn->encoder_id, &crtc) == 0 && crtc) {
+        return crtc;
+    }
+    for (index = 0; index < conn->count_encoders; index++) {
+        struct drm_mode_get_encoder enc;
+        uint32_t bit;
+
+        memset(&enc, 0, sizeof enc);
+        enc.encoder_id = conn->encoders[index];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0) {
+            continue;
+        }
+        if (enc.crtc_id) {
+            return enc.crtc_id;
+        }
+        for (bit = 0; bit < crtc_count && bit < 32; bit++) {
+            if (enc.possible_crtcs & (1u << bit)) {
+                return crtc_ids[bit];
+            }
+        }
+    }
+    return 0;
+}
+
 static int pick_panel(int fd, const struct connector *conns, int count,
                       const uint32_t *crtc_ids, uint32_t crtc_count,
-                      struct panel *out)
+                      uint32_t prefer_crtc, struct panel *out)
 {
+    const struct connector *dsi = NULL;
     int index;
     int best = -1;
+    uint32_t crtc;
 
     memset(out, 0, sizeof *out);
-    for (index = 0; index < count; index++) {
-        uint32_t crtc = 0;
 
-        if (conns[index].type != DRM_MODE_CONNECTOR_DSI) {
-            continue;
+    /* The panel connector that has a mode, even if it is not bound. */
+    for (index = 0; index < count; index++) {
+        if (conns[index].type == DRM_MODE_CONNECTOR_DSI &&
+            conns[index].connection != 2 && conns[index].count_modes) {
+            dsi = &conns[index];
+            break;
         }
-        /* 2 is disconnected; 0 (unknown) is good enough to try. */
-        if (conns[index].connection == 2 || !conns[index].encoder_id) {
-            continue;
-        }
-        if (get_encoder_crtc(fd, conns[index].encoder_id, &crtc) < 0 || !crtc) {
-            continue;
-        }
+    }
+
+    crtc = prefer_crtc;
+    if (!crtc && dsi) {
+        crtc = connector_crtc(fd, dsi, crtc_ids, crtc_count);
+    }
+    if (crtc) {
         if (get_crtc(fd, crtc, &out->crtc) < 0) {
-            continue;
+            return -1;
         }
         if (!out->crtc.mode_valid) {
-            /*
-             * The display is off, which is what stopping the composer does.
-             * The panel still advertises the timing it was built for.
-             */
-            if (!conns[index].count_modes) {
-                continue;
+            if (!dsi) {
+                return -1;
             }
-            out->crtc.mode = conns[index].mode;
+            out->crtc.mode = dsi->mode;
             out->mode_from_connector = 1;
         }
-        out->connector_id = conns[index].id;
         out->crtc_id = crtc;
+        out->connector_id = dsi ? dsi->id : 0;
         return 0;
     }
 
     for (index = 0; index < (int)crtc_count; index++) {
-        struct drm_mode_crtc crtc;
+        struct drm_mode_crtc crtc_state;
 
-        if (get_crtc(fd, crtc_ids[index], &crtc) < 0 || !crtc.mode_valid) {
+        if (get_crtc(fd, crtc_ids[index], &crtc_state) < 0 ||
+            !crtc_state.mode_valid) {
             continue;
         }
         if (best < 0) {
             best = index;
         }
-        if (crtc.fb_id) {
+        if (crtc_state.fb_id) {
             best = index;
             break;
         }
@@ -243,6 +290,13 @@ static int pick_panel(int fd, const struct connector *conns, int count,
         return -1;
     }
     out->crtc_id = crtc_ids[best];
+    /*
+     * The CRTC is already scanning. Attach the panel if it is there, so the
+     * modeset carries a connector: the kernel rejects a mode with none.
+     */
+    if (dsi) {
+        out->connector_id = dsi->id;
+    }
     return 0;
 }
 
@@ -338,7 +392,7 @@ static int cmd_query(int fd)
     }
     report_connectors(conns, count);
 
-    if (pick_panel(fd, conns, count, crtc_ids, crtc_count, &panel) < 0) {
+    if (pick_panel(fd, conns, count, crtc_ids, crtc_count, 0, &panel) < 0) {
         printf("pa1qscan: no CRTC with a valid mode\n");
         return 1;
     }
@@ -581,7 +635,7 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
 }
 
 static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
-                     const char *heap)
+                     const char *heap, uint32_t crtc_arg)
 {
     struct drm_mode_card_res res;
     uint32_t connector_ids[32];
@@ -617,7 +671,10 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
         }
     }
     if (pick_panel(fd, conns, (int)res.count_connectors, crtc_ids,
-                   res.count_crtcs, &panel) < 0) {
+                   res.count_crtcs, crtc_arg, &panel) < 0) {
+        if (crtc_arg) {
+            fprintf(stderr, "pa1qscan: asked for crtc %u\n", crtc_arg);
+        }
         fprintf(stderr, "pa1qscan: no CRTC with a valid mode\n");
         report_connectors(conns, (int)res.count_connectors);
         return 1;
@@ -636,6 +693,19 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
                panel.crtc_id);
         print_mode(&mode);
         printf("\n");
+    }
+    if (crtc_arg) {
+        printf("pa1qscan: using crtc %u as asked\n", panel.crtc_id);
+    }
+    if (!panel.connector_id) {
+        /*
+         * drm_mode_setcrtc() rejects a mode with no connector, so there is
+         * nothing to program: say that instead of letting it look like a
+         * plane-format problem.
+         */
+        fprintf(stderr, "pa1qscan: no connector to attach; refusing to set a "
+                        "mode without one\n");
+        return 1;
     }
 
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
@@ -766,6 +836,7 @@ int main(int argc, char **argv)
     const char *card = "/dev/dri/card0";
     const char *paint = NULL;
     const char *heap = NULL;
+    uint32_t crtc_arg = 0;
     int list_only = 0;
     int hold = 0;
     unsigned seconds = 8;
@@ -779,6 +850,8 @@ int main(int argc, char **argv)
             paint = index + 1 < argc ? argv[++index] : "0000ff";
         } else if (!strcmp(argv[index], "--heap") && index + 1 < argc) {
             heap = argv[++index];
+        } else if (!strcmp(argv[index], "--crtc") && index + 1 < argc) {
+            crtc_arg = (uint32_t)strtoul(argv[++index], NULL, 0);
         } else if (!strcmp(argv[index], "--list-heaps")) {
             list_only = 1;
         } else if (!strcmp(argv[index], "--hold")) {
@@ -809,5 +882,5 @@ int main(int argc, char **argv)
         return status;
     }
     return cmd_paint(fd, (uint32_t)strtoul(paint, NULL, 16), hold, seconds,
-                     heap);
+                     heap, crtc_arg);
 }

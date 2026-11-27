@@ -264,8 +264,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
     const char *mode = mode_name();
     int connection = DRM_MODE_CONNECTED;
     int no_encoder = strcmp(mode, "noenc") == 0;
+    int unbound = strcmp(mode, "unbound") == 0;
 
-    if (strcmp(mode, "none") == 0) {
+    if (strcmp(mode, "none") == 0 || strcmp(mode, "nodsi") == 0) {
         connection = 2; /* disconnected */
     } else if (strcmp(mode, "unknown") == 0) {
         connection = 0; /* DRM_MODE_UNKNOWNCONNECTION */
@@ -306,10 +307,25 @@ static int card_connector(struct drm_mode_get_connector *conn)
     conn->connector_type = DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
     conn->connection = connection;
-    conn->encoder_id = (connection != 2 && !no_encoder) ? DSI_ENCODER : 0;
+    conn->encoder_id = (connection != 2 && !no_encoder && !unbound)
+                           ? DSI_ENCODER
+                           : 0;
     conn->mm_width = 71;
     conn->mm_height = 154;
     conn->count_props = CONNECTOR_PROPS;
+    /*
+     * The encoders that can drive this connector. "noenc" has none, which is
+     * what makes the tool fall back to a CRTC directly; "unbound" has the
+     * encoder listed but not attached, which is the composer-stopped case.
+     */
+    if (!no_encoder && conn->encoders_ptr && conn->count_encoders >= 1) {
+        uint32_t ids[1] = {DSI_ENCODER};
+
+        memcpy((void *)(uintptr_t)conn->encoders_ptr, ids, sizeof ids);
+        conn->count_encoders = 1;
+    } else {
+        conn->count_encoders = 0;
+    }
     if (strcmp(mode, "nomode") == 0) {
         conn->count_modes = 0;
         return 0;
@@ -331,7 +347,8 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
         return -1;
     }
     enc->encoder_type = 3; /* DRM_MODE_ENCODER_DSI */
-    enc->crtc_id = DSI_CRTC;
+    /* Unbound after the composer stopped: no CRTC, but the mask remains. */
+    enc->crtc_id = strcmp(mode_name(), "unbound") == 0 ? 0 : DSI_CRTC;
     enc->possible_crtcs = 1u << 0;
     return 0;
 }
@@ -347,11 +364,11 @@ static int card_crtc(struct drm_mode_crtc *crtc)
     crtc->gamma_size = 0;
     /*
      * "nomode" and "none" leave the CRTC off with nothing to program;
-     * "crtc-off" is the composer-stopped case: the CRTC is off but the panel
-     * still advertises its mode.
+     * "crtc-off" and "unbound" are the composer-stopped case: the CRTC is off
+     * but the panel still advertises its mode.
      */
     if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
-        strcmp(mode, "crtc-off") == 0) {
+        strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0) {
         return 0;
     }
     crtc->mode_valid = 1;

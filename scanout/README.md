@@ -44,9 +44,19 @@ list alone. `no connector bound; crtc N` in the output means the fallback was
 used.
 
 Stopping the composer turns the display off, so the CRTC comes back with
-`mode_valid = 0`. That is not a dead end: the panel still advertises the timing
-it was built for, and the tool programs that. It says so:
-`crtc 203 is off; programming the panel's mode 1080x2340@120 (…xcmdHS)`.
+`mode_valid = 0`, and it also unbinds the connector: `encoder_id` becomes 0.
+Neither is a dead end. The panel still advertises the timing it was built for,
+and the connector's *possible* encoder list is static, so the CRTC is recovered
+from that encoder's `possible_crtcs` mask. The tool says which path it took:
+
+```
+pa1qscan: crtc 203 is off; programming the panel's mode 1080x2340@120 (…xcmdHS)
+```
+
+`--crtc N` skips all of that and programs the CRTC you name, with the panel's
+mode if the CRTC is off. Use it only with the CRTC the composer was using
+(`panel connector 68 on crtc 203` in the query output); a wrong one is rejected
+by the DRM core's connector-mask check, it does not touch the panel.
 
 ## Who holds DRM master
 
@@ -72,6 +82,10 @@ adb shell su -c 'setprop ctl.stop vendor.qti.hardware.display.composer'
 adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> --hold \
     >/data/local/tmp/scanout.log 2>&1 &'
 adb shell su -c 'cat /data/local/tmp/scanout.log'
+
+# if it says "no CRTC with a valid mode", pin the CRTC the composer used:
+adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> \
+    --crtc 203 --seconds 15'
 
 # 3. jump. The module paints the same buffer before it enters the kernel, so a
 #    colour change here proves the address is right.
@@ -108,6 +122,7 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 | `no CRTC with a valid mode` | neither the CRTC nor the panel has a mode; the display is off |
 | `no connector bound; crtc N` | the connector has no encoder, so the CRTC was taken directly |
 | `crtc N is off; programming the panel's mode` | the composer was stopped; the panel's own timing is used |
+| `asked for crtc N` + `no CRTC with a valid mode` | `--crtc` named a CRTC that is not there |
 | `(contiguous)` + `jump with --fb ...` | the address is usable; go to step 3 |
 | `(NOT contiguous)` | this source cannot be used; try a CMA heap |
 | `PFNs hidden` | `pagemap` needs `CAP_SYS_ADMIN`; `su` normally has it |
@@ -125,7 +140,8 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   with the exact `pa1qgo` arguments, a different base address, a missing heap,
   a busy master, hidden PFNs, a CRTC that rejects the modeset, no connector, no
   mode, a CRTC that is off with the panel's mode still advertised (the
-  composer-stopped case), `--list-heaps`, `--hold` and a bad argument.
+  composer-stopped case), an unbound connector whose CRTC comes from the
+  encoder mask, `--crtc`, `--list-heaps`, `--hold` and a bad argument.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.
