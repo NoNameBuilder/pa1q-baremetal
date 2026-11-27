@@ -1655,6 +1655,9 @@ out:
 
 static void __exit pa1q_handoff_exit(void)
 {
+    // A dry run has already dropped it; this is for a load that failed after
+    // the resolve and still returned to userspace.
+    release_fb_mm();
     pr_info("pa1q: handoff module unloaded\n");
 }
 
