@@ -404,6 +404,8 @@ kill "$hold_pid" 2>/dev/null || true
 wait "$hold_pid" 2>/dev/null || true
 check hold "holding the scanout; run the jump now" "hold: says it is holding"
 check hold "jump with --fb 0x90000000" "hold: prints the address before holding"
+check hold "live mapping pid" "hold: names the process that holds the mapping"
+check hold "--fb-width 1080" "hold: the suggested width is the panel's, not the aligned pitch"
 
 echo "scanout: --- a bad argument"
 status_of badarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --bogus
