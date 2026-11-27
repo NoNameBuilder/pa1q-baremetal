@@ -289,6 +289,21 @@ status_of staleconn FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status staleconn 1
 check staleconn "no longer has that connector" "staleconn: a stale connector is named"
 
+echo "scanout: --- a plan is replayed, not rebuilt"
+# One bit in the recorded clock: the tool must forward the plan's bytes, and
+# the fake rejects anything that is not the mode it handed out. A pass here
+# means the modeset carried the recording unchanged.
+sed 's/^mode 00/mode 01/' "$out/plan.txt" > "$out/altered.txt"
+if cmp -s "$out/altered.txt" "$out/plan.txt"; then
+    echo "scanout: FAIL: could not alter the plan's mode" >&2
+    fail=1
+fi
+status_of alteredplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/altered.txt"
+check_status alteredplan 1
+check alteredplan "SETCRTC: Invalid argument" \
+    "alteredplan: the altered mode reaches SETCRTC verbatim"
+
 echo "scanout: --- malformed plans"
 : > "$out/empty.txt"
 status_of emptyplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \

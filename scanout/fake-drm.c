@@ -531,6 +531,21 @@ static int card_setcrtc(struct drm_mode_crtc *crtc)
         errno = EINVAL;
         return -1;
     }
+    {
+        /*
+         * The tool must hand SETCRTC the mode it read back, byte for byte:
+         * a plan is a recording, not a starting point. A rebuilt or rounded
+         * mode would be a timing change under the panel, and that is the one
+         * thing this path must never do.
+         */
+        struct drm_mode_modeinfo expected;
+
+        fill_mode(&expected);
+        if (memcmp(&crtc->mode, &expected, sizeof expected) != 0) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
     return 0;
 }
 

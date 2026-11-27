@@ -52,6 +52,52 @@ static uint8_t *slurp(const char *path, uint64_t *size) {
     return bytes;
 }
 
+// Feed the parser every prefix of the real image. The point is not that each
+// one is rejected -- trailing padding makes some prefixes valid -- but that
+// none of them reads past the bytes it was given. Under ASan/UBSan that is a
+// hard failure; on the phone the same read would be an oops before the window
+// is even claimed.
+static int truncation_pass(const char *path) {
+    static const uint64_t samples[] = {
+        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 24, 28, 31, 32, 33, 40, 64,
+        128, 256, 512, 1024, 4096, 65536, 1048576,
+    };
+    uint8_t *image;
+    uint64_t size = 0;
+    uint64_t index;
+    uint64_t length;
+    struct pa1q_kernel kernel;
+    int status;
+
+    image = slurp(path, &size);
+    if (image == 0) {
+        fprintf(stderr, "cannot read %s\n", path);
+        return 1;
+    }
+    for (index = 0; index < sizeof(samples) / sizeof(samples[0]); index++) {
+        if (samples[index] > size) { continue; }
+        status = pa1q_parse_kernel(image, samples[index], &kernel);
+        if (samples[index] < 32 && status == PA1Q_OK) {
+            fprintf(stderr, "truncate: %llu bytes parsed as a Mach-O\n",
+                    (unsigned long long)samples[index]);
+            free(image);
+            return 1;
+        }
+    }
+    /* The tail: one byte short, half, and a page short. */
+    length = size > 4096 ? size - 4096 : 0;
+    for (index = 0; index < 3; index++) {
+        uint64_t n = index == 0 ? size - 1 : index == 1 ? size / 2 : length;
+
+        if (n == 0 || n >= size) { continue; }
+        (void)pa1q_parse_kernel(image, n, &kernel);
+    }
+    printf("kernel: truncation pass clean (%llu bytes)\n",
+           (unsigned long long)size);
+    free(image);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static uint64_t video[6];
     uint8_t *image;
@@ -69,6 +115,13 @@ int main(int argc, char **argv) {
     struct pa1q_kernel kernel;
     int status;
 
+    if (argc >= 2 && strcmp(argv[1], "--truncate") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "usage: %s --truncate KERNEL\n", argv[0]);
+            return 2;
+        }
+        return truncation_pass(argv[2]);
+    }
     if (argc != 3 && argc != 5) {
         fprintf(stderr, "usage: %s KERNEL ADT [RAM_START RAM_END]\n", argv[0]);
         return 2;
