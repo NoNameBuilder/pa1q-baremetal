@@ -102,6 +102,14 @@ static char *cmdline = (char *)"-v";
 static unsigned int go;
 static unsigned int bar;
 
+/* pa1qgo's /proc/kallsyms reading: the runtime addresses of the four
+ * unexported symbols. All three of the required ones nonzero means the module
+ * can skip the kprobe (which patches kernel text through stop_machine). */
+static unsigned long kln_idmap;
+static unsigned long kln_stop;
+static unsigned long kln_clean;
+static unsigned long kln_font;
+
 module_param_named(image, image_ptr, ulong, 0444);
 module_param_named(image_len, image_len, ulong, 0444);
 module_param_named(adt, adt_ptr, ulong, 0444);
@@ -122,6 +130,10 @@ module_param_named(fb_depth, fb_depth, ulong, 0444);
 module_param(cmdline, charp, 0444);
 module_param(go, uint, 0444);
 module_param(bar, uint, 0444);
+module_param_named(kln_idmap, kln_idmap, ulong, 0444);
+module_param_named(kln_stop, kln_stop, ulong, 0444);
+module_param_named(kln_clean, kln_clean, ulong, 0444);
+module_param_named(kln_font, kln_font, ulong, 0444);
 
 typedef unsigned long (*kln_t)(const char *);
 
@@ -1249,7 +1261,6 @@ static void explain_layout_error(int status, const void *adt, uint64_t adt_len,
 
 static int __init pa1q_handoff_init(void)
 {
-    struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
     struct trans_pgd_info info = { .trans_alloc_page = idmap_alloc };
     struct pa1q_adt declarations;
     struct pa1q_window layout;
@@ -1300,24 +1311,39 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
-    pr_info("pa1q: registering the kallsyms kprobe\n");
-    if (register_kprobe(&kp) < 0) {
-        pr_err("pa1q: kprobe registration failed\n");
-        return -EINVAL;
+    if (kln_idmap && kln_stop && kln_clean) {
+        // pa1qgo read the runtime addresses from /proc/kallsyms. Use them and
+        // skip the kprobe: registering one patches kernel text through
+        // stop_machine(), which is exactly the kind of thing that must not
+        // happen on the way to the jump.
+        idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *,
+                              unsigned long *, void *))kln_idmap;
+        stop_cpus = (void (*)(void))kln_stop;
+        clean_poc = (void (*)(unsigned long, unsigned long))kln_clean;
+        screen_font = (const struct font_desc *)kln_font;
+        pr_info("pa1q: symbols passed in, no kprobe\n");
+    } else {
+        struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+
+        pr_info("pa1q: registering the kallsyms kprobe\n");
+        if (register_kprobe(&kp) < 0) {
+            pr_err("pa1q: kprobe registration failed\n");
+            return -EINVAL;
+        }
+        kln = (kln_t)kp.addr;
+        unregister_kprobe(&kp);
+        pr_info("pa1q: kallsyms kprobe resolved\n");
+        if (!kln) {
+            return -EINVAL;
+        }
+        idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *))
+            kln("trans_pgd_idmap_page");
+        stop_cpus = (void (*)(void))kln("smp_send_stop");
+        clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
+        // The on-screen log uses the kernel's 8x16 font. It is optional: a
+        // kernel without it still gets the colour, just no text.
+        screen_font = (const struct font_desc *)kln("font_vga_8x16");
     }
-    kln = (kln_t)kp.addr;
-    unregister_kprobe(&kp);
-    pr_info("pa1q: kallsyms kprobe resolved\n");
-    if (!kln) {
-        return -EINVAL;
-    }
-    idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *))
-        kln("trans_pgd_idmap_page");
-    stop_cpus = (void (*)(void))kln("smp_send_stop");
-    clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
-    // The on-screen log uses the kernel's 8x16 font. It is optional: a kernel
-    // without it still gets the colour bar, just no text.
-    screen_font = (const struct font_desc *)kln("font_vga_8x16");
     if (!idmap_page || !stop_cpus || !clean_poc) {
         pr_err("pa1q: missing kernel symbols (idmap %px stop %px clean %px)\n",
                (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);

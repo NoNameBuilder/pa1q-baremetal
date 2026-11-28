@@ -298,6 +298,52 @@ static int load_module(const void *image, size_t image_len, const char *params)
     return load_as_vendor(params);
 }
 
+// Read the four addresses from /proc/kallsyms. The module needs
+// kallsyms_lookup_name (not exported) only because these are not exported; if
+// the addresses are readable here, it can skip the kprobe, which patches
+// kernel text through stop_machine(). Addresses are hidden (all zero) when
+// kptr_restrict says so; then all four stay zero and the module falls back.
+static void read_kallsyms(struct handoff_params *p)
+{
+    static const char *const want[4] = {
+        "trans_pgd_idmap_page",
+        "smp_send_stop",
+        "dcache_clean_inval_poc",
+        "font_vga_8x16",
+    };
+    unsigned long got[4] = {0, 0, 0, 0};
+    char line[512];
+    FILE *file;
+    int i;
+
+    file = fopen("/proc/kallsyms", "r");
+    if (!file) {
+        return;
+    }
+    while (fgets(line, sizeof line, file)) {
+        unsigned long address;
+        char type;
+        char name[256];
+
+        if (sscanf(line, "%lx %c %255s", &address, &type, name) != 3) {
+            continue;
+        }
+        for (i = 0; i < 4; i++) {
+            if (!got[i] && strcmp(name, want[i]) == 0) {
+                got[i] = address;
+            }
+        }
+    }
+    fclose(file);
+    if (!got[0] || !got[1] || !got[2]) {
+        return;
+    }
+    p->kln_idmap = got[0];
+    p->kln_stop = got[1];
+    p->kln_clean = got[2];
+    p->kln_font = got[3];
+}
+
 int main(int argc, char **argv)
 {
     // The device can go away mid-load (a kernel oops, a watchdog, a reboot),
@@ -419,6 +465,16 @@ int main(int argc, char **argv)
             .go = (unsigned long)go,
             .bar = (unsigned long)bar,
         };
+
+        // Resolve the module's four unexported symbols here, as root, so the
+        // module does not have to register a kprobe.
+        read_kallsyms(&p);
+        if (p.kln_idmap && p.kln_stop && p.kln_clean) {
+            printf("pa1qgo: symbols from /proc/kallsyms: idmap %lx stop %lx clean %lx font %lx\n",
+                   p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font);
+        } else {
+            printf("pa1qgo: /proc/kallsyms hides the addresses; the module will use a kprobe\n");
+        }
 
         if (handoff_params_format(params, sizeof params, &p) < 0) {
             fprintf(stderr, "pa1qgo: the parameter string does not fit\n");

@@ -86,8 +86,11 @@ dry run never takes the CMA-conversion fallback, so it cannot leave pageblocks
 changed.
 
 Kernel paths: kprobe registration to resolve `kallsyms_lookup_name`, the page
-allocator, memblock, CMA. No CPU is parked, no cache is cleaned, no stub is
-copied, no hypervisor call is made.
+allocator, memblock, CMA. When `pa1qgo` can read the four addresses from
+`/proc/kallsyms` it passes them in (`kln_idmap`, `kln_stop`, `kln_clean`,
+`kln_font`) and the module skips the kprobe entirely, so no kernel text is
+patched. No CPU is parked, no cache is cleaned, no stub is copied, no
+hypervisor call is made.
 
 With `fb_pid=N fb_va=ADDR`, the dry run also resolves the live scanout
 mapping. For a `VM_IO|VM_PFNMAP` VMA it reads process `N`'s page tables under
