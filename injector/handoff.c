@@ -73,6 +73,7 @@
 #include "stub_img.h"
 #include "../window/pa1q_video.h"
 #include "../window/pa1q_window.h"
+#include "../window/pa1q_screen.h"
 
 // The stub's stack is ordinary RAM. The stub never touches SP and XNU installs
 // its own early stack, so the pages need no particular address: alloc_pages()
@@ -1020,33 +1021,8 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
     return -EBUSY;
 }
 
-// The top sixteenth of the frame, in ARGB. The go path repaints it at each
-// stage before the branch, so the colour left on the panel says how far the
-// module got. The stub paints the same strip blue if it is asked to; the
-// module paints its own, so the stub's x4 is 0.
-static void paint_bar(uint8_t *fb, unsigned long row_bytes, unsigned long height,
-                      uint32_t color)
-{
-    unsigned long rows = height / 16 ? height / 16 : 1;
-    unsigned long words = rows * (row_bytes / 4);
-    uint32_t *pixels = (uint32_t *)fb;
-    unsigned long index;
-
-    for (index = 0; index < words; index++) {
-        pixels[index] = color;
-    }
-}
-
-// Progress breadcrumbs, in jump order. Red is the framebuffer mapped, orange
-// the window laid out, yellow the other CPUs parked, green the stub copied,
-// cyan the caches clean, blue the watchdog off and the branch next. A panel
-// stuck on one of these is stuck at that step; text means XNU's console ran.
-#define PA1Q_STAGE_FB     0xffff0000u
-#define PA1Q_STAGE_LAYOUT 0xffff8000u
-#define PA1Q_STAGE_STOP   0xffffff00u
-#define PA1Q_STAGE_STUB   0xff00ff00u
-#define PA1Q_STAGE_CLEAN  0xff00ffffu
-#define PA1Q_STAGE_JUMP   0xff0000ffu
+// Progress breadcrumbs live in window/pa1q_screen.h: the same file the host
+// test runs, so the fill and the font drawing are proven off the phone.
 
 static void halt(void)
 {
@@ -1066,123 +1042,22 @@ static __nocfi void clean_poc_range(unsigned long start, unsigned long end)
     clean_poc(start, end);
 }
 
-// The on-screen log. The go path maps the framebuffer WB, so every draw is
-// followed by a clean to the point of coherency; a device mapping needs none.
-// The font is the kernel's own 8x16 VGA font, resolved by name, so nothing is
-// embedded. A missing font leaves the colour bar and no text.
-#define PA1Q_SCREEN_LINES 24
-#define PA1Q_SCREEN_COLS  96
-#define PA1Q_SCREEN_SCALE 2
-
-struct pa1q_screen {
-    uint8_t *fb;
-    unsigned long row_bytes;
-    unsigned long height;
-    int ram;
-    uint32_t bar;
-    char lines[PA1Q_SCREEN_LINES][PA1Q_SCREEN_COLS];
-    int count;
-};
-
+// The screen state is shared with the host test (window/pa1q_screen.h): the
+// fill, the font drawing and the bounds live there, and this file only owns
+// the kernel-side clean.
 static struct pa1q_screen screen;
-static const struct font_desc *screen_font;
+static struct pa1q_font screen_font;
 
-// Black text on the bright stages (yellow, cyan, green), white on the dark
-// ones (red, blue). The weights are the usual perceived-luminance ones.
-static uint32_t screen_text_color(uint32_t bar)
+// Repaint and, for a WB mapping of System RAM, clean the frame to the point of
+// coherency so the DPU reads what was written. A device mapping needs none.
+static void screen_redraw_clean(void)
 {
-    unsigned int r = (bar >> 16) & 0xff;
-    unsigned int g = (bar >> 8) & 0xff;
-    unsigned int b = bar & 0xff;
-
-    return (r * 299 + g * 587 + b * 114) / 1000 > 128 ?
-           0xff000000u : 0xffffffffu;
-}
-
-static void screen_redraw(void)
-{
-    unsigned long y;
-    unsigned long index;
-    uint32_t *pixels;
-    uint32_t ink;
-
-    if (!screen.fb || !screen.row_bytes || !screen.height) {
-        return;
-    }
-    // Fill the whole frame, not just a strip: a full-screen colour change is
-    // unmistakable on a phone held at arm's length, and it still says which
-    // step was reached when the font is missing. The count is the pitch times
-    // the height, so the fill never leaves the mapping.
-    pixels = (uint32_t *)screen.fb;
-    for (index = 0; index < screen.row_bytes * screen.height / 4; index++) {
-        pixels[index] = screen.bar;
-    }
-    if (screen_font) {
-        const unsigned char *glyphs =
-            (const unsigned char *)screen_font->data;
-
-        ink = screen_text_color(screen.bar);
-        // y is a row index, not a byte offset. A few pixels of margin, then
-        // one text line per row of the log.
-        y = 8;
-        for (index = 0; index < (unsigned long)screen.count; index++) {
-            const char *text = screen.lines[index];
-            unsigned long x = 8;
-            unsigned long column;
-
-            for (column = 0; text[column]; column++) {
-                const unsigned char *glyph;
-                unsigned int row;
-
-                if (x + screen_font->width * PA1Q_SCREEN_SCALE >
-                    screen.row_bytes / 4) {
-                    break;
-                }
-                glyph = glyphs + (unsigned char)text[column] *
-                                 screen_font->height;
-                for (row = 0; row < screen_font->height; row++) {
-                    unsigned int bit;
-
-                    for (bit = 0; bit < screen_font->width; bit++) {
-                        uint32_t color = (glyph[row] & (0x80 >> bit)) ?
-                                         ink : screen.bar;
-                        unsigned int dy, dx;
-
-                        for (dy = 0; dy < PA1Q_SCREEN_SCALE; dy++) {
-                            for (dx = 0; dx < PA1Q_SCREEN_SCALE; dx++) {
-                                unsigned long px = x + bit * PA1Q_SCREEN_SCALE + dx;
-                                unsigned long py = y + row * PA1Q_SCREEN_SCALE + dy;
-
-                                ((uint32_t *)(screen.fb + py * screen.row_bytes))[px] = color;
-                            }
-                        }
-                    }
-                }
-                x += screen_font->width * PA1Q_SCREEN_SCALE;
-            }
-            y += screen_font->height * PA1Q_SCREEN_SCALE + 4;
-        }
-    }
-    if (screen.ram) {
+    pa1q_screen_redraw(&screen);
+    if (screen.ram && screen.fb) {
         clean_poc_range((unsigned long)screen.fb,
                         (unsigned long)screen.fb +
                         screen.row_bytes * screen.height);
     }
-}
-
-static void screen_add(const char *fmt, va_list ap)
-{
-    int line;
-
-    if (screen.count >= PA1Q_SCREEN_LINES) {
-        for (line = 0; line < PA1Q_SCREEN_LINES - 1; line++) {
-            memcpy(screen.lines[line], screen.lines[line + 1],
-                   PA1Q_SCREEN_COLS);
-        }
-        screen.count = PA1Q_SCREEN_LINES - 1;
-    }
-    vsnprintf(screen.lines[screen.count], PA1Q_SCREEN_COLS, fmt, ap);
-    screen.count++;
 }
 
 // Append a line and repaint. Before the framebuffer is mapped the line is only
@@ -1192,9 +1067,9 @@ static void screen_log(const char *fmt, ...)
     va_list ap;
 
     va_start(ap, fmt);
-    screen_add(fmt, ap);
+    pa1q_screen_add(&screen, fmt, ap);
     va_end(ap);
-    screen_redraw();
+    screen_redraw_clean();
 }
 
 static void screen_stage(uint32_t color, const char *fmt, ...)
@@ -1203,9 +1078,9 @@ static void screen_stage(uint32_t color, const char *fmt, ...)
 
     screen.bar = color;
     va_start(ap, fmt);
-    screen_add(fmt, ap);
+    pa1q_screen_add(&screen, fmt, ap);
     va_end(ap);
-    screen_redraw();
+    screen_redraw_clean();
 }
 
 // Android arms the Gunyah primary-VM watchdog through gh_virt_wdt.ko
@@ -1280,6 +1155,7 @@ static int __init pa1q_handoff_init(void)
     uint64_t need = 0;
     uint64_t video[6] = {0};
     struct pa1q_video frame = {0};
+    const struct font_desc *font = NULL;
     uint64_t fb_bytes = 0;
     int fb_ram = 0;
     uint64_t stub_pa;
@@ -1320,7 +1196,7 @@ static int __init pa1q_handoff_init(void)
                               unsigned long *, void *))kln_idmap;
         stop_cpus = (void (*)(void))kln_stop;
         clean_poc = (void (*)(unsigned long, unsigned long))kln_clean;
-        screen_font = (const struct font_desc *)kln_font;
+        font = (const struct font_desc *)kln_font;
         pr_info("pa1q: symbols passed in, no kprobe\n");
     } else {
         struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
@@ -1342,13 +1218,25 @@ static int __init pa1q_handoff_init(void)
         clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
         // The on-screen log uses the kernel's 8x16 font. It is optional: a
         // kernel without it still gets the colour, just no text.
-        screen_font = (const struct font_desc *)kln("font_vga_8x16");
+        font = (const struct font_desc *)kln("font_vga_8x16");
     }
     if (!idmap_page || !stop_cpus || !clean_poc) {
         pr_err("pa1q: missing kernel symbols (idmap %px stop %px clean %px)\n",
                (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);
         return -EINVAL;
     }
+    if (font && font->width && font->height && font->data) {
+        screen_font.present = 1;
+        screen_font.width = font->width;
+        screen_font.height = font->height;
+        screen_font.data = font->data;
+    }
+    // Print the addresses the module will use. KASLR is per boot, so a dry run
+    // and the armed run in the same boot can pass these back as --kln-*; the
+    // armed run then skips register_kprobe() and its stop_machine().
+    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px\n",
+            (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc,
+            (void *)font);
 
     if (!image_ptr || !image_len || !adt_ptr || !adt_len) {
         pr_err("pa1q: image and adt are required\n");
@@ -1510,8 +1398,16 @@ static int __init pa1q_handoff_init(void)
             status = -ENOMEM;
             goto out;
         }
-        paint_bar(fb_va, fb_row, fb_height, PA1Q_STAGE_JUMP);
+        // Draw exactly what the go path draws first: the whole frame in the
+        // first stage colour, with the log over it. This is the only way to
+        // prove the renderer on the panel without parking a CPU or jumping, so
+        // an armed run that turns the panel red is not the first time the
+        // fill and the font have run on this phone.
+        pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, 0, &screen_font);
+        screen_stage(PA1Q_STAGE_FB, "[bar] fb %lx +%llu", (unsigned long)fb_pa,
+                     (unsigned long long)fb_bytes);
         clean_poc_range((unsigned long)fb_va, (unsigned long)fb_va + fb_bytes);
+        screen.fb = NULL;
         memunmap(fb_va);
         fb_va = NULL;
         pr_info("pa1q: bar=1: painted %lx+%llu, nothing else written, no CPU parked\n",
@@ -1734,10 +1630,8 @@ static int __init pa1q_handoff_init(void)
                    (unsigned long)fb_pa);
             halt();
         }
-        screen.fb = fb_va;
-        screen.row_bytes = fb_row;
-        screen.height = fb_height;
-        screen.ram = fb_ram;
+        pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, fb_ram,
+                          &screen_font);
         // Red: the framebuffer is mapped. Everything before this (the resolve,
         // the window claim, the first layout) leaves the scanout as the tool
         // painted it.

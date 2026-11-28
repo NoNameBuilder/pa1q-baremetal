@@ -70,7 +70,11 @@ static void usage(const char *program)
             "  --cmdline STR       boot-args (default -v)\n"
             "  --go                park the CPUs and enter the stub\n"
             "  --bar               paint the --fb region and return; no window,\n"
-            "                      no CPU parked, no jump (no reboot)\n",
+            "                      no CPU parked, no jump (no reboot)\n"
+            "  --kln-idmap ADDR --kln-stop ADDR --kln-clean ADDR [--kln-font ADDR]\n"
+            "                      pass the four kernel symbol addresses the\n"
+            "                      module needs, so it skips the kprobe (the dry\n"
+            "                      run prints them; /proc/kallsyms may hide them)\n",
             program);
 }
 
@@ -360,6 +364,7 @@ int main(int argc, char **argv)
     const char *cmdline = "-v";
     int go = 0;
     int bar = 0;
+    unsigned long kln_idmap = 0, kln_stop = 0, kln_clean = 0, kln_font = 0;
     int status;
     int attempt;
     char params[900];
@@ -409,6 +414,14 @@ int main(int argc, char **argv)
             fb_depth = value;
         } else if (!strcmp(arg, "--cmdline")) {
             cmdline = value;
+        } else if (!strcmp(arg, "--kln-idmap")) {
+            kln_idmap = number(value);
+        } else if (!strcmp(arg, "--kln-stop")) {
+            kln_stop = number(value);
+        } else if (!strcmp(arg, "--kln-clean")) {
+            kln_clean = number(value);
+        } else if (!strcmp(arg, "--kln-font")) {
+            kln_font = number(value);
         } else {
             usage(argv[0]);
             return 2;
@@ -464,16 +477,24 @@ int main(int argc, char **argv)
             .cmdline = cmdline,
             .go = (unsigned long)go,
             .bar = (unsigned long)bar,
+            .kln_idmap = kln_idmap,
+            .kln_stop = kln_stop,
+            .kln_clean = kln_clean,
+            .kln_font = kln_font,
         };
 
         // Resolve the module's four unexported symbols here, as root, so the
-        // module does not have to register a kprobe.
-        read_kallsyms(&p);
+        // module does not have to register a kprobe. Values given on the
+        // command line win: /proc/kallsyms hides them on this phone, so the
+        // dry run's kprobe result can be replayed into the armed run.
+        if (!p.kln_idmap && !p.kln_stop && !p.kln_clean) {
+            read_kallsyms(&p);
+        }
         if (p.kln_idmap && p.kln_stop && p.kln_clean) {
-            printf("pa1qgo: symbols from /proc/kallsyms: idmap %lx stop %lx clean %lx font %lx\n",
+            printf("pa1qgo: symbols passed in: idmap %lx stop %lx clean %lx font %lx\n",
                    p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font);
         } else {
-            printf("pa1qgo: /proc/kallsyms hides the addresses; the module will use a kprobe\n");
+            printf("pa1qgo: no symbol addresses; the module will use a kprobe\n");
         }
 
         if (handoff_params_format(params, sizeof params, &p) < 0) {

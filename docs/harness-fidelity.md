@@ -93,16 +93,17 @@ thing per command.
 |---|---|---|
 | `window/pa1q_window.c` | 97.88% | runs in the phone kernel; layout, window choice, boot_args |
 | `window/pa1q_video.c` | 98.08% | runs in the phone kernel; the framebuffer decision |
+| `window/pa1q_screen.c` | 100.00% | runs in the phone kernel; the stage colour, the font drawing and its bounds |
 | `adt/pa1q_adt.c` | 100.00% | host-side tree builder |
 | `adt/adt.c` | 92.97% | host-side encoder; the missing lines are allocation/limit failures |
 | `scanout/scanout.c` | 83.06% | host tool; the missing lines are ioctl and allocation failures |
 
 The kernel code that runs on the phone and can be built on the host is at
-**97.9% line coverage**. The two lower rows are host tools, not code that runs
-in the phone kernel: the ADT is generated on the host, and `pa1qscan` is a
-user-space DRM tool. Their uncovered lines are failure branches (a failed
-`ioctl`, a failed `malloc`) that a fault-injecting fake could reach, not
-decisions the phone makes.
+**98.2% line coverage** (480 of 489 lines in the first three rows). The two
+lower rows are host tools, not code that runs in the phone kernel: the ADT is
+generated on the host, and `pa1qscan` is a user-space DRM tool. Their uncovered
+lines are failure branches (a failed `ioctl`, a failed `malloc`) that a
+fault-injecting fake could reach, not decisions the phone makes.
 
 `injector/handoff.c` itself cannot be compiled on the host (it needs the
 kernel's headers and symbols), so it has no gcov number. It is exercised by
@@ -120,7 +121,7 @@ of the window search, so the boot args still name it.
   absent from the plane's table, or no linear modifier, means no modeset; a
   stale plan id means no `SETCRTC`; and no `fb=` means no paint. A plane with no
   `IN_FORMATS` table is still tried, because that is legal.
-- 97.9% of the host-testable kernel code is executed by the harness.
+- 98.2% of the host-testable kernel code is executed by the harness.
 - Hardware fidelity is not 95%. The missing part is the SoC, the hypervisor,
   the display controller and the cache, and the only test for those is the
   phone.

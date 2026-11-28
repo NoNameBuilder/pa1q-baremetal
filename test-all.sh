@@ -3,7 +3,8 @@
 #
 #   ./test-all.sh
 #
-# window/  the Mach-O window layout, boot_args and ADT placeholders (host C)
+# window/  the Mach-O window layout, boot_args and ADT placeholders (host C),
+#          the framebuffer decision, and the stage renderer's fill and bounds
 # adt/     the pa1q Apple device tree, encoded and decoded back (host C)
 # board/   the pa1q overlay compiles and its numbers are the ones measured (dtc)
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees

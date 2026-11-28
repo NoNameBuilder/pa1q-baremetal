@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build and run the window-layout and framebuffer harnesses.
+# Build and run the window-layout, framebuffer and stage-renderer harnesses.
 #
 #   window/test.sh
 #
-# Needs a host C compiler. Nothing here touches a phone or QEMU: the layout and
-# the framebuffer decision are pure arithmetic over a buffer, so they are tested
-# as such.
+# Needs a host C compiler. Nothing here touches a phone or QEMU: the layout,
+# the framebuffer decision and the on-screen fill are pure arithmetic over a
+# buffer, so they are tested as such.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,10 +21,13 @@ mkdir -p "$out"
     -o "$out/map-check" "$here/pa1q_window.c" "$here/check-map.c"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/video-check" "$here/pa1q_video.c" "$here/video-check.c"
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
+    -o "$out/screen-check" "$here/pa1q_screen.c" "$here/check-screen.c"
 
 "$out/window-check"
 "$out/map-check"
 "$out/video-check"
+"$out/screen-check"
 
 # The same checks under ASan/UBSan. These parsers run in the kernel on the
 # phone, where an out-of-bounds read is an oops, so a host build that can see
@@ -38,9 +41,12 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
         -o "$out/map-check-san" "$here/pa1q_window.c" "$here/check-map.c"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/video-check-san" "$here/pa1q_video.c" "$here/video-check.c"
+    "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
+        -o "$out/screen-check-san" "$here/pa1q_screen.c" "$here/check-screen.c"
     "$out/window-check-san"
     "$out/map-check-san"
     "$out/video-check-san"
+    "$out/screen-check-san"
     echo "window: sanitizer pass clean"
 else
     echo "window: sanitizers skipped (no ASan/UBSan runtime)"

@@ -118,6 +118,13 @@ identity map, so a panel that never turns red means the mapping itself hung. A
 panel stuck on one colour is stuck at that step. XNU's own boot stages are
 inside the kernel, not in this module, so they are not painted here.
 
+The fill, the font drawing and its bounds are `window/pa1q_screen.c`, compiled
+into the module and run unchanged by `window/check-screen.c` on the host: a
+short frame truncates the log instead of running past the mapping, and the
+canary plus ASan check proves it. `--bar` with `fb_pid`/`fb_va` draws the same
+full-frame stage and log and then returns without parking a CPU or jumping, so
+the renderer can be proven on the panel before an armed run.
+
 The module needs four unexported symbols (`trans_pgd_idmap_page`,
 `smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`). `pa1qgo` reads them
 from `/proc/kallsyms` and passes them as `kln_idmap`, `kln_stop`, `kln_clean`
@@ -215,6 +222,7 @@ with no partition written.
 | `handoff.c` | the late load: buffers, window choice, range reservation, parking, the jump |
 | `enter.S` | TTBR0/TCR swap, the six contract registers, the branch to the stub's physical address |
 | `window_kernel.c` | compiles `../window/pa1q_window.c` into the module, so host and phone run the same layout code |
+| `screen_kernel.c` | compiles `../window/pa1q_screen.c` into the module, so the stage fill and its bounds are the host-tested ones |
 | `load.c` | the probe's loader: embeds the module, tries `finit_module`, `init_module`, the vendor context and `insmod`, then unloads |
 | `go.c` | the handoff's loader: maps the inputs and passes their addresses to the module |
 | `build.sh` | builds both modules, the stub blob and both loaders |
