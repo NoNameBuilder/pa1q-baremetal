@@ -1,0 +1,79 @@
+#!/bin/sh
+# Host test of injector/panic-log.sh with fabricated panic regions: the header
+# offset is honoured, a zeroed region reads as "no panic", a truncated log is
+# rejected, and a log that is not at the header's end still prints.
+#
+#   ./test-panic-log.sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-"$here/out"}
+mkdir -p "$out"
+work=$out/panic-log-test
+rm -rf "$work"
+mkdir -p "$work"
+
+header=165
+
+# Octal escapes are the portable way to write arbitrary bytes from printf.
+le32() {
+    printf "\\$(printf %03o $(($1 & 255)))\\$(printf %03o $((($1 >> 8) & 255)))\\$(printf %03o $((($1 >> 16) & 255)))\\$(printf %03o $((($1 >> 24) & 255)))"
+}
+
+# make_region FILE LOG_OFFSET TEXT
+make_region() {
+    file=$1
+    offset=$2
+    text=$3
+    {
+        le32 $((0x46554e4b))            # magic
+        le32 0                          # crc
+        le32 5                          # version
+        le32 0                          # flags
+        le32 "$offset"                  # log offset
+        le32 "${#text}"                 # log length
+        le32 0                          # stackshot offset
+        le32 0                          # stackshot length
+        le32 0                          # other log offset
+        le32 0                          # other log length
+    } >"$file"
+    truncate -s "$header" "$file"
+    if [ "$offset" -gt "$header" ]; then
+        dd if=/dev/zero bs=1 count=$((offset - header)) 2>/dev/null >>"$file"
+    fi
+    printf '%s' "$text" >>"$file"
+}
+
+text='panic(cpu 0 caller 0xfffffff007a94a78): Assertion failed: foo.c:12'
+
+make_region "$work/plain.bin" "$header" "$text"
+got=$("$here"/panic-log.sh "$work/plain.bin")
+echo "$got" | grep -qF "$text" ||
+    { echo "panic-log: FAIL: the log did not print" >&2; exit 1; }
+echo "$got" | grep -qF "version 5, flags 0x00000000" ||
+    { echo "panic-log: FAIL: the header fields did not print" >&2; exit 1; }
+
+# The log after the header, where a real one sits: debug_log_init() starts it at
+# gPanicBase + sizeof(header), which is the same 165.
+make_region "$work/gap.bin" $((header + 64)) "$text"
+got=$("$here"/panic-log.sh "$work/gap.bin")
+echo "$got" | grep -qF "$text" ||
+    { echo "panic-log: FAIL: an offset log did not print" >&2; exit 1; }
+
+# A zeroed region is what a jump that never panicked leaves behind.
+head -c 4096 /dev/zero >"$work/empty.bin"
+"$here"/panic-log.sh "$work/empty.bin" >/dev/null 2>&1 &&
+    { echo "panic-log: FAIL: a zeroed region was accepted" >&2; exit 1; }
+
+# A header whose log runs past the dump is a short read, not text.
+make_region "$work/cut.bin" "$header" "$text"
+truncate -s $((header + 10)) "$work/cut.bin"
+"$here"/panic-log.sh "$work/cut.bin" >/dev/null 2>&1 &&
+    { echo "panic-log: FAIL: a truncated log was accepted" >&2; exit 1; }
+
+# Too small to hold a header at all.
+head -c 40 /dev/zero >"$work/tiny.bin"
+"$here"/panic-log.sh "$work/tiny.bin" >/dev/null 2>&1 &&
+    { echo "panic-log: FAIL: a 40-byte dump was accepted" >&2; exit 1; }
+
+rm -rf "$work"
+echo "panic-log: pass"

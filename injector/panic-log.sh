@@ -1,0 +1,67 @@
+#!/bin/sh
+# Print the panic text out of a dump of the embedded panic region.
+#
+#   ./panic-log.sh PANIC.bin
+#
+# The region starts with XNU's packed `struct embedded_panic_header`
+# (osfmk/kern/debug.h), so the log is not necessarily at a fixed offset: the
+# header says where it starts and how long it is, and strings(1) on the whole
+# dump cannot tell "no panic was recorded" from "the log is somewhere else".
+# This reads the fields and prints the log.
+#
+# Exit status: 0 a panic header with a log was found, 1 no valid header, 2 the
+# dump is too small to hold one.
+set -eu
+
+# sizeof(struct embedded_panic_header): magic, crc, version, flags, six
+# offset/length words, the 8-byte x86 union, two 32-byte version strings, the
+# 37-byte boot session UUID, the 8-byte roots bitmap and two extended-log words.
+header=165
+
+usage() {
+    echo "usage: $0 PANIC.bin" >&2
+    exit 2
+}
+
+[ $# -eq 1 ] || usage
+file=$1
+[ -f "$file" ] || { echo "panic-log: no such file: $file" >&2; exit 2; }
+size=$(wc -c <"$file" | tr -d ' ')
+[ "$size" -ge "$header" ] ||
+    { echo "panic-log: $file is $size bytes, shorter than the header" >&2; exit 2; }
+
+# od reads the host's little-endian order, which is the guest's.
+u32() {
+    od -An -tu4 -j "$1" -N4 "$file" | tr -d ' \n'
+}
+
+magic=$(printf '%08x' "$(u32 0)")
+if [ "$magic" != "46554e4b" ]; then
+    echo "panic-log: no embedded panic (magic 0x$magic, want 0x46554e4b)" >&2
+    exit 1
+fi
+
+version=$(u32 8)
+flags=$(u32 12)
+log_offset=$(u32 16)
+log_len=$(u32 20)
+shot_offset=$(u32 24)
+shot_len=$(u32 28)
+other_offset=$(u32 32)
+other_len=$(u32 36)
+
+echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
+echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
+
+if [ "$log_len" -eq 0 ]; then
+    echo "panic-log: the header has no panic text" >&2
+    exit 1
+fi
+if [ $((log_offset + log_len)) -gt "$size" ]; then
+    echo "panic-log: the log runs past the dump" >&2
+    exit 1
+fi
+
+dd if="$file" bs=1 skip="$log_offset" count="$log_len" 2>/dev/null
+echo
+exit 0

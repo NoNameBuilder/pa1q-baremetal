@@ -103,12 +103,14 @@ echo "run: phone back after ${waited}s"
 "$fetch_panic"
 "$fetch_screen"
 
-# The panic text starts at the header's log offset; a sweep for the first
-# printable run is enough to find it without decoding the header.
-if command -v strings >/dev/null 2>&1; then
-    strings -n 12 -t x "$out/panic.bin" | head -40 >"$out/panic.txt"
+# The panic log sits at the offset its header names, and the header is also the
+# only thing that says whether XNU panicked at all.
+if "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err"; then
     echo "--- panic text ($out/panic.txt)"
-    head -20 "$out/panic.txt"
+    head -40 "$out/panic.txt"
+else
+    cat "$out/panic.err"
+    echo "run: the region holds no panic; kept $out/panic.bin"
 fi
 
 if command -v magick >/dev/null 2>&1; then
