@@ -23,6 +23,20 @@
 #define PA1Q_NVRAM_BYTES 8192u
 #define PA1Q_SEED_BYTES 64u
 
+// Where the SoC's interrupt controller and timer live, and whether the tree
+// carries a PSCI node. The defaults are the phone's; a host run can point the
+// same tree shape at a machine that has a model for the addresses.
+struct pa1q_adt_soc {
+    uint64_t gic_base;
+    uint64_t gic_size;
+    uint64_t gicr_base;
+    uint64_t gicr_size;
+    uint64_t gicr_stride;
+    uint32_t timebase;
+    int psci;                    // emit /psci with method = "smc"
+    const char *cpu_compatible;  // default "arm,armv8"
+};
+
 struct pa1q_adt_params {
     // The window the injector hands XNU. Must be 2 MiB aligned, 256 MiB..8 GiB.
     uint64_t memory_size;
@@ -42,7 +56,11 @@ struct pa1q_adt_params {
     // lets a failing boot leave its panic text where the next boot can read it.
     uint64_t panic_log;
     uint64_t panic_log_size;
+    // 0 keeps the phone's numbers (pa1q_adt_default_soc()).
+    const struct pa1q_adt_soc *soc;
 };
+
+const struct pa1q_adt_soc *pa1q_adt_default_soc(void);
 
 // Encode into buffer[0..size). Returns 0 and sets *written, or -1 (invalid
 // parameters or the buffer is too small).

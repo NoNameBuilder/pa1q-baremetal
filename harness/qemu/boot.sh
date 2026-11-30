@@ -19,7 +19,8 @@
 # secondary up only with sheng-smp=1, so the default run still executes on one.
 #
 # Environment: BOOT_SECONDS (30), SMP (8), ADT_CPUS (SMP), CMDLINE
-# ("-v serial=0 debug=0x14e"), VIDEO_PA (0x50000000; 0 disables the framebuffer
+# ("-v serial=0 debug=0x14e"), ADT_FILE (boot a fixed tree instead of the
+# generated one), VIDEO_PA (0x50000000; 0 disables the framebuffer
 # test), PANIC_PA (0x51000000, the embedded panic log) and KEEP (0; 1 keeps the
 # dump and the logs).
 #
@@ -64,8 +65,12 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 "$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
 # The embedded panic log is the read-back channel the phone lacks: XNU writes
 # the panic text there, and the region survives a reboot.
-"$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
-    --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size"
+if [ -n "${ADT_FILE:-}" ]; then
+    cp "$ADT_FILE" "$work/virt.adt"
+else
+    "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size"
+fi
 # LE 0x46554E4B, so the kernel prints its previous-panic warning on read.
 printf 'KNUF' > "$work/funk.bin"
 python3 - "$work/virt.adt" "$adt_cpus" <<'PY'

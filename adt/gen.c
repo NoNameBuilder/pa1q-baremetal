@@ -1,7 +1,7 @@
 // Host tool: write a pa1q Apple device tree to a file.
 //
 //   adtgen --output pa1q.adt [--memory 0x10000000] [--cpus 8] [--trust]
-//          [--ramdisk [--packed]] [--seed HEX128] [--random]
+//          [--ramdisk [--packed]] [--seed HEX128] [--random] [--soc qemu]
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
@@ -52,9 +52,18 @@ static int parse_size(const char *text, uint64_t *value) {
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
 }
 
+// The same tree shape on a machine that has models for these addresses. Only
+// the interrupt controller, the timer and the PSCI conduit move; every property
+// the phone tree carries stays, so a host boot exercises the phone's shape.
+static const struct pa1q_adt_soc qemu_soc = {
+    0x08000000ull, 0x00010000ull, 0x080a0000ull, 0x00f60000ull,
+    0x00020000ull, 62500000u, 1, "arm,cortex-a710",
+};
+
 static void usage(void) {
     fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] "
-                    "[--trust] [--ramdisk [--packed]] [--seed HEX128] [--random]\n");
+                    "[--trust] [--ramdisk [--packed]] [--seed HEX128] [--random] "
+                    "[--soc pa1q|qemu]\n");
 }
 
 int main(int argc, char **argv) {
@@ -87,6 +96,17 @@ int main(int argc, char **argv) {
                 return 2;
             }
             params.cpu_count = (uint32_t)count;
+        } else if (strcmp(argv[index], "--soc") == 0 && index + 1 < argc) {
+            const char *name = argv[++index];
+
+            if (strcmp(name, "qemu") == 0) {
+                params.soc = &qemu_soc;
+            } else if (strcmp(name, "pa1q") == 0) {
+                params.soc = 0;
+            } else {
+                fprintf(stderr, "adtgen: bad --soc\n");
+                return 2;
+            }
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
         } else if (strcmp(argv[index], "--model") == 0 && index + 1 < argc) {

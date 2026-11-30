@@ -101,7 +101,17 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
     return adt_end(tree);
 }
 
-static int cpus(struct adt_builder *tree, uint32_t count) {
+static const struct pa1q_adt_soc phone_soc = {
+    PA1Q_GIC_BASE, PA1Q_GIC_SIZE, PA1Q_GICR_BASE, PA1Q_GICR_SIZE,
+    PA1Q_GICR_STRIDE, PA1Q_TIMEBASE, 0, "arm,armv8",
+};
+
+const struct pa1q_adt_soc *pa1q_adt_default_soc(void) {
+    return &phone_soc;
+}
+
+static int cpus(struct adt_builder *tree, uint32_t count,
+                const struct pa1q_adt_soc *soc) {
     if (count == 0) { count = 1; }
     if (adt_begin(tree, "cpus") != 0) { return -1; }
     for (uint32_t index = 0; index < count; index++) {
@@ -115,14 +125,21 @@ static int cpus(struct adt_builder *tree, uint32_t count) {
         if (adt_string(tree, "state", index == 0 ? "running" : "waiting") != 0) { return -1; }
         if (adt_u32(tree, "reg", index) != 0) { return -1; }
         if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
-        if (adt_string(tree, "compatible", "arm,armv8") != 0) { return -1; }
-        if (adt_u32(tree, "timebase-frequency", PA1Q_TIMEBASE) != 0) { return -1; }
+        if (adt_string(tree, "compatible", soc->cpu_compatible) != 0) { return -1; }
+        if (adt_u32(tree, "timebase-frequency", soc->timebase) != 0) { return -1; }
         if (adt_end(tree) != 0) { return -1; }
     }
     return adt_end(tree);
 }
 
-static int arm_io(struct adt_builder *tree) {
+static int psci(struct adt_builder *tree) {
+    if (adt_begin(tree, "psci") != 0) { return -1; }
+    if (adt_string(tree, "method", "smc") != 0) { return -1; }
+    if (adt_string(tree, "compatible", "arm,psci-1.0") != 0) { return -1; }
+    return adt_end(tree);
+}
+
+static int arm_io(struct adt_builder *tree, const struct pa1q_adt_soc *soc) {
     // The 13T shipped these three u64s, not a 2/2-cell tuple: child base,
     // parent base, span. XNU's ArmDTPlatform read them and booted, so the
     // shape below is the measured one, not an inference from the cell counts.
@@ -131,19 +148,19 @@ static int arm_io(struct adt_builder *tree) {
 
     write_u32(ranges + 0, 0);
     write_u32(ranges + 4, 0);
-    write_u32(ranges + 8, (uint32_t)PA1Q_GIC_BASE);
-    write_u32(ranges + 12, (uint32_t)(PA1Q_GIC_BASE >> 32));
-    write_u32(ranges + 16, (uint32_t)(PA1Q_GICR_BASE + PA1Q_GICR_SIZE - PA1Q_GIC_BASE));
-    write_u32(ranges + 20, (uint32_t)((PA1Q_GICR_BASE + PA1Q_GICR_SIZE - PA1Q_GIC_BASE) >> 32));
+    write_u32(ranges + 8, (uint32_t)soc->gic_base);
+    write_u32(ranges + 12, (uint32_t)(soc->gic_base >> 32));
+    write_u32(ranges + 16, (uint32_t)(soc->gicr_base + soc->gicr_size - soc->gic_base));
+    write_u32(ranges + 20, (uint32_t)((soc->gicr_base + soc->gicr_size - soc->gic_base) >> 32));
 
     write_u32(reg + 0, 0);
     write_u32(reg + 4, 0);
-    write_u32(reg + 8, (uint32_t)PA1Q_GIC_SIZE);
-    write_u32(reg + 12, (uint32_t)(PA1Q_GIC_SIZE >> 32));
-    write_u32(reg + 16, (uint32_t)(PA1Q_GICR_BASE - PA1Q_GIC_BASE));
-    write_u32(reg + 20, (uint32_t)((PA1Q_GICR_BASE - PA1Q_GIC_BASE) >> 32));
-    write_u32(reg + 24, (uint32_t)PA1Q_GICR_SIZE);
-    write_u32(reg + 28, (uint32_t)(PA1Q_GICR_SIZE >> 32));
+    write_u32(reg + 8, (uint32_t)soc->gic_size);
+    write_u32(reg + 12, (uint32_t)(soc->gic_size >> 32));
+    write_u32(reg + 16, (uint32_t)(soc->gicr_base - soc->gic_base));
+    write_u32(reg + 20, (uint32_t)((soc->gicr_base - soc->gic_base) >> 32));
+    write_u32(reg + 24, (uint32_t)soc->gicr_size);
+    write_u32(reg + 28, (uint32_t)(soc->gicr_size >> 32));
 
     if (adt_begin(tree, "arm-io") != 0) { return -1; }
     if (adt_string(tree, "device_type", "arm-io") != 0) { return -1; }
@@ -153,7 +170,7 @@ static int arm_io(struct adt_builder *tree) {
     if (adt_begin(tree, "intc") != 0) { return -1; }
     if (adt_string(tree, "compatible", "arm,gic-v3") != 0) { return -1; }
     if (adt_prop(tree, "reg", reg, sizeof(reg)) != 0) { return -1; }
-    if (adt_u64(tree, "redistributor-stride", PA1Q_GICR_STRIDE) != 0) { return -1; }
+    if (adt_u64(tree, "redistributor-stride", soc->gicr_stride) != 0) { return -1; }
     if (adt_end(tree) != 0) { return -1; }
     return adt_end(tree);
 }
@@ -168,6 +185,7 @@ static int product(struct adt_builder *tree, const char *name) {
 int pa1q_adt_build(uint8_t *buffer, uint64_t size,
                    const struct pa1q_adt_params *params, uint64_t *written) {
     struct adt_builder tree;
+    const struct pa1q_adt_soc *params_soc;
     uint8_t bank[PA1Q_NVRAM_BYTES];
     const char *model;
     const char *name;
@@ -193,8 +211,12 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) { return -1; }
 
     if (chosen(&tree, params, bank) != 0) { return -1; }
-    if (cpus(&tree, params->cpu_count) != 0) { return -1; }
-    if (arm_io(&tree) != 0) { return -1; }
+    if (params->soc == 0) { params_soc = pa1q_adt_default_soc(); }
+    else { params_soc = params->soc; }
+
+    if (cpus(&tree, params->cpu_count, params_soc) != 0) { return -1; }
+    if (params_soc->psci && psci(&tree) != 0) { return -1; }
+    if (arm_io(&tree, params_soc) != 0) { return -1; }
 
     // XNU finds its embedded panic log through the pram node's reg[0]. iBoot
     // fills it in on Apple hardware; here the caller names the region.
