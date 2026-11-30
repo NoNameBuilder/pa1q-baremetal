@@ -109,6 +109,24 @@ mmu_on:
     str     x1, [x0, #8]
     str     x1, [x0, #16]           // the same RAM again at 0x80000000
 
+    // The window's own 1 GiB block, at whatever address the layout chose. The
+    // stub is entered through its physical address while the MMU is still on,
+    // so a window outside the two blocks above must be mapped or the first
+    // stub instruction is a translation fault. WINDOW_VA is a block base here
+    // (the layout aligns the window), so the table entry is its own address
+    // with the same Normal WB attributes.
+    ldr     x1, =WINDOW_VA
+    ldr     x3, =0x3fffffff
+    bic     x1, x1, x3
+    ldr     x4, =0x705
+    orr     x1, x1, x4
+    lsr     x2, x1, #30
+    and     x2, x2, #0x1ff
+    cmp     x2, #2                  // 0x0..0x80000000 are already identity
+    b.lo    9f
+    str     x1, [x0, x2, lsl #3]
+9:
+
     ldr     x1, =0xFF00             // MAIR: 0 = Device nGnRnE, 1 = Normal WB
     msr     mair_el1, x1
     ldr     x1, =0x803519           // T0SZ 25 (39-bit), WB/WB, inner, 4K, EPD1

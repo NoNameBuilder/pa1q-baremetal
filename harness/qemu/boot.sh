@@ -36,7 +36,10 @@ cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
-boot_seconds=${BOOT_SECONDS:-30}
+# The dump is taken after the boot has settled. 30 s lands while the kernel is
+# still waiting on its root media, and the console paints a line per kprintf, so
+# the row check reads a half-painted screen; past that wait it keeps painting.
+boot_seconds=${BOOT_SECONDS:-45}
 smp=${SMP:-8}
 adt_cpus=${ADT_CPUS:-$smp}
 cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
@@ -44,6 +47,12 @@ video_pa=${VIDEO_PA:-0x50000000}
 keep=${KEEP:-0}
 panic_pa=${PANIC_PA:-0x51000000}
 panic_size=0x80000
+# Where the window lands. The phone's window sits at 0xae0c4000, past the 32-bit
+# boundary; QEMU RAM starts at 0x40000000 and is contiguous, so a window at
+# 0x100000000 tests the same wide-PA arithmetic with WINDOW_SIZE as the claim.
+window_base=${WINDOW_BASE:-0x60000000}
+window_size=${WINDOW_SIZE:-0x4000000}
+qemu_mem=${QEMU_MEM:-1024}
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
@@ -85,8 +94,6 @@ if running != 1 or waiting != cpus - 1:
     sys.exit(1)
 PY
 
-window_base=0x60000000
-window_size=0x4000000
 if [ "$video_pa" != 0 ]; then
     export PA1Q_VIDEO=$video_pa
 fi
@@ -112,7 +119,7 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
 # writes the file relative to its own cwd, and its HMP parser trips over an
 # unquoted path, so the path is absolute and quoted.
 "$qemu" -M virt,virtualization=on,secure=off,gic-version=3 \
-    -accel tcg -cpu cortex-a710 -m 1024 -smp "$smp" \
+    -accel tcg -cpu cortex-a710 -m "$qemu_mem" -smp "$smp" \
     -display none -monitor "unix:$work/mon,server,nowait" -nic none -no-reboot \
     -serial "file:$work/serial.log" -d int -D "$work/trace.log" \
     -kernel "$work/host.elf" \
@@ -122,10 +129,12 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
     > "$work/qemu.stderr" 2>&1 &
 pid=$!
 
-python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" "$panic_pa" "$panic_size" <<'PY'
+python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" "$panic_pa" "$panic_size" \
+    "$window_base" <<'PY'
 import os, socket, sys, time
-work, seconds, need, video_pa, panic_pa, panic_size = (sys.argv[1], float(sys.argv[2]),
-    int(sys.argv[3], 0), int(sys.argv[4], 0), int(sys.argv[5], 0), int(sys.argv[6], 0))
+work, seconds, need, video_pa, panic_pa, panic_size, window_base = (sys.argv[1],
+    float(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4], 0), int(sys.argv[5], 0),
+    int(sys.argv[6], 0), int(sys.argv[7], 0))
 time.sleep(seconds)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(os.path.join(work, 'mon'))
@@ -141,7 +150,7 @@ def command(line):
         data += chunk
     return data.decode('latin1', 'replace')
 
-command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
+command('pmemsave %#x %#x "%s"' % (window_base, need, os.path.join(work, 'dump.bin')))
 if video_pa:
     command('pmemsave %#x %#x "%s"' % (video_pa, 0x200000, os.path.join(work, 'video.bin')))
 command('pmemsave %#x %#x "%s"' % (panic_pa, panic_size, os.path.join(work, 'panic.bin')))

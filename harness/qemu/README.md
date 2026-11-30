@@ -76,3 +76,14 @@ instead: one boot CPU and seven waiting, `arm,armv8` CPUs, no
 `clock-frequency`, AIC-free GICv3 with `redistributor-stride`, PSCI over SMC.
 `ADT_FILE` boots that tree through `boot.sh`. It reaches BSD, so the phone's
 tree shape is not what stops the phone.
+
+`WINDOW_BASE`, `WINDOW_SIZE` and `QEMU_MEM` move the window and the guest RAM
+under it. The phone's window is at `0xae0c4000` with a 256 MiB claim, so the
+two inputs a boot_args audit names as phone-only can be reproduced directly:
+`WINDOW_BASE=0xae000000 WINDOW_SIZE=0x10000000 QEMU_MEM=4096` reaches BSD.
+Neither the address class nor the 256 MiB size is what stops the phone.
+
+Above 4 GiB the payload does not start: the stub runs, then the kernel faults
+before it sets VBAR_EL1, so the trace is an undefined-instruction loop at
+`0x200` and the dump has no log. That build cannot start there; the phone's
+window is below 4 GiB, so it stays a harness limit, not a target.
