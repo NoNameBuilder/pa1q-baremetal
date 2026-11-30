@@ -4,6 +4,7 @@
 #include "adt.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static const char default_model[] = "Samsung Galaxy S25 (SM-S931B)";
 static const char default_product[] = "SM-S931B";
@@ -66,17 +67,19 @@ static int memory_size_valid(uint64_t size) {
 static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params,
                   const uint8_t *bank) {
     static const uint8_t empty_pair[16] = { 0 };
+    uint32_t nvram_size = params->nvram_size != 0 ? params->nvram_size
+                                                  : PA1Q_NVRAM_BYTES;
 
     if (adt_begin(tree, "chosen") != 0) { return -1; }
     if (adt_prop(tree, "random-seed", params->random_seed, PA1Q_SEED_BYTES) != 0) { return -1; }
-    if (adt_u32(tree, "nvram-bank-size", PA1Q_NVRAM_BYTES) != 0) { return -1; }
+    if (adt_u32(tree, "nvram-bank-size", nvram_size) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-count", 1) != 0) { return -1; }
     if (adt_u32(tree, "nvram-current-bank", 0) != 0) { return -1; }
     if (adt_prop(tree, "nvram-proxy-data", bank, PA1Q_NVRAM_BYTES) != 0) { return -1; }
     if (adt_string(tree, "osenvironment", "main") != 0) { return -1; }
     if (adt_string(tree, "crypto-hash-method", "sha2-384") != 0) { return -1; }
-    if (adt_u64(tree, "dram-base", 0) != 0) { return -1; }
-    if (adt_u64(tree, "dram-size", 0) != 0) { return -1; }
+    if (adt_u64(tree, "dram-base", params->dram_base) != 0) { return -1; }
+    if (adt_u64(tree, "dram-size", params->dram_size) != 0) { return -1; }
     if (adt_u64(tree, "darwinboot-memory-size", params->memory_size) != 0) { return -1; }
     if (params->panic_log) {
         if (adt_u32(tree, "embedded-panic-log-size",
@@ -104,10 +107,24 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
 static const struct pa1q_adt_soc phone_soc = {
     PA1Q_GIC_BASE, PA1Q_GIC_SIZE, PA1Q_GICR_BASE, PA1Q_GICR_SIZE,
     PA1Q_GICR_STRIDE, PA1Q_TIMEBASE, 0, "arm,armv8",
+    0, 0x00280000ull, 1,
+};
+
+// QEMU virt's own numbers, from its `-machine virt,dumpdtb=`. The node shape is
+// still the phone's; only the interrupt controller, timer and PSCI conduit move,
+// so a host boot exercises the platform the phone will run.
+static const struct pa1q_adt_soc qemu_soc = {
+    0x08000000ull, 0x00010000ull, 0x080a0000ull, 0x00f60000ull,
+    0x00020000ull, 62500000u, 1, "arm,cortex-a710",
+    1000000000u, 0x04000000ull, 0,
 };
 
 const struct pa1q_adt_soc *pa1q_adt_default_soc(void) {
     return &phone_soc;
+}
+
+const struct pa1q_adt_soc *pa1q_adt_qemu_soc(void) {
+    return &qemu_soc;
 }
 
 static int cpus(struct adt_builder *tree, uint32_t count,
@@ -127,6 +144,9 @@ static int cpus(struct adt_builder *tree, uint32_t count,
         if (adt_string(tree, "device_type", "cpu") != 0) { return -1; }
         if (adt_string(tree, "compatible", soc->cpu_compatible) != 0) { return -1; }
         if (adt_u32(tree, "timebase-frequency", soc->timebase) != 0) { return -1; }
+        if (soc->clock != 0 && adt_u32(tree, "clock-frequency", soc->clock) != 0) {
+            return -1;
+        }
         if (adt_end(tree) != 0) { return -1; }
     }
     return adt_end(tree);
@@ -150,8 +170,8 @@ static int arm_io(struct adt_builder *tree, const struct pa1q_adt_soc *soc) {
     write_u32(ranges + 4, 0);
     write_u32(ranges + 8, (uint32_t)soc->gic_base);
     write_u32(ranges + 12, (uint32_t)(soc->gic_base >> 32));
-    write_u32(ranges + 16, (uint32_t)(soc->gicr_base + soc->gicr_size - soc->gic_base));
-    write_u32(ranges + 20, (uint32_t)((soc->gicr_base + soc->gicr_size - soc->gic_base) >> 32));
+    write_u32(ranges + 16, (uint32_t)soc->arm_io_size);
+    write_u32(ranges + 20, (uint32_t)(soc->arm_io_size >> 32));
 
     write_u32(reg + 0, 0);
     write_u32(reg + 4, 0);
@@ -175,15 +195,18 @@ static int arm_io(struct adt_builder *tree, const struct pa1q_adt_soc *soc) {
     // interrupt is ever mapped.
     if (adt_string(tree, "interrupt-controller", "master") != 0) { return -1; }
     if (adt_prop(tree, "reg", reg, sizeof(reg)) != 0) { return -1; }
-    if (adt_u64(tree, "redistributor-stride", soc->gicr_stride) != 0) { return -1; }
+    if (soc->redistributor_stride &&
+        adt_u64(tree, "redistributor-stride", soc->gicr_stride) != 0) {
+        return -1;
+    }
     if (adt_end(tree) != 0) { return -1; }
     return adt_end(tree);
 }
 
-static int product(struct adt_builder *tree, const char *name) {
+static int product(struct adt_builder *tree, const char *name, const char *model) {
     if (adt_begin(tree, "product") != 0) { return -1; }
     if (adt_string(tree, "product-name", name) != 0) { return -1; }
-    if (adt_string(tree, "model", name) != 0) { return -1; }
+    if (adt_string(tree, "model", model) != 0) { return -1; }
     return adt_end(tree);
 }
 
@@ -212,8 +235,12 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
     if (adt_string(&tree, "model", model) != 0) { return -1; }
-    // One property, two NUL-terminated strings, as Apple's trees carry them.
-    if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) { return -1; }
+    if (params->compatible != 0) {
+        if (adt_prop(&tree, "compatible", params->compatible,
+                     (uint32_t)strlen(params->compatible) + 1) != 0) { return -1; }
+    } else if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) {
+        return -1;
+    }
 
     if (chosen(&tree, params, bank) != 0) { return -1; }
     if (params->soc == 0) { params_soc = pa1q_adt_default_soc(); }
@@ -236,13 +263,20 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     }
 
     if (adt_begin(&tree, "defaults") != 0) { return -1; }
-    if (adt_u32(&tree, "sleep-disabled", 1) != 0) { return -1; }
+    if (params->vmm_present) {
+        if (adt_u32(&tree, "vmm-present", 1) != 0) { return -1; }
+    } else if (adt_u32(&tree, "sleep-disabled", 1) != 0) {
+        return -1;
+    }
     if (adt_end(&tree) != 0) { return -1; }
 
     if (adt_begin(&tree, "options") != 0) { return -1; }
     if (adt_end(&tree) != 0) { return -1; }
 
-    if (product(&tree, name) != 0) { return -1; }
+    if (product(&tree, name,
+                params->product_model != 0 ? params->product_model : name) != 0) {
+        return -1;
+    }
     if (adt_end(&tree) != 0) { return -1; }
 
     *written = adt_size(&tree);

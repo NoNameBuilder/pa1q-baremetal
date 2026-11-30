@@ -52,14 +52,9 @@ static int parse_size(const char *text, uint64_t *value) {
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
 }
 
-// The same tree shape on a machine that has models for these addresses. Only
-// the interrupt controller, the timer and the PSCI conduit move; every property
-// the phone tree carries stays, so a host boot exercises the phone's shape.
-static const struct pa1q_adt_soc qemu_soc = {
-    0x08000000ull, 0x00010000ull, 0x080a0000ull, 0x00f60000ull,
-    0x00020000ull, 62500000u, 1, "arm,cortex-a710",
-};
-
+// The same tree shape on a machine that has models for these addresses. The
+// numbers live with the builder (pa1q_adt_qemu_soc) so the QEMU harness and this
+// tool cannot drift apart.
 static void usage(void) {
     fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] "
                     "[--trust] [--ramdisk [--packed]] [--seed HEX128] [--random] "
@@ -100,7 +95,7 @@ int main(int argc, char **argv) {
             const char *name = argv[++index];
 
             if (strcmp(name, "qemu") == 0) {
-                params.soc = &qemu_soc;
+                params.soc = pa1q_adt_qemu_soc();
             } else if (strcmp(name, "pa1q") == 0) {
                 params.soc = 0;
             } else {

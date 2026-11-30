@@ -35,6 +35,9 @@ struct pa1q_adt_soc {
     uint32_t timebase;
     int psci;                    // emit /psci with method = "smc"
     const char *cpu_compatible;  // default "arm,armv8"
+    uint32_t clock;              // per-CPU clock-frequency, 0 omits it
+    uint64_t arm_io_size;        // arm-io ranges span
+    int redistributor_stride;    // emit intc/redistributor-stride
 };
 
 struct pa1q_adt_params {
@@ -58,9 +61,19 @@ struct pa1q_adt_params {
     uint64_t panic_log_size;
     // 0 keeps the phone's numbers (pa1q_adt_default_soc()).
     const struct pa1q_adt_soc *soc;
+    // The host fixtures below are zero by default, which keeps the phone tree
+    // byte for byte. A guest on a machine whose RAM is not inside the phone's
+    // window, or whose boot contract is not DarwinBoot's, fills them in.
+    const char *compatible;  // single root compatible string; 0 = samsung,pa1q
+    uint32_t nvram_size;     // chosen/nvram-bank-size; 0 = PA1Q_NVRAM_BYTES
+    uint64_t dram_base;      // chosen/dram-base; 0 = the phone's placeholder
+    uint64_t dram_size;      // chosen/dram-size; 0 = the phone's placeholder
+    int vmm_present;         // defaults/vmm-present instead of sleep-disabled
+    const char *product_model; // product/model; 0 = the product name
 };
 
 const struct pa1q_adt_soc *pa1q_adt_default_soc(void);
+const struct pa1q_adt_soc *pa1q_adt_qemu_soc(void);
 
 // Encode into buffer[0..size). Returns 0 and sets *written, or -1 (invalid
 // parameters or the buffer is too small).
