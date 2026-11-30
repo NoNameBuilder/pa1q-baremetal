@@ -67,6 +67,7 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | `PA1Q_PANIC_LOG` | physical address for the embedded panic log (test.sh) |
 | `PANIC_PA` | physical address for the embedded panic log (boot.sh, default 0x51000000) |
 | `NVRAM_SIZE` | bank size written to `chosen` for `boot.sh`; `0` panics in `IONVRAM.cpp:1432` (default 8192) |
+| `BOOT_MPIDR` | affinity written into the tree's running cpu node, as the module does with the live MPIDR (default 0). A value the machine does not run on stops the boot before its first log line: XNU matches MPIDR_EL1 against those nodes |
 
 `PA1Q_ADT` with the phone tree reproduces the phone's first abort: the real
 Qualcomm MMIO has no model on QEMU virt, so the kernel faults before its

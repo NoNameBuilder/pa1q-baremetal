@@ -181,6 +181,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // Mirror the module. XNU matches MPIDR_EL1 against the cpu nodes' "reg", so
+    // BOOT_MPIDR lets a run name a core other than the one QEMU starts: that is
+    // the host-generated tree the phone jump used to hand XNU.
+    {
+        const char *mpidr_env = getenv("BOOT_MPIDR");
+        uint64_t mpidr = 0;
+
+        if (mpidr_env && *mpidr_env && parse_size(mpidr_env, &mpidr) != 0) {
+            fprintf(stderr, "load: bad BOOT_MPIDR\n");
+            return 2;
+        }
+        status = pa1q_adt_set_boot_cpu(adt, adt_size, mpidr);
+        if (status < 0) {
+            fprintf(stderr, "load: the tree names no cpu\n");
+            return 1;
+        }
+        printf("load: boot cpu %d for MPIDR %#llx\n", status,
+               (unsigned long long)mpidr);
+    }
+
     status = pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
                                window_size, window_base, &used, &phys_base);
     if (status != PA1Q_OK) {
