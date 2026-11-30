@@ -1166,8 +1166,9 @@ static void halt(void)
 // kallsyms pointer makes kCFI compare the call site's type against whatever
 // bytes precede the alias and panic: "CFI failure ... target:
 // dcache_clean_inval_poc". The prototype itself is correct (asm/cacheflush.h);
-// __nocfi drops the check for this one call.
-static __nocfi void clean_poc_range(unsigned long start, unsigned long end)
+// __nocfi drops the check for this one call. noinline keeps __nocfi attached:
+// inlined into its kCFI-instrumented caller, the check comes back.
+static __nocfi noinline void clean_poc_range(unsigned long start, unsigned long end)
 {
     clean_poc(start, end);
 }
