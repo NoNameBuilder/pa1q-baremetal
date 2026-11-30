@@ -12,7 +12,7 @@ work=$out/panic-log-test
 rm -rf "$work"
 mkdir -p "$work"
 
-header=165
+header=169
 
 # Octal escapes are the portable way to write arbitrary bytes from printf.
 le32() {
@@ -28,7 +28,8 @@ make_region() {
         le32 $((0x46554e4b))            # magic
         le32 0                          # crc
         le32 5                          # version
-        le32 0                          # flags
+        le32 0                          # flags, low half
+        le32 0                          # flags, high half
         le32 "$offset"                  # log offset
         le32 "${#text}"                 # log length
         le32 0                          # stackshot offset
@@ -53,7 +54,7 @@ echo "$got" | grep -qF "version 5, flags 0x00000000" ||
     { echo "panic-log: FAIL: the header fields did not print" >&2; exit 1; }
 
 # The log after the header, where a real one sits: debug_log_init() starts it at
-# gPanicBase + sizeof(header), which is the same 165.
+# gPanicBase + sizeof(header), which is the same 169.
 make_region "$work/gap.bin" $((header + 64)) "$text"
 got=$("$here"/panic-log.sh "$work/gap.bin")
 echo "$got" | grep -qF "$text" ||

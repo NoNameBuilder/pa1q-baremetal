@@ -13,10 +13,9 @@
 # dump is too small to hold one.
 set -eu
 
-# sizeof(struct embedded_panic_header): magic, crc, version, flags, six
-# offset/length words, the 8-byte x86 union, two 32-byte version strings, the
-# 37-byte boot session UUID, the 8-byte roots bitmap and two extended-log words.
-header=165
+# sizeof(struct embedded_panic_header) as this tree compiles it: packed, with a
+# 64-bit flags word, so the log offset is at 20 rather than 16.
+header=169
 
 usage() {
     echo "usage: $0 PANIC.bin" >&2
@@ -42,13 +41,13 @@ if [ "$magic" != "46554e4b" ]; then
 fi
 
 version=$(u32 8)
-flags=$(u32 12)
-log_offset=$(u32 16)
-log_len=$(u32 20)
-shot_offset=$(u32 24)
-shot_len=$(u32 28)
-other_offset=$(u32 32)
-other_len=$(u32 36)
+flags=$(u32 12)          # the low half of the 64-bit flags word
+log_offset=$(u32 20)
+log_len=$(u32 24)
+shot_offset=$(u32 28)
+shot_len=$(u32 32)
+other_offset=$(u32 36)
+other_len=$(u32 40)
 
 echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
 echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
