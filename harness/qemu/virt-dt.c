@@ -88,10 +88,10 @@ static void nvram_bank(uint8_t *bank) {
 
 static int chosen(struct adt_builder *tree, const uint8_t *seed,
                   const uint8_t *bank, uint64_t memory_size, uint64_t dram_size,
-                  uint64_t panic_log_size) {
+                  uint64_t panic_log_size, uint32_t nvram_size) {
     if (adt_begin(tree, "chosen") != 0) { return -1; }
     if (adt_prop(tree, "random-seed", seed, QEMU_SEED_BYTES) != 0) { return -1; }
-    if (adt_u32(tree, "nvram-bank-size", QEMU_NVRAM_BYTES) != 0) { return -1; }
+    if (adt_u32(tree, "nvram-bank-size", nvram_size) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-count", 1) != 0) { return -1; }
     if (adt_u32(tree, "nvram-current-bank", 0) != 0) { return -1; }
     if (adt_prop(tree, "nvram-proxy-data", bank, QEMU_NVRAM_BYTES) != 0) { return -1; }
@@ -171,6 +171,10 @@ static int arm_io(struct adt_builder *tree) {
     if (adt_prop(tree, "ranges", ranges, sizeof(ranges)) != 0) { return -1; }
     if (adt_begin(tree, "intc") != 0) { return -1; }
     if (adt_string(tree, "compatible", "arm,gic-v3") != 0) { return -1; }
+    // The same lookup XNU makes on the phone: property name "interrupt-controller",
+    // value "master". QEMU boots without it, but then gPicBase is never mapped and
+    // the harness would not exercise the path the phone takes.
+    if (adt_string(tree, "interrupt-controller", "master") != 0) { return -1; }
     if (adt_prop(tree, "reg", reg, sizeof(reg)) != 0) { return -1; }
     if (adt_end(tree) != 0) { return -1; } // intc
     return adt_end(tree);                  // arm-io
@@ -218,7 +222,8 @@ static int pram(struct adt_builder *tree, uint64_t address, uint64_t size) {
 static void usage(void) {
     fprintf(stderr, "usage: virt-dt --output FILE [--memory SIZE] "
                     "[--dram-size SIZE] [--cpus COUNT] [--seed HEX128] "
-                    "[--panic-log ADDR] [--panic-log-size SIZE]\n");
+                    "[--panic-log ADDR] [--panic-log-size SIZE] "
+                    "[--nvram-size SIZE]\n");
 }
 
 int main(int argc, char **argv) {
@@ -229,6 +234,11 @@ int main(int argc, char **argv) {
     uint64_t panic_log = 0;
     uint64_t panic_log_size = 0;
     uint32_t cpu_count = 1;
+    // Deliberate fault: a zero bank size makes IODTNVRAM::initImageFormat panic
+    // after boot_progress_start. With a framebuffer the panic screen is painted
+    // and boot_progress_panic halts; VIDEO_PA=0 leaves the embedded log as the
+    // only channel. See harness/qemu/out/panic-channels/README.md.
+    uint32_t nvram_size = QEMU_NVRAM_BYTES;
     uint8_t seed[QEMU_SEED_BYTES];
     uint8_t bank[QEMU_NVRAM_BYTES];
     struct adt_builder tree;
@@ -257,6 +267,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cpu_count = (uint32_t)value;
+        } else if (strcmp(argv[index], "--nvram-size") == 0 && index + 1 < argc) {
+            nvram_size = (uint32_t)strtoull(argv[++index], NULL, 0);
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
         } else if (strcmp(argv[index], "--panic-log") == 0 && index + 1 < argc) {
@@ -313,7 +325,7 @@ int main(int argc, char **argv) {
     STEP(adt_begin(&tree, "device-tree"));
     STEP(adt_string(&tree, "model", "qemu-entry-fixture"));
     STEP(adt_string(&tree, "compatible", "linux,dummy-virt"));
-    STEP(chosen(&tree, seed, bank, memory_size, dram_size, panic_log_size));
+    STEP(chosen(&tree, seed, bank, memory_size, dram_size, panic_log_size, nvram_size));
     STEP(cpus(&tree, cpu_count));
     STEP(psci(&tree));
     STEP(arm_io(&tree));

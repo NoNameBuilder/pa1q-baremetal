@@ -169,6 +169,11 @@ static int arm_io(struct adt_builder *tree, const struct pa1q_adt_soc *soc) {
     if (adt_prop(tree, "ranges", ranges, sizeof(ranges)) != 0) { return -1; }
     if (adt_begin(tree, "intc") != 0) { return -1; }
     if (adt_string(tree, "compatible", "arm,gic-v3") != 0) { return -1; }
+    // pe_arm_map_interrupt_controller() finds the GIC by looking for a property
+    // named "interrupt-controller" with the value "master", not by compatible
+    // (pexpert/arm/pe_identify_machine.c). Without it gPicBase stays 0 and no
+    // interrupt is ever mapped.
+    if (adt_string(tree, "interrupt-controller", "master") != 0) { return -1; }
     if (adt_prop(tree, "reg", reg, sizeof(reg)) != 0) { return -1; }
     if (adt_u64(tree, "redistributor-stride", soc->gicr_stride) != 0) { return -1; }
     if (adt_end(tree) != 0) { return -1; }

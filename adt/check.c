@@ -279,6 +279,8 @@ static void check_tree(void) {
           0x00040000ull, "GIC redistributor stride");
     CHECK(string_is(property(&tree, ROOT "/arm-io/intc", "compatible"), "arm,gic-v3"),
           "GIC compatible");
+    CHECK(string_is(property(&tree, ROOT "/arm-io/intc", "interrupt-controller"), "master"),
+          "GIC is the master interrupt controller, the property XNU scans for");
 
     CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "SM-S931B"),
           "product name");
