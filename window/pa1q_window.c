@@ -307,6 +307,91 @@ int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out) {
     return PA1Q_OK;
 }
 
+// XNU builds its CPU topology from each cpu node's "reg" and matches it against
+// MPIDR_EL1: ml_readprop(child, "reg") and ml_get_cpu_number() in
+// osfmk/arm64/machine_routines.c, and ml_get_cpu_number_local() asserts when the
+// core it runs on is not in that list. iBoot writes the tree from the core that
+// is executing; a tree generated on the host names core 0, and a jump from any
+// other core leaves XNU without a match. "running" and "waiting" are both seven
+// letters plus NUL, so the fix is a copy in place and nothing moves.
+//
+// The first cpu node is used when no node names this core, and its "reg" is
+// overwritten as well: from then on the running node is the core that runs.
+#define PA1Q_ADT_MAX_CPUS 64
+
+struct pa1q_cpu_slot {
+    uint8_t *reg;
+    uint8_t *state;
+};
+
+static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
+                    struct pa1q_cpu_slot *slots, uint32_t *count) {
+    uint32_t properties;
+    uint32_t children;
+    uint8_t *reg = 0;
+    uint8_t *state = 0;
+    uint8_t *type = 0;
+    uint32_t type_length = 0;
+
+    if (*offset > size || size - *offset < 8) { return -1; }
+    properties = rd32(data + *offset);
+    children = rd32(data + *offset + 4);
+    *offset += 8;
+    for (uint32_t index = 0; index < properties; index++) {
+        uint8_t *field;
+        uint32_t length;
+
+        if (size - *offset < 36) { return -1; }
+        field = data + *offset;
+        length = rd32(field + 32);
+        if ((uint64_t)length > size - *offset - 36) { return -1; }
+        if (field_is(field, "reg") && length == 4) { reg = field + 36; }
+        if (field_is(field, "state") && length == 8) { state = field + 36; }
+        if (field_is(field, "device_type")) { type = field + 36; type_length = length; }
+        *offset += 36 + ((length + 3u) & ~3u);
+    }
+    if (type != 0 && type_length >= 4 && type[0] == 'c' && type[1] == 'p' &&
+        type[2] == 'u' && type[3] == 0 && reg != 0 && state != 0 &&
+        *count < PA1Q_ADT_MAX_CPUS) {
+        slots[*count].reg = reg;
+        slots[*count].state = state;
+        (*count)++;
+    }
+    for (uint32_t index = 0; index < children; index++) {
+        if (cpu_walk(data, size, offset, slots, count) != 0) { return -1; }
+    }
+    return 0;
+}
+
+int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr) {
+    static const uint8_t running[8] = {'r', 'u', 'n', 'n', 'i', 'n', 'g', 0};
+    static const uint8_t waiting[8] = {'w', 'a', 'i', 't', 'i', 'n', 'g', 0};
+    struct pa1q_cpu_slot slots[PA1Q_ADT_MAX_CPUS];
+    uint64_t offset = 0;
+    uint32_t count = 0;
+    uint32_t boot = 0;
+    int found = 0;
+
+    if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
+    mpidr &= 0x00ffffffull; // AFF2 | AFF1 | AFF0
+    if (cpu_walk(adt, size, &offset, slots, &count) != 0 || offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    if (count == 0) { return PA1Q_ERR_ADT; }
+    for (uint32_t index = 0; index < count; index++) {
+        if (rd32(slots[index].reg) == (uint32_t)mpidr) {
+            boot = index;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) { wr32(slots[0].reg, (uint32_t)mpidr); }
+    for (uint32_t index = 0; index < count; index++) {
+        copy(slots[index].state, index == boot ? running : waiting, 8);
+    }
+    return (int)boot;
+}
+
 static int window_size_valid(uint64_t size) {
     return size >= PA1Q_MIN_WINDOW && size <= PA1Q_MAX_WINDOW && (size & (PA1Q_BLOCK - 1)) == 0;
 }

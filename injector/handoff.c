@@ -1477,6 +1477,25 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    // XNU's CPU topology comes from these nodes and is matched against
+    // MPIDR_EL1. A tree generated on the host names core 0, but this module can
+    // run on any core, and ml_get_cpu_number_local() asserts when the core it
+    // runs on is not in the list. Mark the core that is running as the boot CPU.
+    {
+        uint64_t mpidr;
+        int boot_cpu;
+
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+        boot_cpu = pa1q_adt_set_boot_cpu(adt, adt_len, mpidr);
+        if (boot_cpu < 0) {
+            pr_err("pa1q: the device tree names no cpu\n");
+            status = -EINVAL;
+            goto out;
+        }
+        pr_info("pa1q: boot cpu %d for MPIDR %llx\n", boot_cpu,
+                (unsigned long long)mpidr);
+    }
+
     size = declarations.has_window_size ? declarations.window_size : PA1Q_DEFAULT_WINDOW;
     start = (uint64_t)memstart_addr;
     end = 0;

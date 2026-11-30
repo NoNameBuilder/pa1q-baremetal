@@ -1,0 +1,139 @@
+// Host test for pa1q_adt_set_boot_cpu(): the tree the injector stages must name
+// the core that is actually running as "running", because XNU's
+// ml_get_cpu_number_local() asserts when MPIDR_EL1 is not in the topology built
+// from the cpu nodes' "reg".
+#include <stdio.h>
+#include <string.h>
+
+#include "pa1q_window.h"
+#include "pa1q_adt.h"
+
+static int failures;
+
+#define CHECK(condition)                                            \
+    do {                                                            \
+        if (!(condition)) {                                         \
+            fprintf(stderr, "boot-cpu: FAIL: %s\n", #condition);    \
+            failures++;                                             \
+        }                                                           \
+    } while (0)
+
+// A second, independent reader of the same bytes: it reports each cpu node's
+// "reg" and whether its "state" says running. The test must not trust the code
+// it is testing to say what it did.
+struct cpu {
+    uint32_t reg;
+    int running;
+};
+
+static uint32_t rd32(const uint8_t *at) {
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) | ((uint32_t)at[2] << 16) |
+           ((uint32_t)at[3] << 24);
+}
+
+static int field_is(const uint8_t *name32, const char *name) {
+    for (uint32_t index = 0; index < 32; index++) {
+        if (name[index] == 0) { return name32[index] == 0; }
+        if (name32[index] != (uint8_t)name[index]) { return 0; }
+    }
+    return 0;
+}
+
+static int walk(const uint8_t *data, uint64_t size, uint64_t *offset,
+                struct cpu *cpus, uint32_t *count) {
+    uint32_t properties;
+    uint32_t children;
+    const uint8_t *reg = 0;
+    const uint8_t *state = 0;
+    int is_cpu = 0;
+
+    if (*offset > size || size - *offset < 8) { return -1; }
+    properties = rd32(data + *offset);
+    children = rd32(data + *offset + 4);
+    *offset += 8;
+    for (uint32_t index = 0; index < properties; index++) {
+        const uint8_t *field;
+        uint32_t length;
+
+        if (size - *offset < 36) { return -1; }
+        field = data + *offset;
+        length = rd32(field + 32);
+        if ((uint64_t)length > size - *offset - 36) { return -1; }
+        if (field_is(field, "reg") && length == 4) { reg = field + 36; }
+        if (field_is(field, "state") && length == 8) { state = field + 36; }
+        if (field_is(field, "device_type") && length >= 4 &&
+            memcmp(field + 36, "cpu", 4) == 0) {
+            is_cpu = 1;
+        }
+        *offset += 36 + ((length + 3u) & ~3u);
+    }
+    if (is_cpu && reg != 0 && state != 0 && *count < 64) {
+        cpus[*count].reg = rd32(reg);
+        cpus[*count].running = memcmp(state, "running", 8) == 0;
+        (*count)++;
+    }
+    for (uint32_t index = 0; index < children; index++) {
+        if (walk(data, size, offset, cpus, count) != 0) { return -1; }
+    }
+    return 0;
+}
+
+static uint32_t running_reg(const uint8_t *tree, uint64_t size, uint32_t *running_count) {
+    struct cpu cpus[64];
+    uint32_t count = 0;
+    uint64_t offset = 0;
+    uint32_t reg = 0;
+
+    *running_count = 0;
+    if (walk(tree, size, &offset, cpus, &count) != 0) { return 0xffffffffu; }
+    for (uint32_t index = 0; index < count; index++) {
+        if (cpus[index].running) {
+            (*running_count)++;
+            reg = cpus[index].reg;
+        }
+    }
+    return reg;
+}
+
+int main(void) {
+    uint8_t seed[PA1Q_SEED_BYTES];
+    uint8_t tree[65536];
+    struct pa1q_adt_params params;
+    struct pa1q_adt declarations;
+    uint64_t size = 0;
+    uint32_t running;
+
+    memset(seed, 7, sizeof(seed));
+    memset(&params, 0, sizeof(params));
+    params.memory_size = 0x10000000;
+    params.random_seed = seed;
+    params.cpu_count = 8;
+
+    // A core the tree already names: that node runs, the rest wait.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 3) == 3);
+    CHECK(running_reg(tree, size, &running) == 3);
+    CHECK(running == 1);
+    CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
+
+    // A core it does not name: the first node takes the identity, so the match
+    // is still unique and the tree still scans.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 0);
+    CHECK(running_reg(tree, size, &running) == 0x300);
+    CHECK(running == 1);
+    CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
+
+    // Repeating the call is idempotent.
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 0);
+    CHECK(running_reg(tree, size, &running) == 0x300);
+    CHECK(running == 1);
+
+    // A tree cut short is refused, not patched into something invalid.
+    CHECK(pa1q_adt_set_boot_cpu(tree, size - 4, 0) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_boot_cpu(0, size, 0) == PA1Q_ERR_ADT);
+
+    if (failures != 0) { return 1; }
+    printf("boot-cpu: pass\n");
+    return 0;
+}

@@ -23,11 +23,15 @@ mkdir -p "$out"
     -o "$out/video-check" "$here/pa1q_video.c" "$here/video-check.c"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/screen-check" "$here/pa1q_screen.c" "$here/check-screen.c"
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" -I"$here/../adt" \
+    -o "$out/boot-cpu-check" "$here/pa1q_window.c" "$here/check-boot-cpu.c" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c"
 
 "$out/window-check"
 "$out/map-check"
 "$out/video-check"
 "$out/screen-check"
+"$out/boot-cpu-check"
 
 # The same checks under ASan/UBSan. These parsers run in the kernel on the
 # phone, where an out-of-bounds read is an oops, so a host build that can see

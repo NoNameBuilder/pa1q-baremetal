@@ -107,6 +107,13 @@ struct pa1q_exclude {
 int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *kernel);
 int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
 
+// Point the tree's running CPU at the core that is executing, so XNU's
+// ml_get_cpu_number() finds MPIDR_EL1 in the topology the tree describes. The
+// state strings keep their length, so the buffer does not move. Returns the
+// index of the node marked "running", or PA1Q_ERR_ADT when the tree has no cpu
+// node. Call it on the copy that is about to become boot_args' tree.
+int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr);
+
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to
 // ask: this is how the injector stays out of its own way.
