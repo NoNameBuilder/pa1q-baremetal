@@ -64,6 +64,8 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | `PA1Q_CPUS` | CPU count in the generated ADT and `-smp` (default 1) |
 | `PA1Q_ADT` | use an existing ADT instead of the generated virt one |
 | `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |
+| `PA1Q_PANIC_LOG` | physical address for the embedded panic log (test.sh) |
+| `PANIC_PA` | physical address for the embedded panic log (boot.sh, default 0x51000000) |
 
 `PA1Q_ADT` with the phone tree reproduces the phone's first abort: the real
 Qualcomm MMIO has no model on QEMU virt, so the kernel faults before its

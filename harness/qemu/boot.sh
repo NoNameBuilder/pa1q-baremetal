@@ -20,7 +20,8 @@
 #
 # Environment: BOOT_SECONDS (30), SMP (8), ADT_CPUS (SMP), CMDLINE
 # ("-v serial=0 debug=0x14e"), VIDEO_PA (0x50000000; 0 disables the framebuffer
-# test) and KEEP (0; 1 keeps the dump and the logs).
+# test), PANIC_PA (0x51000000, the embedded panic log) and KEEP (0; 1 keeps the
+# dump and the logs).
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler,
 # qemu-system-aarch64 and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
@@ -40,6 +41,8 @@ adt_cpus=${ADT_CPUS:-$smp}
 cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
 video_pa=${VIDEO_PA:-0x50000000}
 keep=${KEEP:-0}
+panic_pa=${PANIC_PA:-0x51000000}
+panic_size=0x80000
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
@@ -59,8 +62,12 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 "$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c" \
     "$root/window/pa1q_video.c"
 "$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
+# The embedded panic log is the read-back channel the phone lacks: XNU writes
+# the panic text there, and the region survives a reboot.
 "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
-    --cpus "$adt_cpus"
+    --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size"
+# LE 0x46554E4B, so the kernel prints its previous-panic warning on read.
+printf 'KNUF' > "$work/funk.bin"
 python3 - "$work/virt.adt" "$adt_cpus" <<'PY'
 import sys
 raw = open(sys.argv[1], 'rb').read()
@@ -106,12 +113,14 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
     -kernel "$work/host.elf" \
     -device "loader,file=$work/window-prefix.bin,addr=$WINDOW_BASE,force-raw=on" \
     -device "loader,file=$work/stub.bin,addr=$stub_pa,force-raw=on" \
+    -device "loader,file=$work/funk.bin,addr=$panic_pa,force-raw=on" \
     > "$work/qemu.stderr" 2>&1 &
 pid=$!
 
-python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" <<'PY'
+python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" "$panic_pa" "$panic_size" <<'PY'
 import os, socket, sys, time
-work, seconds, need, video_pa = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4], 0)
+work, seconds, need, video_pa, panic_pa, panic_size = (sys.argv[1], float(sys.argv[2]),
+    int(sys.argv[3], 0), int(sys.argv[4], 0), int(sys.argv[5], 0), int(sys.argv[6], 0))
 time.sleep(seconds)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(os.path.join(work, 'mon'))
@@ -130,12 +139,13 @@ def command(line):
 command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
 if video_pa:
     command('pmemsave %#x %#x "%s"' % (video_pa, 0x200000, os.path.join(work, 'video.bin')))
+command('pmemsave %#x %#x "%s"' % (panic_pa, panic_size, os.path.join(work, 'panic.bin')))
 command('quit')
 PY
 wait "$pid" || true
 
 python3 - "$work" "$video_pa" <<'PY'
-import array, re, sys
+import array, os, re, sys
 work, video_pa = sys.argv[1], int(sys.argv[2], 0)
 raw = open(work + '/dump.bin', 'rb').read()
 starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
@@ -149,6 +159,21 @@ if end < 0:
 log = raw[start:end].decode('latin1', 'replace')
 open(work + '/early.log', 'w').write(log)
 print(log)
+
+# A panic writes its text into the embedded log; when this run panicked, print
+# what the phone-side readback would return.
+region = open(work + '/panic.bin', 'rb').read()
+for needle in (b'Assertion failed', b'panic('):
+    if needle in region:
+        text = region[region.find(needle):]
+        end = text.find(b'\0')
+        if end >= 0:
+            text = text[:end]
+        text = text.decode('latin1', 'replace')
+        open(work + '/panic.log', 'w').write(text)
+        print('qemu-boot: panic log read back from the embedded region:')
+        print(text[:4000])
+        break
 
 required = [
     ('Darwin Kernel Version', 'the kernel printed its banner'),
