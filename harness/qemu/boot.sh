@@ -53,6 +53,12 @@ panic_size=0x80000
 window_base=${WINDOW_BASE:-0x60000000}
 window_size=${WINDOW_SIZE:-0x4000000}
 qemu_mem=${QEMU_MEM:-1024}
+# NVRAM_SIZE=0 makes IONVRAM::initImageFormat panic (IONVRAM.cpp:1432) after
+# boot_progress_start. With a framebuffer that paints the panic screen and
+# halts inside boot_progress_panic before XNU writes the embedded log; with
+# VIDEO_PA=0 it is headless and the embedded log is the only channel. The run
+# is expected to panic, so the usual pass checks do not apply.
+nvram_size=${NVRAM_SIZE:-}
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
@@ -78,7 +84,8 @@ if [ -n "${ADT_FILE:-}" ]; then
     cp "$ADT_FILE" "$work/virt.adt"
 else
     "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
-        --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size"
+        --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size" \
+        ${nvram_size:+--nvram-size "$nvram_size"}
 fi
 # LE 0x46554E4B, so the kernel prints its previous-panic warning on read.
 printf 'KNUF' > "$work/funk.bin"
@@ -158,9 +165,10 @@ command('quit')
 PY
 wait "$pid" || true
 
-python3 - "$work" "$video_pa" <<'PY'
+python3 - "$work" "$video_pa" "$nvram_size" <<'PY'
 import array, os, re, sys
 work, video_pa = sys.argv[1], int(sys.argv[2], 0)
+nvram_size = sys.argv[3]
 raw = open(work + '/dump.bin', 'rb').read()
 starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
 if not starts:
@@ -188,6 +196,28 @@ for needle in (b'Assertion failed', b'panic('):
         print('qemu-boot: panic log read back from the embedded region:')
         print(text[:4000])
         break
+
+# NVRAM_SIZE=0 is the deliberate panic: the two readback channels are exclusive
+# because a framebuffer makes BootProgress paint and halt, while no framebuffer
+# lets XNU's own panic path fill the log. Assert whichever channel this run has.
+if nvram_size == '0':
+    if video_pa:
+        words = array.array('I')
+        words.frombytes(open(work + '/video.bin', 'rb').read())
+        bands = sum(1 for word in words if word in (0xffff4040, 0xff40ff40, 0xff4080ff))
+        if bands < 12000:
+            print('qemu-boot: FAIL: the deliberate panic did not paint the screen '
+                  '(%d band words)' % bands, file=sys.stderr)
+            sys.exit(1)
+        print('qemu-boot: pass: deliberate panic painted the screen (%d band words)'
+              % bands)
+    else:
+        if b'NVRAM size is 0 bytes' not in region:
+            print('qemu-boot: FAIL: the deliberate panic did not reach the embedded log',
+                  file=sys.stderr)
+            sys.exit(1)
+        print('qemu-boot: pass: deliberate panic text in the embedded log')
+    sys.exit(0)
 
 required = [
     ('Darwin Kernel Version', 'the kernel printed its banner'),

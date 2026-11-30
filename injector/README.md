@@ -245,3 +245,17 @@ probe proved writable and persistent, and neither survives the next jump, so
 `run.sh` fetches both before anything else. The screen needs 630 px to reach the
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
+
+The two channels are exclusive. With a framebuffer, `boot_progress_panic()`
+paints the panic and halts (or resets through ramoops), so XNU never runs
+`SavePanicInfo` and the embedded log stays empty. With no framebuffer the handler
+returns and XNU writes the whole panic -- message, backtrace, assert site -- into
+the log. `--headless` is that run:
+
+```sh
+injector/run.sh --headless   # no framebuffer: the log is the only record
+```
+
+Use it when the screen shows only "panic entry reached" and the message is the
+thing that is missing.
+

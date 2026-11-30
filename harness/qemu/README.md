@@ -66,6 +66,7 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |
 | `PA1Q_PANIC_LOG` | physical address for the embedded panic log (test.sh) |
 | `PANIC_PA` | physical address for the embedded panic log (boot.sh, default 0x51000000) |
+| `NVRAM_SIZE` | bank size written to `chosen` for `boot.sh`; `0` panics in `IONVRAM.cpp:1432` (default 8192) |
 
 `PA1Q_ADT` with the phone tree reproduces the phone's first abort: the real
 Qualcomm MMIO has no model on QEMU virt, so the kernel faults before its
@@ -81,6 +82,22 @@ tree shape is not what stops the phone.
 under it. The phone's window is at `0xae0c4000` with a 256 MiB claim, so the
 two inputs a boot_args audit names as phone-only can be reproduced directly:
 `WINDOW_BASE=0xae000000 WINDOW_SIZE=0x10000000 QEMU_MEM=4096` reaches BSD.
+
+### The two panic channels are exclusive
+
+`NVRAM_SIZE=0` panics in `IONVRAM.cpp` once the screen is up. With a framebuffer
+`BootProgress` paints that panic and halts before XNU reaches `SavePanicInfo`,
+so `panic.bin` stays zero. With `VIDEO_PA=0` the handler returns and the embedded
+log carries the whole panic. `boot.sh` asserts whichever channel the run has:
+
+```sh
+NVRAM_SIZE=0 BOOT_SECONDS=8 ./harness/qemu/boot.sh              # paints the screen
+NVRAM_SIZE=0 VIDEO_PA=0 BOOT_SECONDS=8 ./harness/qemu/boot.sh   # writes the log
+```
+
+This is why a phone screen that shows only "panic entry reached" is not a dead
+end: the message is in the embedded log on a run with the framebuffer off
+(`injector/run.sh --headless`).
 Neither the address class nor the 256 MiB size is what stops the phone.
 
 Above 4 GiB the payload does not start: the stub runs, then the kernel faults

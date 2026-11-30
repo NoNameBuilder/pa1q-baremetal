@@ -1,13 +1,20 @@
 #!/bin/sh
-# One phone session: push, jump, wait for the reset, read back both channels.
+# One phone session: push, jump, wait for the reset, read back what the jump left.
 #
-#   ./run.sh            jump with the screen band and the panic log
-#   ./run.sh --plan     print the commands without touching the phone
+#   ./run.sh             jump with the screen band and the panic log
+#   ./run.sh --headless  jump with no framebuffer: only the embedded panic log
+#   ./run.sh --plan      print the commands without touching the phone
 #
 # The readback is the whole point. XNU prints its panic to the framebuffer in
 # drivers/BootProgress and writes the text to the embedded log at --panic-log;
 # neither survives a second jump, so every run has to fetch both before the next
-# one. Addresses and geometry come from the probe work and are overridable:
+# one. The two channels are exclusive, though: with a framebuffer BootProgress
+# paints the panic screen and halts (or resets through ramoops), so XNU never
+# reaches the code that fills the log. --headless turns the framebuffer off, the
+# handler returns, and XNU writes the whole panic -- message, backtrace, assert
+# site -- into the log. That is the run to make when the screen is only "panic
+# entry reached" and the message is what is needed.
+# Addresses and geometry come from the probe work and are overridable:
 #
 #   FB (0xa1500000), PANIC (0xa1b80000)  reserved pages in sec_debug_region
 #   FB_ROW 4352 is --fb-row: the frame's pitch in bytes, 1088 * 4, not a row
@@ -42,11 +49,20 @@ cmdline=${CMDLINE:--v pagani-ramoops=1 pagani-ramoops-pa=0xa1340000 pagani-ramoo
 wait=${WAIT:-150}
 
 plan=0
-[ "${1:-}" = --plan ] && plan=1
+headless=0
+for arg in "$@"; do
+    case "$arg" in
+    --plan) plan=1 ;;
+    --headless) headless=1 ;;
+    *) echo "run: unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
+
+fb_args="--fb $fb --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth"
+[ "$headless" = 1 ] && fb_args=
 
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
---fb $fb --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth \
---wdt 0 --cmdline \"$cmdline\" --go"
+${fb_args:+$fb_args }--wdt 0 --cmdline \"$cmdline\" --go"
 
 fetch_panic="$here/fetch.sh $panic $panic_size $out/panic.bin"
 fetch_screen="$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
@@ -58,8 +74,10 @@ if [ "$plan" = 1 ]; then
     echo "adb push $adt $device/pa1q.adt"
     echo "adb shell $su -c '$jump'"
     echo "$fetch_panic"
-    echo "$fetch_screen"
-    echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+    if [ "$headless" = 0 ]; then
+        echo "$fetch_screen"
+        echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+    fi
     exit 0
 fi
 
@@ -101,7 +119,6 @@ fi
 echo "run: phone back after ${waited}s"
 
 "$fetch_panic"
-"$fetch_screen"
 
 # The panic log sits at the offset its header names, and the header is also the
 # only thing that says whether XNU panicked at all.
@@ -113,11 +130,14 @@ else
     echo "run: the region holds no panic; kept $out/panic.bin"
 fi
 
-if command -v magick >/dev/null 2>&1; then
-    magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
-    echo "run: screen -> $out/screen.png"
-else
-    echo "run: no magick; decode with  magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+if [ "$headless" = 0 ]; then
+    "$fetch_screen"
+    if command -v magick >/dev/null 2>&1; then
+        magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
+        echo "run: screen -> $out/screen.png"
+    else
+        echo "run: no magick; decode with  magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+    fi
 fi
 
 "$adb" shell "$su -c 'rm -f $device/fb*.hex $device/fb*.bin'" >/dev/null 2>&1 || true
