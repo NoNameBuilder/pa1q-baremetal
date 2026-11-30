@@ -32,9 +32,10 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
 # The panic log lives in the spare reserved window the probe proved writable and
 # persistent (sec_debug_region, 0xa1400000..0xa1c00000). XNU's panic path writes
 # through panic_info without a null check, so a tree without this node makes every
-# panic unresolvable; 0xa1b00000 is past the framebuffer band at 0xa1500000.
+# panic unresolvable. 0xa1b80000 leaves the 35-row framebuffer band that starts at
+# 0xa1500000 its full 0x61a000 bytes.
 "$out/adtgen" --output "$out/pa1q.adt" --memory 0x10000000 \
-    --panic-log 0xa1b00000 --panic-log-size 0x100000 \
+    --panic-log 0xa1b80000 --panic-log-size 0x80000 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adtgen" --output "$out/pa1q-trust.adt" --memory 0x10000000 --trust \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
