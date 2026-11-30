@@ -1,0 +1,84 @@
+#!/bin/sh
+# Host test of injector/fetch.sh, with a fake adb that answers like the module's
+# peek path. It checks the three things the device run cannot be repeated for:
+# chunk boundaries, the dmesg extraction, and the short-read failure.
+#
+#   ./test-fetch.sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-"$here/out"}
+mkdir -p "$out"
+fetch=$here/fetch.sh
+
+# A fake adb: one root check, and one `sh -s` that walks the plan, answers each
+# insmod with the hex lines the module prints, and ignores everything else.
+fake=$out/fake-adb
+cat >"$fake" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+[ "$1" = shell ] && [ "$2" = "su -c 'sh -s'" ] || exit 2
+# Read the plan. Every dmesg line the module would print is 32 bytes of payload
+# plus a header line that must not be harvested.
+awk '
+/^insmod .* peek=0x[0-9a-f]* peek_bytes=[0-9]*$/ {
+    for (i = 1; i <= NF; i++) {
+        if ($i ~ /^peek=/) { split($i, a, "="); at = a[2] }
+        if ($i ~ /^peek_bytes=/) { split($i, b, "="); n = b[2] }
+    }
+    print "[    0.000000] pa1q: peek " at "+" n
+    for (off = 0; off < n; off += 32) {
+        line = ""
+        for (j = 0; j < 32 && off + j < n; j++) {
+            line = line sprintf("%02x", (off + j) % 256)
+        }
+        printf "[    0.000001] pa1q: %04x: %s\n", off, line
+    }
+}
+'
+EOF
+chmod +x "$fake"
+
+work=$out/fetch-test
+rm -rf "$work"
+mkdir -p "$work"
+
+# Two chunks and a tail: 65536 + 65536 + 1000 bytes.
+want=$((65536 + 65536 + 1000))
+ADB=$fake CHUNK=65536 "$fetch" 0xa1500000 "$want" "$work/ram.bin"
+
+if [ ! -s "$work/ram.bin" ]; then
+    echo "fetch: FAIL: no output" >&2
+    exit 1
+fi
+size=$(wc -c <"$work/ram.bin" | tr -d ' ')
+# The last byte of chunk k is (sizeof chunk - 1) % 256, so any wrong chunk
+# boundary shows up as a wrong byte, not just a wrong length.
+last=$(od -An -tu1 -j $((65536 * 2 - 1)) -N1 "$work/ram.bin" | tr -d ' ')
+tail=$(od -An -tu1 -j $((65536 * 2 + 999)) -N1 "$work/ram.bin" | tr -d ' ')
+if [ "$size" -ne "$want" ] || [ "$last" -ne 255 ] || [ "$tail" -ne 231 ]; then
+    echo "fetch: FAIL: got $size bytes, last=$last tail=$tail (want $want, 255, 231)" >&2
+    exit 1
+fi
+
+# The plan names the addresses the host computed, never a device-side sum.
+ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=65536" ||
+    { echo "fetch: FAIL: the plan's first chunk is wrong" >&2; exit 1; }
+ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4464" ||
+    { echo "fetch: FAIL: the plan's tail chunk is wrong" >&2; exit 1; }
+
+# A short read must fail loudly instead of writing a short file.
+short=$out/fake-adb-short
+sed 's/off < n; off += 32/off < n - 32; off += 32/' "$fake" >"$short"
+chmod +x "$short"
+if ADB=$short "$fetch" 0xa1500000 4096 "$work/short.bin" >/dev/null 2>&1; then
+    echo "fetch: FAIL: a short read was accepted" >&2
+    exit 1
+fi
+[ ! -e "$work/short.bin.hex" ] ||
+    { echo "fetch: FAIL: the short read left its hex dump behind" >&2; exit 1; }
+
+rm -rf "$work"
+echo "fetch: pass"

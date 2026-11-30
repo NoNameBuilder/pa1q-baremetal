@@ -1,0 +1,107 @@
+#!/bin/sh
+# Read a physical range off the phone through the module's peek diagnostic.
+#
+#   ./fetch.sh ADDRESS BYTES OUTPUT.bin
+#   ./fetch.sh --plan ADDRESS BYTES            (print the device script)
+#
+# The range is read in 64 KiB chunks: one peek prints 32-byte hex lines to
+# dmesg, and the phone's log ring is 128 KiB, so a bigger chunk would overwrite
+# its own output before the host reads it. Between chunks the device clears the
+# ring, which is why the whole loop runs as one shell and addresses arrive as
+# literals: toybox sh wraps 32-bit arithmetic, so no address is computed on the
+# phone.
+#
+# ADB, SU, MODULE and CHUNK override the defaults. Requires adb and xxd.
+set -eu
+
+adb=${ADB:-adb}
+su=${SU:-su}
+module=${MODULE:-/data/local/tmp/pa1q_handoff.ko}
+chunk=${CHUNK:-65536}
+
+usage() {
+    echo "usage: $0 ADDRESS BYTES OUTPUT.bin" >&2
+    echo "       $0 --plan ADDRESS BYTES" >&2
+    exit 2
+}
+
+plan=0
+if [ "${1:-}" = --plan ]; then
+    plan=1
+    shift
+fi
+if [ "$plan" = 1 ]; then
+    [ $# -eq 2 ] || usage
+else
+    [ $# -eq 3 ] || usage
+fi
+
+address=$1
+bytes=$2
+case $address in
+0x*|0X*) ;;
+*) address=0x$address ;;
+esac
+case $address in
+*[!0-9a-fA-FxX]*) echo "fetch: ADDRESS is not hexadecimal" >&2; exit 2 ;;
+esac
+case $bytes in
+*[!0-9a-fA-FxX]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
+esac
+total=$((bytes))
+[ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }
+if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 65536 ]; then
+    echo "fetch: CHUNK must be 1..65536" >&2
+    exit 2
+fi
+base=$((address))
+
+# One dmesg line per 32 bytes of payload; the module's own header line has no
+# trailing colon-and-hex, so it cannot match this.
+extract='s/^.*pa1q: [0-9a-f]*: \([0-9a-f]*\)$/\1/p'
+
+generate_plan() {
+    offset=0
+    while [ "$offset" -lt "$total" ]; do
+        count=$chunk
+        if [ $((total - offset)) -lt "$chunk" ]; then
+            count=$((total - offset))
+        fi
+        printf 'dmesg -C\n'
+        printf 'insmod %s peek=0x%x peek_bytes=%d\n' \
+            "$module" $((base + offset)) "$count"
+        printf 'rmmod pa1q_handoff\n'
+        printf 'dmesg\n'
+        offset=$((offset + count))
+    done
+}
+
+if [ "$plan" = 1 ]; then
+    generate_plan
+    exit 0
+fi
+
+out=$3
+: >"$out.hex"
+
+# su is Magisk's. On a freshly booted phone it is not up yet, and every peek
+# would then fail with an empty log instead of an error.
+"$adb" shell "$su -c id" >/dev/null 2>&1 || {
+    echo "fetch: no root shell ($su -c id failed); is the phone booted and Magisk up?" >&2
+    exit 1
+}
+
+generate_plan | "$adb" shell "$su -c 'sh -s'" | sed -n "$extract" >"$out.hex"
+
+want=$((total * 2))
+# count hex digits only: one newline per 32-byte line is not payload
+got=$(tr -d '\n' <"$out.hex" | wc -c | tr -d ' ')
+if [ "$got" -ne "$want" ]; then
+    echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
+    rm -f "$out.hex"
+    exit 1
+fi
+
+xxd -r -p "$out.hex" >"$out"
+rm -f "$out.hex"
+echo "fetch: $total bytes from $address -> $out"
