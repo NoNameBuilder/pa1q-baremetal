@@ -51,6 +51,7 @@ int main(void)
         .cmdline = "-v",
         .go = 0,
         .bar = 0,
+        .wdt = 1,
         .kln_idmap = 0xffff800080001000UL,
         .kln_stop = 0xffff800080002000UL,
         .kln_clean = 0xffff800080003000UL,
@@ -60,7 +61,7 @@ int main(void)
         p.image, p.image_len, p.adt, p.adt_len, p.trust, p.trust_len,
         p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_pid,
         p.fb_va, p.fb_row, p.fb_width, p.fb_height, 0, 0, p.go, p.bar,
-        p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
+        p.wdt, p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
         /* fb_depth and cmdline are text */
     };
     char params[900];
@@ -101,6 +102,18 @@ int main(void)
     }
     check(index == NAME_COUNT, "the number of tokens is not the number of parameters",
           params);
+
+    // Boot-args with spaces travel as one quoted token: the kernel's parameter
+    // parser (lib/cmdline.c next_arg) strips the pair and keeps the value whole.
+    p.cmdline = "-v pagani-ramoops=1";
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0, "formatting with a spaced cmdline", NULL);
+    check(strstr(params, " cmdline=\"-v pagani-ramoops=1\" ") != NULL,
+          "a spaced cmdline is not quoted", params);
+    p.cmdline = "a\"b";
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "a quote in the cmdline is accepted", NULL);
+    p.cmdline = "-v";
 
     check(handoff_params_format(small, sizeof small, &p) < 0,
           "a buffer too small is accepted", NULL);

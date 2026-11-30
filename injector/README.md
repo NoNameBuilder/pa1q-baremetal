@@ -165,7 +165,10 @@ adb shell su -c 'dmesg | grep pa1q; rmmod pa1q_handoff'
 ```
 
 A rehearsal prints the window, `boot_args`, tree, entry, the free bytes it
-took and gave back, and unloads. `--go` is the jump.
+took and gave back, and unloads. `--go` is the jump. Just before it, the module
+calls the Gunyah watchdog's disable SMC (`wdt=1`, the phone default); `--wdt 0`
+skips it for a platform without Gunyah, which is what the QEMU go harness
+passes, because there the SMC traps as an undefined instruction.
 
 Before every load `pa1qgo` frees page cache and compacts memory
 (`drop_caches=3`, `compact_memory=1`), then retries an `EBUSY`/`ENOMEM` load up
@@ -226,3 +229,19 @@ with no partition written.
 | `load.c` | the probe's loader: embeds the module, tries `finit_module`, `init_module`, the vendor context and `insmod`, then unloads |
 | `go.c` | the handoff's loader: maps the inputs and passes their addresses to the module |
 | `build.sh` | builds both modules, the stub blob and both loaders |
+| `fetch.sh` | host side: read a physical range back through `peek`, 64 KiB at a time |
+| `run.sh` | host side: push, jump, wait for the reset, fetch the panic log and the screen |
+
+## One phone session
+
+```sh
+injector/run.sh --plan   # the exact commands
+injector/run.sh          # push, jump, wait, read both channels back
+```
+
+The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows) and
+XNU writes the panic text to `0xa1b80000`; both are in the reserved window the
+probe proved writable and persistent, and neither survives the next jump, so
+`run.sh` fetches both before anything else. The screen needs 630 px to reach the
+`MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
+register block, which is why the frame is that tall.

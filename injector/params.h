@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 struct handoff_params {
     unsigned long image;
@@ -35,9 +36,16 @@ struct handoff_params {
     unsigned long fb_width;
     unsigned long fb_height;
     const char *fb_depth; /* a number as text: 0 when the panel is not named */
-    const char *cmdline;  /* one word: the parser splits on spaces */
+    /* Boot-args for XNU. Spaces are allowed: the token is quoted, and the
+     * kernel's parameter parser (lib/cmdline.c next_arg) strips the quotes and
+     * keeps the value whole. */
+    const char *cmdline;
     unsigned long go;
     unsigned long bar;   /* paint the bar and return, without jumping */
+    /* 1: call the Gunyah watchdog SMC before the branch, as the phone's own
+     * driver does. 0: skip it. A platform without Gunyah (the QEMU harness)
+     * traps the SMC as an undefined instruction, so it must be selectable. */
+    unsigned long wdt;
     /* Runtime addresses of the four unexported symbols the module needs. Read
      * from /proc/kallsyms by pa1qgo so the module does not have to patch kernel
      * text with a kprobe; all zero means "resolve them yourself". */
@@ -52,25 +60,56 @@ struct handoff_params {
     "image", "image_len", "adt", "adt_len", "trust", "trust_len", "ramdisk",   \
         "ramdisk_len", "window", "ram_end", "fb", "fb_pid", "fb_va",            \
         "fb_row", "fb_width", "fb_height", "fb_depth", "cmdline", "go", "bar",  \
-        "kln_idmap", "kln_stop", "kln_clean", "kln_font"
+        "wdt", "kln_idmap", "kln_stop", "kln_clean", "kln_font"
+
+/* The boot-args token. Spaces would split the parameter string, so a value
+ * with any is quoted; the kernel strips the pair. A quote inside cannot be
+ * escaped through the parser, so it is refused. */
+#define PA1Q_CMDLINE_BYTES 1023
+
+static int handoff_cmdline_token(char *out, size_t size, const char *cmdline)
+{
+    size_t length = strlen(cmdline);
+
+    if (length > PA1Q_CMDLINE_BYTES || strchr(cmdline, '"') != NULL) {
+        return -1;
+    }
+    if (strpbrk(cmdline, " \t") != NULL) {
+        int n = snprintf(out, size, "\"%s\"", cmdline);
+
+        return (n < 0 || (size_t)n >= size) ? -1 : 0;
+    }
+    if (length + 1 > size) {
+        return -1;
+    }
+    memcpy(out, cmdline, length + 1);
+    return 0;
+}
 
 /* Writes "name=value" tokens separated by single spaces. Returns the length, or
  * -1 when the string does not fit (a cut parameter string is never loaded). */
 static int handoff_params_format(char *out, size_t size, const struct handoff_params *p)
 {
-    int n = snprintf(out, size,
+    char cmdline[PA1Q_CMDLINE_BYTES + 3];
+    int n;
+
+    if (handoff_cmdline_token(cmdline, sizeof cmdline, p->cmdline) != 0) {
+        return -1;
+    }
+
+    n = snprintf(out, size,
                      "image=0x%lx image_len=%lu adt=0x%lx adt_len=%lu "
                      "trust=0x%lx trust_len=%lu ramdisk=0x%lx ramdisk_len=%lu "
                      "window=0x%lx ram_end=0x%lx fb=0x%lx fb_pid=%lu "
                      "fb_va=0x%lx fb_row=%lu fb_width=%lu fb_height=%lu "
-                     "fb_depth=%s cmdline=%s go=%lu bar=%lu "
+                     "fb_depth=%s cmdline=%s go=%lu bar=%lu wdt=%lu "
                      "kln_idmap=0x%lx kln_stop=0x%lx kln_clean=0x%lx "
                      "kln_font=0x%lx",
                      p->image, p->image_len, p->adt, p->adt_len, p->trust,
                      p->trust_len, p->ramdisk, p->ramdisk_len, p->window,
                      p->ram_end, p->fb, p->fb_pid, p->fb_va, p->fb_row,
-                     p->fb_width, p->fb_height, p->fb_depth, p->cmdline, p->go,
-                     p->bar, p->kln_idmap, p->kln_stop, p->kln_clean,
+                     p->fb_width, p->fb_height, p->fb_depth, cmdline, p->go,
+                     p->bar, p->wdt, p->kln_idmap, p->kln_stop, p->kln_clean,
                      p->kln_font);
 
     if (n < 0 || (size_t)n >= size) {

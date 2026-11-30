@@ -71,6 +71,10 @@ static void usage(const char *program)
             "  --go                park the CPUs and enter the stub\n"
             "  --bar               paint the --fb region and return; no window,\n"
             "                      no CPU parked, no jump (no reboot)\n"
+            "  --wdt N             before the branch, call the Gunyah watchdog\n"
+            "                      SMC (N=1, the default) or skip it (N=0). A\n"
+            "                      platform without Gunyah traps the SMC, so\n"
+            "                      the QEMU go harness passes 0\n"
             "  --kln-idmap ADDR --kln-stop ADDR --kln-clean ADDR [--kln-font ADDR]\n"
             "                      pass the four kernel symbol addresses the\n"
             "                      module needs, so it skips the kprobe (the dry\n"
@@ -364,6 +368,7 @@ int main(int argc, char **argv)
     const char *cmdline = "-v";
     int go = 0;
     int bar = 0;
+    unsigned long wdt = 1;
     unsigned long kln_idmap = 0, kln_stop = 0, kln_clean = 0, kln_font = 0;
     int status;
     int attempt;
@@ -414,6 +419,8 @@ int main(int argc, char **argv)
             fb_depth = value;
         } else if (!strcmp(arg, "--cmdline")) {
             cmdline = value;
+        } else if (!strcmp(arg, "--wdt")) {
+            wdt = number(value);
         } else if (!strcmp(arg, "--kln-idmap")) {
             kln_idmap = number(value);
         } else if (!strcmp(arg, "--kln-stop")) {
@@ -432,11 +439,11 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
-    // The kernel parses the module parameter string on spaces only; a comma
-    // belongs to the value (see params.h). A boot-args value has to survive
-    // that as one token.
-    if (strpbrk(cmdline, " ,")) {
-        fprintf(stderr, "pa1qgo: --cmdline must not contain spaces or commas\n");
+    // The kernel's parameter parser splits the string on spaces only, so the
+    // boot-args token is quoted when it holds any (params.h). A quote inside
+    // cannot be escaped through that parser; a tab or newline would split too.
+    if (strpbrk(cmdline, "\"\t\n")) {
+        fprintf(stderr, "pa1qgo: --cmdline must not contain quotes, tabs or newlines\n");
         return 2;
     }
     if (!!fb_pid != !!fb_va) {
@@ -477,6 +484,7 @@ int main(int argc, char **argv)
             .cmdline = cmdline,
             .go = (unsigned long)go,
             .bar = (unsigned long)bar,
+            .wdt = wdt,
             .kln_idmap = kln_idmap,
             .kln_stop = kln_stop,
             .kln_clean = kln_clean,

@@ -50,10 +50,17 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#if IS_ENABLED(CONFIG_KPROBES)
 #include <linux/kprobes.h>
+#endif
+#include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/sched/mm.h>
+#if __has_include(<linux/sched/task.h>)
+#include <linux/sched/task.h>
+#endif
+#include <linux/migrate.h>
 #include <linux/pid.h>
 #include <linux/page-flags.h>
 #include <linux/uaccess.h>
@@ -65,10 +72,27 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/font.h>
+#if __has_include(<linux/stdarg.h>)
 #include <linux/stdarg.h>
+#else
+// 4.14 pulls va_list from the compiler through linux/kernel.h.
+#include <stdarg.h>
+#endif
 #include <linux/string.h>
 #include <asm/memory.h>
+#if __has_include(<asm/trans_pgd.h>)
 #include <asm/trans_pgd.h>
+#else
+// The transitional tables arrived after 4.14. The fallback below builds the
+// same one-page identity map, so only the interface the allocator and the
+// function pointer use is needed here.
+struct trans_pgd_info {
+    void *(*trans_alloc_page)(void *arg);
+    void *trans_alloc_arg;
+};
+#endif
+
+#include "compat.h"
 
 #include "stub_img.h"
 #include "../window/pa1q_video.h"
@@ -102,6 +126,10 @@ static unsigned long fb_depth;
 static char *cmdline = (char *)"-v";
 static unsigned int go;
 static unsigned int bar;
+// 1: call the Gunyah watchdog SMC before the branch. 0: skip it. A platform
+// without Gunyah traps the SMC as an undefined instruction, so the QEMU go
+// harness passes 0; the phone keeps the default.
+static unsigned int wdt = 1;
 
 /* pa1qgo's /proc/kallsyms reading: the runtime addresses of the four
  * unexported symbols. All three of the required ones nonzero means the module
@@ -128,9 +156,17 @@ module_param_named(fb_row, fb_row, ulong, 0444);
 module_param_named(fb_width, fb_width, ulong, 0444);
 module_param_named(fb_height, fb_height, ulong, 0444);
 module_param_named(fb_depth, fb_depth, ulong, 0444);
+
+// Readback for a breadcrumb the stub or the payload left in memory before the
+// jump: dump a physical range to the log on the next boot.
+static unsigned long peek;
+static unsigned long peek_bytes;
+module_param(peek, ulong, 0444);
+module_param_named(peek_bytes, peek_bytes, ulong, 0444);
 module_param(cmdline, charp, 0444);
 module_param(go, uint, 0444);
 module_param(bar, uint, 0444);
+module_param(wdt, uint, 0444);
 module_param_named(kln_idmap, kln_idmap, ulong, 0444);
 module_param_named(kln_stop, kln_stop, ulong, 0444);
 module_param_named(kln_clean, kln_clean, ulong, 0444);
@@ -142,6 +178,48 @@ static kln_t kln;
 static int (*idmap_page)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *);
 static void (*stop_cpus)(void);
 static void (*clean_poc)(unsigned long, unsigned long);
+static void (*clean_area)(unsigned long, unsigned long);
+
+// The 4.14 clean takes (start, size); the jump path passes (start, end).
+static void clean_poc_area(unsigned long start, unsigned long end)
+{
+    clean_area(start, end - start);
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+// 4.14 does not export the four helpers the code calls directly. Each local
+// definition forwards to the address kallsyms gives, so the call sites keep
+// one spelling and the 6.6 build keeps the plain calls.
+static unsigned long (*pa1q_pfnblock_flags)(struct page *, unsigned long,
+                                            unsigned long, unsigned long);
+static struct task_struct *(*pa1q_find_task)(pid_t);
+static int (*pa1q_alloc_contig)(unsigned long, unsigned long, unsigned int,
+                                gfp_t);
+static void (*pa1q_free_contig)(unsigned long, unsigned long);
+
+unsigned long get_pfnblock_flags_mask(struct page *page, unsigned long pfn,
+                                      unsigned long end_bitidx,
+                                      unsigned long mask)
+{
+    return pa1q_pfnblock_flags(page, pfn, end_bitidx, mask);
+}
+
+struct task_struct *find_task_by_vpid(pid_t nr)
+{
+    return pa1q_find_task(nr);
+}
+
+int alloc_contig_range(unsigned long start, unsigned long end,
+                       unsigned migratetype, gfp_t gfp_mask)
+{
+    return pa1q_alloc_contig(start, end, migratetype, gfp_mask);
+}
+
+void free_contig_range(unsigned long pfn, unsigned nr_pages)
+{
+    pa1q_free_contig(pfn, nr_pages);
+}
+#endif
 
 // The pages trans_pgd_idmap_page() allocates for the identity map. They are
 // allocated after the window is reserved, so they cannot be inside it.
@@ -186,6 +264,36 @@ static void *idmap_alloc(void *arg)
         idmap_pages[idmap_count++] = (phys_addr_t)virt_to_phys((void *)page);
     }
     return (void *)page;
+}
+
+// trans_pgd_idmap_page() for a kernel that has no trans_pgd: one page
+// translated to itself, built bottom-up for a 48-bit VA (T0SZ = 16). That is
+// what the 6.6 version does for a page below 2^48, and the A715F's DRAM is.
+// PMD_TYPE_TABLE is the same table descriptor at every level.
+//
+// The tables must come from the linear map: the page-table walker reads them
+// by physical address, and __pa() of a module's own .bss (vmalloc) is garbage.
+static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
+                              unsigned long *t0sz, void *page)
+{
+    phys_addr_t dst = virt_to_phys(page) & PAGE_MASK;
+    u64 *l0 = idmap_alloc(info);
+    u64 *l1 = idmap_alloc(info);
+    u64 *l2 = idmap_alloc(info);
+    u64 *l3 = idmap_alloc(info);
+
+    if (!l0 || !l1 || !l2 || !l3) {
+        return -ENOMEM;
+    }
+    l0[(dst >> 39) & 0x1ff] = __pa(l1) | PMD_TYPE_TABLE;
+    l1[(dst >> 30) & 0x1ff] = __pa(l2) | PMD_TYPE_TABLE;
+    l2[(dst >> 21) & 0x1ff] = __pa(l3) | PMD_TYPE_TABLE;
+    l3[(dst >> 12) & 0x1ff] =
+        pte_val(pfn_pte(__phys_to_pfn(dst), PAGE_KERNEL_ROX));
+
+    *ttbr0 = __pa(l0);
+    *t0sz = 16;
+    return 0;
 }
 
 // The bootloader leaves the panel showing its own splash in a reserved region
@@ -258,8 +366,7 @@ static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
         if (want > FB_GUP_PAGES) {
             want = FB_GUP_PAGES;
         }
-        got = (int)get_user_pages_remote(mm, va + offset, want, FOLL_GET,
-                                         pages, NULL);
+        got = (int)pa1q_gup_remote(mm, va + offset, want, FOLL_GET, pages);
         if (got <= 0) {
             pr_err("pa1q: fb_va=%lx+%llu: get_user_pages_remote failed (%d)\n",
                    va, (unsigned long long)offset, got ? got : -EFAULT);
@@ -376,7 +483,7 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         return -EINVAL;
     }
 
-    down_read(&mm->mmap_lock);
+    down_read(PA1Q_MMAP_LOCK(mm));
     vma = find_vma(mm, va);
     if (!vma || vma->vm_start > va || va + span > vma->vm_end) {
         pr_err("pa1q: fb_pid=%lu fb_va=%lx+%llu: no one mapping covers it\n",
@@ -387,7 +494,7 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
     if (!(vma->vm_flags & (VM_IO | VM_PFNMAP))) {
         // A normal mapping, not a remap_pfn_range() one. GUP takes its own
         // mmap_lock, so drop ours first; the VMA coverage was checked above.
-        up_read(&mm->mmap_lock);
+        up_read(PA1Q_MMAP_LOCK(mm));
         status = resolve_fb_pages(pid, mm, va, span, pa_out);
         if (status == 0) {
             held_mm = mm;
@@ -434,7 +541,7 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
             (unsigned long long)(span >> PAGE_SHIFT));
 
 unlock:
-    up_read(&mm->mmap_lock);
+    up_read(PA1Q_MMAP_LOCK(mm));
     if (status == 0) {
         held_mm = mm;
     } else {
@@ -740,6 +847,18 @@ static int range_all_cma(uint64_t start, uint64_t end)
 // its reason says which kind of pinning is in the way.
 static const char *page_reason(struct page *page)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+    // 4.14 has no folios: the page is its own folio.
+    if (is_migrate_cma_page(page)) { return "cma"; }
+    if (PageReserved(page)) { return "reserved"; }
+    if (zid_is_virt(zone_idx(page_zone(page)))) { return "virt"; }
+    if (PageHuge(page) || PageTransCompound(page)) {
+        if (PageHuge(page) || PageLRU(page) || PageMovable(page)) {
+            return "movable";
+        }
+        return "huge";
+    }
+#else
     struct folio *folio = page_folio(page);
 
     if (is_migrate_cma_page(page)) { return "cma"; }
@@ -753,6 +872,7 @@ static const char *page_reason(struct page *page)
         }
         return "huge";
     }
+#endif
     if (page_ref_count(page) == 0) { return "free"; }
     if (__PageMovable(page) || PageLRU(page)) { return "movable"; }
     if (PageSlab(page)) { return "slab"; }
@@ -923,6 +1043,16 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
     if (window_force) {
         uint64_t forced = align_down_block(max_size);
 
+        // A forced base must still stop at the next reserved region: memremap()
+        // rejects a range that spans a no-map hole, and the tree's size is only
+        // an upper bound. Cap the window at the hole that holds the base.
+        for (index = 0; index < reserved_count; index++) {
+            uint64_t at = reserved_ranges[index].start;
+
+            if (at > window_force && at - window_force < forced) {
+                forced = align_down_block(at - window_force);
+            }
+        }
         if (forced < min_window || window_force < start || window_force > end ||
             forced > end - window_force) {
             return -ENOMEM;
@@ -1175,6 +1305,43 @@ static int __init pa1q_handoff_init(void)
     pr_info("pa1q: init go=%u bar=%u image %lu bytes adt %lu bytes\n",
             go, bar, image_len, adt_len);
 
+    if (peek) {
+        unsigned long n = peek_bytes ? peek_bytes : 256;
+        unsigned long page = peek & PAGE_MASK;
+        unsigned long skip = peek - page;
+        unsigned char *map;
+        unsigned char *p;
+        unsigned long i, j;
+
+        // memremap() here only takes a page-aligned System RAM address: an
+        // unaligned one falls through to ioremap and faults the kernel. Map
+        // the page that holds the address and index into it.
+        // One peek prints its bytes as hex lines; 64 KiB keeps a screen dump
+        // to a few dozen module loads without flooding the kernel log.
+        if (skip + n > 65536) {
+            n = 65536 - skip;
+        }
+        map = memremap(page, skip + n, MEMREMAP_WB);
+        if (!map) {
+            pr_err("pa1q: peek %lx: not mappable\n", peek);
+            return -ENOMEM;
+        }
+        p = map + skip;
+        pr_info("pa1q: peek %lx+%lu\n", peek, n);
+        for (i = 0; i < n; i += 32) {
+            char line[3 * 32 + 1];
+            unsigned long at = 0;
+
+            for (j = 0; j < 32 && i + j < n; j++) {
+                at += sprintf(line + at, "%02x", p[i + j]);
+            }
+            line[at] = '\0';
+            pr_info("pa1q: %04lx: %s\n", i, line);
+        }
+        memunmap(map);
+        return 0;
+    }
+
     // The stub is embedded at build time. One page holds it (it goes in the
     // last page of the pageblock-aligned claim, above the layout's bytes), and
     // an empty blob would leave the caller jumping into whatever was there.
@@ -1199,6 +1366,7 @@ static int __init pa1q_handoff_init(void)
         font = (const struct font_desc *)kln_font;
         pr_info("pa1q: symbols passed in, no kprobe\n");
     } else {
+#if IS_ENABLED(CONFIG_KPROBES)
         struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
 
         pr_info("pa1q: registering the kallsyms kprobe\n");
@@ -1209,13 +1377,32 @@ static int __init pa1q_handoff_init(void)
         kln = (kln_t)kp.addr;
         unregister_kprobe(&kp);
         pr_info("pa1q: kallsyms kprobe resolved\n");
+#else
+        // 4.14 still exports kallsyms_lookup_name, and the A715F testbed
+        // kernel has CONFIG_KPROBES off, so the kprobe path cannot build.
+        kln = (kln_t)kallsyms_lookup_name;
+        pr_info("pa1q: using the exported kallsyms_lookup_name\n");
+#endif
         if (!kln) {
             return -EINVAL;
         }
         idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *))
             kln("trans_pgd_idmap_page");
+        if (!idmap_page) {
+            // 4.14 has no transitional tables; the module's own table is the
+            // same one page and needs no symbol.
+            idmap_page = idmap_page_builtin;
+            pr_info("pa1q: no trans_pgd_idmap_page, using the built-in table\n");
+        }
         stop_cpus = (void (*)(void))kln("smp_send_stop");
         clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
+        if (!clean_poc) {
+            // 4.14 names the same routine after the area it cleans, and takes a
+            // size rather than an end address.
+            clean_area = (void (*)(unsigned long, unsigned long))
+                kln("__clean_dcache_area_poc");
+            clean_poc = clean_area ? clean_poc_area : NULL;
+        }
         // The on-screen log uses the kernel's 8x16 font. It is optional: a
         // kernel without it still gets the colour, just no text.
         font = (const struct font_desc *)kln("font_vga_8x16");
@@ -1225,6 +1412,23 @@ static int __init pa1q_handoff_init(void)
                (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);
         return -EINVAL;
     }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+    pa1q_pfnblock_flags = (unsigned long (*)(struct page *, unsigned long,
+                                             unsigned long, unsigned long))
+        kln("get_pfnblock_flags_mask");
+    pa1q_find_task = (struct task_struct *(*)(pid_t))kln("find_task_by_vpid");
+    pa1q_alloc_contig = (int (*)(unsigned long, unsigned long, unsigned int,
+                                 gfp_t))kln("alloc_contig_range");
+    pa1q_free_contig = (void (*)(unsigned long, unsigned long))
+        kln("free_contig_range");
+    if (!pa1q_pfnblock_flags || !pa1q_find_task || !pa1q_alloc_contig ||
+        !pa1q_free_contig) {
+        pr_err("pa1q: missing 4.14 symbols (pfnblock %px task %px alloc %px free %px)\n",
+               (void *)pa1q_pfnblock_flags, (void *)pa1q_find_task,
+               (void *)pa1q_alloc_contig, (void *)pa1q_free_contig);
+        return -EINVAL;
+    }
+#endif
     if (font && font->width && font->height && font->data) {
         screen_font.present = 1;
         screen_font.width = font->width;
@@ -1711,6 +1915,9 @@ static int __init pa1q_handoff_init(void)
 
     pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
             (unsigned long long)stub_pa, (unsigned long long)stack_top);
+    if (!wdt) {
+        pr_info("pa1q: wdt=0: the Gunyah watchdog is left alone\n");
+    }
     local_irq_disable();
     // smp_send_stop() sends IPI_CPU_STOP and waits up to one second for the
     // other CPUs to park. The DMA masters the stub's contract names are not
@@ -1726,10 +1933,11 @@ static int __init pa1q_handoff_init(void)
     // From here on the phone is XNU's. Nothing may fail and nothing may block:
     // every input is already in the window.
     memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
-    // The module paints the breadcrumb itself, so the stub has nothing to
-    // write: x4 stays 0.
-    x4 = 0;
-    x5 = 0;
+    // Leave x4/x5 at the painted frame so the stub writes its own marker over
+    // the first 1/16: a unique value no module stage uses, which proves on the
+    // next boot that the branch was taken and the stub executed.
+    x4 = (uint64_t)fb_va;
+    x5 = fb_bytes;
     // Green: the stub is in the window.
     screen_stage(PA1Q_STAGE_STUB, "[4] stub copied");
 
@@ -1747,8 +1955,12 @@ static int __init pa1q_handoff_init(void)
     // Linux is about to cease to exist; the hypervisor's watchdog is the last
     // thing that can still reset the phone. Disable it now, after every
     // fallible step, so an XNU that hangs before it can arm its own watchdog
-    // stays on the screen instead of rebooting 23 s later.
-    gunyah_watchdog_disable();
+    // stays on the screen instead of rebooting 23 s later. wdt=0 skips the
+    // SMC: a platform without Gunyah traps it as an undefined instruction, so
+    // the QEMU go harness cannot call it.
+    if (wdt) {
+        gunyah_watchdog_disable();
+    }
     // Blue: the watchdog is off and the branch is next. If the panel stays
     // blue, the module reached the stub and the hang is in the stub or XNU.
     screen_stage(PA1Q_STAGE_JUMP, "[6] watchdog off, jumping");

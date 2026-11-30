@@ -30,7 +30,7 @@ xxd=${XXD:-xxd}
 # relocatable object would leave them as `bl .+0`, an endless loop that looks
 # like a hung phone. stub/blob.ld keeps the section name and puts it at 0, so
 # the displacements stay valid wherever the module copies the blob.
-"$cc" -c -nostdlib -ffreestanding -o "$here/stub.o" "$here/../stub/entry.S"
+"$cc" -c -nostdlib -ffreestanding -DPA1Q_BAR_COLOR=0xFF123456 -o "$here/stub.o" "$here/../stub/entry.S"
 "$ld" -T "$here/../stub/blob.ld" -e pa1q_handoff -o "$here/stub.elf" "$here/stub.o"
 "$objcopy" -O binary --only-section=.stub "$here/stub.elf" "$here/stub.bin"
 

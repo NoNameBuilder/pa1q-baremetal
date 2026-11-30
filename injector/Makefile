@@ -1,6 +1,9 @@
 obj-m := pa1q_el1.o
 obj-m += pa1q_handoff.o
 
+# 4.14 still builds with -std=gnu89; the shared window sources use C99 loops.
+ccflags-y += -std=gnu11
+
 pa1q_handoff-y := handoff.o window_kernel.o video_kernel.o screen_kernel.o enter.o
 
 # pa1q_layout() carries the parsed Mach-O segment table (64 segments) on its
