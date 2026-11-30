@@ -53,3 +53,18 @@ The fault is expected: the fixture has no storage, display or platform I/O, so
 the kernel reaches its panic/debugger path. The addresses are the signal, not
 the absence of a fault. `harness/qemu/out/` keeps the QEMU logs and the entry
 ELF for inspection; `window.bin` (64 MiB) is removed after a pass.
+
+## Replay knobs
+
+Environment overrides, used to mirror a phone failure without touching the phone:
+
+| Variable | Effect |
+| --- | --- |
+| `PA1Q_CMDLINE` | boot-args handed to `load` (default `-v serial=0 debug=0x14e`) |
+| `PA1Q_CPUS` | CPU count in the generated ADT and `-smp` (default 1) |
+| `PA1Q_ADT` | use an existing ADT instead of the generated virt one |
+| `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |
+
+`PA1Q_ADT` with the phone tree reproduces the phone's first abort: the real
+Qualcomm MMIO has no model on QEMU virt, so the kernel faults before its
+console. The virt tree is what makes the payload boot to BSD.

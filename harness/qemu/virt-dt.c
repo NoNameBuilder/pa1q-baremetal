@@ -87,7 +87,8 @@ static void nvram_bank(uint8_t *bank) {
 }
 
 static int chosen(struct adt_builder *tree, const uint8_t *seed,
-                  const uint8_t *bank, uint64_t memory_size, uint64_t dram_size) {
+                  const uint8_t *bank, uint64_t memory_size, uint64_t dram_size,
+                  uint64_t panic_log_size) {
     if (adt_begin(tree, "chosen") != 0) { return -1; }
     if (adt_prop(tree, "random-seed", seed, QEMU_SEED_BYTES) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-size", QEMU_NVRAM_BYTES) != 0) { return -1; }
@@ -99,6 +100,10 @@ static int chosen(struct adt_builder *tree, const uint8_t *seed,
     if (adt_u64(tree, "dram-base", QEMU_DRAM_BASE) != 0) { return -1; }
     if (adt_u64(tree, "dram-size", dram_size) != 0) { return -1; }
     if (adt_u64(tree, "darwinboot-memory-size", memory_size) != 0) { return -1; }
+    if (panic_log_size != 0 &&
+        adt_u32(tree, "embedded-panic-log-size", (uint32_t)panic_log_size) != 0) {
+        return -1;
+    }
 
     if (adt_begin(tree, "memory-map") != 0) { return -1; }
     if (adt_end(tree) != 0) { return -1; } // memory-map
@@ -198,9 +203,22 @@ static int parse_size(const char *text, uint64_t *value) {
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
 }
 
+// XNU reads the embedded panic log from the pram node's reg[0] together with
+// chosen/embedded-panic-log-size (pexpert/arm/pe_init.c check_for_panic_log).
+static int pram(struct adt_builder *tree, uint64_t address, uint64_t size) {
+    uint64_t pair[2];
+
+    pair[0] = address;
+    pair[1] = size;
+    if (adt_begin(tree, "pram") != 0) { return -1; }
+    if (adt_prop(tree, "reg", pair, sizeof(pair)) != 0) { return -1; }
+    return adt_end(tree);
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: virt-dt --output FILE [--memory SIZE] "
-                    "[--dram-size SIZE] [--cpus COUNT] [--seed HEX128]\n");
+                    "[--dram-size SIZE] [--cpus COUNT] [--seed HEX128] "
+                    "[--panic-log ADDR] [--panic-log-size SIZE]\n");
 }
 
 int main(int argc, char **argv) {
@@ -208,6 +226,8 @@ int main(int argc, char **argv) {
     const char *seed_text = NULL;
     uint64_t memory_size = 0x10000000ull;
     uint64_t dram_size = 0x20000000ull;
+    uint64_t panic_log = 0;
+    uint64_t panic_log_size = 0;
     uint32_t cpu_count = 1;
     uint8_t seed[QEMU_SEED_BYTES];
     uint8_t bank[QEMU_NVRAM_BYTES];
@@ -239,12 +259,30 @@ int main(int argc, char **argv) {
             cpu_count = (uint32_t)value;
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
+        } else if (strcmp(argv[index], "--panic-log") == 0 && index + 1 < argc) {
+            if (parse_size(argv[++index], &panic_log) != 0) {
+                fprintf(stderr, "virt-dt: bad --panic-log\n");
+                return 2;
+            }
+        } else if (strcmp(argv[index], "--panic-log-size") == 0 && index + 1 < argc) {
+            if (parse_size(argv[++index], &panic_log_size) != 0) {
+                fprintf(stderr, "virt-dt: bad --panic-log-size\n");
+                return 2;
+            }
         } else {
             usage();
             return 2;
         }
     }
     if (output == NULL) { usage(); return 2; }
+    if (panic_log != 0 &&
+        ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
+         (panic_log_size & 0xfffULL) ||
+         panic_log + panic_log_size > QEMU_DRAM_BASE + dram_size)) {
+        fprintf(stderr, "virt-dt: --panic-log needs a page-aligned region of at "
+                        "least 64 KiB inside DRAM\n");
+        return 2;
+    }
     if (memory_size < 0x10000000ull || memory_size > 0x200000000ull ||
         (memory_size & 0x1fffffull) != 0) {
         fprintf(stderr, "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps\n");
@@ -275,10 +313,13 @@ int main(int argc, char **argv) {
     STEP(adt_begin(&tree, "device-tree"));
     STEP(adt_string(&tree, "model", "qemu-entry-fixture"));
     STEP(adt_string(&tree, "compatible", "linux,dummy-virt"));
-    STEP(chosen(&tree, seed, bank, memory_size, dram_size));
+    STEP(chosen(&tree, seed, bank, memory_size, dram_size, panic_log_size));
     STEP(cpus(&tree, cpu_count));
     STEP(psci(&tree));
     STEP(arm_io(&tree));
+    if (panic_log != 0) {
+        STEP(pram(&tree, panic_log, panic_log_size));
+    }
     STEP(adt_begin(&tree, "defaults"));
     STEP(adt_u32(&tree, "vmm-present", 1));
     STEP(adt_end(&tree));

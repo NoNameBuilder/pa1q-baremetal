@@ -23,6 +23,13 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
+
+# The built payload is the default subject of the real-kernel checks and of the
+# QEMU load test, so they run without setting PA1Q_KERNEL by hand.
+if [ -z "${PA1Q_KERNEL:-}" ] && [ -f "$here/out/kernel/pa1q-kernel.macho" ]; then
+    PA1Q_KERNEL=$here/out/kernel/pa1q-kernel.macho
+    export PA1Q_KERNEL
+fi
 fail=0
 
 "$here/window/test.sh" || fail=1
@@ -110,6 +117,16 @@ if [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
         # fb_pid/fb_va on a dma-buf PFNMAP mapping: the phone's VMA shape, so
         # the module must take follow_pfn() and still dry-run.
         PA1Q_BAR=6 "$here/harness/linux/run.sh" || fail=1
+        # The armed path itself, in the phone's own kernel: the module maps the
+        # panel buffer, parks the CPUs and enters the stub. No guest process
+        # survives that, so the harness reads XNU's early log and text console
+        # straight out of guest RAM. This is the only gate that runs --go; it
+        # never touches the phone.
+        if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+            PA1Q_GO=1 "$here/harness/linux/run.sh" || fail=1
+        else
+            echo "linux-boot: go gate skipped (needs a host cc and python3)"
+        fi
     fi
 else
     echo "linux-boot: skipped (run harness/linux/build-kernel.sh and build-module.sh,"

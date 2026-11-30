@@ -78,6 +78,10 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
     if (adt_u64(tree, "dram-base", 0) != 0) { return -1; }
     if (adt_u64(tree, "dram-size", 0) != 0) { return -1; }
     if (adt_u64(tree, "darwinboot-memory-size", params->memory_size) != 0) { return -1; }
+    if (params->panic_log) {
+        if (adt_u32(tree, "embedded-panic-log-size",
+                    (uint32_t)params->panic_log_size) != 0) { return -1; }
+    }
 
     // AppleImage4 expects the container even when it carries nothing.
     if (adt_begin(tree, "memory-map") != 0) { return -1; }
@@ -173,6 +177,10 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (params->random_seed == 0) { return -1; }
     if (!memory_size_valid(params->memory_size)) { return -1; }
     if (params->packed_ramdisk && !params->ramdisk) { return -1; }
+    if ((params->panic_log == 0) != (params->panic_log_size == 0)) { return -1; }
+    if (params->panic_log &&
+        ((params->panic_log & 0xfffULL) || (params->panic_log_size & 0xfffULL) ||
+         params->panic_log_size > 0xffffffffULL)) { return -1; }
 
     model = params->model != 0 ? params->model : default_model;
     name = params->product != 0 ? params->product : default_product;
@@ -187,6 +195,18 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (chosen(&tree, params, bank) != 0) { return -1; }
     if (cpus(&tree, params->cpu_count) != 0) { return -1; }
     if (arm_io(&tree) != 0) { return -1; }
+
+    // XNU finds its embedded panic log through the pram node's reg[0]. iBoot
+    // fills it in on Apple hardware; here the caller names the region.
+    if (params->panic_log) {
+        uint64_t pair[2];
+
+        pair[0] = params->panic_log;
+        pair[1] = params->panic_log_size;
+        if (adt_begin(&tree, "pram") != 0) { return -1; }
+        if (adt_prop(&tree, "reg", pair, sizeof(pair)) != 0) { return -1; }
+        if (adt_end(&tree) != 0) { return -1; }
+    }
 
     if (adt_begin(&tree, "defaults") != 0) { return -1; }
     if (adt_u32(&tree, "sleep-disabled", 1) != 0) { return -1; }

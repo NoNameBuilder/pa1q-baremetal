@@ -29,11 +29,17 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
 # a native-only build), and the layout refuses a tree that names one while the
 # caller passes none. The trust pair is exercised by adt-check's own cases; a
 # tree with it comes back with `--trust` when there is a cache to stage.
+# The panic log lives in the spare reserved window the probe proved writable and
+# persistent (sec_debug_region, 0xa1400000..0xa1c00000). XNU's panic path writes
+# through panic_info without a null check, so a tree without this node makes every
+# panic unresolvable; 0xa1b00000 is past the framebuffer band at 0xa1500000.
 "$out/adtgen" --output "$out/pa1q.adt" --memory 0x10000000 \
+    --panic-log 0xa1b00000 --panic-log-size 0x100000 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adtgen" --output "$out/pa1q-trust.adt" --memory 0x10000000 --trust \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adt-check" --parse "$out/pa1q.adt" >"$out/pa1q.paths"
+grep -qx "/device-tree/pram" "$out/pa1q.paths"
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"

@@ -93,6 +93,16 @@ int main(int argc, char **argv) {
             model = argv[++index];
         } else if (strcmp(argv[index], "--product") == 0 && index + 1 < argc) {
             product = argv[++index];
+        } else if (strcmp(argv[index], "--panic-log") == 0 && index + 1 < argc) {
+            if (parse_size(argv[++index], &params.panic_log) != 0) {
+                fprintf(stderr, "adtgen: bad --panic-log\n");
+                return 2;
+            }
+        } else if (strcmp(argv[index], "--panic-log-size") == 0 && index + 1 < argc) {
+            if (parse_size(argv[++index], &params.panic_log_size) != 0) {
+                fprintf(stderr, "adtgen: bad --panic-log-size\n");
+                return 2;
+            }
         } else if (strcmp(argv[index], "--trust") == 0) {
             params.trust_cache = 1;
         } else if (strcmp(argv[index], "--ramdisk") == 0) {
@@ -107,6 +117,9 @@ int main(int argc, char **argv) {
         }
     }
     if (output == NULL) { usage(); return 2; }
+    if (params.panic_log && params.panic_log_size == 0) {
+        params.panic_log_size = 0x40000;
+    }
 
     if (seed_text != NULL) {
         if (parse_seed(seed_text, seed) != 0) {

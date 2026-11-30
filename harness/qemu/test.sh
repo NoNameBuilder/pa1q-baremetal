@@ -49,14 +49,28 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
     "$root/window/pa1q_video.c"
 "$cc" $flags -o "$out/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
 
-"$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size 0x20000000
+cpus=${PA1Q_CPUS:-1}
+mem=${PA1Q_MEM:-1024}
+dram=${PA1Q_DRAM:-0x20000000}
+panic_log=${PA1Q_PANIC_LOG:-}
+
+if [ -n "$panic_log" ]; then
+    "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" \
+        --cpus "$cpus" --panic-log "$panic_log" --panic-log-size 0x100000
+    # LE 0x46554E4B: makes the kernel print its previous-panic warning when it
+    # reads the region, which is the proof that it consumed the pram node.
+    printf 'KNUF' > "$out/funk.bin"
+else
+    "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" --cpus "$cpus"
+fi
 
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
 window_base=0x60000000
 window_size=0x4000000
 
-"$out/load" "$kernel" "$out/virt.adt" "$out" "$window_base" "$window_size"
+"$out/load" "$kernel" "${PA1Q_ADT:-$out/virt.adt}" "$out" "$window_base" "$window_size" \
+    ${PA1Q_CMDLINE:+"$PA1Q_CMDLINE"}
 set -a
 . "$out/layout.env"
 set +a
@@ -73,14 +87,17 @@ set +a
 # monitor saves guest RAM after the boot has had time to run, so the kernel's
 # own early log is available without a serial console.
 "$qemu" -M virt,virtualization=on,secure=off,gic-version=3 \
-    -accel tcg -cpu cortex-a710 -m 1024 -smp 1 \
+    -accel tcg -cpu cortex-a710 -m "$mem" -smp "$cpus" \
     -display none -monitor "unix:$out/mon,server,nowait" -nic none -no-reboot \
     -serial "file:$out/serial.log" -d int -D "$out/trace.log" \
     -kernel "$out/entry.elf" \
     -device "loader,file=$out/window.bin,addr=$WINDOW_BASE,force-raw=on" \
+    ${panic_log:+-device "loader,file=$out/funk.bin,addr=$panic_log,force-raw=on"} \
     >"$out/qemu.stderr" 2>&1 &
 pid=$!
-python3 - "$out" 12 "$NEED" <<'PY'
+wait=${PA1Q_WAIT:-12}
+
+python3 - "$out" "$wait" "$NEED" <<'PY'
 import os, socket, sys, time
 work, seconds, need = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0)
 time.sleep(seconds)

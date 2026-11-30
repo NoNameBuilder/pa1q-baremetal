@@ -37,6 +37,11 @@ struct pa1q_adt_params {
     // Defaults: "Samsung Galaxy S25 (SM-S931B)" and "SM-S931B".
     const char *model;
     const char *product;
+    // Physical region for XNU's embedded panic log, and its size. Zero leaves
+    // the pram node out, which is what the shipping tree does; a real address
+    // lets a failing boot leave its panic text where the next boot can read it.
+    uint64_t panic_log;
+    uint64_t panic_log_size;
 };
 
 // Encode into buffer[0..size). Returns 0 and sets *written, or -1 (invalid
