@@ -114,6 +114,14 @@ int pa1q_scan_adt(const uint8_t *adt, uint64_t size, struct pa1q_adt *out);
 // node. Call it on the copy that is about to become boot_args' tree.
 int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr);
 
+// Write the cpu nodes' "reg" values from the live tree. A host-generated tree
+// numbers the cores 0..N-1; the firmware names them by affinity (0x0, 0x100,
+// 0x10000, ...), and XNU starts a secondary by the value it finds here. Sets
+// the first `count` nodes in tree order and leaves the rest alone, so a live
+// list shorter than the tree still gives a consistent tree.
+int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
+                          uint32_t count);
+
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to
 // ask: this is how the injector stays out of its own way.

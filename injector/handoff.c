@@ -79,6 +79,7 @@
 #include <stdarg.h>
 #endif
 #include <linux/string.h>
+#include <asm/byteorder.h>
 #include <asm/memory.h>
 #if __has_include(<asm/trans_pgd.h>)
 #include <asm/trans_pgd.h>
@@ -302,6 +303,38 @@ static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
 // in), so ask the live tree rather than carry an address that would be wrong
 // on another build. The node's name and label have not stayed the same: this
 // firmware names it "splash_region" and labels it "cont_splash_region", so
+// The live /cpus children carry the firmware's own "reg" values: the affinity
+// MPIDR_EL1 holds on each core and the value PSCI takes to start one. A tree
+// built on the host numbers the cores 0..N-1 instead, so XNU's secondary
+// bring-up would name the wrong cores. of_get_property hands back the raw
+// big-endian cells.
+static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
+{
+    struct device_node *cpus;
+    struct device_node *node;
+    uint32_t count = 0;
+
+    cpus = of_find_node_by_name(NULL, "cpus");
+    if (!cpus) {
+        return 0;
+    }
+    for_each_child_of_node(cpus, node) {
+        const __be32 *reg;
+        int length = 0;
+
+        if (count >= max) {
+            break;
+        }
+        reg = of_get_property(node, "reg", &length);
+        if (!reg || length < (int)sizeof(*reg)) {
+            continue;
+        }
+        regs[count++] = be32_to_cpu(reg[0]);
+    }
+    of_node_put(cpus);
+    return count;
+}
+
 // match either, by name or by the label the display driver looks for.
 static int find_splash(uint64_t *pa, uint64_t *size)
 {
@@ -1481,11 +1514,22 @@ static int __init pa1q_handoff_init(void)
     // XNU's CPU topology comes from these nodes and is matched against
     // MPIDR_EL1. A tree generated on the host names core 0, but this module can
     // run on any core, and ml_get_cpu_number_local() asserts when the core it
-    // runs on is not in the list. Mark the core that is running as the boot CPU.
+    // runs on is not in the list. The live tree has the real ids for every
+    // core; copy them first, then mark the core that is running as the boot
+    // CPU. A tree that is not the firmware's keeps its own ids with a warning.
     {
+        uint32_t regs[64];
+        uint32_t count = live_cpu_regs(regs, 64);
         uint64_t mpidr;
         int boot_cpu;
 
+        if (count == 0) {
+            pr_warn("pa1q: the live tree names no cpus; keeping the generated ids\n");
+        } else if (pa1q_adt_set_cpu_regs(adt, adt_len, regs, count) != PA1Q_OK) {
+            pr_warn("pa1q: the live cpu ids do not fit the tree\n");
+        } else {
+            pr_info("pa1q: %u cpu ids from the live tree\n", count);
+        }
         __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
         boot_cpu = pa1q_adt_set_boot_cpu(adt, adt_len, mpidr);
         if (boot_cpu < 0) {

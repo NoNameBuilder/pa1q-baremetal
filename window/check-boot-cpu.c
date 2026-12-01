@@ -95,13 +95,29 @@ static uint32_t running_reg(const uint8_t *tree, uint64_t size, uint32_t *runnin
     return reg;
 }
 
+// Every cpu node's "reg", in tree order, read by this file's own walker.
+static uint32_t regs_of(const uint8_t *tree, uint64_t size, uint32_t *regs,
+                        uint32_t max) {
+    struct cpu cpus[64];
+    uint32_t count = 0;
+    uint64_t offset = 0;
+
+    if (walk(tree, size, &offset, cpus, &count) != 0) { return 0xffffffffu; }
+    if (count > max) { count = max; }
+    for (uint32_t index = 0; index < count; index++) { regs[index] = cpus[index].reg; }
+    return count;
+}
+
 int main(void) {
+    static const uint32_t real[8] = {0x0, 0x100, 0x200, 0x300,
+                                     0x400, 0x500, 0x10000, 0x10100};
     uint8_t seed[PA1Q_SEED_BYTES];
     uint8_t tree[65536];
     struct pa1q_adt_params params;
     struct pa1q_adt declarations;
     uint64_t size = 0;
     uint32_t running;
+    uint32_t got[8];
 
     memset(seed, 7, sizeof(seed));
     memset(&params, 0, sizeof(params));
@@ -128,6 +144,34 @@ int main(void) {
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 0);
     CHECK(running_reg(tree, size, &running) == 0x300);
     CHECK(running == 1);
+
+    // The live tree's ids: 0x0, 0x100, ... 0x10100. A generated tree numbers
+    // the cores 0..7; after the copy the nodes carry the firmware's values,
+    // the states do not move, and the running core is found by its real id.
+    memset(got, 0, sizeof(got));
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    for (uint32_t index = 0; index < 8; index++) { CHECK(got[index] == real[index]); }
+    CHECK(running_reg(tree, size, &running) == 0);
+    CHECK(running == 1);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 3);
+    CHECK(running_reg(tree, size, &running) == 0x300);
+    CHECK(running == 1);
+    CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
+
+    // A live list shorter than the tree writes only what it has; an empty list
+    // or a count past the end is not an error. The rest keep their ids.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 2) == PA1Q_OK);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    CHECK(got[0] == 0 && got[1] == 0x100 && got[2] == 2);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 64) == PA1Q_OK);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    CHECK(got[7] == 0x10100);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 0) == PA1Q_OK);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size - 4, real, 8) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(0, size, real, 8) == PA1Q_ERR_ADT);
 
     // A tree cut short is refused, not patched into something invalid.
     CHECK(pa1q_adt_set_boot_cpu(tree, size - 4, 0) == PA1Q_ERR_ADT);

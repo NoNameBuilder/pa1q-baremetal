@@ -392,6 +392,23 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr) {
     return (int)boot;
 }
 
+int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
+                          uint32_t count) {
+    struct pa1q_cpu_slot slots[PA1Q_ADT_MAX_CPUS];
+    uint64_t offset = 0;
+    uint32_t nodes = 0;
+
+    if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
+    if (cpu_walk(adt, size, &offset, slots, &nodes) != 0 || offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    if (count > nodes) { count = nodes; }
+    for (uint32_t index = 0; index < count; index++) {
+        wr32(slots[index].reg, regs[index]);
+    }
+    return PA1Q_OK;
+}
+
 static int window_size_valid(uint64_t size) {
     return size >= PA1Q_MIN_WINDOW && size <= PA1Q_MAX_WINDOW && (size & (PA1Q_BLOCK - 1)) == 0;
 }
