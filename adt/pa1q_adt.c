@@ -192,6 +192,11 @@ static int arm_io(struct adt_builder *tree, const struct pa1q_adt_soc *soc) {
     if (adt_u32(tree, "#size-cells", 2) != 0) { return -1; }
     if (adt_prop(tree, "ranges", ranges, sizeof(ranges)) != 0) { return -1; }
     if (adt_begin(tree, "intc") != 0) { return -1; }
+    // "intc" is the node the payload's ArmCpu driver opens
+    // (/arm-io/intc, UniXNU drivers/ArmCpu/ArmCpu.cpp). The newer
+    // gic_v3_irq.c line in xnu-12377 looks for /arm-io/gic instead; that is a
+    // different kernel than this repo builds (iPadOS 17.7.11, Darwin 23.6),
+    // so do not rename this without also changing the payload.
     if (adt_string(tree, "compatible", "arm,gic-v3") != 0) { return -1; }
     // pe_arm_map_interrupt_controller() finds the GIC by looking for a property
     // named "interrupt-controller" with the value "master", not by compatible
