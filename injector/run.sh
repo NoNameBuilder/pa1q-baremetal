@@ -19,9 +19,14 @@
 # Addresses and geometry come from the probe work and are overridable:
 #
 #   PANIC, PANIC_SIZE   default: read from pram.reg in the ADT the phone gets
-#   FB (0xa1500000)     reserved page in sec_debug_region
+#   FB_PID, FB_VA       the scanout mapping pa1qscan --hold prints: the live
+#                       panel. Use this for text on the screen; FB is only the
+#                       bootloader splash and is not what the DPU scans.
+#   FB (0xa1500000)     reserved page in sec_debug_region (splash, not scanned)
 #   FB_ROW 4352 is --fb-row: the frame's pitch in bytes, 1088 * 4, not a row
 #   W 1088, H 1470, DEPTH 32               the panic screen's frame, 35 rows
+#                       With FB_PID/FB_VA these must be the pitch, width and
+#                       height pa1qscan prints for the held buffer, not 1088.
 #   CMDLINE                                boot-args handed to XNU
 #
 # H=1470 reaches the MESSAGE line (row 11/12) and the register block (rows
@@ -95,8 +100,18 @@ if [ "$watch" = 1 ] && [ -z "${CMDLINE:-}" ]; then
     cmdline=-v
 fi
 
-fb_args="--fb $fb --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth"
-[ "$headless" = 1 ] && fb_args=
+fb_args=""
+if [ "$headless" = 1 ]; then
+    fb_args=
+elif [ -n "${FB_PID:-}" ] || [ -n "${FB_VA:-}" ]; then
+    # The live scanout buffer from pa1qscan --hold: the module walks the
+    # held mapping and turns it into one physical run. Exclusive with fb=.
+    [ -n "${FB_PID:-}" ] && [ -n "${FB_VA:-}" ] ||
+        { echo "run: FB_PID and FB_VA must be set together" >&2; exit 2; }
+    fb_args="--fb-pid $FB_PID --fb-va $FB_VA --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth"
+else
+    fb_args="--fb $fb --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth"
+fi
 
 # --screen does not fetch, so the panel is what it is about. The hypervisor
 # watchdog still resets the phone about 25 s after the jump; WDT=1 disables it
