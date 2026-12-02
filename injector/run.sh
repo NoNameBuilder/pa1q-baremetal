@@ -2,6 +2,8 @@
 # One phone session: push, jump, wait for the reset, read back what the jump left.
 #
 #   ./run.sh             jump with the screen band and the panic log
+#   ./run.sh --screen    jump with the screen band and no readback: the panic
+#                        is on the panel (WDT=1 keeps it past the watchdog)
 #   ./run.sh --headless  jump with no framebuffer: only the embedded panic log
 #   ./run.sh --plan      print the commands without touching the phone
 #
@@ -73,19 +75,36 @@ wait=${WAIT:-150}
 
 plan=0
 headless=0
+watch=0
 for arg in "$@"; do
     case "$arg" in
     --plan) plan=1 ;;
     --headless) headless=1 ;;
+    --screen) watch=1 ;;
     *) echo "run: unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
 
+[ "$headless" = 1 ] && [ "$watch" = 1 ] &&
+    { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
+
+# The default cmdline tells XNU to save the panic to ramoops and reset, which
+# would replace the screen with Android. A screen run wants the panic to stay,
+# so it drops those arguments unless the caller named their own cmdline.
+if [ "$watch" = 1 ] && [ -z "${CMDLINE:-}" ]; then
+    cmdline=-v
+fi
+
 fb_args="--fb $fb --fb-row $fb_row --fb-width $width --fb-height $height --fb-depth $depth"
 [ "$headless" = 1 ] && fb_args=
 
+# --screen does not fetch, so the panel is what it is about. The hypervisor
+# watchdog still resets the phone about 25 s after the jump; WDT=1 disables it
+# before the branch (the Gunyah SMC) if the screen has to stay longer.
+wdt=${WDT:-0}
+
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
-${fb_args:+$fb_args }--wdt 0 --cmdline \"$cmdline\" --go"
+${fb_args:+$fb_args }--wdt $wdt --cmdline \"$cmdline\" --go"
 
 fetch_panic="$here/fetch.sh $panic $panic_size $out/panic.bin"
 fetch_screen="$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
@@ -96,6 +115,10 @@ if [ "$plan" = 1 ]; then
     echo "adb push $kernel $device/pa1q-kernel.macho"
     echo "adb push $adt $device/pa1q.adt"
     echo "adb shell $su -c '$jump'"
+    if [ "$watch" = 1 ]; then
+        echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
+        exit 0
+    fi
     echo "$fetch_panic"
     if [ "$headless" = 0 ]; then
         echo "$fetch_screen"
@@ -120,9 +143,15 @@ mkdir -p "$out"
 "$adb" push "$adt" "$device/pa1q.adt" >/dev/null
 "$adb" shell "chmod 755 $device/pa1qgo"
 
-# The jump parks every other CPU and branches into XNU; the Gunyah watchdog
-# resets the phone about 25 s later if nothing reboots it first.
+# The jump parks every other CPU and branches into XNU. In the default run the
+# Gunyah watchdog resets the phone about 25 s later, which is what makes the
+# readback possible.
 "$adb" shell "$su -c '$jump'" >/dev/null 2>&1 || true
+
+if [ "$watch" = 1 ]; then
+    echo "run: jumped; the panic is on the panel (resets ~25 s unless WDT=1)."
+    exit 0
+fi
 
 # adb comes back roughly 27-42 s after the jump. WAIT is a ceiling, and the
 # loop stops as soon as a root shell answers, so a clean reboot costs one
