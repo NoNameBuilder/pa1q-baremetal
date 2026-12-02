@@ -9,6 +9,7 @@
 static const char default_model[] = "Samsung Galaxy S25 (SM-S931B)";
 static const char default_product[] = "SM-S931B";
 
+
 static void zero_bytes(uint8_t *at, uint64_t length) {
     for (uint64_t index = 0; index < length; index++) { at[index] = 0; }
 }
@@ -51,12 +52,14 @@ static void nvram_header(uint8_t *at, uint32_t size, const char *name) {
     at[1] = (uint8_t)checksum;
 }
 
-static void nvram_bank(uint8_t *bank) {
-    zero_bytes(bank, PA1Q_NVRAM_BYTES);
+static int nvram_bank(uint8_t *bank, uint32_t size) {
+    if (size < PA1Q_NVRAM_MIN || size > PA1Q_NVRAM_BYTES) { return -1; }
+    zero_bytes(bank, size);
     nvram_header(bank, 32, "nvram");
     nvram_header(bank + 32, 2064, "common");
-    nvram_header(bank + 2096, PA1Q_NVRAM_BYTES - 2096, "free");
-    write_u32(bank + 16, adler32(bank + 20, PA1Q_NVRAM_BYTES - 20));
+    nvram_header(bank + 2096, size - 2096, "free");
+    write_u32(bank + 16, adler32(bank + 20, size - 20));
+    return 0;
 }
 
 static int memory_size_valid(uint64_t size) {
@@ -65,19 +68,20 @@ static int memory_size_valid(uint64_t size) {
 }
 
 static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params,
-                  const uint8_t *bank) {
+                  const uint8_t *bank, uint32_t nvram_size, int psci_hvc) {
     static const uint8_t empty_pair[16] = { 0 };
-    uint32_t nvram_size = params->nvram_size != 0 ? params->nvram_size
-                                                  : PA1Q_NVRAM_BYTES;
 
     if (adt_begin(tree, "chosen") != 0) { return -1; }
     if (adt_prop(tree, "random-seed", params->random_seed, PA1Q_SEED_BYTES) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-size", nvram_size) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-count", 1) != 0) { return -1; }
     if (adt_u32(tree, "nvram-current-bank", 0) != 0) { return -1; }
-    if (adt_prop(tree, "nvram-proxy-data", bank, PA1Q_NVRAM_BYTES) != 0) { return -1; }
+    if (adt_prop(tree, "nvram-proxy-data", bank, nvram_size) != 0) { return -1; }
     if (adt_string(tree, "osenvironment", "main") != 0) { return -1; }
     if (adt_string(tree, "crypto-hash-method", "sha2-384") != 0) { return -1; }
+    // XNU's PSCI bring-up reads only /chosen/psci-method; it never looks at the
+    // /psci node. Emit both so the tree describes the machine either way.
+    if (adt_string(tree, "psci-method", psci_hvc ? "hvc" : "smc") != 0) { return -1; }
     if (adt_u64(tree, "dram-base", params->dram_base) != 0) { return -1; }
     if (adt_u64(tree, "dram-size", params->dram_size) != 0) { return -1; }
     if (adt_u64(tree, "darwinboot-memory-size", params->memory_size) != 0) { return -1; }
@@ -92,9 +96,7 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
         if (adt_prop(tree, "TrustCache", empty_pair, sizeof(empty_pair)) != 0) { return -1; }
     }
     if (params->ramdisk) {
-        const char *name = params->packed_ramdisk ? "PackedRAMDisk" : "RAMDisk";
-
-        if (adt_prop(tree, name, empty_pair, sizeof(empty_pair)) != 0) { return -1; }
+        if (adt_prop(tree, "RAMDisk", empty_pair, sizeof(empty_pair)) != 0) { return -1; }
     }
     if (adt_end(tree) != 0) { return -1; }
 
@@ -107,16 +109,18 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
 static const struct pa1q_adt_soc phone_soc = {
     PA1Q_GIC_BASE, PA1Q_GIC_SIZE, PA1Q_GICR_BASE, PA1Q_GICR_SIZE,
     PA1Q_GICR_STRIDE, PA1Q_TIMEBASE, 0, "arm,armv8",
-    0, 0x00280000ull, 1,
+    0, 0x00280000ull, 1, 0,
 };
 
 // QEMU virt's own numbers, from its `-machine virt,dumpdtb=`. The node shape is
 // still the phone's; only the interrupt controller, timer and PSCI conduit move,
-// so a host boot exercises the platform the phone will run.
+// so a host boot exercises the platform the phone will run. The injector rewrites
+// these from the live tree at load, so they are only the fallback a dry run and
+// the host tool see.
 static const struct pa1q_adt_soc qemu_soc = {
     0x08000000ull, 0x00010000ull, 0x080a0000ull, 0x00f60000ull,
     0x00020000ull, 62500000u, 1, "arm,cortex-a710",
-    1000000000u, 0x04000000ull, 0,
+    1000000000u, 0x04000000ull, 0, 0,
 };
 
 const struct pa1q_adt_soc *pa1q_adt_default_soc(void) {
@@ -215,6 +219,7 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     struct adt_builder tree;
     const struct pa1q_adt_soc *params_soc;
     uint8_t bank[PA1Q_NVRAM_BYTES];
+    uint32_t nvram_size;
     const char *model;
     const char *name;
 
@@ -222,15 +227,16 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (buffer == 0 || params == 0 || written == 0) { return -1; }
     if (params->random_seed == 0) { return -1; }
     if (!memory_size_valid(params->memory_size)) { return -1; }
-    if (params->packed_ramdisk && !params->ramdisk) { return -1; }
     if ((params->panic_log == 0) != (params->panic_log_size == 0)) { return -1; }
     if (params->panic_log &&
         ((params->panic_log & 0xfffULL) || (params->panic_log_size & 0xfffULL) ||
          params->panic_log_size > 0xffffffffULL)) { return -1; }
 
+    nvram_size = params->nvram_size != 0 ? params->nvram_size : PA1Q_NVRAM_BYTES;
+    params_soc = params->soc != 0 ? params->soc : pa1q_adt_default_soc();
     model = params->model != 0 ? params->model : default_model;
     name = params->product != 0 ? params->product : default_product;
-    nvram_bank(bank);
+    if (nvram_bank(bank, nvram_size) != 0) { return -1; }
 
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
@@ -242,9 +248,9 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
         return -1;
     }
 
-    if (chosen(&tree, params, bank) != 0) { return -1; }
-    if (params->soc == 0) { params_soc = pa1q_adt_default_soc(); }
-    else { params_soc = params->soc; }
+    if (chosen(&tree, params, bank, nvram_size, params_soc->psci_hvc) != 0) {
+        return -1;
+    }
 
     if (cpus(&tree, params->cpu_count, params_soc) != 0) { return -1; }
     if (params_soc->psci && psci(&tree) != 0) { return -1; }

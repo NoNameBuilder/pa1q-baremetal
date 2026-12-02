@@ -1,7 +1,7 @@
 // Host tool: write a pa1q Apple device tree to a file.
 //
 //   adtgen --output pa1q.adt [--memory 0x10000000] [--cpus 8] [--trust]
-//          [--ramdisk [--packed]] [--seed HEX128] [--random] [--soc qemu]
+//          [--ramdisk] [--seed HEX128] [--random] [--soc qemu]
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
@@ -57,7 +57,7 @@ static int parse_size(const char *text, uint64_t *value) {
 // tool cannot drift apart.
 static void usage(void) {
     fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] "
-                    "[--trust] [--ramdisk [--packed]] [--seed HEX128] [--random] "
+                    "[--trust] [--ramdisk] [--seed HEX128] [--random] "
                     "[--soc pa1q|qemu]\n");
 }
 
@@ -122,8 +122,6 @@ int main(int argc, char **argv) {
             params.trust_cache = 1;
         } else if (strcmp(argv[index], "--ramdisk") == 0) {
             params.ramdisk = 1;
-        } else if (strcmp(argv[index], "--packed") == 0) {
-            params.packed_ramdisk = 1;
         } else if (strcmp(argv[index], "--random") == 0) {
             seed_text = NULL;
         } else {
@@ -181,7 +179,7 @@ int main(int argc, char **argv) {
                count, count == 1 ? "" : "s",
                seed[0], seed[1],
                seed[2], seed[3], params.trust_cache ? "trust cache" : "no trust cache",
-               params.ramdisk ? (params.packed_ramdisk ? "packed ramdisk" : "ramdisk")
+               params.ramdisk ? "ramdisk"
                               : "no ramdisk");
     }
     free(buffer);

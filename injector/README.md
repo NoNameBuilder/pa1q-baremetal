@@ -125,6 +125,22 @@ canary plus ASan check proves it. `--bar` with `fb_pid`/`fb_va` draws the same
 full-frame stage and log and then returns without parking a CPU or jumping, so
 the renderer can be proven on the panel before an armed run.
 
+The panel is in DSI command mode: it keeps re-sending the frame it last
+latched, so a write into the scanout buffer is not scanned again. `--kick`
+(injector/dpu_kick.c) makes the same CTL_PREPARE / CTL_FLUSH / CTL_START
+writes as a command-mode kickoff after each painted frame, so the DPU
+re-fetches the buffer and the next TE latches it. It is not a `--go`-only
+option: handoff.c opens the DPU under `if (kick)` in the `--bar` block and
+again on the go path before the stage paints, so both painting paths kick. A
+plain rehearsal paints nothing, so `--kick` has no effect there. The DPU base
+and every block offset come from the live "qcom,sde-kms" node; the DPU 12.0
+hardware facts are five static tables in dpu_kick.c: the VIG and DMA flush and
+fetch bits (`vig_flush`, `vig_fetch`, `dma_flush`, `dma_fetch`) and the
+layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets. The
+writes and a bounded poll are all register accesses, so they also run after
+`smp_send_stop()`; without `--kick` the module only writes memory, which the
+panel does not show.
+
 The module needs four unexported symbols (`trans_pgd_idmap_page`,
 `smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`). `pa1qgo` reads them
 from `/proc/kallsyms` and passes them as `kln_idmap`, `kln_stop`, `kln_clean`
@@ -140,7 +156,11 @@ is in no static DTB) and its page state, and writes nothing: on 2026-11-26
 painting that region froze the phone and reset it, because the display driver
 owns the panel by then and may have taken the region back. `fb=ADDR` (the live
 scanout buffer, found in `/sys/class/graphics/fb0/smem_start`) is painted
-through a write-combining mapping. The geometry defaults to the panel
+through a mapping whose cache attribute depends on the path: `--bar` always
+uses `MEMREMAP_WB`, and the go path uses `MEMREMAP_WB` when the whole range is
+System RAM (`pfn_valid()` on both end pages) and `MEMREMAP_WC` only otherwise;
+the WB path cleans the frame to the point of coherency before the DPU reads
+it. The geometry defaults to the panel
 (1080x2340, 32 bpp) and the region has to hold one frame. With
 `fb_pid=N fb_va=ADDR` the module resolves that live mapping to one physical run
 first (page tables for a `VM_PFNMAP` dma-buf, `get_user_pages` for a normal

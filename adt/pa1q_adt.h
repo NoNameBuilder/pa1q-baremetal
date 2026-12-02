@@ -21,6 +21,9 @@
 #define PA1Q_GICR_STRIDE 0x00040000ull
 #define PA1Q_TIMEBASE 19200000u
 #define PA1Q_NVRAM_BYTES 8192u
+// XNU parses the bank with the size property, so both records move together.
+// The three CHRP headers sit at fixed offsets, which sets the floor.
+#define PA1Q_NVRAM_MIN 4096u
 #define PA1Q_SEED_BYTES 64u
 
 // Where the SoC's interrupt controller and timer live, and whether the tree
@@ -38,6 +41,7 @@ struct pa1q_adt_soc {
     uint32_t clock;              // per-CPU clock-frequency, 0 omits it
     uint64_t arm_io_size;        // arm-io ranges span
     int redistributor_stride;    // emit intc/redistributor-stride
+    int psci_hvc;                // chosen/psci-method: 0 = "smc", 1 = "hvc"
 };
 
 struct pa1q_adt_params {
@@ -47,7 +51,6 @@ struct pa1q_adt_params {
     const uint8_t *random_seed;
     int trust_cache;
     int ramdisk;
-    int packed_ramdisk; // requires ramdisk
     // 0 means one boot CPU. The phone has eight; a count above 1 marks cpu0
     // "running" and the rest "waiting", the split XNU's arm64 platform reads.
     uint32_t cpu_count;

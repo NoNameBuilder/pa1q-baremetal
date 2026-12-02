@@ -51,6 +51,7 @@ int main(void)
         .cmdline = "-v",
         .go = 0,
         .bar = 0,
+        .kick = 0,
         .wdt = 1,
         .kln_idmap = 0xffff800080001000UL,
         .kln_stop = 0xffff800080002000UL,
@@ -61,7 +62,7 @@ int main(void)
         p.image, p.image_len, p.adt, p.adt_len, p.trust, p.trust_len,
         p.ramdisk, p.ramdisk_len, p.window, p.ram_end, p.fb, p.fb_pid,
         p.fb_va, p.fb_row, p.fb_width, p.fb_height, 0, 0, p.go, p.bar,
-        p.wdt, p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
+        p.kick, p.wdt, p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
         /* fb_depth and cmdline are text */
     };
     char params[900];

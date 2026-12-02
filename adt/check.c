@@ -167,7 +167,7 @@ static uint32_t adler32(const uint8_t *data, uint64_t length) {
 static int nvram_ok(const uint8_t *bank, uint32_t length) {
     static const uint32_t offsets[] = { 0, 32, 2096 };
 
-    if (length != PA1Q_NVRAM_BYTES) { return 0; }
+    if (length < PA1Q_NVRAM_MIN || length > PA1Q_NVRAM_BYTES) { return 0; }
     for (uint32_t index = 0; index < 3; index++) {
         uint32_t at = offsets[index];
         uint32_t sum = 0;
@@ -186,7 +186,7 @@ static int nvram_ok(const uint8_t *bank, uint32_t length) {
 }
 
 static int build(uint8_t *buffer, uint64_t size, uint64_t memory, int trust,
-                 int ramdisk, int packed, uint64_t *written) {
+                 int ramdisk, uint64_t *written) {
     uint8_t seed[PA1Q_SEED_BYTES];
     struct pa1q_adt_params params;
 
@@ -198,7 +198,6 @@ static int build(uint8_t *buffer, uint64_t size, uint64_t memory, int trust,
     params.random_seed = seed;
     params.trust_cache = trust;
     params.ramdisk = ramdisk;
-    params.packed_ramdisk = packed;
     return pa1q_adt_build(buffer, size, &params, written);
 }
 
@@ -209,7 +208,7 @@ static void check_tree(void) {
     struct prop *prop;
 
     memset(buffer, 0x5a, sizeof(buffer));
-    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, 0, &size) == 0,
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, &size) == 0,
           "the 256 MiB tree builds");
     CHECK(size > 0 && size <= 16384, "the tree stays under one 16 KiB page");
     CHECK(parse(buffer, size, &tree) == 0, "the encoder's output parses back");
@@ -250,6 +249,8 @@ static void check_tree(void) {
           "darwinboot-memory-size");
     prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
     CHECK(prop != NULL && nvram_ok(prop->value, prop->length), "nvram proxy checksums");
+    CHECK(string_is(property(&tree, ROOT "/chosen", "psci-method"), "smc"),
+          "psci method defaults to smc");
 
     prop = property(&tree, ROOT "/chosen/memory-map", "TrustCache");
     CHECK(prop != NULL && prop->length == 16, "the trust cache pair is 16 bytes");
@@ -285,6 +286,27 @@ static void check_tree(void) {
     CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "SM-S931B"),
           "product name");
     CHECK(string_is(property(&tree, ROOT "/product", "model"), "SM-S931B"), "product model");
+
+    // XNU parses the proxy image using the size property, so a caller-chosen
+    // bank size must move both records together.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES];
+
+        memset(&params, 0, sizeof(params));
+        memset(seed, 0, sizeof(seed));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.nvram_size = 4096;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a 4 KiB nvram bank builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the 4 KiB tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 4096,
+              "nvram size follows the caller");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 4096 &&
+              nvram_ok(prop->value, prop->length), "proxy data matches the size");
+    }
 }
 
 static void check_cpus(void) {
@@ -338,9 +360,9 @@ static void check_determinism(void) {
     // (property padding, above all) cannot pass as deterministic.
     memset(first, 0xaa, sizeof(first));
     memset(second, 0x55, sizeof(second));
-    CHECK(build(first, sizeof(first), 0x10000000, 1, 0, 0, &first_size) == 0,
+    CHECK(build(first, sizeof(first), 0x10000000, 1, 0, &first_size) == 0,
           "first build");
-    CHECK(build(second, sizeof(second), 0x10000000, 1, 0, 0, &second_size) == 0,
+    CHECK(build(second, sizeof(second), 0x10000000, 1, 0, &second_size) == 0,
           "second build");
     CHECK(first_size == second_size && memcmp(first, second, first_size) == 0,
           "the same inputs produce the same bytes");
@@ -351,7 +373,7 @@ static void check_scan(void) {
     uint64_t size = 0;
     struct pa1q_adt adt;
 
-    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, 0, &size) == 0, "scan build");
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 1, 0, &size) == 0, "scan build");
     CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "the window writer reads the tree");
     CHECK(adt.has_window_size && adt.window_size == 0x10000000, "window size placeholder");
     CHECK(adt.has_trust && adt.trust_offset != 0, "trust cache placeholder");
@@ -359,13 +381,10 @@ static void check_scan(void) {
     CHECK(adt.has_dram_base && adt.has_dram_size, "DRAM placeholders");
     CHECK(!adt.packed, "dense by default");
 
-    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, 0, &size) == 0, "ramdisk build");
+    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, &size) == 0, "ramdisk build");
     CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a ramdisk");
     CHECK(adt.has_ramdisk && !adt.has_trust, "ramdisk only");
 
-    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, 1, &size) == 0, "packed build");
-    CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a packed ramdisk");
-    CHECK(adt.packed, "the packed name is reported");
 }
 
 static void check_rejections(void) {
@@ -385,11 +404,13 @@ static void check_rejections(void) {
     params.random_seed = NULL;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "no seed");
     params.random_seed = seed;
-    params.packed_ramdisk = 1;
+    params.nvram_size = 2048;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
-          "packed without ramdisk");
-
-    params.packed_ramdisk = 0;
+          "nvram bank smaller than its headers");
+    params.nvram_size = PA1Q_NVRAM_BYTES + 1;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "nvram bank larger than the buffer");
+    params.nvram_size = 0;
     params.memory_size = 0;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "zero window");
     params.memory_size = 0x10100000;

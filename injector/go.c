@@ -71,6 +71,8 @@ static void usage(const char *program)
             "  --go                park the CPUs and enter the stub\n"
             "  --bar               paint the --fb region and return; no window,\n"
             "                      no CPU parked, no jump (no reboot)\n"
+            "  --kick              after each painted frame, flush the DPU pipes\n"
+            "                      so the command-mode panel re-fetches it\n"
             "  --wdt N             before the branch, call the Gunyah watchdog\n"
             "                      SMC (N=1, the default) or skip it (N=0). A\n"
             "                      platform without Gunyah traps the SMC, so\n"
@@ -368,6 +370,7 @@ int main(int argc, char **argv)
     const char *cmdline = "-v";
     int go = 0;
     int bar = 0;
+    int kick = 0;
     unsigned long wdt = 1;
     unsigned long kln_idmap = 0, kln_stop = 0, kln_clean = 0, kln_font = 0;
     int status;
@@ -385,6 +388,10 @@ int main(int argc, char **argv)
         }
         if (!strcmp(arg, "--bar")) {
             bar = 1;
+            continue;
+        }
+        if (!strcmp(arg, "--kick")) {
+            kick = 1;
             continue;
         }
         if (!value) {
@@ -484,6 +491,7 @@ int main(int argc, char **argv)
             .cmdline = cmdline,
             .go = (unsigned long)go,
             .bar = (unsigned long)bar,
+            .kick = (unsigned long)kick,
             .wdt = wdt,
             .kln_idmap = kln_idmap,
             .kln_stop = kln_stop,

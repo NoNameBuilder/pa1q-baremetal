@@ -409,6 +409,148 @@ int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
     return PA1Q_OK;
 }
 
+// The live-tree patcher. Everything it needs is a property the generated tree
+// already carries, so the rewrite never changes a length: the intc reg is four
+// u64s, the arm-io ranges are three, "smc" and "hvc" are both three letters.
+struct live_soc_fix {
+    const struct pa1q_adt_live_soc *live;
+    int arm_io;
+    int intc;
+    int psci;
+};
+
+static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
+                         struct live_soc_fix *fix) {
+    uint32_t properties;
+    uint32_t children;
+    uint8_t *name = 0;
+    uint8_t *ranges = 0;
+    uint8_t *reg = 0;
+    uint8_t *stride = 0;
+    uint8_t *timebase = 0;
+    uint8_t *method = 0;
+    uint8_t *psci_method = 0;
+    uint32_t name_length = 0;
+    uint32_t ranges_length = 0;
+    uint32_t reg_length = 0;
+    uint32_t stride_length = 0;
+    uint32_t timebase_length = 0;
+    uint32_t method_length = 0;
+    uint32_t psci_method_length = 0;
+
+    if (*offset > size || size - *offset < 8) { return -1; }
+    properties = rd32(data + *offset);
+    children = rd32(data + *offset + 4);
+    *offset += 8;
+    for (uint32_t index = 0; index < properties; index++) {
+        uint8_t *field;
+        uint32_t length;
+
+        if (size - *offset < 36) { return -1; }
+        field = data + *offset;
+        length = rd32(field + 32);
+        if ((uint64_t)length > size - *offset - 36) { return -1; }
+        if (field_is(field, "name")) {
+            name = field + 36;
+            name_length = length;
+        } else if (field_is(field, "ranges")) {
+            ranges = field + 36;
+            ranges_length = length;
+        } else if (field_is(field, "reg")) {
+            reg = field + 36;
+            reg_length = length;
+        } else if (field_is(field, "redistributor-stride")) {
+            stride = field + 36;
+            stride_length = length;
+        } else if (field_is(field, "timebase-frequency")) {
+            timebase = field + 36;
+            timebase_length = length;
+        } else if (field_is(field, "method")) {
+            method = field + 36;
+            method_length = length;
+        } else if (field_is(field, "psci-method")) {
+            psci_method = field + 36;
+            psci_method_length = length;
+        }
+        *offset += 36 + ((length + 3u) & ~3u);
+    }
+    // Every cpu node carries the counter frequency; there is no cheaper way to
+    // find them than the property itself.
+    if (timebase != 0 && timebase_length == 4 && fix->live->timebase != 0) {
+        wr32(timebase, fix->live->timebase);
+    }
+    if (name != 0 && name_length != 0 && name_is(name, name_length, "arm-io") != 0) {
+        if (ranges != 0 && ranges_length == 24 && fix->live->gic_base != 0) {
+            // The span must cover the redistributors on every machine, so it is
+            // the live end, not the larger of the live and generated values:
+            // the generated one names the phone's SoC.
+            uint64_t span = fix->live->gicr_size != 0
+                                ? fix->live->gicr_base + fix->live->gicr_size -
+                                      fix->live->gic_base
+                                : 0;
+
+            wr64(ranges + 8, fix->live->gic_base);
+            if (span != 0) { wr64(ranges + 16, span); }
+            fix->arm_io = 1;
+        }
+    }
+    if (name != 0 && name_length != 0 && name_is(name, name_length, "intc") != 0) {
+        if (reg != 0 && reg_length == 32 && fix->live->gic_base != 0 &&
+            fix->live->gic_size != 0) {
+            // reg is relative to the arm-io range's parent base, and the range
+            // above was just moved to gic_base, so the distributor offset is 0.
+            wr64(reg + 0, 0);
+            wr64(reg + 8, fix->live->gic_size);
+            wr64(reg + 16, fix->live->gicr_base - fix->live->gic_base);
+            wr64(reg + 24, fix->live->gicr_size);
+            if (stride != 0 && stride_length == 8 && fix->live->gicr_stride != 0) {
+                wr64(stride, fix->live->gicr_stride);
+            }
+            fix->intc = 1;
+        }
+    }
+    if (name != 0 && name_length != 0 && name_is(name, name_length, "chosen") != 0) {
+        // XNU reads the conduit from here, not from /psci. The generated value
+        // is "smc" and the live value is at most three letters, so the length
+        // never changes.
+        if (psci_method != 0 && psci_method_length >= 4 && fix->live->psci_hvc >= 0) {
+            const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
+
+            copy(psci_method, (const uint8_t *)text, 3);
+            psci_method[3] = 0;
+            fix->psci = 1;
+        }
+    }
+    if (name != 0 && name_length != 0 && name_is(name, name_length, "psci") != 0) {
+        if (method != 0 && method_length >= 4 && fix->live->psci_hvc >= 0) {
+            const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
+
+            copy(method, (const uint8_t *)text, 3);
+            method[3] = 0;
+            fix->psci = 1;
+        }
+    }
+    if ((uint64_t)children > (size - *offset) / 8) { return -1; }
+    for (uint32_t index = 0; index < children; index++) {
+        if (live_soc_walk(data, size, offset, fix) != 0) { return -1; }
+    }
+    return 0;
+}
+
+int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
+                          const struct pa1q_adt_live_soc *live) {
+    struct live_soc_fix fix;
+    uint64_t offset = 0;
+
+    if (adt == 0 || size == 0 || live == 0) { return PA1Q_ERR_ADT; }
+    zero((uint8_t *)&fix, sizeof(fix));
+    fix.live = live;
+    if (live_soc_walk(adt, size, &offset, &fix) != 0 || offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    return PA1Q_OK;
+}
+
 static int window_size_valid(uint64_t size) {
     return size >= PA1Q_MIN_WINDOW && size <= PA1Q_MAX_WINDOW && (size & (PA1Q_BLOCK - 1)) == 0;
 }

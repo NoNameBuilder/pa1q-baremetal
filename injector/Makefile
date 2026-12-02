@@ -4,7 +4,7 @@ obj-m += pa1q_handoff.o
 # 4.14 still builds with -std=gnu89; the shared window sources use C99 loops.
 ccflags-y += -std=gnu11
 
-pa1q_handoff-y := handoff.o window_kernel.o video_kernel.o screen_kernel.o enter.o
+pa1q_handoff-y := handoff.o window_kernel.o video_kernel.o screen_kernel.o dpu_kick.o enter.o
 
 # pa1q_layout() carries the parsed Mach-O segment table (64 segments) on its
 # stack: 2.9 KiB, past kbuild's 2 KiB warning but well inside the 16 KiB kernel

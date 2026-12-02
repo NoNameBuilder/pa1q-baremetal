@@ -122,6 +122,26 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr);
 int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
                           uint32_t count);
 
+// The platform values the injector reads from the live device tree before it
+// builds boot_args. A tree generated on the host carries the host's numbers;
+// the firmware's tree is the only authority for where this machine's GIC sits,
+// how fast its counter ticks, and which conduit PSCI uses.
+struct pa1q_adt_live_soc {
+    uint64_t gic_base;
+    uint64_t gic_size;
+    uint64_t gicr_base;
+    uint64_t gicr_size;
+    uint64_t gicr_stride;
+    uint32_t timebase;
+    int psci_hvc; // 1 = "hvc", 0 = "smc", -1 = leave the tree's value
+};
+
+// Rewrite the arm-io span, the intc reg/stride, every cpu's timebase and the
+// psci method from `live`. Only fields the live tree supplied are touched, so a
+// partial tree leaves the generated fallback in place.
+int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
+                          const struct pa1q_adt_live_soc *live);
+
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to
 // ask: this is how the injector stays out of its own way.

@@ -94,6 +94,7 @@ struct trans_pgd_info {
 #endif
 
 #include "compat.h"
+#include "dpu_kick.h"
 
 #include "stub_img.h"
 #include "../window/pa1q_video.h"
@@ -127,6 +128,10 @@ static unsigned long fb_depth;
 static char *cmdline = (char *)"-v";
 static unsigned int go;
 static unsigned int bar;
+// 1: after each painted frame, flush the DPU pipes so the command-mode panel
+// re-fetches it (injector/dpu_kick.c). 0: memory only, which the panel does
+// not show.
+static unsigned int kick;
 // 1: call the Gunyah watchdog SMC before the branch. 0: skip it. A platform
 // without Gunyah traps the SMC as an undefined instruction, so the QEMU go
 // harness passes 0; the phone keeps the default.
@@ -167,6 +172,7 @@ module_param_named(peek_bytes, peek_bytes, ulong, 0444);
 module_param(cmdline, charp, 0444);
 module_param(go, uint, 0444);
 module_param(bar, uint, 0444);
+module_param(kick, uint, 0444);
 module_param(wdt, uint, 0444);
 module_param_named(kln_idmap, kln_idmap, ulong, 0444);
 module_param_named(kln_stop, kln_stop, ulong, 0444);
@@ -333,6 +339,65 @@ static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
     }
     of_node_put(cpus);
     return count;
+}
+
+// The platform values the generated tree cannot know: where the firmware put
+// the GIC and its redistributors, how far apart they sit, how fast the counter
+// ticks, and which conduit PSCI uses. A field the live tree does not name stays
+// zero (-1 for psci_hvc), and the patcher leaves that property alone.
+static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
+{
+    struct device_node *gic;
+    const __be32 *prop;
+    int length;
+    int found = 0;
+
+    memset(out, 0, sizeof(*out));
+    out->psci_hvc = -1;
+
+    gic = of_find_compatible_node(NULL, NULL, "arm,gic-v3");
+    if (gic) {
+        struct resource dist;
+        struct resource red;
+
+        if (of_address_to_resource(gic, 0, &dist) == 0) {
+            out->gic_base = dist.start;
+            out->gic_size = (uint64_t)dist.end - (uint64_t)dist.start + 1;
+            found = 1;
+        }
+        if (of_address_to_resource(gic, 1, &red) == 0) {
+            out->gicr_base = red.start;
+            out->gicr_size = (uint64_t)red.end - (uint64_t)red.start + 1;
+        }
+        prop = of_get_property(gic, "redistributor-stride", &length);
+        if (prop && length >= 4) {
+            out->gicr_stride = be32_to_cpu(prop[0]);
+        }
+        of_node_put(gic);
+    }
+    {
+        struct device_node *cpus = of_find_node_by_path("/cpus");
+
+        if (cpus) {
+            prop = of_get_property(cpus, "timebase-frequency", &length);
+            if (prop && length >= 4) {
+                out->timebase = be32_to_cpu(prop[0]);
+            }
+            of_node_put(cpus);
+        }
+    }
+    {
+        struct device_node *psci = of_find_node_by_path("/psci");
+
+        if (psci) {
+            prop = of_get_property(psci, "method", &length);
+            if (prop && length >= 3) {
+                out->psci_hvc = strncmp((const char *)prop, "hvc", 3) == 0;
+            }
+            of_node_put(psci);
+        }
+    }
+    return found ? 0 : -ENOENT;
 }
 
 // match either, by name or by the label the display driver looks for.
@@ -1222,6 +1287,12 @@ static void screen_redraw_clean(void)
                         (unsigned long)screen.fb +
                         screen.row_bytes * screen.height);
     }
+    // The panel is in command mode: it keeps the frame it last latched, so a
+    // write into DDR is not scanned again. Flush the pipes that fetch this
+    // buffer and the next TE latches the new frame (injector/dpu_kick.c).
+    if (kick && screen.fb) {
+        pa1q_dpu_kick();
+    }
 }
 
 // Append a line and repaint. Before the framebuffer is mapped the line is only
@@ -1511,6 +1582,26 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    // A tree generated on the host carries the host's GIC, counter and PSCI
+    // conduit. The firmware's own tree is the only authority for this machine,
+    // so rewrite those properties before anything reads them.
+    {
+        struct pa1q_adt_live_soc live_soc;
+
+        if (live_soc_from_dt(&live_soc) == 0 &&
+            pa1q_adt_set_live_soc(adt, adt_len, &live_soc) == PA1Q_OK) {
+            pr_info("pa1q: platform from the live tree: gic %llx+%llx redist %llx+%llx stride %llx timebase %u psci %s\n",
+                    (unsigned long long)live_soc.gic_base,
+                    (unsigned long long)live_soc.gic_size,
+                    (unsigned long long)live_soc.gicr_base,
+                    (unsigned long long)live_soc.gicr_size,
+                    (unsigned long long)live_soc.gicr_stride,
+                    live_soc.timebase,
+                    live_soc.psci_hvc > 0 ? "hvc" : "smc");
+        } else {
+            pr_warn("pa1q: the live tree names no GIC; keeping the generated platform values\n");
+        }
+    }
     // XNU's CPU topology comes from these nodes and is matched against
     // MPIDR_EL1. A tree generated on the host names core 0, but this module can
     // run on any core, and ml_get_cpu_number_local() asserts when the core it
@@ -1658,8 +1749,8 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
         // WB, not the go path's WC: a harness framebuffer inside System RAM
-        // cannot take a WC mapping, and the clean below makes the writes
-        // visible to the DPU just the same.
+        // cannot take a WC mapping, and the redraw's own clean (ram=1 below)
+        // makes the writes visible to the DPU just the same.
         fb_va = memremap(fb_pa, fb_bytes, MEMREMAP_WB);
         if (!fb_va) {
             pr_err("pa1q: framebuffer %lx is not mappable\n", (unsigned long)fb_pa);
@@ -1671,10 +1762,14 @@ static int __init pa1q_handoff_init(void)
         // prove the renderer on the panel without parking a CPU or jumping, so
         // an armed run that turns the panel red is not the first time the
         // fill and the font have run on this phone.
-        pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, 0, &screen_font);
+        if (kick) {
+            pa1q_dpu_open();
+        }
+        // ram=1: the redraw cleans the frame before the kick, so the DPU never
+        // latches pixels still sitting in a cache.
+        pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, 1, &screen_font);
         screen_stage(PA1Q_STAGE_FB, "[bar] fb %lx +%llu", (unsigned long)fb_pa,
                      (unsigned long long)fb_bytes);
-        clean_poc_range((unsigned long)fb_va, (unsigned long)fb_va + fb_bytes);
         screen.fb = NULL;
         memunmap(fb_va);
         fb_va = NULL;
@@ -1900,6 +1995,12 @@ static int __init pa1q_handoff_init(void)
         }
         pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, fb_ram,
                           &screen_font);
+        // Learn the DPU pipes before the stage paints start: the open may
+        // sleep, and after stop_cpus() nothing may. A failure leaves the
+        // colours invisible, not the jump broken.
+        if (kick) {
+            pa1q_dpu_open();
+        }
         // Red: the framebuffer is mapped. Everything before this (the resolve,
         // the window claim, the first layout) leaves the scanout as the tool
         // painted it.
@@ -2042,6 +2143,7 @@ static int __init pa1q_handoff_init(void)
     halt();
 
 out:
+    pa1q_dpu_close();
     release_fb_mm();
     release_reservations();
     if (stack_page) {
@@ -2063,6 +2165,7 @@ static void __exit pa1q_handoff_exit(void)
 {
     // A dry run has already dropped it; this is for a load that failed after
     // the resolve and still returned to userspace.
+    pa1q_dpu_close();
     release_fb_mm();
     pr_info("pa1q: handoff module unloaded\n");
 }
