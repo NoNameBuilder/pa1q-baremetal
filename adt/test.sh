@@ -41,6 +41,9 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adt-check" --parse "$out/pa1q.adt" >"$out/pa1q.paths"
 grep -qx "/device-tree/pram" "$out/pa1q.paths"
+[ "$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram)" = \
+  "0xa1b80000 0x80000" ] ||
+    { echo "adt: FAIL: pram.reg does not name the panic region" >&2; exit 1; }
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"

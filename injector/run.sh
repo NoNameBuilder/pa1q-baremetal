@@ -16,13 +16,14 @@
 # entry reached" and the message is what is needed.
 # Addresses and geometry come from the probe work and are overridable:
 #
-#   FB (0xa1500000), PANIC (0xa1b80000)  reserved pages in sec_debug_region
+#   PANIC, PANIC_SIZE   default: read from pram.reg in the ADT the phone gets
+#   FB (0xa1500000)     reserved page in sec_debug_region
 #   FB_ROW 4352 is --fb-row: the frame's pitch in bytes, 1088 * 4, not a row
 #   W 1088, H 1470, DEPTH 32               the panic screen's frame, 35 rows
 #   CMDLINE                                boot-args handed to XNU
 #
 # H=1470 reaches the MESSAGE line (row 11/12) and the register block (rows
-# 21-24); the panic log does not overlap the frame below 0xa1b80000.
+# 21-24); the panic log does not overlap the frame below the pram region.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -43,8 +44,30 @@ fb_row=${FB_ROW:-4352}
 width=${W:-1088}
 height=${H:-1470}
 depth=${DEPTH:-32}
-panic=${PANIC:-0xa1b80000}
-panic_size=${PANIC_SIZE:-0x80000}
+
+# The panic region is whatever pram.reg says in the very ADT the phone is given,
+# the same <address size> cells XNU maps in pe_init.c. Reading them from the
+# file leaves no second copy here to drift from the tree. PANIC and PANIC_SIZE
+# still override, for a deliberate look at some other range.
+if [ -z "${PANIC:-}" ] || [ -z "${PANIC_SIZE:-}" ]; then
+    adt_check=$root/adt/out/adt-check
+    if [ ! -x "$adt_check" ]; then
+        mkdir -p "$root/adt/out"
+        cc=${CC:-cc}
+        "$cc" -std=c11 -O2 -I"$root/adt" -I"$root/window" -o "$adt_check" \
+            "$root/adt/adt.c" "$root/adt/pa1q_adt.c" "$root/adt/check.c" \
+            "$root/window/pa1q_window.c" ||
+            { echo "run: cannot build $adt_check" >&2; exit 1; }
+    fi
+    reg=$("$adt_check" --reg "$adt" /device-tree/pram) ||
+        { echo "run: cannot read pram.reg from $adt; set PANIC and PANIC_SIZE" >&2
+          exit 1; }
+    panic=${PANIC:-${reg%% *}}
+    panic_size=${PANIC_SIZE:-${reg#* }}
+else
+    panic=$PANIC
+    panic_size=$PANIC_SIZE
+fi
 cmdline=${CMDLINE:--v pagani-ramoops=1 pagani-ramoops-pa=0xa1340000 pagani-ramoops-console=0x40000 pagani-ramoops-pmsg=0x40000}
 wait=${WAIT:-150}
 

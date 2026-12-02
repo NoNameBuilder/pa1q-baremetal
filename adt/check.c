@@ -436,32 +436,41 @@ static void check_rejections(void) {
     CHECK(adt_size(&builder) == 0, "an open tree has no size");
 }
 
-static int print_file(const char *path) {
+static int load_tree(const char *path, uint8_t **buffer, struct tree *tree) {
     FILE *file = fopen(path, "rb");
-    uint8_t *buffer;
     long length;
-    struct tree tree;
 
-    if (file == NULL) { perror(path); return 1; }
+    if (file == NULL) { perror(path); return -1; }
     if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
         fseek(file, 0, SEEK_SET) != 0) {
         perror(path);
         fclose(file);
-        return 1;
+        return -1;
     }
-    buffer = malloc((size_t)length);
-    if (buffer == NULL || fread(buffer, 1, (size_t)length, file) != (size_t)length) {
+    *buffer = malloc((size_t)length);
+    if (*buffer == NULL ||
+        fread(*buffer, 1, (size_t)length, file) != (size_t)length) {
         perror(path);
         fclose(file);
-        free(buffer);
-        return 1;
+        free(*buffer);
+        *buffer = NULL;
+        return -1;
     }
     fclose(file);
-    if (parse(buffer, (uint64_t)length, &tree) != 0) {
+    if (parse(*buffer, (uint64_t)length, tree) != 0) {
         fprintf(stderr, "%s: not a flat device tree\n", path);
-        free(buffer);
-        return 1;
+        free(*buffer);
+        *buffer = NULL;
+        return -1;
     }
+    return 0;
+}
+
+static int print_file(const char *path) {
+    uint8_t *buffer;
+    struct tree tree;
+
+    if (load_tree(path, &buffer, &tree) != 0) { return 1; }
     for (uint32_t index = 0; index < tree.count; index++) {
         printf("%s\n", tree.nodes[index].path);
     }
@@ -469,12 +478,39 @@ static int print_file(const char *path) {
     return 0;
 }
 
+// Print a node's "reg" as its 64-bit cells: the caller needs the address and
+// the length of the region the tree names (pram is <address size>).
+static int reg_file(const char *path, const char *node_path) {
+    uint8_t *buffer;
+    struct tree tree;
+    struct prop *prop;
+    int status = 1;
+
+    if (load_tree(path, &buffer, &tree) != 0) { return 1; }
+    prop = property(&tree, node_path, "reg");
+    if (prop == NULL || prop->length == 0 || prop->length % sizeof(uint64_t) != 0) {
+        fprintf(stderr, "%s: %s has no 64-bit reg\n", path, node_path);
+    } else {
+        for (uint32_t at = 0; at < prop->length; at += (uint32_t)sizeof(uint64_t)) {
+            printf("%s0x%llx", at == 0 ? "" : " ",
+                   (unsigned long long)rd64(prop->value + at));
+        }
+        putchar('\n');
+        status = 0;
+    }
+    free(buffer);
+    return status;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--parse") == 0) {
         return print_file(argv[2]);
     }
+    if (argc == 4 && strcmp(argv[1], "--reg") == 0) {
+        return reg_file(argv[2], argv[3]);
+    }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [--parse FILE]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--parse FILE] [--reg FILE NODE]\n", argv[0]);
         return 2;
     }
 
