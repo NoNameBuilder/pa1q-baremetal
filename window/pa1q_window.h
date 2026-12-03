@@ -138,6 +138,10 @@ struct pa1q_adt_live_soc {
     uint64_t gicr_size;
     uint64_t gicr_stride;
     uint32_t timebase;
+    // The live tree has an arm,gic-v3 node. When that node exists but its
+    // windows are unusable, the generated phone values are not this machine's
+    // and the injector refuses instead of booting on a dead GIC.
+    int gic_present;
     int psci_hvc; // 1 = "hvc", 0 = "smc", -1 = leave the tree's value;
                   // rewrites both /psci/method and /chosen/psci-method
     // 64 bytes to replace /chosen/random-seed, or 0 to leave the generated
@@ -150,8 +154,9 @@ struct pa1q_adt_live_soc {
 };
 
 // Rewrite the arm-io span, the intc reg/stride, every cpu's timebase and the
-// psci method from `live`. Only fields the live tree supplied are touched, so a
-// partial tree leaves the generated fallback in place.
+// psci method from `live`. The generated tree must carry every property a
+// supplied field needs: a seed, model, timebase, PSCI pair or usable GIC that
+// has nowhere to go is PA1Q_ERR_ADT, not a partial patch.
 int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
                           const struct pa1q_adt_live_soc *live);
 

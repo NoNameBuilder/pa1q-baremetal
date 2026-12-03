@@ -389,6 +389,8 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
         struct resource dist;
         struct resource red;
 
+        out->gic_present = 1;
+
         if (of_address_to_resource(gic, 0, &dist) == 0) {
             out->gic_base = dist.start;
             out->gic_size = (uint64_t)dist.end - (uint64_t)dist.start + 1;
@@ -1786,6 +1788,13 @@ static int __init pa1q_handoff_init(void)
             // fixture would make every boot of this image identical, so a
             // missing source refuses the jump instead of quietly shipping it.
             pr_err("pa1q: no get_random_bytes; pass --kln-random for a fresh seed\n");
+            status = -EINVAL;
+            goto out;
+        }
+        if (live_soc.gic_present && !have_gic) {
+            // The firmware's node exists but does not describe two clean
+            // windows. Falling back would boot on the host fixture's GIC.
+            pr_err("pa1q: the live GIC node is unusable; refusing the jump\n");
             status = -EINVAL;
             goto out;
         }
