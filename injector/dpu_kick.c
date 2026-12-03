@@ -161,8 +161,11 @@ static int pick(void)
     }
     /* The layer mixers the tree marks primary, plus the mask bit the driver
      * sets with every mixer flush: a full commit flushes the pipes, the
-     * mixers and the CTL itself. */
-    live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);
+     * mixers and the CTL itself. The mask bit rides on a mixer, so a mask of
+     * only BIT(17) is not a flush and must fail the guard. */
+    if (mixer_flush) {
+        live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);
+    }
     return live_flush ? 0 : -ENODEV;
 }
 
@@ -202,6 +205,15 @@ int pa1q_dpu_open(void)
     if (ctl_count <= 0 || intf_count <= 0 || sspp_count <= 0) {
         pr_info("pa1q: dpu kick: the tree does not describe the blocks\n");
         goto fail;
+    }
+    /* Every write is a CTL block access; a bad offset must not run past the
+     * mapping the resource describes. Skip it rather than trust the tree. */
+    for (index = 0; index < ctl_count; index++) {
+        if (mdss_bytes < 0x1000 || ctl_offs[index] > mdss_bytes - 0x1000) {
+            pr_info("pa1q: dpu kick: ctl offset %x is outside %pa\n",
+                    ctl_offs[index], &mdss_bytes);
+            goto fail;
+        }
     }
 
     /* The interfaces the tree calls DSI: those are the panel's candidates. */
@@ -278,9 +290,13 @@ int pa1q_dpu_open(void)
         goto fail;
     }
 
+    /*
+     * A panel that is off or autorefreshing right now has no live DSI
+     * interface, but that is not permanent. Keep the mapping and let each
+     * kick's pick() decide again instead of latching "no kick" for the run.
+     */
     if (pick()) {
-        pr_info("pa1q: dpu kick: no CTL drives a DSI interface\n");
-        goto fail;
+        pr_info("pa1q: dpu kick: no CTL drives a DSI interface yet\n");
     }
     live = true;
     pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x\n",
