@@ -4,12 +4,13 @@
 #   ./fetch.sh ADDRESS BYTES OUTPUT.bin
 #   ./fetch.sh --plan ADDRESS BYTES            (print the device script)
 #
-# The range is read in 64 KiB chunks: one peek prints 32-byte hex lines to
-# dmesg, and the phone's log ring is 128 KiB, so a bigger chunk would overwrite
-# its own output before the host reads it. Between chunks the device clears the
-# ring, which is why the whole loop runs as one shell and addresses arrive as
-# literals: toybox sh wraps 32-bit arithmetic, so no address is computed on the
-# phone.
+# The range is read in 32 KiB chunks: one peek prints 32-byte hex lines to
+# dmesg (about 77 bytes per line), and this kernel's ring is 128 KiB
+# (CONFIG_LOG_BUF_SHIFT=17), so a 64 KiB chunk prints ~154 KiB and overwrites
+# its own oldest lines before the host reads them. 32 KiB is ~79 KiB. Between
+# chunks the device clears the ring, which is why the whole loop runs as one
+# shell and addresses arrive as literals: toybox sh wraps 32-bit arithmetic, so
+# no address is computed on the phone.
 #
 # ADB, SU, MODULE and CHUNK override the defaults. Requires adb and xxd.
 set -eu
@@ -17,7 +18,7 @@ set -eu
 adb=${ADB:-adb}
 su=${SU:-su}
 module=${MODULE:-/data/local/tmp/pa1q_handoff.ko}
-chunk=${CHUNK:-65536}
+chunk=${CHUNK:-32768}
 
 usage() {
     echo "usage: $0 ADDRESS BYTES OUTPUT.bin" >&2

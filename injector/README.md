@@ -194,7 +194,10 @@ A rehearsal prints the window, `boot_args`, tree, entry, the free bytes it
 took and gave back, and unloads. `--go` is the jump. Just before it, the module
 calls the Gunyah watchdog's disable SMC (`wdt=1`, the phone default); `--wdt 0`
 skips it for a platform without Gunyah, which is what the QEMU go harness
-passes, because there the SMC traps as an undefined instruction.
+passes, because there the SMC traps as an undefined instruction. The call ID is
+not in the Linux tree, so `wdt=1` also checks for the live
+`qcom,gh-watchdog` node first: without it the SMC is skipped and the jump
+proceeds, instead of trapping after the other CPUs are parked.
 
 Before every load `pa1qgo` frees page cache and compacts memory
 (`drop_caches=3`, `compact_memory=1`), then retries an `EBUSY`/`ENOMEM` load up
@@ -321,20 +324,21 @@ with no partition written.
 | `load.c` | the probe's loader: embeds the module, tries `finit_module`, `init_module`, the vendor context and `insmod`, then unloads |
 | `go.c` | the handoff's loader: maps the inputs and passes their addresses to the module |
 | `build.sh` | builds both modules, the stub blob and both loaders |
-| `fetch.sh` | host side: read a physical range back through `peek`, 64 KiB at a time |
-| `run.sh` | host side: push, jump, wait for the reset, fetch the panic log and the screen |
+| `fetch.sh` | host side: read a physical range back through `peek`, 32 KiB at a time |
+| `run.sh` | host side: push, jump, wait for the reset, fetch the channel that run fills |
 
 ## One phone session
 
 ```sh
-injector/run.sh --plan   # the exact commands
-injector/run.sh          # push, jump, wait, read both channels back
+injector/run.sh --plan      # the exact commands
+injector/run.sh             # paint the screen, wait for the reset, fetch it
+injector/run.sh --headless  # no framebuffer: fetch the embedded log
 ```
 
-The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows) and
-XNU writes the panic text to `0xa1b80000`; both are in the reserved window the
-probe proved writable and persistent, and neither survives the next jump, so
-`run.sh` fetches both before anything else. The live map puts that window
+The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows);
+a headless jump writes the panic text to `0xa1b80000`. Both are in the reserved
+window the probe proved writable and persistent, and neither survives the next
+jump, so `run.sh` fetches it before anything else. The live map puts that window
 inside `adspslpi_region` (`0x9ee00000..0xa4a00000`), not in a Samsung log
 region: the probe found this slice unused by the DSP and left alone across a
 reboot, which is what makes it usable as a mailbox. Do not move it into
@@ -344,15 +348,14 @@ boot, so the panic would be gone before `run.sh` can fetch it. The screen needs 
 register block, which is why the frame is that tall.
 
 The two channels are exclusive. With a framebuffer, `boot_progress_panic()`
-paints the panic and halts (or resets through ramoops), so XNU never runs
-`SavePanicInfo` and the embedded log stays empty. With no framebuffer the handler
+paints the panic and halts (or the hypervisor watchdog resets), so XNU never
+runs `SavePanicInfo` and the embedded log stays empty; `run.sh` therefore
+fetches the screen and does not require a log. With no framebuffer the handler
 returns and XNU writes the whole panic -- message, backtrace, assert site -- into
-the log. `--headless` is that run:
+the log, which is the only channel `run.sh --headless` reads. The default
+cmdline leaves out the ramoops arguments: nothing in this tree decodes that
+area, and the watchdog reset already supplies the readback.
 
-```sh
-injector/run.sh --headless   # no framebuffer: the log is the only record
-```
-
-Use it when the screen shows only "panic entry reached" and the message is the
+Use `--headless` when the screen shows only "panic entry reached" and the message is the
 thing that is missing.
 

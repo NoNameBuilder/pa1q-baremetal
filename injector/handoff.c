@@ -1471,6 +1471,20 @@ static void screen_stage(uint32_t color, const char *fmt, ...)
 // with the call the phone's own driver makes (GunyahWdog.h: CONTROL
 // 0x86000005, w1 = 2). A nonzero return means unimplemented or already off, and
 // leaves whatever the firmware had in place. SMC32, conduit SMC, like Android.
+// The call ID is not in the Linux tree, so presence of the live watchdog node
+// is the only signal that this firmware speaks it. On anything else the SMC
+// traps, and after the other CPUs are parked nothing can take the fault.
+static int gunyah_watchdog_described(void)
+{
+    struct device_node *node = of_find_node_by_name(NULL, "qcom,gh-watchdog");
+
+    if (!node) {
+        return 0;
+    }
+    of_node_put(node);
+    return 1;
+}
+
 static long gunyah_watchdog_disable(void)
 {
     register uint64_t x0 asm("x0") = 0x86000005u;
@@ -1547,6 +1561,8 @@ static int __init pa1q_handoff_init(void)
     struct page *stack_page = NULL;
     unsigned int stack_order = 0;
     uint64_t x4 = 0;
+    // Set before stop_cpus(): the post-stop path must not call into OF.
+    int disable_wdt = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
     int status;
@@ -1773,6 +1789,17 @@ static int __init pa1q_handoff_init(void)
     }
     if ((pram_start & (PA1Q_PAGE - 1)) || pram_bytes < PA1Q_PAGE) {
         pr_err("pa1q: pram %llx+%llx is not a page-aligned region\n",
+               (unsigned long long)pram_start,
+               (unsigned long long)pram_bytes);
+        status = -EINVAL;
+        goto out;
+    }
+    // XNU writes there without checking what the region is mapped as, so a
+    // tree that names MMIO or a hole must not reach the jump; pfn_valid()
+    // accepts reserved RAM (the probe's spare window is reserved) and rejects
+    // everything the kernel does not have a struct page for.
+    if (!range_is_ram(pram_start, pram_bytes)) {
+        pr_err("pa1q: pram %llx+%llx is not RAM\n",
                (unsigned long long)pram_start,
                (unsigned long long)pram_bytes);
         status = -EINVAL;
@@ -2436,8 +2463,14 @@ static int __init pa1q_handoff_init(void)
 
     pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
             (unsigned long long)stub_pa, (unsigned long long)stack_top);
+    // of_find_node_by_name() may sleep, so decide here, while the kernel is
+    // still whole; the post-stop path may only store registers.
     if (!wdt) {
         pr_info("pa1q: wdt=0: the Gunyah watchdog is left alone\n");
+    } else if (!gunyah_watchdog_described()) {
+        pr_warn("pa1q: wdt=1 but the live tree has no qcom,gh-watchdog; the SMC is skipped\n");
+    } else {
+        disable_wdt = 1;
     }
     local_irq_disable();
     // smp_send_stop() sends IPI_CPU_STOP and waits up to one second for the
@@ -2487,7 +2520,7 @@ static int __init pa1q_handoff_init(void)
     // stays on the screen instead of rebooting 23 s later. wdt=0 skips the
     // SMC: a platform without Gunyah traps it as an undefined instruction, so
     // the QEMU go harness cannot call it.
-    if (wdt) {
+    if (disable_wdt) {
         gunyah_watchdog_disable();
     }
     // Blue: the watchdog is off and the branch is next. If the panel stays

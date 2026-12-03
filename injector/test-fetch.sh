@@ -64,8 +64,11 @@ if [ "$size" -ne "$want" ] || [ "$last" -ne 255 ] || [ "$tail" -ne 231 ]; then
 fi
 
 # The plan names the addresses the host computed, never a device-side sum.
-ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=65536" ||
+# The default chunk is 32 KiB so one peek's 32-byte lines fit the 128 KiB ring.
+ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=32768" ||
     { echo "fetch: FAIL: the plan's first chunk is wrong" >&2; exit 1; }
+ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b88000 peek_bytes=32768" ||
+    { echo "fetch: FAIL: the plan's middle chunk is wrong" >&2; exit 1; }
 ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4464" ||
     { echo "fetch: FAIL: the plan's tail chunk is wrong" >&2; exit 1; }
 

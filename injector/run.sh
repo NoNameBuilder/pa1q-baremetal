@@ -84,7 +84,11 @@ else
     panic=$PANIC
     panic_size=$PANIC_SIZE
 fi
-cmdline=${CMDLINE:--v pagani-ramoops=1 pagani-ramoops-pa=0xa1340000 pagani-ramoops-console=0x40000 pagani-ramoops-pmsg=0x40000}
+# A framebuffer makes boot_progress_panic() paint and halt, so the embedded
+# log is never written and a ramoops area would only collect bytes no reader
+# in this tree decodes. Leave both out: the panel is the record, and the
+# hypervisor watchdog resets the phone for the readback.
+cmdline=${CMDLINE:--v}
 wait=${WAIT:-150}
 
 # Every value below is interpolated into a root `su -c` command; a typo must
@@ -225,8 +229,9 @@ if [ "$plan" = 1 ]; then
         echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
         exit 0
     fi
-    echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
-    if [ "$headless" = 0 ]; then
+    if [ "$headless" = 1 ]; then
+        echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
+    else
         echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
         echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
     fi
@@ -258,9 +263,12 @@ if [ "$watch" = 0 ]; then
     boot_before=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
     [ -n "$boot_before" ] ||
         { echo "run: cannot read the phone's boot id" >&2; exit 1; }
-    rm -f "$out/panic.before"
-    "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
-        { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
+    # Only the headless channel uses the region, so only it needs a baseline.
+    if [ "$headless" = 1 ]; then
+        rm -f "$out/panic.before"
+        "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
+            { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
+    fi
 fi
 
 # The jump parks every other CPU and branches into XNU. In the default run the
@@ -296,25 +304,32 @@ if [ -z "$boot_after" ] || [ "$boot_after" = "$boot_before" ]; then
 fi
 echo "run: phone back after ${waited}s"
 
-fetch_panic
+# The two channels are exclusive: a framebuffer makes BootProgress paint the
+# panic and halt before SavePanicInfo runs, so only a headless jump fills the
+# embedded log. Requiring a log from a painted run would fail every real panic.
+if [ "$headless" = 1 ]; then
+    fetch_panic
 
-if cmp -s "$out/panic.before" "$out/panic.bin"; then
+    if cmp -s "$out/panic.before" "$out/panic.bin"; then
+        rm -f "$out/panic.before"
+        echo "run: the panic region is unchanged from before the jump; no new panic" >&2
+        exit 1
+    fi
     rm -f "$out/panic.before"
-    echo "run: the panic region is unchanged from before the jump; no new panic" >&2
-    exit 1
-fi
-rm -f "$out/panic.before"
 
-# The panic log sits at the offset its header names, and the header is also the
-# only thing that says whether XNU panicked at all. A region with no panic is a
-# failed takeover, not a successful run, so its decode failure is fatal.
-if "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err"; then
-    echo "--- panic text ($out/panic.txt)"
-    head -40 "$out/panic.txt"
+    # The panic log sits at the offset its header names, and the header is also
+    # the only thing that says whether XNU panicked at all. A region with no
+    # panic is a failed takeover, so its decode failure is fatal.
+    if "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err"; then
+        echo "--- panic text ($out/panic.txt)"
+        head -40 "$out/panic.txt"
+    else
+        cat "$out/panic.err"
+        echo "run: the region holds no panic; kept $out/panic.bin" >&2
+        exit 1
+    fi
 else
-    cat "$out/panic.err"
-    echo "run: the region holds no panic; kept $out/panic.bin" >&2
-    exit 1
+    echo "run: framebuffer run: the embedded log is empty by design; the panel is the record"
 fi
 
 if [ "$headless" = 0 ]; then
