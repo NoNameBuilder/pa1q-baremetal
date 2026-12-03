@@ -34,7 +34,7 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
 # through panic_info without a null check, so a tree without this node makes every
 # panic unresolvable. 0xa1b80000 leaves the 35-row framebuffer band that starts at
 # 0xa1500000 its full 0x61a000 bytes.
-"$out/adtgen" --output "$out/pa1q.adt" --memory 0x10000000 \
+"$out/adtgen" --output "$out/pa1q.adt" --memory 0x10000000 --cpus 8 \
     --panic-log 0xa1b80000 --panic-log-size 0x80000 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adtgen" --output "$out/pa1q-trust.adt" --memory 0x10000000 --trust \
@@ -48,10 +48,9 @@ grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"
 
-# The phone has eight cores. The staged tree still names one boot CPU, but the
-# encoder must be able to describe all eight (one running, seven waiting) and
-# the decoder must see exactly those nodes. This is the same shape the QEMU
-# boot has already run with an eight-CPU ADT.
+# The phone has eight cores, so the staged tree names all eight: one running,
+# seven waiting. The module rewrites their reg values to the live MPIDRs and
+# marks the core it runs on as the boot CPU before the branch.
 # The same tree shape pointed at a machine that models its addresses. Only the
 # interrupt controller, timer and PSCI conduit move; this is what lets the phone's
 # node shape be booted on QEMU. Both variants carry /psci: the payload's ArmCpu
