@@ -102,6 +102,13 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
+# FB is the bootloader splash, which the DPU does not scan; painting it is
+# invisible. Say so rather than let a screen run look like a failed port.
+if [ "$watch" = 1 ] && [ -z "${FB_PID:-}" ] && [ -z "${FB_VA:-}" ] &&
+   [ "$fb" = "0xa1500000" ]; then
+    echo "run: --screen without FB_PID/FB_VA paints a buffer the panel does not scan" >&2
+fi
+
 # The live scanout has no readback address the shell can name: the module
 # resolves the held mapping to a physical run itself. Fetching the default
 # splash would read a different buffer, so refuse a readback of FB_PID/FB_VA.
