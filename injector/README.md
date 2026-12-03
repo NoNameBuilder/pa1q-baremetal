@@ -274,7 +274,12 @@ injector/run.sh          # push, jump, wait, read both channels back
 The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows) and
 XNU writes the panic text to `0xa1b80000`; both are in the reserved window the
 probe proved writable and persistent, and neither survives the next jump, so
-`run.sh` fetches both before anything else. The screen needs 630 px to reach the
+`run.sh` fetches both before anything else. The live map puts that window
+inside `adspslpi_region` (`0x9ee00000..0xa4a00000`), not in a Samsung log
+region: the probe found this slice unused by the DSP and left alone across a
+reboot, which is what makes it usable as a mailbox. Do not move it into
+`sec_log_buf_region` or `sec_debug_bl_region`; those are rewritten on the next
+boot, so the panic would be gone before `run.sh` can fetch it. The screen needs 630 px to reach the
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
 

@@ -22,7 +22,8 @@
 #   FB_PID, FB_VA       the scanout mapping pa1qscan --hold prints: the live
 #                       panel. Use this for text on the screen; FB is only the
 #                       bootloader splash and is not what the DPU scans.
-#   FB (0xa1500000)     reserved page in sec_debug_region (splash, not scanned)
+#   FB (0xa1500000)     the spare window the probe proved writable, not the
+#                       bootloader splash (0xfc800000) and not scanned
 #   FB_ROW 4352 is --fb-row: the frame's pitch in bytes, 1088 * 4, not a row
 #   W 1088, H 1470, DEPTH 32               the panic screen's frame, 35 rows
 #                       With FB_PID/FB_VA these must be the pitch, width and
