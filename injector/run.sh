@@ -33,6 +33,9 @@
 #                       --kln-clean 0x.. --kln-font 0x.. --kln-random 0x..".
 #                       The dry run prints these; replaying them skips the
 #                       kprobe, which patches kernel text.
+#   KICK=1                                  flush the DPU after each painted
+#                       frame. --screen sets it; set it yourself when FB names
+#                       the live scanout and the paint has to be visible.
 #
 # H=1470 reaches the MESSAGE line (row 11/12) and the register block (rows
 # 21-24); the panic log does not overlap the frame below the pram region.
@@ -132,10 +135,11 @@ fi
 wdt=${WDT:-0}
 
 # A command-mode panel keeps the frame the display driver latched until the
-# DPU pipes are flushed for the new one. Only the --screen run paints the live
-# scanout and stays up to be looked at; a readback does not need the flush.
+# DPU pipes are flushed for the new one. --screen paints the live scanout and
+# stays up, so it kicks; a caller who names that scanout with FB sets KICK=1.
+# A readback does not need the flush.
 kick_arg=""
-if [ "$watch" = 1 ]; then
+if [ "$watch" = 1 ] || [ "${KICK:-0}" = 1 ]; then
     kick_arg=--kick
 fi
 
