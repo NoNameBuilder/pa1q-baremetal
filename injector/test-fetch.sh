@@ -45,9 +45,10 @@ work=$out/fetch-test
 rm -rf "$work"
 mkdir -p "$work"
 
-# Two chunks and a tail: 65536 + 65536 + 1000 bytes.
-want=$((65536 + 65536 + 1000))
-ADB=$fake CHUNK=65536 "$fetch" 0xa1500000 "$want" "$work/ram.bin"
+# Two chunks and a tail at the default chunk: 32768 + 32768 + 1000 bytes.
+chunk=32768
+want=$((chunk * 2 + 1000))
+ADB=$fake "$fetch" 0xa1500000 "$want" "$work/ram.bin"
 
 if [ ! -s "$work/ram.bin" ]; then
     echo "fetch: FAIL: no output" >&2
@@ -56,10 +57,17 @@ fi
 size=$(wc -c <"$work/ram.bin" | tr -d ' ')
 # The last byte of chunk k is (sizeof chunk - 1) % 256, so any wrong chunk
 # boundary shows up as a wrong byte, not just a wrong length.
-last=$(od -An -tu1 -j $((65536 * 2 - 1)) -N1 "$work/ram.bin" | tr -d ' ')
-tail=$(od -An -tu1 -j $((65536 * 2 + 999)) -N1 "$work/ram.bin" | tr -d ' ')
+last=$(od -An -tu1 -j $((chunk * 2 - 1)) -N1 "$work/ram.bin" | tr -d ' ')
+tail=$(od -An -tu1 -j $((chunk * 2 + 999)) -N1 "$work/ram.bin" | tr -d ' ')
 if [ "$size" -ne "$want" ] || [ "$last" -ne 255 ] || [ "$tail" -ne 231 ]; then
     echo "fetch: FAIL: got $size bytes, last=$last tail=$tail (want $want, 255, 231)" >&2
+    exit 1
+fi
+
+# A chunk that overflows the 128 KiB ring must be refused, not silently
+# evicted: the host would compare a short read against the full length.
+if ADB=$fake CHUNK=65536 "$fetch" --plan 0xa1b80000 70000 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a 64 KiB chunk was accepted" >&2
     exit 1
 fi
 

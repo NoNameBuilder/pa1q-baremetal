@@ -1478,6 +1478,13 @@ static int gunyah_watchdog_described(void)
 {
     struct device_node *node = of_find_node_by_name(NULL, "qcom,gh-watchdog");
 
+    /* This firmware names the node by the binding string and gives it no
+     * compatible, so the name is the primary key; a conforming tree names it
+     * watchdog@... and sets the compatible. */
+    if (!node) {
+        node = of_find_compatible_node(NULL, NULL, "qcom,gh-watchdog");
+    }
+
     if (!node) {
         return 0;
     }

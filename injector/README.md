@@ -195,9 +195,9 @@ took and gave back, and unloads. `--go` is the jump. Just before it, the module
 calls the Gunyah watchdog's disable SMC (`wdt=1`, the phone default); `--wdt 0`
 skips it for a platform without Gunyah, which is what the QEMU go harness
 passes, because there the SMC traps as an undefined instruction. The call ID is
-not in the Linux tree, so `wdt=1` also checks for the live
-`qcom,gh-watchdog` node first: without it the SMC is skipped and the jump
-proceeds, instead of trapping after the other CPUs are parked.
+not in the Linux tree, so `wdt=1` also checks for the live `qcom,gh-watchdog`
+node (by name, then by compatible) first: without it the SMC is skipped and the
+jump proceeds, instead of trapping after the other CPUs are parked.
 
 Before every load `pa1qgo` frees page cache and compacts memory
 (`drop_caches=3`, `compact_memory=1`), then retries an `EBUSY`/`ENOMEM` load up
@@ -271,10 +271,13 @@ error, not a default:
   on the generated phone fallback. An `arm,gic-v3` node whose windows do not
   parse is a refusal, not a fallback.
 
-`run.sh` reads `/proc/sys/kernel/random/boot_id` and dumps the panic region
-before the jump. A readback counts only if the boot id changed and the region
-did; a header that does not decode, or decodes to text without `panic`, is a
-failed run.
+`run.sh` reads `/proc/sys/kernel/random/boot_id` and records a baseline for the
+channel it will read: the panic region before a `--headless` jump, or the first
+32 KiB of the frame before a painted one. A readback counts only if the boot id
+changed and that baseline changed. For a painted run the frame must also differ
+from the stub's `0xFF123456` bar, which proves XNU painted rather than the stub
+returning or an unrelated reset landing in the window. A headless header that
+does not decode, or decodes to text without `panic`, is a failed run.
 
 ## Run the probe
 

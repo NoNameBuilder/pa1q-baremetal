@@ -51,8 +51,8 @@ case $bytes in
 esac
 total=$((bytes))
 [ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }
-if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 65536 ]; then
-    echo "fetch: CHUNK must be 1..65536" >&2
+if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
+    echo "fetch: CHUNK must be 1..32768" >&2
     exit 2
 fi
 base=$((address))

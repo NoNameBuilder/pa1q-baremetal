@@ -1,21 +1,21 @@
 #!/bin/sh
 # One phone session: push, jump, wait for the reset, read back what the jump left.
 #
-#   ./run.sh             jump with the screen band and the panic log
+#   ./run.sh             jump with the screen band; read back the painted frame
 #   ./run.sh --screen    jump with the screen band and no readback: the panic
 #                        is on the panel (WDT=1 keeps it past the watchdog)
 #   ./run.sh --headless  jump with no framebuffer: only the embedded panic log
 #   ./run.sh --plan      print the commands without touching the phone
 #
 # The readback is the whole point. XNU prints its panic to the framebuffer in
-# drivers/BootProgress and writes the text to the embedded log at --panic-log;
-# neither survives a second jump, so every run has to fetch both before the next
-# one. The two channels are exclusive, though: with a framebuffer BootProgress
-# paints the panic screen and halts (or resets through ramoops), so XNU never
-# reaches the code that fills the log. --headless turns the framebuffer off, the
-# handler returns, and XNU writes the whole panic -- message, backtrace, assert
-# site -- into the log. That is the run to make when the screen is only "panic
-# entry reached" and the message is what is needed.
+# drivers/BootProgress and, headless, writes the text to the embedded log at
+# --panic-log; neither survives a second jump, so a run fetches its channel
+# before the next one. The two channels are exclusive: with a framebuffer
+# BootProgress paints the panic screen and halts (or the hypervisor watchdog
+# resets), so XNU never reaches the code that fills the log. --headless turns
+# the framebuffer off, the handler returns, and XNU writes the whole panic --
+# message, backtrace, assert site -- into the log. That is the run to make when
+# the screen is only "panic entry reached" and the message is what is needed.
 # Addresses and geometry come from the probe work and are overridable:
 #
 #   PANIC, PANIC_SIZE   default: read from pram.reg in the ADT the phone gets
@@ -172,13 +172,6 @@ if [ -n "${FB_VA:-}" ] && [ "$watch" != 1 ] && [ "$headless" != 1 ]; then
     exit 2
 fi
 
-# The default cmdline tells XNU to save the panic to ramoops and reset, which
-# would replace the screen with Android. A screen run wants the panic to stay,
-# so it drops those arguments unless the caller named their own cmdline.
-if [ "$watch" = 1 ] && [ -z "${CMDLINE:-}" ]; then
-    cmdline=-v
-fi
-
 fb_args=""
 if [ "$headless" = 1 ]; then
     fb_args=
@@ -211,6 +204,16 @@ ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"
 
 fetch_panic() { "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
 fetch_screen() { "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
+# A painted run has no log, so its proof is the frame: one chunk before the
+# jump must differ afterwards. The stub writes its bar over the first 1/16, so
+# a frame that still starts with it means the stub ran and XNU never painted.
+fetch_screen_head() { "$here/fetch.sh" "$fb" 32768 "$out/screen.before"; }
+screen_unchanged() {
+    dd if="$out/screen.bin" bs=32768 count=1 2>/dev/null | cmp -s - "$out/screen.before"
+}
+screen_is_stub_bar() {
+    [ "$(od -An -tx1 -N4 "$out/screen.bin" | tr -d ' \n')" = "563412ff" ]
+}
 
 # A plan that names files that are not there describes a run that cannot
 # happen. Check the inputs first, then print it.
@@ -219,20 +222,28 @@ for file in "$loader" "$module" "$kernel" "$adt"; do
 done
 mkdir -p "$out"
 
-if [ "$plan" = 1 ]; then
-    echo "adb push $loader $device/pa1qgo"
+if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
     echo "adb push $module $device/pa1q_handoff.ko"
     echo "adb push $kernel $device/pa1q-kernel.macho"
     echo "adb push $adt $device/pa1q.adt"
-    echo "adb shell $su -c '$jump'"
     if [ "$watch" = 1 ]; then
+        echo "adb shell $su -c '$jump'"
         echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
         exit 0
     fi
     if [ "$headless" = 1 ]; then
+        echo "$here/fetch.sh $panic $panic_size $out/panic.before"
+    else
+        echo "$here/fetch.sh $fb 32768 $out/screen.before"
+    fi
+    echo "adb shell $su -c '$jump'"
+    if [ "$headless" = 1 ]; then
         echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
+        echo "$here/panic-log.sh $out/panic.bin"
     else
         echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
+        echo "dd if=$out/screen.bin bs=32768 count=1 | cmp - $out/screen.before"
+        echo "# the frame must also differ from the stub's bar (56 34 12 ff)"
         echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
     fi
     exit 0
@@ -242,6 +253,11 @@ for file in "$loader" "$module" "$kernel" "$adt"; do
     [ -f "$file" ] || { echo "run: missing $file" >&2; exit 1; }
 done
 mkdir -p "$out"
+
+# Either baseline is scratch and is consumed by the check it feeds; drop
+# whichever one an early exit left behind.
+cleanup() { rm -f "$out/panic.before" "$out/screen.before"; }
+trap cleanup EXIT
 
 "$adb" get-state >/dev/null 2>&1 ||
     { echo "run: no device on adb" >&2; exit 1; }
@@ -268,6 +284,10 @@ if [ "$watch" = 0 ]; then
         rm -f "$out/panic.before"
         "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
             { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
+    else
+        rm -f "$out/screen.before"
+        fetch_screen_head ||
+            { echo "run: cannot read the frame before the jump" >&2; exit 1; }
     fi
 fi
 
@@ -334,6 +354,18 @@ fi
 
 if [ "$headless" = 0 ]; then
     fetch_screen
+    # The frame is the only proof a painted run produced: the loader did not
+    # return and the boot id changed, but a refused jump or an unrelated reset
+    # also satisfies that. A frame still equal to its baseline, or still
+    # starting with the stub's bar, means XNU never painted it.
+    if screen_unchanged; then
+        echo "run: the frame is unchanged from before the jump; no takeover" >&2
+        exit 1
+    fi
+    if screen_is_stub_bar; then
+        echo "run: the frame still holds the stub bar; XNU never painted" >&2
+        exit 1
+    fi
     if command -v magick >/dev/null 2>&1; then
         magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
         echo "run: screen -> $out/screen.png"
