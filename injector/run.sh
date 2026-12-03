@@ -28,6 +28,11 @@
 #                       With FB_PID/FB_VA these must be the pitch, width and
 #                       height pa1qscan prints for the held buffer, not 1088.
 #   CMDLINE                                boot-args handed to XNU
+#   KLN                                    unexported symbol addresses to pass
+#                       verbatim, e.g. "--kln-idmap 0x.. --kln-stop 0x.. \
+#                       --kln-clean 0x.. --kln-font 0x.. --kln-random 0x..".
+#                       The dry run prints these; replaying them skips the
+#                       kprobe, which patches kernel text.
 #
 # H=1470 reaches the MESSAGE line (row 11/12) and the register block (rows
 # 21-24); the panic log does not overlap the frame below the pram region.
@@ -136,7 +141,7 @@ if [ "$watch" = 1 ] || [ -n "${FB_VA:-}" ]; then
 fi
 
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
-${fb_args:+$fb_args }${kick_arg:+$kick_arg }--wdt $wdt --cmdline \"$cmdline\" --go"
+${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"$cmdline\" --go"
 
 fetch_panic="$here/fetch.sh $panic $panic_size $out/panic.bin"
 fetch_screen="$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
