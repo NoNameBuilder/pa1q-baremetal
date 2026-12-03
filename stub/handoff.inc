@@ -6,8 +6,9 @@
 //
 // In registers:
 //   x0 = boot_args, physical          x1 = payload entry, physical
-//   x2 = the window, physical         x3 = its size in bytes
-//   x4 = framebuffer, physical (0)    x5 = its size in bytes
+//   x2 = the window, virtual          x3 = its size in bytes
+//   x4 = framebuffer, virtual (0)     x5 = its size in bytes
+// x2/x4 are used only while the MMU is on, then dropped; x0/x1 are physical.
 // At the branch: EL1, MMU off, D-cache off, I-cache off, DAIF masked, one
 // core running. Nothing else is promised; only x0 is meaningful to XNU.
 

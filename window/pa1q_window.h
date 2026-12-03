@@ -144,6 +144,9 @@ struct pa1q_adt_live_soc {
     // seed alone. XNU feeds this to early_random(), so the injector draws it
     // from the running kernel instead of shipping the host fixture.
     const uint8_t *seed;
+    // The live root model, or 0 to keep the generated one. The generated
+    // property is sized to XNU's 32-byte buffer, so this replaces it in place.
+    const char *model;
 };
 
 // Rewrite the arm-io span, the intc reg/stride, every cpu's timebase and the
@@ -151,6 +154,11 @@ struct pa1q_adt_live_soc {
 // partial tree leaves the generated fallback in place.
 int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
                           const struct pa1q_adt_live_soc *live);
+
+// Read the generated tree's pram.reg: the address and length XNU's panic path
+// writes to. A tree the handoff cannot name there is unusable.
+int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
+                  uint64_t *bytes);
 
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to

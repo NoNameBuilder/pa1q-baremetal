@@ -74,4 +74,10 @@ static inline long pa1q_gup_remote(struct mm_struct *mm, unsigned long start,
     get_user_pages_remote(mm, start, nr, flags, pages, NULL)
 #endif
 
+// phys_to_ttbr() only exists once LPA2 support arrives; on older kernels the
+// TTBR is the bare table address.
+#ifndef phys_to_ttbr
+#define phys_to_ttbr(addr) (phys_addr_t)(addr)
+#endif
+
 #endif

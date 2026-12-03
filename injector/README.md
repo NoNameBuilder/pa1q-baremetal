@@ -250,6 +250,10 @@ error, not a default:
   the panel's pitch is not the renderer's default.
 - A framebuffer that overlaps the window refuses the jump: XNU's console
   would be painted over.
+- The tree must name a page-aligned `pram.reg`, and the region must not
+  overlap the window. XNU's panic path writes through it without a null check,
+  so a tree without one turns every panic into a second fault; the region is
+  also excluded from the window search.
 
 `run.sh` reads `/proc/sys/kernel/random/boot_id` and dumps the panic region
 before the jump. A readback counts only if the boot id changed and the region

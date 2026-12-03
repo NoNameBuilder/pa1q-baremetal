@@ -33,19 +33,26 @@
 // never ran), cleans the bar and the window to the point of coherency,
 // invalidates the I-cache, clears SCTLR_EL1.M/C/I, and branches.
 
+#include "handoff.inc"
+
     .section .stub, "ax", %progbits
     .globl pa1q_handoff
     .type  pa1q_handoff, %function
 pa1q_handoff:
     msr     daifset, #0xf
 
-    // The breadcrumb: BGRA 0xFF0000FF is opaque blue. Fill FB_BYTES/16, the
-    // same fraction the UEFI loader used, rounded down to a pair of words.
+    // The breadcrumb: PA1Q_BAR_COLOR (BGRA), the same fraction of the frame
+    // the UEFI loader used, rounded down to a pair of words. The injector
+    // overrides the colour so its bar differs from every module stage; the
+    // host test keeps the default.
     cbz     x4, 2f
     lsr     x9, x5, #4
     bic     x9, x9, #7
-    movz    w10, #0x00FF
-    movk    w10, #0xFF00, lsl #16
+    // A frame smaller than 128 bytes rounds the bar to nothing; skip the store
+    // rather than write one pair into a buffer the caller sized exactly.
+    cbz     x9, 2f
+    movz    w10, #(PA1Q_BAR_COLOR & 0xffff)
+    movk    w10, #((PA1Q_BAR_COLOR >> 16) & 0xffff), lsl #16
     mov     x11, x4
 1:  stp     w10, w10, [x11], #8
     subs    x9, x9, #8
@@ -91,6 +98,9 @@ pa1q_handoff:
     .globl pa1q_clean
     .type  pa1q_clean, %function
 pa1q_clean:
+    // The stores above may still be in the store buffer; clean by VA does not
+    // order against them without this.
+    dsb     sy
     mrs     x10, ctr_el0
     ubfx    x10, x10, #16, #4
     mov     x11, #4

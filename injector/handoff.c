@@ -286,10 +286,24 @@ static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
                               unsigned long *t0sz, void *page)
 {
     phys_addr_t dst = virt_to_phys(page) & PAGE_MASK;
-    u64 *l0 = idmap_alloc(info);
-    u64 *l1 = idmap_alloc(info);
-    u64 *l2 = idmap_alloc(info);
-    u64 *l3 = idmap_alloc(info);
+    unsigned long tcr;
+    u64 *l0;
+    u64 *l1;
+    u64 *l2;
+    u64 *l3;
+
+    // The walk below is 4-level, 4 KiB, 48-bit by construction. Under any
+    // other granule the same table descriptors under TTBR0 would fault at the
+    // branch, after the other CPUs are parked.
+    __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+    if (PAGE_SHIFT != 12 || (tcr & 0x3) != 0) {
+        pr_err("pa1q: built-in identity map needs a 4 KiB granule and 48-bit VA\n");
+        return -EINVAL;
+    }
+    l0 = idmap_alloc(info);
+    l1 = idmap_alloc(info);
+    l2 = idmap_alloc(info);
+    l3 = idmap_alloc(info);
 
     if (!l0 || !l1 || !l2 || !l3) {
         return -ENOMEM;
@@ -300,7 +314,7 @@ static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
     l3[(dst >> 12) & 0x1ff] =
         pte_val(pfn_pte(__phys_to_pfn(dst), PAGE_KERNEL_ROX));
 
-    *ttbr0 = __pa(l0);
+    *ttbr0 = phys_to_ttbr(__pa(l0));
     *t0sz = 16;
     return 0;
 }
@@ -447,6 +461,19 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
                 out->psci_hvc = strncmp((const char *)prop, "hvc", 3) == 0;
             }
             of_node_put(psci);
+        }
+    }
+    {
+        struct device_node *root = of_find_node_by_path("/");
+
+        if (root) {
+            const char *model = NULL;
+
+            if (of_property_read_string(root, "model", &model) == 0 && model &&
+                model[0] != 0) {
+                out->model = model;
+            }
+            of_node_put(root);
         }
     }
     return found ? 0 : -ENOENT;
@@ -770,6 +797,28 @@ static int reserve_warnings = 8;
 static int describe_budget = 32;
 static int cma_probes;
 
+// Is every page of [pa, pa + bytes) System RAM? A hole in the middle of a
+// caller-named framebuffer would make the first/last-page test call the range
+// WB and then clean a device or absent page.
+static int range_is_ram(uint64_t pa, uint64_t bytes)
+{
+    uint64_t pfn;
+    uint64_t last;
+
+    if (bytes == 0 || pa + bytes < pa) {
+        return 0;
+    }
+    last = (pa + bytes - 1) >> PAGE_SHIFT;
+    for (pfn = pa >> PAGE_SHIFT; ; pfn++) {
+        if (!pfn_valid(pfn)) {
+            return 0;
+        }
+        if (pfn == last) {
+            return 1;
+        }
+    }
+}
+
 // Bytes available from pa to the end of the reserved region that holds it, or
 // 0 when pa is not inside one. A caller-named framebuffer inside reserved
 // memory has a known size, so one frame that does not fit is a refused request
@@ -946,20 +995,20 @@ static int collect_reserved(void)
     return 0;
 }
 
-// The live scanout buffer is ordinary System RAM by the time the module runs,
-// so it is not in the tree's reserved-memory list and the window search would
-// happily place XNU's image on top of the panel's pixels. Add the resolved
-// frame to the exclusion list before the search: the window then goes around
-// it. If the list is full the search proceeds unexcluded, and the overlap guard
-// before the jump still refuses to hand XNU a framebuffer it would overwrite.
-static int exclude_framebuffer(uint64_t pa, uint64_t bytes)
+// Some ranges the jump depends on are ordinary System RAM by the time the
+// module runs: the live scanout buffer is, and so is the harness panic log, so
+// neither is in the tree's reserved-memory list. Add each to the exclusion list
+// before the search: the window then goes around it. If the list is full the
+// search proceeds unexcluded, and the guards before the jump still refuse a
+// framebuffer or panic region XNU's window would overwrite.
+static int exclude_range(uint64_t pa, uint64_t bytes, const char *what)
 {
     if (!pa || !bytes) {
         return 0;
     }
     if (reserved_count >= PA1Q_MAX_EXCLUDE) {
-        pr_warn("pa1q: %d reserved regions already, the framebuffer is not excluded\n",
-                reserved_count);
+        pr_warn("pa1q: %d reserved regions already, %s is not excluded\n",
+                reserved_count, what);
         return -ENOSPC;
     }
     if (!reserved_ranges) {
@@ -970,13 +1019,13 @@ static int exclude_framebuffer(uint64_t pa, uint64_t bytes)
         reserved_capacity = 1;
     }
     if (reserved_count >= reserved_capacity) {
-        pr_warn("pa1q: the reserved list has no room for the framebuffer\n");
+        pr_warn("pa1q: the reserved list has no room for %s\n", what);
         return -ENOSPC;
     }
     reserved_ranges[reserved_count].start = pa;
     reserved_ranges[reserved_count].end = pa + bytes;
     reserved_count++;
-    pr_info("pa1q: framebuffer %lx+%llu excluded from the window search\n",
+    pr_info("pa1q: %s %lx+%llu excluded from the window search\n", what,
             (unsigned long)pa, (unsigned long long)bytes);
     return 0;
 }
@@ -1329,6 +1378,9 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
 
 static void halt(void)
 {
+    // A wfi with an IRQ pending returns immediately, and the caller may reach
+    // here before the jump masks them; stop the CPU for real.
+    local_irq_disable();
     for (;;) {
         asm volatile("wfi");
     }
@@ -1463,10 +1515,13 @@ static int __init pa1q_handoff_init(void)
     uint64_t size;
     uint64_t base = 0;
     uint64_t need = 0;
+    uint64_t used = 0;
     uint64_t video[6] = {0};
     struct pa1q_video frame = {0};
     const struct font_desc *font = NULL;
     uint64_t fb_bytes = 0;
+    uint64_t pram_start = 0;
+    uint64_t pram_bytes = 0;
     int fb_ram = 0;
     uint64_t stub_pa;
     uint64_t stack_pa;
@@ -1482,8 +1537,8 @@ static int __init pa1q_handoff_init(void)
     // The first line the module prints, before anything that can block. If the
     // next boot's log has no "init" line, the hang is in the kernel's module
     // loader, not in this function.
-    pr_info("pa1q: init go=%u bar=%u image %lu bytes adt %lu bytes\n",
-            go, bar, image_len, adt_len);
+    pr_info("pa1q: init go=%u bar=%u kick=%u image %lu bytes adt %lu bytes\n",
+            go, bar, kick, image_len, adt_len);
 
     if (peek) {
         unsigned long n = peek_bytes ? peek_bytes : 256;
@@ -1688,6 +1743,20 @@ static int __init pa1q_handoff_init(void)
 
     if (pa1q_scan_adt(adt, adt_len, &declarations) != PA1Q_OK) {
         pr_err("pa1q: the device tree does not scan\n");
+        status = -EINVAL;
+        goto out;
+    }
+    // XNU writes its panic through pram.reg[0] without a null check, so a tree
+    // that does not name a usable region is not a tree this payload can boot.
+    if (pa1q_adt_pram(adt, adt_len, &pram_start, &pram_bytes) != PA1Q_OK) {
+        pr_err("pa1q: the tree has no usable pram.reg\n");
+        status = -EINVAL;
+        goto out;
+    }
+    if ((pram_start & (PA1Q_PAGE - 1)) || pram_bytes < PA1Q_PAGE) {
+        pr_err("pa1q: pram %llx+%llx is not a page-aligned region\n",
+               (unsigned long long)pram_start,
+               (unsigned long long)pram_bytes);
         status = -EINVAL;
         goto out;
     }
@@ -1952,8 +2021,7 @@ static int __init pa1q_handoff_init(void)
         // can scan is always RAM: a stray address in MMIO or a hole is not a
         // driver buffer, and painting it is a bus error or corruption. The
         // live scanout is a dma-buf, i.e. still normal RAM.
-        if (!pfn_valid(fb_pa >> PAGE_SHIFT) ||
-            !pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT)) {
+        if (!range_is_ram(fb_pa, fb_bytes)) {
             pr_err("pa1q: fb %lx+%llu is not RAM\n", (unsigned long)fb_pa,
                    (unsigned long long)fb_bytes);
             status = -EINVAL;
@@ -2026,7 +2094,6 @@ static int __init pa1q_handoff_init(void)
         uint8_t header[32];
         uint64_t header_len;
         void *commands;
-        uint64_t used = 0;
 
         if (copy_from_user(header, (void __user *)image_ptr, sizeof(header))) {
             pr_err("pa1q: cannot read the kernel header\n");
@@ -2075,12 +2142,26 @@ static int __init pa1q_handoff_init(void)
         // Keep XNU off the panel buffer. This is only a placement hint: the
         // guard after the layout still refuses to hand XNU a frame that
         // overlaps the window.
-        (void)exclude_framebuffer(fb_pa, fb_bytes);
+        // The panic region is in reserved memory on the phone, but on a
+        // harness it is plain RAM: keep XNU's window off it either way.
+        (void)exclude_range(pram_start, pram_bytes, "pram");
+        (void)exclude_range(fb_pa, fb_bytes, "framebuffer");
         status = place_window(used, size, start, end, &base, &size);
         if (status) {
             pr_err("pa1q: no %llu-byte claim for a %llu-byte window in %llx..%llx (%d)\n",
                    (unsigned long long)need, (unsigned long long)used,
                    (unsigned long long)start, (unsigned long long)end, status);
+            goto out;
+        }
+        // XNU writes its panic through pram.reg without a check. The exclusion
+        // above is a placement hint only; if the list was full, refuse here
+        // rather than let XNU's image trample the region it panics into.
+        if (pram_start < base + size && base < pram_start + pram_bytes) {
+            pr_err("pa1q: pram %llx+%llx overlaps the window %llx+%llu\n",
+                   (unsigned long long)pram_start,
+                   (unsigned long long)pram_bytes,
+                   (unsigned long long)base, (unsigned long long)size);
+            status = -EINVAL;
             goto out;
         }
         screen_log("window %llx +%llu", (unsigned long long)base,
@@ -2099,6 +2180,16 @@ static int __init pa1q_handoff_init(void)
     }
     stack_pa = page_to_phys(stack_page);
     stack_top = stack_pa + PA1Q_STACK_BYTES;
+    // Only [base, base + need) is reserved from Linux; the rest of the window
+    // is advertised to XNU but stays allocatable. A stack page there would be
+    // handed to XNU as free memory and overwritten by its first stack use.
+    if (stack_pa < base + size && base < stack_pa + PA1Q_STACK_BYTES) {
+        pr_err("pa1q: the stub's stack %llx landed in the window %llx+%llu\n",
+               (unsigned long long)stack_pa, (unsigned long long)base,
+               (unsigned long long)size);
+        status = -EINVAL;
+        goto out;
+    }
 
     // The window is out of the allocator now, so the buffers below cannot
     // fragment it. Copy them in, then lay the whole thing out once in scratch:
@@ -2199,8 +2290,7 @@ static int __init pa1q_handoff_init(void)
         // memory with a different attribute. Use WB and clean the frame, exactly
         // like the bar path. A real device framebuffer keeps WC and needs no
         // clean.
-        fb_ram = pfn_valid(fb_pa >> PAGE_SHIFT) &&
-                 pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT);
+        fb_ram = range_is_ram(fb_pa, fb_bytes);
         pr_info("pa1q: mapping the framebuffer %lx+%llu (%s)\n",
                 (unsigned long)fb_pa, (unsigned long long)fb_bytes,
                 fb_ram ? "WB" : "WC");
@@ -2298,6 +2388,15 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: the second layout failed; halted\n");
         halt();
     }
+    // need and stub_pa were sized from the first layout's used. The inputs are
+    // the same bytes, so a different answer means they were not, and the stub
+    // would sit outside the space the window was sized for.
+    if (layout.used != used) {
+        pr_err("pa1q: the second layout used %llu, not %llu\n",
+               (unsigned long long)layout.used, (unsigned long long)used);
+        status = -EINVAL;
+        goto out;
+    }
     pr_info("pa1q: second layout done\n");
     // Orange: the payload, boot_args, ADT and stub contract are in the window.
     screen_stage(PA1Q_STAGE_LAYOUT, "[2] window laid out");
@@ -2324,9 +2423,11 @@ static int __init pa1q_handoff_init(void)
     memcpy((char *)window_va + need - PA1Q_PAGE, stub_img, stub_img_len);
     // Leave x4/x5 at the painted frame so the stub writes its own marker over
     // the first 1/16: a unique value no module stage uses, which proves on the
-    // next boot that the branch was taken and the stub executed.
-    x4 = (uint64_t)fb_va;
-    x5 = fb_bytes;
+    // next boot that the branch was taken and the stub executed. A non-RAM
+    // (device/WC) framebuffer cannot take cache maintenance by VA, and the
+    // module's own stage paint is its breadcrumb there, so pass x4 = 0.
+    x4 = fb_ram ? (uint64_t)fb_va : 0;
+    x5 = fb_ram ? fb_bytes : 0;
     // Green: the stub is in the window.
     screen_stage(PA1Q_STAGE_STUB, "[4] stub copied");
 

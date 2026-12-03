@@ -26,6 +26,20 @@ static void write_u32(uint8_t *at, uint32_t value) {
     at[3] = (uint8_t)(value >> 24);
 }
 
+static int padded_string(struct adt_builder *tree, const char *name,
+                         const char *value, uint32_t size) {
+    char text[32];
+
+    if (size == 0 || size > sizeof(text)) { return -1; }
+    zero_bytes((uint8_t *)text, sizeof(text));
+    if (strlen(value) >= size) {
+        memcpy(text, value, size - 1);
+    } else {
+        memcpy(text, value, strlen(value));
+    }
+    return adt_prop(tree, name, text, size);
+}
+
 static uint32_t adler32(const uint8_t *data, uint64_t length) {
     uint32_t a = 1;
     uint32_t b = 0;
@@ -257,10 +271,14 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
 
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
-    if (adt_string(&tree, "model", model) != 0) { return -1; }
+    // XNU copies these into a 16-byte target-type buffer and a 32-byte model
+    // buffer, keeping the last byte NUL. Emit at exactly those sizes so the
+    // injector can replace the value from the live tree without moving bytes.
+    if (padded_string(&tree, "model", model, 32) != 0) { return -1; }
     // pe_init copies this into gTargetTypeBuffer for the panic log; without it
-    // the log says "Device: Not set yet". The board name is the honest value.
-    if (adt_string(&tree, "target-type", model) != 0) { return -1; }
+    // the log says "Device: Not set yet". The product name identifies the board
+    // and fits the 16-byte buffer, unlike the marketing model.
+    if (padded_string(&tree, "target-type", name, 16) != 0) { return -1; }
     if (params->compatible != 0) {
         if (adt_prop(&tree, "compatible", params->compatible,
                      (uint32_t)strlen(params->compatible) + 1) != 0) { return -1; }

@@ -62,6 +62,8 @@ struct dump {
     int timebase_count;
     uint8_t seed[64];
     int have_seed;
+    char model[33];
+    int have_model;
 };
 
 static int walk_read(uint8_t *data, uint64_t size, uint64_t *offset,
@@ -118,6 +120,12 @@ static int walk_read(uint8_t *data, uint64_t size, uint64_t *offset,
                 out->seed[at] = field[36 + at];
             }
             out->have_seed = 1;
+        } else if (field_is(field, "model") && length == 32) {
+            for (uint32_t at = 0; at < 32; at++) {
+                out->model[at] = (char)field[36 + at];
+            }
+            out->model[32] = 0;
+            out->have_model = 1;
         }
         *offset += 36 + ((length + 3u) & ~3u);
     }
@@ -289,6 +297,51 @@ int main(void) {
         }
         CHECK(dump.have_seed);
         CHECK(memcmp(dump.seed, seed, PA1Q_SEED_BYTES) == 0);
+    }
+
+    // The root model names the SoC; the injector replaces the generated board
+    // name with the live one, truncated to the 32 bytes XNU reads.
+    {
+        live.model = "Qualcomm Technologies, Inc. Sun SoC";
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.have_model);
+        // XNU reads at most 31 characters and forces the last byte NUL.
+        CHECK(strcmp(dump.model, "Qualcomm Technologies, Inc. Sun") == 0);
+        live.model = 0;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.have_model);
+        CHECK(strcmp(dump.model, "Samsung Galaxy S25 (SM-S931B)") == 0);
+    }
+
+    // pram.reg is read back from the same tree XNU gets: the panic path writes
+    // through it with no null check, so the handoff must be able to name it.
+    {
+        uint64_t pa = 0;
+        uint64_t bytes = 0;
+
+        params.panic_log = 0xa1b80000;
+        params.panic_log_size = 0x80000;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == params.panic_log);
+        CHECK(bytes == params.panic_log_size);
+
+        params.panic_log = 0;
+        params.panic_log_size = 0;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_ERR_ADT);
     }
 
     // A malformed tree is rejected before any byte of it is written: the first

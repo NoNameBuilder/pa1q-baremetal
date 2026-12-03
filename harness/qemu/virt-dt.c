@@ -122,6 +122,13 @@ int main(int argc, char **argv) {
         }
     }
     if (output == NULL) { usage(); return 2; }
+    // The Linux-side harness does not pass --panic-log, but the handoff refuses
+    // a tree whose pram.reg XNU could not panic into. QEMU's DRAM top is free;
+    // keep the last MiB for it.
+    if (panic_log == 0) {
+        panic_log_size = 0x100000;
+        panic_log = QEMU_DRAM_BASE + dram_size - panic_log_size;
+    }
     if (panic_log != 0 &&
         ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
          (panic_log_size & 0xfffULL) ||

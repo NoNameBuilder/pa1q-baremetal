@@ -22,6 +22,9 @@
     .globl pa1q_enter
     .type pa1q_enter, %function
 pa1q_enter:
+    // Mask FIQ and SError too: from here until the stub runs, an exception
+    // would take the physical SP as a virtual address under the new TTBR0.
+    msr     daifset, #0xf
     msr     ttbr0_el1, x0
     mrs     x9, tcr_el1
     bic     x9, x9, #0x3f

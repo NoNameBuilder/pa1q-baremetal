@@ -222,12 +222,17 @@ static void check_tree(void) {
         CHECK(find(&tree, *path) != NULL, *path);
     }
 
-    CHECK(string_is(property(&tree, ROOT, "model"),
-                    "Samsung Galaxy S25 (SM-S931B)"), "root model");
+    // XNU copies model into a 32-byte buffer and target-type into 16 bytes, so
+    // the properties are emitted at exactly those sizes for the live patch.
+    prop = property(&tree, ROOT, "model");
+    CHECK(prop != NULL && prop->length == 32 &&
+          memcmp(prop->value, "Samsung Galaxy S25 (SM-S931B)", 30) == 0 &&
+          prop->value[30] == 0, "root model");
     // pe_init copies this for the panic log; without it the log says
     // "Device: Not set yet".
-    CHECK(string_is(property(&tree, ROOT, "target-type"),
-                    "Samsung Galaxy S25 (SM-S931B)"), "root target-type");
+    prop = property(&tree, ROOT, "target-type");
+    CHECK(prop != NULL && prop->length == 16 &&
+          memcmp(prop->value, "SM-S931B", 9) == 0, "root target-type");
     prop = property(&tree, ROOT, "compatible");
     CHECK(prop != NULL && prop->length == 25 &&
           memcmp(prop->value, "samsung,pa1q\0qcom,sm8750", 25) == 0,
