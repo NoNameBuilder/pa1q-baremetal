@@ -36,7 +36,6 @@ struct pa1q_adt_soc {
     uint64_t gicr_size;
     uint64_t gicr_stride;
     uint32_t timebase;
-    int psci;                    // emit /psci with method = "smc"
     const char *cpu_compatible;  // default "arm,armv8"
     uint32_t clock;              // per-CPU clock-frequency, 0 omits it
     uint64_t arm_io_size;        // arm-io ranges span

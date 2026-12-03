@@ -54,20 +54,19 @@ grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"
 # boot has already run with an eight-CPU ADT.
 # The same tree shape pointed at a machine that models its addresses. Only the
 # interrupt controller, timer and PSCI conduit move; this is what lets the phone's
-# node shape be booted on QEMU. PSCI only appears in this variant, which is the
-# one check the parse can make about the difference.
+# node shape be booted on QEMU. Both variants carry /psci: the payload's ArmCpu
+# driver starts secondaries through it, and the injector replaces its method with
+# the live tree's own while the module loads.
 # --panic-log is inside QEMU's RAM here, not at the phone's reserved address: the
 # point of this tree is the node shape, and a region outside guest RAM cannot be
 # written or read back.
 "$out/adtgen" --output "$out/pa1q-qemu.adt" --memory 0x10000000 --cpus 8 --soc qemu \
     --panic-log 0x51000000 --panic-log-size 0x80000 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+grep -qx "/device-tree/psci" "$out/pa1q.paths" ||
+    { echo "adt: FAIL: the phone tree must name the PSCI conduit" >&2; exit 1; }
 "$out/adt-check" --parse "$out/pa1q-qemu.adt" >"$out/pa1q-qemu.paths"
 grep -qx "/device-tree/psci" "$out/pa1q-qemu.paths"
-if grep -qx "/device-tree/psci" "$out/pa1q.paths"; then
-    echo "adt: FAIL: the phone tree must not name a PSCI conduit" >&2
-    exit 1
-fi
 
 "$out/adtgen" --output "$out/pa1q-8cpu.adt" --memory 0x10000000 --cpus 8 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f

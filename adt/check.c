@@ -216,8 +216,8 @@ static void check_tree(void) {
     for (const char *const *path = (const char *const[]){
              "/device-tree", ROOT "/chosen", ROOT "/chosen/memory-map",
              ROOT "/chosen/manifest-properties", ROOT "/cpus", ROOT "/cpus/cpu0",
-             ROOT "/arm-io", ROOT "/arm-io/intc", ROOT "/defaults", ROOT "/options",
-             ROOT "/product", NULL };
+             ROOT "/arm-io", ROOT "/arm-io/intc", ROOT "/psci",
+             ROOT "/defaults", ROOT "/options", ROOT "/product", NULL };
          *path != NULL; path++) {
         CHECK(find(&tree, *path) != NULL, *path);
     }
@@ -250,7 +250,9 @@ static void check_tree(void) {
     prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
     CHECK(prop != NULL && nvram_ok(prop->value, prop->length), "nvram proxy checksums");
     CHECK(string_is(property(&tree, ROOT "/chosen", "psci-method"), "smc"),
-          "psci method defaults to smc");
+          "chosen psci method defaults to smc");
+    CHECK(string_is(property(&tree, ROOT "/psci", "method"), "smc"),
+          "psci node method defaults to smc");
 
     prop = property(&tree, ROOT "/chosen/memory-map", "TrustCache");
     CHECK(prop != NULL && prop->length == 16, "the trust cache pair is 16 bytes");

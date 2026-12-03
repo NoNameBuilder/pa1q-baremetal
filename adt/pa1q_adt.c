@@ -79,8 +79,9 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
     if (adt_prop(tree, "nvram-proxy-data", bank, nvram_size) != 0) { return -1; }
     if (adt_string(tree, "osenvironment", "main") != 0) { return -1; }
     if (adt_string(tree, "crypto-hash-method", "sha2-384") != 0) { return -1; }
-    // XNU's PSCI bring-up reads only /chosen/psci-method; it never looks at the
-    // /psci node. Emit both so the tree describes the machine either way.
+    // Two readers, two homes: this payload's ArmCpu reads /psci/method, and
+    // the newer xnu-12377 gic_v3_irq line reads /chosen/psci-method. Emit the
+    // conduit in both so either payload sees the live value.
     if (adt_string(tree, "psci-method", psci_hvc ? "hvc" : "smc") != 0) { return -1; }
     if (adt_u64(tree, "dram-base", params->dram_base) != 0) { return -1; }
     if (adt_u64(tree, "dram-size", params->dram_size) != 0) { return -1; }
@@ -108,7 +109,7 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
 
 static const struct pa1q_adt_soc phone_soc = {
     PA1Q_GIC_BASE, PA1Q_GIC_SIZE, PA1Q_GICR_BASE, PA1Q_GICR_SIZE,
-    PA1Q_GICR_STRIDE, PA1Q_TIMEBASE, 0, "arm,armv8",
+    PA1Q_GICR_STRIDE, PA1Q_TIMEBASE, "arm,armv8",
     0, 0x00280000ull, 1, 0,
 };
 
@@ -119,7 +120,7 @@ static const struct pa1q_adt_soc phone_soc = {
 // the host tool see.
 static const struct pa1q_adt_soc qemu_soc = {
     0x08000000ull, 0x00010000ull, 0x080a0000ull, 0x00f60000ull,
-    0x00020000ull, 62500000u, 1, "arm,cortex-a710",
+    0x00020000ull, 62500000u, "arm,cortex-a710",
     1000000000u, 0x04000000ull, 0, 0,
 };
 
@@ -156,9 +157,12 @@ static int cpus(struct adt_builder *tree, uint32_t count,
     return adt_end(tree);
 }
 
-static int psci(struct adt_builder *tree) {
+static int psci(struct adt_builder *tree, int psci_hvc) {
+    // The payload's ArmCpu driver opens /psci and reads its method before it
+    // starts a secondary core. The live patcher replaces the generated conduit
+    // with the one the running kernel uses, so "smc" is only a fallback.
     if (adt_begin(tree, "psci") != 0) { return -1; }
-    if (adt_string(tree, "method", "smc") != 0) { return -1; }
+    if (adt_string(tree, "method", psci_hvc ? "hvc" : "smc") != 0) { return -1; }
     if (adt_string(tree, "compatible", "arm,psci-1.0") != 0) { return -1; }
     return adt_end(tree);
 }
@@ -258,7 +262,7 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     }
 
     if (cpus(&tree, params->cpu_count, params_soc) != 0) { return -1; }
-    if (params_soc->psci && psci(&tree) != 0) { return -1; }
+    if (psci(&tree, params_soc->psci_hvc) != 0) { return -1; }
     if (arm_io(&tree, params_soc) != 0) { return -1; }
 
     // XNU finds its embedded panic log through the pram node's reg[0]. iBoot

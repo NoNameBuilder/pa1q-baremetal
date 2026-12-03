@@ -510,9 +510,9 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         }
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "chosen") != 0) {
-        // XNU reads the conduit from here, not from /psci. The generated value
-        // is "smc" and the live value is at most three letters, so the length
-        // never changes.
+        // The newer xnu-12377 gic line reads the conduit from here; this
+        // payload's ArmCpu reads /psci/method. Keep both in step. The live
+        // value is at most three letters, so the length never changes.
         if (psci_method != 0 && psci_method_length >= 4 && fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
 

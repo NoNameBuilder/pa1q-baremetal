@@ -178,9 +178,11 @@ int main(void) {
     CHECK(dump.timebase == live.timebase);
     CHECK(dump.have_psci_method);
     CHECK(strcmp(dump.psci_method, "hvc") == 0);
+    CHECK(dump.have_method);
+    CHECK(strcmp(dump.method, "hvc") == 0);
 
-    // The QEMU tree is the one with a psci node; the live method replaces the
-    // generated "smc" and a live tree that does not name one leaves it alone.
+    // Every tree carries /psci; the live method replaces the generated "smc"
+    // and a live tree that does not name one leaves it alone.
     params.soc = pa1q_adt_qemu_soc();
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);

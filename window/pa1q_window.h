@@ -133,7 +133,8 @@ struct pa1q_adt_live_soc {
     uint64_t gicr_size;
     uint64_t gicr_stride;
     uint32_t timebase;
-    int psci_hvc; // 1 = "hvc", 0 = "smc", -1 = leave the tree's value
+    int psci_hvc; // 1 = "hvc", 0 = "smc", -1 = leave the tree's value;
+                  // rewrites both /psci/method and /chosen/psci-method
 };
 
 // Rewrite the arm-io span, the intc reg/stride, every cpu's timebase and the
