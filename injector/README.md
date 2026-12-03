@@ -233,6 +233,29 @@ deliberate: XNU needs a large region, and the jump never returns to Linux, so
 the tail does not have to be free. The stub's identity-map pages are still
 checked against the whole advertised range, because the branch uses them.
 
+### What refuses the jump
+
+The handoff is one-way, so every value it cannot get from this machine is an
+error, not a default:
+
+- A replayed symbol set is `--kln-idmap`, `--kln-stop` and `--kln-clean`
+  together or none at all. On kernels below 5.16 a replay is refused: the
+  built-in identity map is module text, which is gone by the next load, and
+  those kernels export `kallsyms_lookup_name` anyway.
+- The ADT's random seed is replaced with `get_random_bytes` bytes. With no
+  source the jump is refused; pass `--kln-random` on a replay.
+- A named framebuffer must be 32 bpp, page aligned and normal RAM. If it lies
+  inside a reserved region, one frame must fit that region. Defaulting the
+  geometry (no `fb_row`/`fb_width`/`fb_height`) is reported loudly, because
+  the panel's pitch is not the renderer's default.
+- A framebuffer that overlaps the window refuses the jump: XNU's console
+  would be painted over.
+
+`run.sh` reads `/proc/sys/kernel/random/boot_id` and dumps the panic region
+before the jump. A readback counts only if the boot id changed and the region
+did; a header that does not decode, or decodes to text without `panic`, is a
+failed run.
+
 ## Run the probe
 
 ```sh

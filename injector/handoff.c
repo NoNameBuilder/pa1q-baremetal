@@ -1630,11 +1630,17 @@ static int __init pa1q_handoff_init(void)
         return -EINVAL;
     }
 #endif
-    if (font && font->width && font->height && font->data) {
+    // The renderer indexes one byte per glyph row and puts eight columns on
+    // one byte, so a wider font would be read at the wrong stride. Refuse it
+    // rather than paint garbled text; the colour still shows.
+    if (font && font->width == 8 && font->height && font->data) {
         screen_font.present = 1;
         screen_font.width = font->width;
         screen_font.height = font->height;
         screen_font.data = font->data;
+    } else if (font && font->data) {
+        pr_warn("pa1q: font is %ux%u, not 8-wide; the log stays textless\n",
+                font->width, font->height);
     }
     // Print the addresses the module will use. KASLR is per boot, so a dry run
     // and the armed run in the same boot can pass these back as --kln-*; the
