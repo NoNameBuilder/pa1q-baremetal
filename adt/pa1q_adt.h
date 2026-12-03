@@ -22,7 +22,8 @@
 #define PA1Q_TIMEBASE 19200000u
 #define PA1Q_NVRAM_BYTES 8192u
 // XNU parses the bank with the size property, so both records move together.
-// The three CHRP headers sit at fixed offsets, which sets the floor.
+// Each CHRP header stores its length in 16-byte units, so the size must be a
+// multiple of 16; below 4 KiB the three headers would crowd the bank.
 #define PA1Q_NVRAM_MIN 4096u
 #define PA1Q_SEED_BYTES 64u
 
@@ -40,7 +41,9 @@ struct pa1q_adt_soc {
     uint32_t clock;              // per-CPU clock-frequency, 0 omits it
     uint64_t arm_io_size;        // arm-io ranges span
     int redistributor_stride;    // emit intc/redistributor-stride
-    int psci_hvc;                // chosen/psci-method: 0 = "smc", 1 = "hvc"
+    // The conduit both /psci/method and /chosen/psci-method carry:
+    // 0 = "smc", 1 = "hvc".
+    int psci_hvc;
 };
 
 struct pa1q_adt_params {

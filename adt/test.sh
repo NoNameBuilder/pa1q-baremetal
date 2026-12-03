@@ -46,7 +46,14 @@ grep -qx "/device-tree/pram" "$out/pa1q.paths"
     { echo "adt: FAIL: pram.reg does not name the panic region" >&2; exit 1; }
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
-grep -qx "/device-tree/cpus/cpu0" "$out/pa1q.paths"
+for cpu in 0 1 2 3 4 5 6 7; do
+    grep -qx "/device-tree/cpus/cpu$cpu" "$out/pa1q.paths" ||
+        { echo "adt: FAIL: the phone tree has no cpu$cpu" >&2; exit 1; }
+done
+if grep -qx "/device-tree/cpus/cpu8" "$out/pa1q.paths"; then
+    echo "adt: FAIL: the phone tree has a ninth CPU" >&2
+    exit 1
+fi
 
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
@@ -66,18 +73,6 @@ grep -qx "/device-tree/psci" "$out/pa1q.paths" ||
     { echo "adt: FAIL: the phone tree must name the PSCI conduit" >&2; exit 1; }
 "$out/adt-check" --parse "$out/pa1q-qemu.adt" >"$out/pa1q-qemu.paths"
 grep -qx "/device-tree/psci" "$out/pa1q-qemu.paths"
-
-"$out/adtgen" --output "$out/pa1q-8cpu.adt" --memory 0x10000000 --cpus 8 \
-    --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
-"$out/adt-check" --parse "$out/pa1q-8cpu.adt" >"$out/pa1q-8cpu.paths"
-for cpu in 0 1 2 3 4 5 6 7; do
-    grep -qx "/device-tree/cpus/cpu$cpu" "$out/pa1q-8cpu.paths" ||
-        { echo "adt: FAIL: the eight-CPU tree has no cpu$cpu" >&2; exit 1; }
-done
-if grep -qx "/device-tree/cpus/cpu8" "$out/pa1q-8cpu.paths"; then
-    echo "adt: FAIL: the eight-CPU tree has a ninth CPU" >&2
-    exit 1
-fi
 
 # The decoder runs on a file from the phone's filesystem, in the kernel. The
 # same checks and the same real tree under ASan/UBSan, where an out-of-bounds

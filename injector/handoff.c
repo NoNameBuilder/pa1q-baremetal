@@ -332,10 +332,12 @@ static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
             break;
         }
         reg = of_get_property(node, "reg", &length);
-        if (!reg || length < (int)sizeof(*reg)) {
+        // XNU compares this value with MPIDR_EL1, which carries only AFF0..AFF2
+        // in the low 24 bits; the live tree's cell can also set flag bits.
+        if (!reg || length != (int)sizeof(*reg)) {
             continue;
         }
-        regs[count++] = be32_to_cpu(reg[0]);
+        regs[count++] = be32_to_cpu(reg[0]) & 0x00ffffffu;
     }
     of_node_put(cpus);
     return count;

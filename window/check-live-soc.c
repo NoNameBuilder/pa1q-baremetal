@@ -209,6 +209,41 @@ int main(void) {
     CHECK(strcmp(dump.psci_method, "smc") == 0);
     CHECK(strcmp(dump.method, "smc") == 0);
 
+    // A live tree that names the distributor but no usable redistributor must
+    // leave the windows alone: a child-relative offset taken from a missing
+    // redistributor would wrap around the address space.
+    {
+        struct dump before;
+        uint8_t pristine[65536];
+        uint64_t pristine_size = 0;
+        struct dump patched;
+
+        CHECK(pa1q_adt_build(pristine, sizeof(pristine), &params, &pristine_size) == 0);
+        memset(&before, 0, sizeof(before));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(pristine, pristine_size, &offset, &before) == 0);
+        }
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x16000000;
+        live.gic_size = 0x10000;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&patched, 0, sizeof(patched));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &patched) == 0);
+        }
+        CHECK(patched.have_ranges == before.have_ranges);
+        CHECK(patched.ranges_base == before.ranges_base);
+        CHECK(patched.ranges_span == before.ranges_span);
+        CHECK(patched.have_reg == before.have_reg);
+        for (uint32_t at = 0; at < 4; at++) {
+            CHECK(patched.intc[at] == before.intc[at]);
+        }
+    }
+
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures != 0;
 }

@@ -53,7 +53,11 @@ static void nvram_header(uint8_t *at, uint32_t size, const char *name) {
 }
 
 static int nvram_bank(uint8_t *bank, uint32_t size) {
-    if (size < PA1Q_NVRAM_MIN || size > PA1Q_NVRAM_BYTES) { return -1; }
+    // Each CHRP header stores its length in 16-byte units, so a bank that is
+    // not a multiple of 16 would be described as shorter than it is.
+    if (size < PA1Q_NVRAM_MIN || size > PA1Q_NVRAM_BYTES || (size & 15u) != 0) {
+        return -1;
+    }
     zero_bytes(bank, size);
     nvram_header(bank, 32, "nvram");
     nvram_header(bank + 32, 2064, "common");

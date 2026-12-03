@@ -414,9 +414,11 @@ int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
 // u64s, the arm-io ranges are three, "smc" and "hvc" are both three letters.
 struct live_soc_fix {
     const struct pa1q_adt_live_soc *live;
-    int arm_io;
+    int gic_ok;   // the live distributor and redistributor windows are usable
+    int arm_io;   // the arm-io ranges were rewritten this pass
     int intc;
     int psci;
+    int write;    // 0 = validate the walk, 1 = apply it
 };
 
 static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
@@ -476,35 +478,39 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     }
     // Every cpu node carries the counter frequency; there is no cheaper way to
     // find them than the property itself.
-    if (timebase != 0 && timebase_length == 4 && fix->live->timebase != 0) {
+    if (timebase != 0 && timebase_length == 4 && fix->live->timebase != 0 &&
+        fix->write) {
         wr32(timebase, fix->live->timebase);
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "arm-io") != 0) {
-        if (ranges != 0 && ranges_length == 24 && fix->live->gic_base != 0) {
+        if (ranges != 0 && ranges_length == 24 && fix->gic_ok) {
             // The span must cover the redistributors on every machine, so it is
             // the live end, not the larger of the live and generated values:
-            // the generated one names the phone's SoC.
-            uint64_t span = fix->live->gicr_size != 0
-                                ? fix->live->gicr_base + fix->live->gicr_size -
-                                      fix->live->gic_base
-                                : 0;
+            // the generated one names the phone's SoC. gic_ok already ruled
+            // out a wrapped window, so this subtraction cannot underflow.
+            uint64_t span = fix->live->gicr_base + fix->live->gicr_size -
+                            fix->live->gic_base;
 
-            wr64(ranges + 8, fix->live->gic_base);
-            if (span != 0) { wr64(ranges + 16, span); }
+            if (fix->write) {
+                wr64(ranges + 8, fix->live->gic_base);
+                wr64(ranges + 16, span);
+            }
             fix->arm_io = 1;
         }
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "intc") != 0) {
-        if (reg != 0 && reg_length == 32 && fix->live->gic_base != 0 &&
-            fix->live->gic_size != 0) {
+        if (reg != 0 && reg_length == 32 && fix->gic_ok && fix->arm_io) {
             // reg is relative to the arm-io range's parent base, and the range
             // above was just moved to gic_base, so the distributor offset is 0.
-            wr64(reg + 0, 0);
-            wr64(reg + 8, fix->live->gic_size);
-            wr64(reg + 16, fix->live->gicr_base - fix->live->gic_base);
-            wr64(reg + 24, fix->live->gicr_size);
-            if (stride != 0 && stride_length == 8 && fix->live->gicr_stride != 0) {
-                wr64(stride, fix->live->gicr_stride);
+            if (fix->write) {
+                wr64(reg + 0, 0);
+                wr64(reg + 8, fix->live->gic_size);
+                wr64(reg + 16, fix->live->gicr_base - fix->live->gic_base);
+                wr64(reg + 24, fix->live->gicr_size);
+                if (stride != 0 && stride_length == 8 &&
+                    fix->live->gicr_stride != 0) {
+                    wr64(stride, fix->live->gicr_stride);
+                }
             }
             fix->intc = 1;
         }
@@ -516,8 +522,10 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         if (psci_method != 0 && psci_method_length >= 4 && fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
 
-            copy(psci_method, (const uint8_t *)text, 3);
-            psci_method[3] = 0;
+            if (fix->write) {
+                copy(psci_method, (const uint8_t *)text, 3);
+                psci_method[3] = 0;
+            }
             fix->psci = 1;
         }
     }
@@ -525,8 +533,10 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         if (method != 0 && method_length >= 4 && fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
 
-            copy(method, (const uint8_t *)text, 3);
-            method[3] = 0;
+            if (fix->write) {
+                copy(method, (const uint8_t *)text, 3);
+                method[3] = 0;
+            }
             fix->psci = 1;
         }
     }
@@ -545,6 +555,21 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     if (adt == 0 || size == 0 || live == 0) { return PA1Q_ERR_ADT; }
     zero((uint8_t *)&fix, sizeof(fix));
     fix.live = live;
+    // A redistributor the live tree did not place, one that starts before the
+    // distributor, or a window that wraps leaves the generated pair in place:
+    // a child-relative offset computed from those would describe nothing.
+    fix.gic_ok = live->gic_base != 0 && live->gic_size != 0 &&
+                 live->gicr_base >= live->gic_base && live->gicr_size != 0 &&
+                 live->gic_base + live->gic_size > live->gic_base &&
+                 live->gicr_base + live->gicr_size > live->gicr_base;
+    // First pass validates the whole tree, second applies the rewrite, so a
+    // malformed tree is rejected before any byte of it has changed.
+    if (live_soc_walk(adt, size, &offset, &fix) != 0 || offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    offset = 0;
+    fix.arm_io = fix.intc = fix.psci = 0;
+    fix.write = 1;
     if (live_soc_walk(adt, size, &offset, &fix) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }

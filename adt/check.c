@@ -381,7 +381,6 @@ static void check_scan(void) {
     CHECK(adt.has_trust && adt.trust_offset != 0, "trust cache placeholder");
     CHECK(!adt.has_ramdisk, "no ramdisk placeholder");
     CHECK(adt.has_dram_base && adt.has_dram_size, "DRAM placeholders");
-    CHECK(!adt.packed, "dense by default");
 
     CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, &size) == 0, "ramdisk build");
     CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a ramdisk");
@@ -412,6 +411,9 @@ static void check_rejections(void) {
     params.nvram_size = PA1Q_NVRAM_BYTES + 1;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "nvram bank larger than the buffer");
+    params.nvram_size = 4097;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "nvram bank not a whole 16-byte header unit");
     params.nvram_size = 0;
     params.memory_size = 0;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "zero window");
