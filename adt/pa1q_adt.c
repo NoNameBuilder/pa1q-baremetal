@@ -77,6 +77,10 @@ static int chosen(struct adt_builder *tree, const struct pa1q_adt_params *params
 
     if (adt_begin(tree, "chosen") != 0) { return -1; }
     if (adt_prop(tree, "random-seed", params->random_seed, PA1Q_SEED_BYTES) != 0) { return -1; }
+    // Do not emit unique-chip-id/chip-id here. With both present at the exact
+    // IOPlatformExpert lengths, this payload stops right after NVRAM
+    // unserialize; host tests pass and only the gate shows it. Revisit only
+    // with a live per-unit value and a full boot to prove it.
     if (adt_u32(tree, "nvram-bank-size", nvram_size) != 0) { return -1; }
     if (adt_u32(tree, "nvram-bank-count", 1) != 0) { return -1; }
     if (adt_u32(tree, "nvram-current-bank", 0) != 0) { return -1; }
@@ -254,6 +258,9 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
     if (adt_string(&tree, "model", model) != 0) { return -1; }
+    // pe_init copies this into gTargetTypeBuffer for the panic log; without it
+    // the log says "Device: Not set yet". The board name is the honest value.
+    if (adt_string(&tree, "target-type", model) != 0) { return -1; }
     if (params->compatible != 0) {
         if (adt_prop(&tree, "compatible", params->compatible,
                      (uint32_t)strlen(params->compatible) + 1) != 0) { return -1; }

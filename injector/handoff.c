@@ -334,19 +334,21 @@ static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
         if (count >= max) {
             break;
         }
-        // /cpus can carry children that are not cores; the tree's cpu nodes
-        // are the ones with device_type "cpu" (the same test cpu_walk makes).
-        if (of_property_read_string(node, "device_type", &type) != 0 ||
+        // /cpus can carry children that are not cores (cpu-map, caches). A
+        // node that names a device_type must name "cpu"; one that omits it is
+        // still a core when it has a reg, which is how many arm64 trees do it.
+        if (of_property_read_string(node, "device_type", &type) == 0 &&
             strcmp(type, "cpu") != 0) {
             continue;
         }
         reg = of_get_property(node, "reg", &length);
         // XNU compares this value with MPIDR_EL1, which carries only AFF0..AFF2
-        // in the low 24 bits; the live tree's cell can also set flag bits.
-        if (!reg || length != (int)sizeof(*reg)) {
+        // in the low 24 bits. A one-cell reg is the MPIDR; a two-cell reg is
+        // the same value big-endian, so its low half is the last cell.
+        if (!reg || (length != 4 && length != 8)) {
             continue;
         }
-        regs[count++] = be32_to_cpu(reg[0]) & 0x00ffffffu;
+        regs[count++] = be32_to_cpu(reg[(length / 4) - 1]) & 0x00ffffffu;
     }
     of_node_put(cpus);
     return count;

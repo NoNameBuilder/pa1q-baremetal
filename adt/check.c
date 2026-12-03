@@ -224,6 +224,10 @@ static void check_tree(void) {
 
     CHECK(string_is(property(&tree, ROOT, "model"),
                     "Samsung Galaxy S25 (SM-S931B)"), "root model");
+    // pe_init copies this for the panic log; without it the log says
+    // "Device: Not set yet".
+    CHECK(string_is(property(&tree, ROOT, "target-type"),
+                    "Samsung Galaxy S25 (SM-S931B)"), "root target-type");
     prop = property(&tree, ROOT, "compatible");
     CHECK(prop != NULL && prop->length == 25 &&
           memcmp(prop->value, "samsung,pa1q\0qcom,sm8750", 25) == 0,
