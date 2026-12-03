@@ -455,12 +455,24 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
         }
     }
     {
+        // Qualcomm trees put the PSCI node under /soc, so the path alone is
+        // not enough; the compatible strings are fixed by the binding. With
+        // neither, psci_hvc stays -1 and the generated conduit is kept, which
+        // is what older kernels that expose no node expect.
+        static const char *const compatible[] = {
+            "arm,psci-1.0", "arm,psci-0.2", "arm,psci",
+        };
         struct device_node *psci = of_find_node_by_path("/psci");
 
+        for (unsigned int index = 0; !psci && index < 3; index++) {
+            psci = of_find_compatible_node(NULL, NULL, compatible[index]);
+        }
         if (psci) {
             prop = of_get_property(psci, "method", &length);
             if (prop && length >= 3) {
                 out->psci_hvc = strncmp((const char *)prop, "hvc", 3) == 0;
+            } else {
+                pr_warn("pa1q: the live PSCI node has no method; keeping the generated conduit\n");
             }
             of_node_put(psci);
         }
@@ -962,9 +974,12 @@ static int collect_reserved(void)
             count++;
         }
     }
-    if (count > PA1Q_RESERVED_MAX) {
-        pr_err("pa1q: %u reserved regions, more than the %d tracked\n",
-               count, PA1Q_RESERVED_MAX);
+    // Two slots belong to the live framebuffer and the panic region, which are
+    // ordinary RAM and not in this list. Without room for both the search runs
+    // unexcluded and the overlap guards refuse afterwards, so say so here.
+    if (count > PA1Q_RESERVED_MAX - 2) {
+        pr_err("pa1q: %u reserved regions, more than the %d that leave room for the framebuffer and pram\n",
+               count, PA1Q_RESERVED_MAX - 2);
         of_node_put(parent);
         return -ENOSPC;
     }

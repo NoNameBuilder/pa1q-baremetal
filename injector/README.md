@@ -224,7 +224,8 @@ the switches when SMP is wanted. The other cores are parked by
 The module asks the running kernel, not the host fixture: the counter
 frequency from `CNTFRQ_EL0` (the tree property and the timer node are
 fallbacks), the GIC distributor and redistributor from `arm,gic-v3`, the PSCI
-conduit from `/psci/method`, and every CPU id from the live `/cpus` reg (one
+conduit from `/psci/method` (or the `arm,psci-1.0`/`arm,psci` node, since
+Qualcomm trees place it under `/soc`), and every CPU id from the live `/cpus` reg (one
 or two cells, masked to the MPIDR low 24 bits). The generated tree and the live
 tree must name the same number of cores; a mismatch refuses the jump
 instead of handing XNU a topology PSCI cannot start.
