@@ -78,6 +78,7 @@ static void usage(const char *program)
             "                      platform without Gunyah traps the SMC, so\n"
             "                      the QEMU go harness passes 0\n"
             "  --kln-idmap ADDR --kln-stop ADDR --kln-clean ADDR [--kln-font ADDR]\n"
+            "  [--kln-random ADDR]\n"
             "                      pass the four kernel symbol addresses the\n"
             "                      module needs, so it skips the kprobe (the dry\n"
             "                      run prints them; /proc/kallsyms may hide them)\n",
@@ -308,20 +309,21 @@ static int load_module(const void *image, size_t image_len, const char *params)
     return load_as_vendor(params);
 }
 
-// Read the four addresses from /proc/kallsyms. The module needs
+// Read the five addresses from /proc/kallsyms. The module needs
 // kallsyms_lookup_name (not exported) only because these are not exported; if
 // the addresses are readable here, it can skip the kprobe, which patches
 // kernel text through stop_machine(). Addresses are hidden (all zero) when
-// kptr_restrict says so; then all four stay zero and the module falls back.
+// kptr_restrict says so; then all five stay zero and the module falls back.
 static void read_kallsyms(struct handoff_params *p)
 {
-    static const char *const want[4] = {
+    static const char *const want[5] = {
         "trans_pgd_idmap_page",
         "smp_send_stop",
         "dcache_clean_inval_poc",
         "font_vga_8x16",
+        "get_random_bytes",
     };
-    unsigned long got[4] = {0, 0, 0, 0};
+    unsigned long got[5] = {0, 0, 0, 0, 0};
     char line[512];
     FILE *file;
     int i;
@@ -338,7 +340,7 @@ static void read_kallsyms(struct handoff_params *p)
         if (sscanf(line, "%lx %c %255s", &address, &type, name) != 3) {
             continue;
         }
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < 5; i++) {
             if (!got[i] && strcmp(name, want[i]) == 0) {
                 got[i] = address;
             }
@@ -352,6 +354,7 @@ static void read_kallsyms(struct handoff_params *p)
     p->kln_stop = got[1];
     p->kln_clean = got[2];
     p->kln_font = got[3];
+    p->kln_random = got[4];
 }
 
 int main(int argc, char **argv)
@@ -373,6 +376,7 @@ int main(int argc, char **argv)
     int kick = 0;
     unsigned long wdt = 1;
     unsigned long kln_idmap = 0, kln_stop = 0, kln_clean = 0, kln_font = 0;
+    unsigned long kln_random = 0;
     int status;
     int attempt;
     char params[900];
@@ -436,6 +440,8 @@ int main(int argc, char **argv)
             kln_clean = number(value);
         } else if (!strcmp(arg, "--kln-font")) {
             kln_font = number(value);
+        } else if (!strcmp(arg, "--kln-random")) {
+            kln_random = number(value);
         } else {
             usage(argv[0]);
             return 2;
@@ -497,6 +503,7 @@ int main(int argc, char **argv)
             .kln_stop = kln_stop,
             .kln_clean = kln_clean,
             .kln_font = kln_font,
+            .kln_random = kln_random,
         };
 
         // Resolve the module's four unexported symbols here, as root, so the

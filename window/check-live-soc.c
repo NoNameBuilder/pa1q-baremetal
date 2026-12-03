@@ -60,6 +60,8 @@ struct dump {
     int have_method;
     int have_psci_method;
     int timebase_count;
+    uint8_t seed[64];
+    int have_seed;
 };
 
 static int walk_read(uint8_t *data, uint64_t size, uint64_t *offset,
@@ -111,6 +113,11 @@ static int walk_read(uint8_t *data, uint64_t size, uint64_t *offset,
         } else if (field_is(field, "timebase-frequency") && length == 4) {
             out->timebase = rd32(field + 36);
             out->timebase_count++;
+        } else if (field_is(field, "random-seed") && length == 64) {
+            for (uint32_t at = 0; at < 64; at++) {
+                out->seed[at] = field[36 + at];
+            }
+            out->have_seed = 1;
         }
         *offset += 36 + ((length + 3u) & ~3u);
     }
@@ -242,6 +249,37 @@ int main(void) {
         for (uint32_t at = 0; at < 4; at++) {
             CHECK(patched.intc[at] == before.intc[at]);
         }
+    }
+
+    // A seed supplied by the injector replaces the generated fixture; no seed
+    // leaves the tree's bytes alone.
+    {
+        uint8_t fresh[64];
+
+        memset(fresh, 0x5a, sizeof(fresh));
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.seed = fresh;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.have_seed);
+        CHECK(memcmp(dump.seed, fresh, sizeof(fresh)) == 0);
+
+        live.seed = 0;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.have_seed);
+        CHECK(memcmp(dump.seed, seed, PA1Q_SEED_BYTES) == 0);
     }
 
     // A malformed tree is rejected before any byte of it is written: the first

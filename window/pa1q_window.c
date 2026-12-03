@@ -432,6 +432,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint8_t *timebase = 0;
     uint8_t *method = 0;
     uint8_t *psci_method = 0;
+    uint8_t *seed = 0;
     uint32_t name_length = 0;
     uint32_t ranges_length = 0;
     uint32_t reg_length = 0;
@@ -439,6 +440,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint32_t timebase_length = 0;
     uint32_t method_length = 0;
     uint32_t psci_method_length = 0;
+    uint32_t seed_length = 0;
 
     if (*offset > size || size - *offset < 8) { return -1; }
     properties = rd32(data + *offset);
@@ -473,6 +475,9 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         } else if (field_is(field, "psci-method")) {
             psci_method = field + 36;
             psci_method_length = length;
+        } else if (field_is(field, "random-seed")) {
+            seed = field + 36;
+            seed_length = length;
         }
         *offset += 36 + ((length + 3u) & ~3u);
     }
@@ -527,6 +532,11 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
                 psci_method[3] = 0;
             }
             fix->psci = 1;
+        }
+        // The seed is the one property XNU consumes for early_random(); a
+        // fixture value baked on the host would make its canary predictable.
+        if (seed != 0 && seed_length == 64 && fix->live->seed != 0 && fix->write) {
+            copy(seed, fix->live->seed, 64);
         }
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "psci") != 0) {

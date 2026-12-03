@@ -144,6 +144,7 @@ static unsigned long kln_idmap;
 static unsigned long kln_stop;
 static unsigned long kln_clean;
 static unsigned long kln_font;
+static unsigned long kln_random;
 
 module_param_named(image, image_ptr, ulong, 0444);
 module_param_named(image_len, image_len, ulong, 0444);
@@ -178,6 +179,7 @@ module_param_named(kln_idmap, kln_idmap, ulong, 0444);
 module_param_named(kln_stop, kln_stop, ulong, 0444);
 module_param_named(kln_clean, kln_clean, ulong, 0444);
 module_param_named(kln_font, kln_font, ulong, 0444);
+module_param_named(kln_random, kln_random, ulong, 0444);
 
 typedef unsigned long (*kln_t)(const char *);
 
@@ -1589,9 +1591,24 @@ static int __init pa1q_handoff_init(void)
     // so rewrite those properties before anything reads them.
     {
         struct pa1q_adt_live_soc live_soc;
+        uint8_t seed[64];
+        void (*random_bytes)(void *, unsigned long) =
+            (void (*)(void *, unsigned long))kln_random;
+        int have_live = live_soc_from_dt(&live_soc) == 0;
 
-        if (live_soc_from_dt(&live_soc) == 0 &&
-            pa1q_adt_set_live_soc(adt, adt_len, &live_soc) == PA1Q_OK) {
+        // XNU draws early_random() from this property. The tree was generated
+        // on the host with a fixture seed, so replace it with bytes from the
+        // running kernel before the jump.
+        if (random_bytes != 0) {
+            random_bytes(seed, sizeof(seed));
+            live_soc.seed = seed;
+            pr_info("pa1q: fresh random seed from the kernel\n");
+        } else {
+            pr_warn("pa1q: no get_random_bytes; the tree keeps its generated seed\n");
+        }
+        if (pa1q_adt_set_live_soc(adt, adt_len, &live_soc) != PA1Q_OK) {
+            pr_warn("pa1q: the generated tree could not be patched\n");
+        } else if (have_live) {
             pr_info("pa1q: platform from the live tree: gic %llx+%llx redist %llx+%llx stride %llx timebase %u psci %s\n",
                     (unsigned long long)live_soc.gic_base,
                     (unsigned long long)live_soc.gic_size,

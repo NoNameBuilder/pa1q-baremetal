@@ -56,6 +56,8 @@ struct handoff_params {
     unsigned long kln_stop;
     unsigned long kln_clean;
     unsigned long kln_font;
+    /* get_random_bytes, so the tree's seed is fresh instead of the fixture. */
+    unsigned long kln_random;
 };
 
 /* Names and order the module declares; the test checks the string against them. */
@@ -63,7 +65,8 @@ struct handoff_params {
     "image", "image_len", "adt", "adt_len", "trust", "trust_len", "ramdisk",   \
         "ramdisk_len", "window", "ram_end", "fb", "fb_pid", "fb_va",            \
         "fb_row", "fb_width", "fb_height", "fb_depth", "cmdline", "go", "bar",  \
-        "kick", "wdt", "kln_idmap", "kln_stop", "kln_clean", "kln_font"
+        "kick", "wdt", "kln_idmap", "kln_stop", "kln_clean", "kln_font",      \
+        "kln_random"
 
 /* The boot-args token. Spaces would split the parameter string, so a value
  * with any is quoted; the kernel strips the pair. A quote inside cannot be
@@ -107,13 +110,13 @@ static int handoff_params_format(char *out, size_t size, const struct handoff_pa
                      "fb_va=0x%lx fb_row=%lu fb_width=%lu fb_height=%lu "
                      "fb_depth=%s cmdline=%s go=%lu bar=%lu kick=%lu wdt=%lu "
                      "kln_idmap=0x%lx kln_stop=0x%lx kln_clean=0x%lx "
-                     "kln_font=0x%lx",
+                     "kln_font=0x%lx kln_random=0x%lx",
                      p->image, p->image_len, p->adt, p->adt_len, p->trust,
                      p->trust_len, p->ramdisk, p->ramdisk_len, p->window,
                      p->ram_end, p->fb, p->fb_pid, p->fb_va, p->fb_row,
                      p->fb_width, p->fb_height, p->fb_depth, cmdline, p->go,
                      p->bar, p->kick, p->wdt, p->kln_idmap, p->kln_stop,
-                     p->kln_clean, p->kln_font);
+                     p->kln_clean, p->kln_font, p->kln_random);
 
     if (n < 0 || (size_t)n >= size) {
         return -1;
