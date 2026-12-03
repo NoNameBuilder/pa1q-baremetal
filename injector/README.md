@@ -213,6 +213,26 @@ always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
 only the core it was entered on, which is the deliberate first-boot order. Add
 the switches when SMP is wanted.
 
+### Live platform values
+
+The module asks the running kernel, not the host fixture: the counter
+frequency from `CNTFRQ_EL0` (the tree property and the timer node are
+fallbacks), the GIC distributor and redistributor from `arm,gic-v3`, the PSCI
+conduit from `/psci/method`, and every CPU id from the live `/cpus` reg (one
+or two cells, masked to the MPIDR low 24 bits). The generated tree and the live
+tree must name the same number of cores; a mismatch refuses the jump
+instead of handing XNU a topology PSCI cannot start.
+
+Root `target-type` is the board name, so a panic header says which device it
+came from. `unique-chip-id`/`chip-id` are deliberately not emitted: with both
+present this payload stops after NVRAM unserialize.
+
+Only `[base, base + need)` is taken from the allocator, but boot_args and
+`dram-size` advertise the whole hole up to the tree's ceiling. That is
+deliberate: XNU needs a large region, and the jump never returns to Linux, so
+the tail does not have to be free. The stub's identity-map pages are still
+checked against the whole advertised range, because the branch uses them.
+
 ## Run the probe
 
 ```sh

@@ -1529,6 +1529,11 @@ static int __init pa1q_handoff_init(void)
         clean_poc = (void (*)(unsigned long, unsigned long))kln_clean;
         font = (const struct font_desc *)kln_font;
         pr_info("pa1q: symbols passed in, no kprobe\n");
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+        // The 4.14 block below still needs the lookup for its extra symbols;
+        // the passed-in path never set it, so a replay would call NULL.
+        kln = (kln_t)kallsyms_lookup_name;
+#endif
     } else {
 #if IS_ENABLED(CONFIG_KPROBES)
         struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
