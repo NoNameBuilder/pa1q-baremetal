@@ -966,9 +966,9 @@ static int collect_reserved(void)
         of_node_put(parent);
         return -ENOSPC;
     }
-    // One spare slot: the live framebuffer is added once it is resolved, so the
-    // window search can place the window around it instead of dropping it.
-    ranges = kvmalloc_array(count + 1, sizeof(*ranges), GFP_KERNEL);
+    // Two spare slots: the jump also excludes the live framebuffer and the
+    // panic region, which are ordinary RAM and not in this list.
+    ranges = kvmalloc_array(count + 2, sizeof(*ranges), GFP_KERNEL);
     if (!ranges) {
         of_node_put(parent);
         return -ENOMEM;
@@ -990,7 +990,7 @@ static int collect_reserved(void)
     of_node_put(parent);
     reserved_ranges = ranges;
     reserved_count = index;
-    reserved_capacity = (int)count + 1;
+    reserved_capacity = (int)count + 2;
     pr_info("pa1q: %u reserved regions from the live tree\n", reserved_count);
     return 0;
 }
@@ -1012,11 +1012,12 @@ static int exclude_range(uint64_t pa, uint64_t bytes, const char *what)
         return -ENOSPC;
     }
     if (!reserved_ranges) {
-        reserved_ranges = kvmalloc_array(1, sizeof(*reserved_ranges), GFP_KERNEL);
+        // Two, because the jump excludes both the framebuffer and pram.
+        reserved_ranges = kvmalloc_array(2, sizeof(*reserved_ranges), GFP_KERNEL);
         if (!reserved_ranges) {
             return -ENOMEM;
         }
-        reserved_capacity = 1;
+        reserved_capacity = 2;
     }
     if (reserved_count >= reserved_capacity) {
         pr_warn("pa1q: the reserved list has no room for %s\n", what);

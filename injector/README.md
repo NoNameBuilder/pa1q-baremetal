@@ -211,7 +211,9 @@ property and this image has no compiled-in default, so any switch the payload
 reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
 always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
 only the core it was entered on, which is the deliberate first-boot order. Add
-the switches when SMP is wanted.
+the switches when SMP is wanted. The other cores are parked by
+`smp_send_stop()`, not turned off: PSCI `CPU_ON` on a parked core can come back
+`ALREADY_ON`, so treat SMP as untested until the phone proves otherwise.
 
 ### Live platform values
 
@@ -223,9 +225,10 @@ or two cells, masked to the MPIDR low 24 bits). The generated tree and the live
 tree must name the same number of cores; a mismatch refuses the jump
 instead of handing XNU a topology PSCI cannot start.
 
-Root `target-type` is the board name, so a panic header says which device it
-came from. `unique-chip-id`/`chip-id` are deliberately not emitted: with both
-present this payload stops after NVRAM unserialize.
+Root `target-type` is the product name, so a panic header says which board it
+came from; `model` is replaced with the live root model (truncated to the 32
+bytes XNU copies). `unique-chip-id`/`chip-id` are deliberately not emitted: with
+both present this payload stops after NVRAM unserialize.
 
 Only `[base, base + need)` is taken from the allocator, but boot_args and
 `dram-size` advertise the whole hole up to the tree's ceiling. That is
