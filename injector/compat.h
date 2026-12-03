@@ -59,8 +59,15 @@ static inline long pa1q_gup_remote(struct mm_struct *mm, unsigned long start,
                                    unsigned long nr_pages, unsigned int flags,
                                    struct page **pages)
 {
-    return get_user_pages_remote(current, mm, start, nr_pages, flags, pages,
-                                 NULL, NULL);
+    long status;
+
+    // 4.14's get_user_pages_remote() expects mmap_sem held; the caller drops
+    // its read lock before this call because 6.6's GUP takes the lock itself.
+    down_read(PA1Q_MMAP_LOCK(mm));
+    status = get_user_pages_remote(current, mm, start, nr_pages, flags, pages,
+                                   NULL, NULL);
+    up_read(PA1Q_MMAP_LOCK(mm));
+    return status;
 }
 #else
 #define pa1q_gup_remote(mm, start, nr, flags, pages) \

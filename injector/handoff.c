@@ -332,6 +332,8 @@ static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
         int length = 0;
 
         if (count >= max) {
+            // for_each_child_of_node holds this child's reference.
+            of_node_put(node);
             break;
         }
         // /cpus can carry children that are not cores (cpu-map, caches). A
@@ -605,6 +607,13 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
     if (!pid || !va || !bytes || bytes > PA1Q_VIDEO_MAX_BYTES) {
         pr_err("pa1q: fb_pid=%lu fb_va=%lx: bad mapping request (%llu bytes)\n",
                pid, va, (unsigned long long)bytes);
+        return -EINVAL;
+    }
+    // The caller's PA is the page base of the mapping; an offset inside the
+    // page cannot be represented, and silently dropping it paints the wrong
+    // bytes (or, worse, reports a PA the panel never shows).
+    if (va & (PAGE_SIZE - 1)) {
+        pr_err("pa1q: fb_va=%lx is not page aligned\n", va);
         return -EINVAL;
     }
     span = PAGE_ALIGN(bytes);
@@ -1662,7 +1671,12 @@ static int __init pa1q_handoff_init(void)
             pr_warn("pa1q: no get_random_bytes; the tree keeps its generated seed\n");
         }
         if (pa1q_adt_set_live_soc(adt, adt_len, &live_soc) != PA1Q_OK) {
-            pr_warn("pa1q: the generated tree could not be patched\n");
+            // Pass 1 validates before pass 2 writes, so a failure here means
+            // the tree disagrees with the live device (or a supplied field has
+            // nowhere to go). A half-patched tree is not a fallback.
+            pr_err("pa1q: the generated tree could not be patched\n");
+            status = -EINVAL;
+            goto out;
         } else {
             if (have_seed) {
                 pr_info("pa1q: fresh random seed from the kernel\n");
@@ -1843,6 +1857,11 @@ static int __init pa1q_handoff_init(void)
             status = 0;
             goto out;
         }
+        // fb=ADDR is taken on trust: the live scanout is a compositor dma-buf,
+        // not a reserved region, so a PG_reserved test would forbid the one
+        // path this option exists for. Use fb_pid/fb_va when the buffer must
+        // be pinned; the automatic splash region is never written.
+
         // WB, not the go path's WC: a harness framebuffer inside System RAM
         // cannot take a WC mapping, and the redraw's own clean (ram=1 below)
         // makes the writes visible to the DPU just the same.
@@ -1857,8 +1876,8 @@ static int __init pa1q_handoff_init(void)
         // prove the renderer on the panel without parking a CPU or jumping, so
         // an armed run that turns the panel red is not the first time the
         // fill and the font have run on this phone.
-        if (kick) {
-            pa1q_dpu_open();
+        if (kick && pa1q_dpu_open() != 0) {
+            pr_warn("pa1q: dpu kick could not open; the bar will not be scanned\n");
         }
         // ram=1: the redraw cleans the frame before the kick, so the DPU never
         // latches pixels still sitting in a cache.
@@ -2093,8 +2112,8 @@ static int __init pa1q_handoff_init(void)
         // Learn the DPU pipes before the stage paints start: the open may
         // sleep, and after stop_cpus() nothing may. A failure leaves the
         // colours invisible, not the jump broken.
-        if (kick) {
-            pa1q_dpu_open();
+        if (kick && pa1q_dpu_open() != 0) {
+            pr_warn("pa1q: dpu kick could not open; the stages will not be scanned\n");
         }
         // Red: the framebuffer is mapped. Everything before this (the resolve,
         // the window claim, the first layout) leaves the scanout as the tool
@@ -2147,7 +2166,11 @@ static int __init pa1q_handoff_init(void)
         // The identity map's own tables must survive the write. They are
         // allocated after the window was reserved, so this cannot happen; if
         // it ever does, the module must not jump.
-        if ((idmap_pages[index] >= base && idmap_pages[index] < base + need) ||
+        // The whole advertised window, not only the claimed prefix: XNU owns
+        // [base, base + size) and may touch any of it before the branch. The
+        // tail is handed over unreserved because the jump never returns, but
+        // the tables this branch uses must not sit in it.
+        if ((idmap_pages[index] >= base && idmap_pages[index] < base + size) ||
             (idmap_pages[index] >= stack_pa &&
              idmap_pages[index] < stack_pa + PA1Q_STACK_BYTES)) {
             pr_err("pa1q: the identity map landed in the window (%llx)\n",
@@ -2239,6 +2262,19 @@ static int __init pa1q_handoff_init(void)
 
 out:
     pa1q_dpu_close();
+    // Every error exit before the branch must put back what it mapped or
+    // allocated; the go path only reaches here when the jump is refused.
+    if (fb_va) {
+        memunmap(fb_va);
+        fb_va = NULL;
+    }
+    if (window_va) {
+        memunmap(window_va);
+        window_va = NULL;
+    }
+    while (idmap_count > 0) {
+        free_pages((unsigned long)__va(idmap_pages[--idmap_count]), 0);
+    }
     release_fb_mm();
     release_reservations();
     if (stack_page) {

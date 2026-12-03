@@ -341,14 +341,17 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         uint8_t *field;
         uint32_t length;
 
-        if (size - *offset < 36) { return -1; }
+        if (*offset > size || size - *offset < 36) { return -1; }
         field = data + *offset;
         length = rd32(field + 32);
         if ((uint64_t)length > size - *offset - 36) { return -1; }
         if (field_is(field, "reg") && length == 4) { reg = field + 36; }
         if (field_is(field, "state") && length == 8) { state = field + 36; }
         if (field_is(field, "device_type")) { type = field + 36; type_length = length; }
-        *offset += 36 + ((length + 3u) & ~3u);
+        // 64-bit padding: a length near UINT32_MAX would wrap the 32-bit add
+        // and desynchronize the walk from the buffer.
+        *offset += 36 + (((uint64_t)length + 3) & ~3ull);
+        if (*offset > size) { return -1; }
     }
     if (type != 0 && type_length >= 4 && type[0] == 'c' && type[1] == 'p' &&
         type[2] == 'u' && type[3] == 0 && reg != 0 && state != 0 &&
@@ -464,7 +467,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         uint8_t *field;
         uint32_t length;
 
-        if (size - *offset < 36) { return -1; }
+        if (*offset > size || size - *offset < 36) { return -1; }
         field = data + *offset;
         length = rd32(field + 32);
         if ((uint64_t)length > size - *offset - 36) { return -1; }
@@ -493,7 +496,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             seed = field + 36;
             seed_length = length;
         }
-        *offset += 36 + ((length + 3u) & ~3u);
+        *offset += 36 + (((uint64_t)length + 3) & ~3ull);
+        if (*offset > size) { return -1; }
     }
     // Every cpu node carries the counter frequency; there is no cheaper way to
     // find them than the property itself.
@@ -805,6 +809,13 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     if (declarations->has_dram_base != declarations->has_dram_size) { return PA1Q_ERR_ADT; }
     if (declarations->packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
 
+    // The aggregate span, not each segment, is what the copy below adds to
+    // phys_base. A crafted image with one segment at 0 and one near the top
+    // wraps the sum and copies before the window; reject the span itself.
+    if (kernel->end <= kernel->base ||
+        kernel->end - kernel->base > window_size - offset) {
+        return PA1Q_ERR_SPACE;
+    }
     args = align_up(phys_base + (kernel->end - kernel->base), 16384);
     tree = args + PA1Q_PAGE;
     ramdisk_address = align_up(tree + adt_size, PA1Q_PAGE);
