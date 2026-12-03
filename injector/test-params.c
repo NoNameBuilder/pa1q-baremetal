@@ -67,9 +67,9 @@ int main(void)
         p.kln_random,
         /* fb_depth and cmdline are text */
     };
-    char params[900];
+    char params[PA1Q_CMDLINE_BYTES + 1024];
     char small[8];
-    char copy[900];
+    char copy[PA1Q_CMDLINE_BYTES + 1024];
     char *token;
     size_t index = 0;
     int n;

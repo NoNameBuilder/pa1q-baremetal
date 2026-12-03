@@ -378,6 +378,20 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
             out->gicr_stride = be32_to_cpu(prop[0]);
         }
         of_node_put(gic);
+        // A pair that does not describe two clean windows is worse than the
+        // generated one: clear it so neither the patcher nor the log claims it.
+        if (!(out->gic_base != 0 && out->gic_size != 0 &&
+              out->gic_base + out->gic_size > out->gic_base &&
+              out->gicr_base >= out->gic_base + out->gic_size &&
+              out->gicr_size != 0 &&
+              out->gicr_base + out->gicr_size > out->gicr_base)) {
+            out->gic_base = 0;
+            out->gic_size = 0;
+            out->gicr_base = 0;
+            out->gicr_size = 0;
+            out->gicr_stride = 0;
+            found = 0;
+        }
     }
     {
         struct device_node *cpus = of_find_node_by_path("/cpus");
@@ -1547,9 +1561,9 @@ static int __init pa1q_handoff_init(void)
     // Print the addresses the module will use. KASLR is per boot, so a dry run
     // and the armed run in the same boot can pass these back as --kln-*; the
     // armed run then skips register_kprobe() and its stop_machine().
-    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px\n",
+    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px random %px\n",
             (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc,
-            (void *)font);
+            (void *)font, (void *)kln_random);
 
     if (!image_ptr || !image_len || !adt_ptr || !adt_len) {
         pr_err("pa1q: image and adt are required\n");
@@ -1595,6 +1609,21 @@ static int __init pa1q_handoff_init(void)
         void (*random_bytes)(void *, unsigned long) =
             (void (*)(void *, unsigned long))kln_random;
         int have_live = live_soc_from_dt(&live_soc) == 0;
+        int have_seed = 0;
+
+        // The helper may have filled the counter and the conduit before it
+        // found the tree has no usable GIC pair. Without the pair the arm-io
+        // span is not rewritten, so those two fields would describe nothing.
+        if (!have_live) {
+            live_soc.timebase = 0;
+            live_soc.psci_hvc = -1;
+        }
+        // With hidden kallsyms addresses the kprobe path set kln, so the seed
+        // can still be fresh there.
+        if (random_bytes == 0 && kln != 0) {
+            random_bytes = (void (*)(void *, unsigned long))
+                kln("get_random_bytes");
+        }
 
         // XNU draws early_random() from this property. The tree was generated
         // on the host with a fixture seed, so replace it with bytes from the
@@ -1602,23 +1631,29 @@ static int __init pa1q_handoff_init(void)
         if (random_bytes != 0) {
             random_bytes(seed, sizeof(seed));
             live_soc.seed = seed;
-            pr_info("pa1q: fresh random seed from the kernel\n");
+            have_seed = 1;
         } else {
             pr_warn("pa1q: no get_random_bytes; the tree keeps its generated seed\n");
         }
         if (pa1q_adt_set_live_soc(adt, adt_len, &live_soc) != PA1Q_OK) {
             pr_warn("pa1q: the generated tree could not be patched\n");
-        } else if (have_live) {
-            pr_info("pa1q: platform from the live tree: gic %llx+%llx redist %llx+%llx stride %llx timebase %u psci %s\n",
-                    (unsigned long long)live_soc.gic_base,
-                    (unsigned long long)live_soc.gic_size,
-                    (unsigned long long)live_soc.gicr_base,
-                    (unsigned long long)live_soc.gicr_size,
-                    (unsigned long long)live_soc.gicr_stride,
-                    live_soc.timebase,
-                    live_soc.psci_hvc > 0 ? "hvc" : "smc");
         } else {
-            pr_warn("pa1q: the live tree names no GIC; keeping the generated platform values\n");
+            if (have_seed) {
+                pr_info("pa1q: fresh random seed from the kernel\n");
+            }
+            if (have_live) {
+                pr_info("pa1q: platform from the live tree: gic %llx+%llx redist %llx+%llx stride %llx timebase %u psci %s\n",
+                        (unsigned long long)live_soc.gic_base,
+                        (unsigned long long)live_soc.gic_size,
+                        (unsigned long long)live_soc.gicr_base,
+                        (unsigned long long)live_soc.gicr_size,
+                        (unsigned long long)live_soc.gicr_stride,
+                        live_soc.timebase,
+                        live_soc.psci_hvc < 0 ? "kept" :
+                        (live_soc.psci_hvc > 0 ? "hvc" : "smc"));
+            } else {
+                pr_warn("pa1q: the live tree names no GIC; keeping the generated platform values\n");
+            }
         }
     }
     // XNU's CPU topology comes from these nodes and is matched against

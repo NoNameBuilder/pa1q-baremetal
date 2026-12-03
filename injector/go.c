@@ -350,11 +350,23 @@ static void read_kallsyms(struct handoff_params *p)
     if (!got[0] || !got[1] || !got[2]) {
         return;
     }
-    p->kln_idmap = got[0];
-    p->kln_stop = got[1];
-    p->kln_clean = got[2];
-    p->kln_font = got[3];
-    p->kln_random = got[4];
+    // Command-line values win; this fills the rest, including get_random_bytes
+    // on a replay that names only the other symbols.
+    if (!p->kln_idmap) {
+        p->kln_idmap = got[0];
+    }
+    if (!p->kln_stop) {
+        p->kln_stop = got[1];
+    }
+    if (!p->kln_clean) {
+        p->kln_clean = got[2];
+    }
+    if (!p->kln_font) {
+        p->kln_font = got[3];
+    }
+    if (!p->kln_random) {
+        p->kln_random = got[4];
+    }
 }
 
 int main(int argc, char **argv)
@@ -379,7 +391,7 @@ int main(int argc, char **argv)
     unsigned long kln_random = 0;
     int status;
     int attempt;
-    char params[900];
+    char params[PA1Q_CMDLINE_BYTES + 1024];
     int index;
 
     for (index = 1; index < argc; index++) {
@@ -506,16 +518,17 @@ int main(int argc, char **argv)
             .kln_random = kln_random,
         };
 
-        // Resolve the module's four unexported symbols here, as root, so the
-        // module does not have to register a kprobe. Values given on the
-        // command line win: /proc/kallsyms hides them on this phone, so the
-        // dry run's kprobe result can be replayed into the armed run.
-        if (!p.kln_idmap && !p.kln_stop && !p.kln_clean) {
-            read_kallsyms(&p);
-        }
+        // Resolve the module's unexported symbols here, as root, so the module
+        // does not have to register a kprobe. Values given on the command line
+        // win: /proc/kallsyms hides them on this phone, so the dry run's kprobe
+        // result can be replayed into the armed run. The seed address is filled
+        // even when the others were replayed, because a replay that omits it
+        // would silently keep the tree's fixture seed.
+        read_kallsyms(&p);
         if (p.kln_idmap && p.kln_stop && p.kln_clean) {
-            printf("pa1qgo: symbols passed in: idmap %lx stop %lx clean %lx font %lx\n",
-                   p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font);
+            printf("pa1qgo: symbols passed in: idmap %lx stop %lx clean %lx font %lx random %lx\n",
+                   p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
+                   p.kln_random);
         } else {
             printf("pa1qgo: no symbol addresses; the module will use a kprobe\n");
         }

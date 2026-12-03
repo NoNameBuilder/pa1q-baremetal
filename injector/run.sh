@@ -93,6 +93,14 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
+# The live scanout has no readback address the shell can name: the module
+# resolves the held mapping to a physical run itself. Fetching the default
+# splash would read a different buffer, so refuse a readback of FB_PID/FB_VA.
+if [ -n "${FB_VA:-}" ] && [ "$watch" != 1 ]; then
+    echo "run: FB_PID/FB_VA name the live scanout and have no readback; use --screen" >&2
+    exit 2
+fi
+
 # The default cmdline tells XNU to save the panic to ramoops and reset, which
 # would replace the screen with Android. A screen run wants the panic to stay,
 # so it drops those arguments unless the caller named their own cmdline.

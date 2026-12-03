@@ -535,8 +535,13 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         }
         // The seed is the one property XNU consumes for early_random(); a
         // fixture value baked on the host would make its canary predictable.
-        if (seed != 0 && seed_length == 64 && fix->live->seed != 0 && fix->write) {
-            copy(seed, fix->live->seed, 64);
+        // A seed that was supplied but cannot be written is an error, so the
+        // caller does not report a fresh seed it did not get.
+        if (fix->live->seed != 0) {
+            if (seed == 0 || seed_length != 64) { return -1; }
+            if (fix->write) {
+                copy(seed, fix->live->seed, 64);
+            }
         }
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "psci") != 0) {
@@ -569,9 +574,10 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     // distributor, or a window that wraps leaves the generated pair in place:
     // a child-relative offset computed from those would describe nothing.
     fix.gic_ok = live->gic_base != 0 && live->gic_size != 0 &&
-                 live->gicr_base >= live->gic_base && live->gicr_size != 0 &&
                  live->gic_base + live->gic_size > live->gic_base &&
-                 live->gicr_base + live->gicr_size > live->gicr_base;
+                 live->gicr_size != 0 &&
+                 live->gicr_base + live->gicr_size > live->gicr_base &&
+                 live->gicr_base >= live->gic_base + live->gic_size;
     // First pass validates the whole tree, second applies the rewrite, so a
     // malformed tree is rejected before any byte of it has changed.
     if (live_soc_walk(adt, size, &offset, &fix) != 0 || offset != size) {

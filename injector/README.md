@@ -141,13 +141,15 @@ writes and a bounded poll are all register accesses, so they also run after
 `smp_send_stop()`; without `--kick` the module only writes memory, which the
 panel does not show.
 
-The module needs four unexported symbols (`trans_pgd_idmap_page`,
-`smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`). `pa1qgo` reads them
-from `/proc/kallsyms` and passes them as `kln_idmap`, `kln_stop`, `kln_clean`
-and `kln_font`, so the module does not have to register a kprobe; a kprobe
-patches kernel text through `stop_machine()`, which must not happen on the way
-to the jump. When the table hides the addresses (kptr_restrict) all four are
-zero and the module falls back to the kprobe.
+The module needs five unexported symbols (`trans_pgd_idmap_page`,
+`smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`,
+`get_random_bytes`). `pa1qgo` reads them from `/proc/kallsyms` and passes them
+as `kln_idmap`, `kln_stop`, `kln_clean`, `kln_font` and `kln_random`, so the
+module does not have to register a kprobe; a kprobe patches kernel text through
+`stop_machine()`, which must not happen on the way to the jump. When the table
+hides the addresses (kptr_restrict) all five are zero and the module falls back
+to the kprobe. `get_random_bytes` also replaces the seed the tree was generated
+with, so XNU's `early_random()` does not see a fixture value.
 
 The framebuffer is only the one the caller names. With no `fb=`, the module
 reports `/reserved-memory/cont_splash_region` from the live tree (the node the

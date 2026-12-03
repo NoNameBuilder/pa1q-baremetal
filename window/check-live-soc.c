@@ -225,6 +225,7 @@ int main(void) {
         uint64_t pristine_size = 0;
         struct dump patched;
 
+        params.soc = 0; // the phone tree carries the stride this test compares
         CHECK(pa1q_adt_build(pristine, sizeof(pristine), &params, &pristine_size) == 0);
         memset(&before, 0, sizeof(before));
         {
@@ -234,7 +235,11 @@ int main(void) {
         memset(&live, 0, sizeof(live));
         live.gic_base = 0x16000000;
         live.gic_size = 0x10000;
+        live.gicr_stride = 0x40000;
         live.psci_hvc = -1;
+        CHECK(before.have_ranges);
+        CHECK(before.have_reg);
+        CHECK(before.have_stride);
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
         CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
         memset(&patched, 0, sizeof(patched));
@@ -249,6 +254,8 @@ int main(void) {
         for (uint32_t at = 0; at < 4; at++) {
             CHECK(patched.intc[at] == before.intc[at]);
         }
+        CHECK(patched.have_stride == before.have_stride);
+        CHECK(patched.stride == before.stride);
     }
 
     // A seed supplied by the injector replaces the generated fixture; no seed
@@ -287,8 +294,10 @@ int main(void) {
     {
         uint8_t copy[65536];
         uint8_t reference[65536];
+        uint8_t fresh[64];
         uint64_t reference_size = 0;
 
+        memset(fresh, 0xa7, sizeof(fresh));
         memset(&live, 0, sizeof(live));
         live.gic_base = 0x16000000;
         live.gic_size = 0x10000;
@@ -297,6 +306,7 @@ int main(void) {
         live.gicr_stride = 0x40000;
         live.timebase = 19200000;
         live.psci_hvc = 1;
+        live.seed = fresh;
         CHECK(pa1q_adt_build(copy, sizeof(copy), &params, &size) == 0);
         CHECK(pa1q_adt_build(reference, sizeof(reference), &params, &reference_size) == 0);
         CHECK(size == reference_size);
