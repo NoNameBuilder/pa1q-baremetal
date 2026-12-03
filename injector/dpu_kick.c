@@ -100,13 +100,29 @@ static int read_u32_list(struct device_node *np, const char *name, u32 *out,
     if (count <= 0) {
         return -ENOENT;
     }
+    // A truncated list silently drops blocks: the CTL or pipe that is missing
+    // is the one that would have been flushed, and the frame never latches.
     if (count > max) {
-        count = max;
+        pr_info("pa1q: dpu kick: %s names %d entries, more than %d\n",
+                name, count, max);
+        return -E2BIG;
     }
     if (of_property_read_u32_array(np, name, out, count)) {
         return -EINVAL;
     }
     return count;
+}
+
+/*
+ * Does this CTL show a live DSI interface? A powered-collapsed MDSS returns
+ * all ones, which contains every DSI bit; treating that as live writes into a
+ * gated block and reports a kick that never happened.
+ */
+static bool intf_live(u32 off)
+{
+    u32 active = readl(mdss + off + CTL_INTF_ACTIVE);
+
+    return active != 0xffffffffu && (active & dsi_intfs) != 0;
 }
 
 /*
@@ -127,13 +143,12 @@ static int pick(void)
      * latch, so the open refuses instead of writing a collapsed block.
      */
     for (index = 0; index < ctl_count && chosen < 0; index++) {
-        if ((primary_ctls & BIT(index)) &&
-            (readl(mdss + ctl_offs[index] + CTL_INTF_ACTIVE) & dsi_intfs)) {
+        if ((primary_ctls & BIT(index)) && intf_live(ctl_offs[index])) {
             chosen = index;
         }
     }
     for (index = 0; index < ctl_count && chosen < 0; index++) {
-        if (readl(mdss + ctl_offs[index] + CTL_INTF_ACTIVE) & dsi_intfs) {
+        if (intf_live(ctl_offs[index])) {
             chosen = index;
         }
     }
@@ -207,10 +222,12 @@ int pa1q_dpu_open(void)
         goto fail;
     }
     /* Every write is a CTL block access; a bad offset must not run past the
-     * mapping the resource describes. Skip it rather than trust the tree. */
+     * mapping the resource describes, and an unaligned one faults after the
+     * other CPUs are parked. Skip it rather than trust the tree. */
     for (index = 0; index < ctl_count; index++) {
-        if (mdss_bytes < 0x1000 || ctl_offs[index] > mdss_bytes - 0x1000) {
-            pr_info("pa1q: dpu kick: ctl offset %x is outside %pa\n",
+        if (mdss_bytes < 0x1000 || ctl_offs[index] > mdss_bytes - 0x1000 ||
+            (ctl_offs[index] & 3)) {
+            pr_info("pa1q: dpu kick: ctl offset %x is outside or unaligned in %pa\n",
                     ctl_offs[index], &mdss_bytes);
             goto fail;
         }
@@ -295,6 +312,9 @@ int pa1q_dpu_open(void)
      * interface, but that is not permanent. Keep the mapping and let each
      * kick's pick() decide again instead of latching "no kick" for the run.
      */
+    if (!mixer_flush) {
+        pr_info("pa1q: dpu kick: the tree marks no primary mixer; flushing pipes only\n");
+    }
     if (pick()) {
         pr_info("pa1q: dpu kick: no CTL drives a DSI interface yet\n");
     }
@@ -320,12 +340,12 @@ fail:
  * accesses and udelay: safe after the other CPUs are parked, so no printk and
  * no lock.
  */
-void pa1q_dpu_kick(void)
+int pa1q_dpu_kick(void)
 {
     unsigned int polls = 0;
 
     if (!live || pick()) {
-        return;
+        return -ENODEV;
     }
     writel(1, mdss + live_ctl_off + CTL_PREPARE);
     writel(live_flush, mdss + live_ctl_off + CTL_FLUSH);
@@ -337,6 +357,10 @@ void pa1q_dpu_kick(void)
            polls++ < 1000) {
         udelay(50);
     }
+    // A flush that never clears means the DPU did not take the commit; say so
+    // instead of letting a caller report a frame that never reached the panel.
+    return (readl(mdss + live_ctl_off + CTL_FLUSH) & live_flush) ?
+           -ETIMEDOUT : 0;
 }
 
 void pa1q_dpu_close(void)
