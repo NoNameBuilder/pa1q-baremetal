@@ -328,10 +328,17 @@ static uint32_t live_cpu_regs(uint32_t *regs, uint32_t max)
     }
     for_each_child_of_node(cpus, node) {
         const __be32 *reg;
+        const char *type = NULL;
         int length = 0;
 
         if (count >= max) {
             break;
+        }
+        // /cpus can carry children that are not cores; the tree's cpu nodes
+        // are the ones with device_type "cpu" (the same test cpu_walk makes).
+        if (of_property_read_string(node, "device_type", &type) != 0 ||
+            strcmp(type, "cpu") != 0) {
+            continue;
         }
         reg = of_get_property(node, "reg", &length);
         // XNU compares this value with MPIDR_EL1, which carries only AFF0..AFF2
