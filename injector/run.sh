@@ -118,8 +118,17 @@ fi
 # before the branch (the Gunyah SMC) if the screen has to stay longer.
 wdt=${WDT:-0}
 
+# A command-mode panel keeps the frame the display driver latched until the
+# DPU pipes are flushed for the new one. Kick after each painted frame when
+# the painting is meant to be seen: the --screen run, or any run that paints
+# the live scanout buffer. A memory-only readback does not need it.
+kick_arg=""
+if [ "$watch" = 1 ] || [ -n "${FB_VA:-}" ]; then
+    kick_arg=--kick
+fi
+
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
-${fb_args:+$fb_args }--wdt $wdt --cmdline \"$cmdline\" --go"
+${fb_args:+$fb_args }${kick_arg:+$kick_arg }--wdt $wdt --cmdline \"$cmdline\" --go"
 
 fetch_panic="$here/fetch.sh $panic $panic_size $out/panic.bin"
 fetch_screen="$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
