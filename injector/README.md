@@ -261,6 +261,11 @@ error, not a default:
   overlap the window. XNU's panic path writes through it without a null check,
   so a tree without one turns every panic into a second fault; the region is
   also excluded from the window search.
+- Every live value needs a property to land in. A tree with no `/psci` (or no
+  `/chosen/psci-method`), no `timebase-frequency`, no 32-byte root `model`, no
+  `arm-io`/`intc` pair or no usable GIC window, is refused rather than booted
+  on the generated phone fallback. An `arm,gic-v3` node whose windows do not
+  parse is a refusal, not a fallback.
 
 `run.sh` reads `/proc/sys/kernel/random/boot_id` and dumps the panic region
 before the jump. A readback counts only if the boot id changed and the region
