@@ -394,6 +394,17 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
         }
     }
     {
+        // CNTFRQ_EL0 is the frequency the firmware actually programmed, so it
+        // is the authority; the tree property is only a fallback for a
+        // platform that leaves the register zero.
+        uint64_t frequency;
+
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+        if (frequency != 0 && frequency <= 0xffffffffULL) {
+            out->timebase = (uint32_t)frequency;
+        }
+    }
+    if (out->timebase == 0) {
         struct device_node *cpus = of_find_node_by_path("/cpus");
 
         if (cpus) {
@@ -402,6 +413,18 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
                 out->timebase = be32_to_cpu(prop[0]);
             }
             of_node_put(cpus);
+        }
+    }
+    if (out->timebase == 0) {
+        struct device_node *timer =
+            of_find_compatible_node(NULL, NULL, "arm,armv8-timer");
+
+        if (timer) {
+            prop = of_get_property(timer, "clock-frequency", &length);
+            if (prop && length >= 4) {
+                out->timebase = be32_to_cpu(prop[0]);
+            }
+            of_node_put(timer);
         }
     }
     {
@@ -1614,16 +1637,9 @@ static int __init pa1q_handoff_init(void)
         uint8_t seed[64];
         void (*random_bytes)(void *, unsigned long) =
             (void (*)(void *, unsigned long))kln_random;
-        int have_live = live_soc_from_dt(&live_soc) == 0;
+        int have_gic = live_soc_from_dt(&live_soc) == 0;
         int have_seed = 0;
 
-        // The helper may have filled the counter and the conduit before it
-        // found the tree has no usable GIC pair. Without the pair the arm-io
-        // span is not rewritten, so those two fields would describe nothing.
-        if (!have_live) {
-            live_soc.timebase = 0;
-            live_soc.psci_hvc = -1;
-        }
         // With hidden kallsyms addresses the kprobe path resolved kln_random
         // before the symbol line, so it is already set here.
         // XNU draws early_random() from this property. The tree was generated
@@ -1642,18 +1658,24 @@ static int __init pa1q_handoff_init(void)
             if (have_seed) {
                 pr_info("pa1q: fresh random seed from the kernel\n");
             }
-            if (have_live) {
-                pr_info("pa1q: platform from the live tree: gic %llx+%llx redist %llx+%llx stride %llx timebase %u psci %s\n",
+            if (have_gic) {
+                pr_info("pa1q: gic %llx+%llx redist %llx+%llx stride %llx from the live tree\n",
                         (unsigned long long)live_soc.gic_base,
                         (unsigned long long)live_soc.gic_size,
                         (unsigned long long)live_soc.gicr_base,
                         (unsigned long long)live_soc.gicr_size,
-                        (unsigned long long)live_soc.gicr_stride,
-                        live_soc.timebase,
-                        live_soc.psci_hvc < 0 ? "kept" :
-                        (live_soc.psci_hvc > 0 ? "hvc" : "smc"));
+                        (unsigned long long)live_soc.gicr_stride);
             } else {
-                pr_warn("pa1q: the live tree names no GIC; keeping the generated platform values\n");
+                pr_warn("pa1q: no usable GIC pair in the live tree; the tree keeps its arm-io and intc\n");
+            }
+            // The counter and the conduit are independent of the GIC pair:
+            // report only the fields that were actually read.
+            if (live_soc.timebase != 0) {
+                pr_info("pa1q: timebase %u Hz\n", live_soc.timebase);
+            }
+            if (live_soc.psci_hvc >= 0) {
+                pr_info("pa1q: psci conduit %s\n",
+                        live_soc.psci_hvc > 0 ? "hvc" : "smc");
             }
         }
     }
@@ -1668,14 +1690,23 @@ static int __init pa1q_handoff_init(void)
         uint32_t count = live_cpu_regs(regs, 64);
         uint64_t mpidr;
         int boot_cpu;
+        int nodes = pa1q_adt_cpu_count(adt, adt_len);
 
-        if (count == 0) {
-            pr_warn("pa1q: the live tree names no cpus; keeping the generated ids\n");
-        } else if (pa1q_adt_set_cpu_regs(adt, adt_len, regs, count) != PA1Q_OK) {
-            pr_warn("pa1q: the live cpu ids do not fit the tree\n");
-        } else {
-            pr_info("pa1q: %u cpu ids from the live tree\n", count);
+        // A short live list would patch the first nodes and leave the rest
+        // naming cores that are not there; a long one cannot be represented.
+        // Either hands XNU a topology PSCI cannot start, so refuse the jump.
+        if (nodes < 0 || (uint32_t)nodes != count) {
+            pr_err("pa1q: the tree names %d cpus and the live tree has %u\n",
+                   nodes, count);
+            status = -EINVAL;
+            goto out;
         }
+        if (pa1q_adt_set_cpu_regs(adt, adt_len, regs, count) != PA1Q_OK) {
+            pr_err("pa1q: the live cpu ids do not fit the tree\n");
+            status = -EINVAL;
+            goto out;
+        }
+        pr_info("pa1q: %u cpu ids from the live tree\n", count);
         __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
         boot_cpu = pa1q_adt_set_boot_cpu(adt, adt_len, mpidr);
         if (boot_cpu < 0) {

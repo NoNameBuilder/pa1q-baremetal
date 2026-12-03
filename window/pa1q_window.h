@@ -122,6 +122,11 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr);
 int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
                           uint32_t count);
 
+// Number of cpu nodes the tree describes, or PA1Q_ERR_ADT. The injector uses
+// it to refuse a live list whose length differs: a short list patches the
+// first nodes and leaves the rest naming cores that do not exist.
+int pa1q_adt_cpu_count(const uint8_t *adt, uint64_t size);
+
 // The platform values the injector reads from the live device tree before it
 // builds boot_args. A tree generated on the host carries the host's numbers;
 // the firmware's tree is the only authority for where this machine's GIC sits,
