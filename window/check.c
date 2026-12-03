@@ -554,6 +554,18 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a wrapping ramdisk length is rejected");
 
+    // The copy adds the segment span to phys_base, so per-segment bounds are
+    // not enough: a segment far above __TEXT would make that sum land outside
+    // the window. The span itself is refused. (A single segment whose own end
+    // wraps is already rejected by the parser.)
+    build_macho(image, ENTRY_VMADDR, TEXT_VMADDR + PA1Q_DEFAULT_WINDOW + 0x100000);
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                         sizeof(ramdisk), (uint8_t *)trust, sizeof(trust), window_base,
+                         PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_SPACE, "a segment span wider than the window is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+
     // The late load may shrink the window to a hole in the live memory map. The
     // layout accepts anything from the image's floor up to the tree's size, and
     // its copy of the tree follows the actual window.
