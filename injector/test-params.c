@@ -47,7 +47,7 @@ int main(void)
         .fb_row = 4320,
         .fb_width = 1080,
         .fb_height = 2340,
-        .fb_depth = "32",
+        .fb_depth = 32,
         .cmdline = "-v",
         .go = 0,
         .bar = 0,
@@ -65,7 +65,7 @@ int main(void)
         p.fb_va, p.fb_row, p.fb_width, p.fb_height, 0, 0, p.go, p.bar,
         p.kick, p.wdt, p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
         p.kln_random,
-        /* fb_depth and cmdline are text */
+        /* cmdline is text; every other value must parse as a number */
     };
     char params[PA1Q_CMDLINE_BYTES + 1024];
     char small[8];

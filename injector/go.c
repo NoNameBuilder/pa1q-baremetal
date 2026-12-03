@@ -113,7 +113,18 @@ static int read_input(const char *path, struct input *input)
 
 static unsigned long number(const char *text)
 {
-    return strtoul(text, NULL, 0);
+    char *end;
+    unsigned long value;
+
+    // A malformed value used to become 0 silently: --wdt x left the watchdog
+    // armed and --fb x jumped with no framebuffer. Refuse at the parser.
+    errno = 0;
+    value = strtoul(text, &end, 0);
+    if (text[0] == '\0' || text[0] == '-' || *end != '\0' || errno != 0) {
+        fprintf(stderr, "pa1qgo: not a number: %s\n", text);
+        exit(2);
+    }
+    return value;
 }
 
 static int is_loaded(void)
@@ -268,6 +279,8 @@ static int load_module(const void *image, size_t image_len, const char *params)
     long result;
 
     // finit_module from this process: the parameter pointers are this mm's.
+    // Only try it when the whole image landed in KO_PATH; a short write would
+    // make the kernel load a stale or truncated module under this name.
     fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
         ssize_t written = 0;
@@ -281,20 +294,23 @@ static int load_module(const void *image, size_t image_len, const char *params)
             written += step;
         }
         close(fd);
+        if ((size_t)written != image_len) {
+            fd = -1;
+        } else {
+            fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        }
     }
-    fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        return -errno;
-    }
-    errno = 0;
-    result = syscall(SYS_finit_module, fd, params, 0);
-    error = errno;
-    close(fd);
-    if (result == 0) {
-        return 0;
-    }
-    if (error != EPERM && error != EACCES && error != ENOENT && error != ENOSYS) {
-        return -error;
+    if (fd >= 0) {
+        errno = 0;
+        result = syscall(SYS_finit_module, fd, params, 0);
+        error = errno;
+        close(fd);
+        if (result == 0) {
+            return 0;
+        }
+        if (error != EPERM && error != EACCES && error != ENOENT && error != ENOSYS) {
+            return -error;
+        }
     }
     // init_module(image, params): same process, same mm, no file needed.
     errno = 0;
@@ -381,7 +397,7 @@ int main(int argc, char **argv)
     unsigned long window = 0, ram_end = 0, fb = 0;
     unsigned long fb_pid = 0, fb_va = 0;
     unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
-    const char *fb_depth = NULL;
+    unsigned long fb_depth = 0;
     const char *cmdline = "-v";
     int go = 0;
     int bar = 0;
@@ -439,7 +455,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "--fb-height")) {
             fb_height = number(value);
         } else if (!strcmp(arg, "--fb-depth")) {
-            fb_depth = value;
+            fb_depth = number(value);
         } else if (!strcmp(arg, "--cmdline")) {
             cmdline = value;
         } else if (!strcmp(arg, "--wdt")) {
@@ -467,7 +483,7 @@ int main(int argc, char **argv)
     // The kernel's parameter parser splits the string on spaces only, so the
     // boot-args token is quoted when it holds any (params.h). A quote inside
     // cannot be escaped through that parser; a tab or newline would split too.
-    if (strpbrk(cmdline, "\"\t\n")) {
+    if (strpbrk(cmdline, "\"'\t\n")) {
         fprintf(stderr, "pa1qgo: --cmdline must not contain quotes, tabs or newlines\n");
         return 2;
     }
@@ -505,7 +521,7 @@ int main(int argc, char **argv)
             .fb_row = fb_row,
             .fb_width = fb_width,
             .fb_height = fb_height,
-            .fb_depth = fb_depth ? fb_depth : "0",
+            .fb_depth = fb_depth,
             .cmdline = cmdline,
             .go = (unsigned long)go,
             .bar = (unsigned long)bar,

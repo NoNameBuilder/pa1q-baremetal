@@ -35,7 +35,7 @@ struct handoff_params {
     unsigned long fb_row;
     unsigned long fb_width;
     unsigned long fb_height;
-    const char *fb_depth; /* a number as text: 0 when the panel is not named */
+    unsigned long fb_depth; /* 0 when the panel is not named */
     /* Boot-args for XNU. Spaces are allowed: the token is quoted, and the
      * kernel's parameter parser (lib/cmdline.c next_arg) strips the quotes and
      * keeps the value whole. */
@@ -108,7 +108,7 @@ static int handoff_params_format(char *out, size_t size, const struct handoff_pa
                      "trust=0x%lx trust_len=%lu ramdisk=0x%lx ramdisk_len=%lu "
                      "window=0x%lx ram_end=0x%lx fb=0x%lx fb_pid=%lu "
                      "fb_va=0x%lx fb_row=%lu fb_width=%lu fb_height=%lu "
-                     "fb_depth=%s cmdline=%s go=%lu bar=%lu kick=%lu wdt=%lu "
+                     "fb_depth=%lu cmdline=%s go=%lu bar=%lu kick=%lu wdt=%lu "
                      "kln_idmap=0x%lx kln_stop=0x%lx kln_clean=0x%lx "
                      "kln_font=0x%lx kln_random=0x%lx",
                      p->image, p->image_len, p->adt, p->adt_len, p->trust,

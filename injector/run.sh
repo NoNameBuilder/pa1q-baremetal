@@ -87,6 +87,40 @@ fi
 cmdline=${CMDLINE:--v pagani-ramoops=1 pagani-ramoops-pa=0xa1340000 pagani-ramoops-console=0x40000 pagani-ramoops-pmsg=0x40000}
 wait=${WAIT:-150}
 
+# Every value below is interpolated into a root `su -c` command; a typo must
+# not become a second shell command on the phone.
+number() {
+    case "$2" in
+    ''|*[!0-9]*) echo "run: $1 must be a decimal number: $2" >&2; exit 2 ;;
+    esac
+}
+address() {
+    case "$2" in
+    0x*|0X*) hex=${2#0[xX]} ;;
+    *) hex=$2 ;;
+    esac
+    case "$hex" in
+    ''|*[!0-9a-fA-F]*) echo "run: $1 must be a hex address: $2" >&2; exit 2 ;;
+    esac
+}
+address fb "$fb"
+number FB_ROW "$fb_row"
+number W "$width"
+number H "$height"
+number DEPTH "$depth"
+number WAIT "$wait"
+address PANIC "$panic"
+address PANIC_SIZE "$panic_size"
+number WDT "${WDT:-0}"
+[ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
+[ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
+case "$cmdline" in
+*"'"*) echo "run: CMDLINE must not contain a single quote" >&2; exit 2 ;;
+esac
+case "${KLN:-}" in
+*"'"*) echo "run: KLN must not contain a single quote" >&2; exit 2 ;;
+esac
+
 plan=0
 headless=0
 watch=0
@@ -107,6 +141,7 @@ done
 if [ "$watch" = 1 ] && [ -z "${FB_PID:-}" ] && [ -z "${FB_VA:-}" ] &&
    [ "$fb" = "0xa1500000" ]; then
     echo "run: --screen without FB_PID/FB_VA paints a buffer the panel does not scan" >&2
+    exit 2
 fi
 
 # The live scanout has no readback address the shell can name: the module
@@ -154,8 +189,8 @@ fi
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
 ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"$cmdline\" --go"
 
-fetch_panic="$here/fetch.sh $panic $panic_size $out/panic.bin"
-fetch_screen="$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
+fetch_panic() { "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
+fetch_screen() { "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
 
 if [ "$plan" = 1 ]; then
     echo "adb push $loader $device/pa1qgo"
@@ -167,9 +202,9 @@ if [ "$plan" = 1 ]; then
         echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
         exit 0
     fi
-    echo "$fetch_panic"
+    echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
     if [ "$headless" = 0 ]; then
-        echo "$fetch_screen"
+        echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
         echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
     fi
     exit 0
@@ -218,7 +253,7 @@ if [ "$waited" -ge "$wait" ]; then
 fi
 echo "run: phone back after ${waited}s"
 
-"$fetch_panic"
+fetch_panic
 
 # The panic log sits at the offset its header names, and the header is also the
 # only thing that says whether XNU panicked at all.
@@ -231,7 +266,7 @@ else
 fi
 
 if [ "$headless" = 0 ]; then
-    "$fetch_screen"
+    fetch_screen
     if command -v magick >/dev/null 2>&1; then
         magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
         echo "run: screen -> $out/screen.png"
