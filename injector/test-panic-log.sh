@@ -12,7 +12,12 @@ work=$out/panic-log-test
 rm -rf "$work"
 mkdir -p "$work"
 
-header=169
+# The decoder owns the size; reading it here keeps the fixture from agreeing
+# with a stale copy after XNU's struct changes.
+header=$(sed -n 's/^header=//p' "$here/panic-log.sh")
+case $header in
+''|*[!0-9]*) echo "panic-log-test: cannot read the header size" >&2; exit 1 ;;
+esac
 
 # Octal escapes are the portable way to write arbitrary bytes from printf.
 le32() {
