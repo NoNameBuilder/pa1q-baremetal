@@ -418,6 +418,7 @@ struct live_soc_fix {
     int arm_io;   // the arm-io ranges were rewritten this pass
     int intc;
     int psci;
+    int seed;     // a supplied seed was validated (and written on pass 2)
     int write;    // 0 = validate the walk, 1 = apply it
 };
 
@@ -542,6 +543,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             if (fix->write) {
                 copy(seed, fix->live->seed, 64);
             }
+            fix->seed = 1;
         }
     }
     if (name != 0 && name_length != 0 && name_is(name, name_length, "psci") != 0) {
@@ -581,6 +583,11 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     // First pass validates the whole tree, second applies the rewrite, so a
     // malformed tree is rejected before any byte of it has changed.
     if (live_soc_walk(adt, size, &offset, &fix) != 0 || offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    // A tree with no /chosen (or no seed in it) would otherwise report success
+    // while the caller's seed was never applied.
+    if (live->seed != 0 && !fix.seed) {
         return PA1Q_ERR_ADT;
     }
     offset = 0;

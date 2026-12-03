@@ -101,7 +101,7 @@ done
 # The live scanout has no readback address the shell can name: the module
 # resolves the held mapping to a physical run itself. Fetching the default
 # splash would read a different buffer, so refuse a readback of FB_PID/FB_VA.
-if [ -n "${FB_VA:-}" ] && [ "$watch" != 1 ]; then
+if [ -n "${FB_VA:-}" ] && [ "$watch" != 1 ] && [ "$headless" != 1 ]; then
     echo "run: FB_PID/FB_VA name the live scanout and have no readback; use --screen" >&2
     exit 2
 fi
@@ -132,11 +132,10 @@ fi
 wdt=${WDT:-0}
 
 # A command-mode panel keeps the frame the display driver latched until the
-# DPU pipes are flushed for the new one. Kick after each painted frame when
-# the painting is meant to be seen: the --screen run, or any run that paints
-# the live scanout buffer. A memory-only readback does not need it.
+# DPU pipes are flushed for the new one. Only the --screen run paints the live
+# scanout and stays up to be looked at; a readback does not need the flush.
 kick_arg=""
-if [ "$watch" = 1 ] || [ -n "${FB_VA:-}" ]; then
+if [ "$watch" = 1 ]; then
     kick_arg=--kick
 fi
 

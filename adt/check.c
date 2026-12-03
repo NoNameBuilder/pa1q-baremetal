@@ -384,7 +384,6 @@ static void check_scan(void) {
     CHECK(adt.has_dram_base && adt.has_dram_size, "DRAM placeholders");
 
     CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, &size) == 0, "ramdisk build");
-    CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, &size) == 0, "ramdisk build");
     CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a ramdisk");
     CHECK(adt.has_ramdisk && !adt.has_trust, "ramdisk only");
 

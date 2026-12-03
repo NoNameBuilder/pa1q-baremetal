@@ -233,9 +233,11 @@ int main(void) {
             CHECK(walk_read(pristine, pristine_size, &offset, &before) == 0);
         }
         memset(&live, 0, sizeof(live));
-        live.gic_base = 0x16000000;
-        live.gic_size = 0x10000;
-        live.gicr_stride = 0x40000;
+        // Distinct from the generated phone pair, so an equality below can
+        // only hold if nothing was written.
+        live.gic_base = 0x17000000;
+        live.gic_size = 0x20000;
+        live.gicr_stride = 0x80000;
         live.psci_hvc = -1;
         CHECK(before.have_ranges);
         CHECK(before.have_reg);

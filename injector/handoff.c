@@ -1561,6 +1561,12 @@ static int __init pa1q_handoff_init(void)
     // Print the addresses the module will use. KASLR is per boot, so a dry run
     // and the armed run in the same boot can pass these back as --kln-*; the
     // armed run then skips register_kprobe() and its stop_machine().
+    // The kprobe/exported path has kln by now; the passed-in path left it zero
+    // but supplied the address. Either way this must happen before the log so
+    // a dry run prints the value a replay needs.
+    if (!kln_random && kln != 0) {
+        kln_random = kln("get_random_bytes");
+    }
     pr_info("pa1q: symbols idmap %px stop %px clean %px font %px random %px\n",
             (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc,
             (void *)font, (void *)kln_random);
@@ -1618,13 +1624,8 @@ static int __init pa1q_handoff_init(void)
             live_soc.timebase = 0;
             live_soc.psci_hvc = -1;
         }
-        // With hidden kallsyms addresses the kprobe path set kln, so the seed
-        // can still be fresh there.
-        if (random_bytes == 0 && kln != 0) {
-            random_bytes = (void (*)(void *, unsigned long))
-                kln("get_random_bytes");
-        }
-
+        // With hidden kallsyms addresses the kprobe path resolved kln_random
+        // before the symbol line, so it is already set here.
         // XNU draws early_random() from this property. The tree was generated
         // on the host with a fixture seed, so replace it with bytes from the
         // running kernel before the jump.
