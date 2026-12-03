@@ -90,6 +90,7 @@ static void forget(void)
     mixer_flush = 0;
     live_ctl_off = 0;
     live_flush = 0;
+    live = false;
 }
 
 static int read_u32_list(struct device_node *np, const char *name, u32 *out,
@@ -368,8 +369,10 @@ void pa1q_dpu_close(void)
     if (!live) {
         return;
     }
+    // Clear the guard before the unmap so no path can read through mdss once
+    // the mapping is gone.
+    live = false;
     iounmap(mdss);
     mdss = NULL;
-    live = false;
     forget();
 }

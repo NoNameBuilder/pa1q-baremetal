@@ -2326,6 +2326,14 @@ static int __init pa1q_handoff_init(void)
         // painted it.
         screen_stage(PA1Q_STAGE_FB, "[1] fb %lx +%llu", (unsigned long)fb_pa,
                      (unsigned long long)fb_bytes);
+        // The MDSS may be runtime-suspended, and after stop_cpus() nothing can
+        // wake it. If the first commit does not land while the kernel is still
+        // alive, spend no further MMIO on the block and let the colours go
+        // unseen instead of hanging on a suspended interconnect.
+        if (kick && pa1q_dpu_kick() != 0) {
+            pr_warn("pa1q: the DPU refused the first stage; no kick after the stop\n");
+            kick = 0;
+        }
         pr_info("pa1q: framebuffer mapped at %px\n", fb_va);
     }
 
@@ -2425,6 +2433,12 @@ static int __init pa1q_handoff_init(void)
     // was claimed. Resetting those controllers from a module would sleep and
     // take locks the parked CPUs may hold; the XNU drivers reset them instead.
     stop_cpus();
+    // From here an IRQ, FIQ or SError has no CPU that can handle it: the
+    // vectors live in the Linux image this jump is about to replace, and the
+    // other cores are parked. Mask all three (local_irq_disable() masks IRQ
+    // only) before the first post-stop MMIO, so a DPU bus error halts here
+    // instead of entering a kernel that can no longer run.
+    asm volatile("msr daifset, #0xf" ::: "memory");
     // Yellow: the other CPUs are parked. A hang before this leaves orange.
     screen_stage(PA1Q_STAGE_STOP, "[3] cpus parked");
 

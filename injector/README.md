@@ -139,7 +139,11 @@ fetch bits (`vig_flush`, `vig_fetch`, `dma_flush`, `dma_fetch`) and the
 layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets. The
 writes and a bounded poll are all register accesses, so they also run after
 `smp_send_stop()`; without `--kick` the module only writes memory, which the
-panel does not show.
+panel does not show. Because the MDSS may be runtime-suspended and the other
+cores are parked, the go path commits the first stage while the kernel is
+still alive and turns `--kick` off if that commit fails, rather than spending
+later MMIO on a suspended block. Everything after `stop_cpus()` also masks
+FIQ and SError with the IRQs, since nothing is left that could handle them.
 
 The module needs five unexported symbols (`trans_pgd_idmap_page`,
 `smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`,
