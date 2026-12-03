@@ -244,6 +244,28 @@ int main(void) {
         }
     }
 
+    // A malformed tree is rejected before any byte of it is written: the first
+    // pass only validates.
+    {
+        uint8_t copy[65536];
+        uint8_t reference[65536];
+        uint64_t reference_size = 0;
+
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x16000000;
+        live.gic_size = 0x10000;
+        live.gicr_base = 0x16080000;
+        live.gicr_size = 0x200000;
+        live.gicr_stride = 0x40000;
+        live.timebase = 19200000;
+        live.psci_hvc = 1;
+        CHECK(pa1q_adt_build(copy, sizeof(copy), &params, &size) == 0);
+        CHECK(pa1q_adt_build(reference, sizeof(reference), &params, &reference_size) == 0);
+        CHECK(size == reference_size);
+        CHECK(pa1q_adt_set_live_soc(copy, size - 1, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(copy, reference, size) == 0);
+    }
+
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures != 0;
 }

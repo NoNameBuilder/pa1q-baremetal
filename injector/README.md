@@ -201,6 +201,16 @@ is unchanged, and on a long-lived boot those regions are often the only
 contiguous space left. A `--go` may additionally take a range that only
 touches CMA, because the jump is about to replace Linux.
 
+### Kernel boot arguments
+
+The only channel is `boot_args.CommandLine`, filled from `--cmdline` (the
+module's `cmdline` parameter defaults to `-v`). The ADT carries no boot-args
+property and this image has no compiled-in default, so any switch the payload
+reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
+always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
+only the core it was entered on, which is the deliberate first-boot order. Add
+the switches when SMP is wanted.
+
 ## Run the probe
 
 ```sh
