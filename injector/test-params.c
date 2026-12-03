@@ -118,6 +118,19 @@ int main(void)
           "a quote in the cmdline is accepted", NULL);
     p.cmdline = "-v";
 
+    // The advertised command-line limit has to fit the whole token string.
+    {
+        char long_line[PA1Q_CMDLINE_BYTES + 1];
+        char big[sizeof params];
+
+        memset(long_line, 'a', PA1Q_CMDLINE_BYTES);
+        long_line[PA1Q_CMDLINE_BYTES] = '\0';
+        p.cmdline = long_line;
+        check(handoff_params_format(big, sizeof big, &p) > 0,
+              "a maximum cmdline does not fit", NULL);
+        p.cmdline = "-v";
+    }
+
     check(handoff_params_format(small, sizeof small, &p) < 0,
           "a buffer too small is accepted", NULL);
 
