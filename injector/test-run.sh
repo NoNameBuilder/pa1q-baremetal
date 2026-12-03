@@ -1,9 +1,10 @@
 #!/bin/sh
 # Host test of injector/run.sh's readback proof, with a fake adb. It drives the
-# real script through a jump, a reboot and a fetched frame, and checks that a
+# real script through a jump, a reboot and a fetched region, and checks that a
 # painted frame passes while an unchanged frame, the stub's bar and a jump with
-# no reboot are refused. That is the software half of the phone session: no
-# device, but the same shell code the device run executes.
+# no reboot are refused. The headless cases do the same for the embedded panic
+# log: a fresh panic decodes, an unchanged region and a region with no header
+# are refused. No device, but the same shell code the phone run executes.
 #
 #   ./test-run.sh
 set -eu
@@ -14,15 +15,20 @@ rm -rf "$work"
 mkdir -p "$work/fakebin" "$work/state"
 
 # A fake adb: answers the boot id, records the jump, and renders the peek hex
-# lines the module would print. Frame bytes are zero before the jump; after it
-# they are zero, painted (00 00 00 ff) or the stub's bar (56 34 12 ff).
+# lines the module would print. Each peek is served from a state file for the
+# frame or the panic region, before or after the jump, so the test controls the
+# exact bytes run.sh sees.
 fake=$work/fakebin/adb
 cat >"$fake" <<'EOF'
 #!/bin/sh
 state=${FAKE_STATE:?}
-jumped=0
-[ -f "$state/jumped" ] && jumped=1
-mode=$(cat "$state/mode" 2>/dev/null || echo unchanged)
+fb=$((FAKE_FB))
+panic=$((FAKE_PANIC))
+panic_size=$((FAKE_PANIC_SIZE))
+which=before
+if [ -f "$state/jumped" ]; then
+    which=after
+fi
 
 if [ "$1" = get-state ]; then
     echo device
@@ -36,56 +42,40 @@ case $2 in
     echo "uid=0(root) gid=0(root)"
     exit 0 ;;
 "cat /proc/sys/kernel/random/boot_id")
-    if [ "$jumped" = 1 ] && [ "$(cat "$state/reboot" 2>/dev/null)" = yes ]; then
+    if [ "$which" = after ] && [ "$(cat "$state/reboot" 2>/dev/null)" = yes ]; then
         echo boot-b
     else
         cat "$state/boot_id"
     fi
     exit 0 ;;
 su\ -c\ \'sh\ -s\')
-    fb=$((FAKE_FB))
-    frame=$((FAKE_FRAME))
-    exec awk -v fb="$fb" -v frame="$frame" -v jumped="$jumped" -v mode="$mode" '
-    function h2d(s,  i, c, v) {
-        v = 0
-        for (i = 1; i <= length(s); i++) {
-            c = index("0123456789abcdef", substr(tolower(s), i, 1)) - 1
-            if (c < 0) return -1
-            v = v * 16 + c
-        }
-        return v
-    }
-    function byte(o) {
-        if (!jumped || mode == "unchanged") return 0
-        if (mode == "bar") {
-            if (o == 0) return 0x56
-            if (o == 1) return 0x34
-            if (o == 2) return 0x12
-            if (o == 3) return 0xff
-            return 0
-        }
-        if (o == 3) return 0xff
-        return 0
-    }
-    /^insmod .*peek=0x/ {
-        at = 0; n = 0
-        for (i = 1; i <= NF; i++) {
-            if ($i ~ /^peek=/) { sub(/^peek=/, "", $i); sub(/^0x/, "", $i); at = h2d($i) }
-            if ($i ~ /^peek_bytes=/) { sub(/^peek_bytes=/, "", $i); n = $i + 0 }
-        }
-        for (off = 0; off < n; off += 32) {
-            line = ""
-            for (j = 0; j < 32 && off + j < n; j++) {
-                o = at + off + j - fb
-                if (o < 0 || o >= frame) v = 0
-                else v = byte(o)
-                line = line sprintf("%02x", v)
-            }
-            printf "[    0.000001] pa1q: %04x: %s\n", off, line
-        }
-    }
-    ' ;;
-
+    while IFS= read -r line; do
+        case $line in
+        insmod\ *)
+            at=; n=
+            for word in $line; do
+                case $word in
+                peek=*) at=${word#peek=} ;;
+                peek_bytes=*) n=${word#peek_bytes=} ;;
+                esac
+            done
+            [ -n "$at" ] && [ -n "$n" ] || continue
+            if [ $((at)) -ge "$panic" ] && [ $((at)) -lt $((panic + panic_size)) ]; then
+                file=$state/panic_$which
+                skip=$((at - panic))
+            else
+                file=$state/frame_$which
+                skip=$((at - fb))
+            fi
+            xxd -p -s "$skip" -l "$n" "$file" | tr -d '\n' |
+                awk -v n="$n" '{
+                    for (off = 0; off < n; off += 32)
+                        printf "[    0.000001] pa1q: %04x: %s\n", off, substr($0, off * 2 + 1, 64)
+                }'
+            ;;
+        esac
+    done
+    exit 0 ;;
 *--go*)
     : >"$state/jumped"
     # The loader does not return on a real jump; a zero exit is the failure the
@@ -102,24 +92,99 @@ for f in loader kernel adt module; do
 done
 
 frame=65536
+panic=0xa1b80000
+panic_size=$((0x80000))
+
+zeros() {
+    dd if=/dev/zero of="$1" bs=1 count="$2" 2>/dev/null
+}
+
+# Little-endian u32, the same bytes panic-log.sh reads.
+le32() {
+    printf "\\$(printf %03o $(($1 & 255)))\\$(printf %03o $((($1 >> 8) & 255)))\\$(printf %03o $((($1 >> 16) & 255)))\\$(printf %03o $((($1 >> 24) & 255)))"
+}
+
+# A valid embedded panic header with `text` at its log offset.
+make_panic() {
+    file=$1 text=$2
+    zeros "$file" "$panic_size"
+    {
+        le32 $((0x46554e4b))       # magic
+        le32 0                     # crc
+        le32 5                     # version
+        le32 0                     # flags, low half
+        le32 0                     # flags, high half
+        le32 169                   # log offset
+        le32 "${#text}"            # log length
+        le32 0                     # stackshot offset
+        le32 0                     # stackshot length
+        le32 0                     # other offset
+        le32 0                     # other length
+    } | dd of="$file" conv=notrunc 2>/dev/null
+    printf '%s' "$text" | dd of="$file" bs=1 seek=169 conv=notrunc 2>/dev/null
+}
+
+# frame_FILE MODE writes the frame bytes served after the jump.
+make_frame() {
+    file=$1 mode=$2
+    zeros "$file" "$frame"
+    case $mode in
+    painted) printf '\000\000\000\377' | dd of="$file" conv=notrunc 2>/dev/null ;;
+    bar) printf '\126\064\022\377' | dd of="$file" conv=notrunc 2>/dev/null ;;
+    esac
+}
 
 run_case() {
     name=$1 mode=$2 reboot=$3 expect=$4 want=$5
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
-    printf '%s\n' "$mode" >"$work/state/mode"
     printf '%s\n' "$reboot" >"$work/state/reboot"
+    zeros "$work/state/frame_before" "$frame"
+    make_frame "$work/state/frame_after" "$mode"
 
     rc=0
     PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
-        FAKE_FB=0xa1500000 FAKE_FRAME="$frame" \
+        FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
         FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
         "$here/run.sh" >"$work/$name.log" 2>&1 || rc=$?
 
+    check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
+}
+
+run_headless() {
+    name=$1 kind=$2 expect=$3 want=$4
+    rm -rf "$work/run" "$work/state"
+    mkdir -p "$work/run" "$work/state"
+    printf 'boot-a\n' >"$work/state/boot_id"
+    printf 'yes\n' >"$work/state/reboot"
+    zeros "$work/state/frame_before" "$frame"
+    zeros "$work/state/frame_after" "$frame"
+    zeros "$work/state/panic_before" "$panic_size"
+    case $kind in
+    valid) make_panic "$work/state/panic_after" "panic: xnu verifier" ;;
+    unchanged) zeros "$work/state/panic_after" "$panic_size" ;;
+    bogus) zeros "$work/state/panic_after" "$panic_size"
+           printf 'not a panic' | dd of="$work/state/panic_after" bs=1 seek=169 conv=notrunc 2>/dev/null ;;
+    esac
+
+    rc=0
+    PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+        FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+        LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+        MODULE="$work/module" OUT="$work/run" \
+        PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+        FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+        "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
+
+    check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
+}
+
+check() {
+    name=$1 expect=$2 want=$3 rc=$4 baseline=$5
     if [ "$expect" = ok ] && [ "$rc" -ne 0 ]; then
         echo "run-test: FAIL: $name exited $rc (want 0)" >&2
         sed -n '1,20p' "$work/$name.log" >&2
@@ -134,8 +199,8 @@ run_case() {
         sed -n '1,20p' "$work/$name.log" >&2
         return 1
     fi
-    if [ -e "$work/run/screen.before" ]; then
-        echo "run-test: FAIL: $name left the frame baseline behind" >&2
+    if [ -e "$baseline" ]; then
+        echo "run-test: FAIL: $name left its baseline behind" >&2
         return 1
     fi
     echo "run-test: pass: $name ($want)"
@@ -146,6 +211,9 @@ run_case painted painted yes ok "run: done" || fail=1
 run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
 run_case no-reboot painted no fail "did not reboot" || fail=1
+run_headless panic valid ok "panic: xnu verifier" || fail=1
+run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
+run_headless bogus bogus fail "holds no panic" || fail=1
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 echo "run-test: pass"
