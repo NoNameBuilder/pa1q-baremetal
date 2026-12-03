@@ -71,6 +71,10 @@ struct pa1q_adt_params {
     // window, or whose boot contract is not DarwinBoot's, fills them in.
     const char *compatible;  // single root compatible string; 0 = samsung,pa1q
     uint32_t nvram_size;     // chosen/nvram-bank-size; 0 = PA1Q_NVRAM_BYTES
+    // Emit a zero-byte bank on purpose: IONVRAM::initImageFormat panics after
+    // boot_progress_start, which is how the harness proves the panic channels.
+    // The default nvram_size of 0 still means "the phone's bank".
+    int nvram_empty;
     uint64_t dram_base;      // chosen/dram-base; 0 = the phone's placeholder
     uint64_t dram_size;      // chosen/dram-size; 0 = the phone's placeholder
     int vmm_present;         // defaults/vmm-present instead of sleep-disabled

@@ -163,6 +163,9 @@ int main(int argc, char **argv) {
     params.product_model = "linux,dummy-virt";
     params.dram_base = QEMU_DRAM_BASE;
     params.dram_size = dram_size;
+    // --nvram-size 0 is the harness's deliberate IONVRAM panic, not "use the
+    // default"; the empty bank has to reach the tree as a zero size.
+    params.nvram_empty = nvram_size == 0;
     params.nvram_size = nvram_size;
     params.vmm_present = 1;
     params.panic_log = panic_log;

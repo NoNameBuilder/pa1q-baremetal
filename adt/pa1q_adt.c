@@ -263,11 +263,16 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
         ((params->panic_log & 0xfffULL) || (params->panic_log_size & 0xfffULL) ||
          params->panic_log_size > 0xffffffffULL)) { return -1; }
 
-    nvram_size = params->nvram_size != 0 ? params->nvram_size : PA1Q_NVRAM_BYTES;
+    zero_bytes(bank, sizeof(bank));
+    if (params->nvram_empty) {
+        nvram_size = 0;
+    } else {
+        nvram_size = params->nvram_size != 0 ? params->nvram_size : PA1Q_NVRAM_BYTES;
+        if (nvram_bank(bank, nvram_size) != 0) { return -1; }
+    }
     params_soc = params->soc != 0 ? params->soc : pa1q_adt_default_soc();
     model = params->model != 0 ? params->model : default_model;
     name = params->product != 0 ? params->product : default_product;
-    if (nvram_bank(bank, nvram_size) != 0) { return -1; }
 
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
