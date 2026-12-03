@@ -363,6 +363,12 @@ static void read_kallsyms(struct handoff_params *p)
         }
     }
     fclose(file);
+    // The seed source is independent of the three replay addresses: keep it
+    // even when kallsyms hides those, so a replay never has to fall back to
+    // the tree's host-generated seed.
+    if (!p->kln_random) {
+        p->kln_random = got[4];
+    }
     if (!got[0] || !got[1] || !got[2]) {
         return;
     }
@@ -379,9 +385,6 @@ static void read_kallsyms(struct handoff_params *p)
     }
     if (!p->kln_font) {
         p->kln_font = got[3];
-    }
-    if (!p->kln_random) {
-        p->kln_random = got[4];
     }
 }
 
@@ -495,6 +498,19 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: --fb is exclusive with --fb-pid/--fb-va\n");
         return 2;
     }
+    // The renderer writes 32-bit pixels; any other depth tells XNU a format the
+    // fill does not produce.
+    if (fb_depth && fb_depth != 32) {
+        fprintf(stderr, "pa1qgo: --fb-depth must be 32\n");
+        return 2;
+    }
+    // Geometry and --kick only mean something with a framebuffer; without one
+    // the module runs headless and the flags are silently ignored.
+    if (!fb && !fb_pid &&
+        (fb_row || fb_width || fb_height || fb_depth || kick)) {
+        fprintf(stderr, "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid\n");
+        return 2;
+    }
     if (is_loaded()) {
         fprintf(stderr, "%s is already loaded; rmmod it first\n", MOD_NAME);
         return 1;
@@ -570,7 +586,14 @@ int main(int argc, char **argv)
         printf("pa1qgo: loading the module (attempt %d)\n", attempt + 1);
         status = load_module(go_img, go_img_len, params);
         if (status == 0) {
-            printf("pa1qgo: module loaded%s\n", go ? "" : "; see dmesg, then rmmod it");
+            // With --go the module must branch into XNU and never return. A
+            // successful load means init ran and returned, so nothing was
+            // handed off; reporting success here would hide a failed jump.
+            if (go) {
+                fprintf(stderr, "pa1qgo: the module returned instead of jumping\n");
+                return 1;
+            }
+            printf("pa1qgo: module loaded; see dmesg, then rmmod it\n");
             return 0;
         }
         if (status != -EBUSY && status != -ENOMEM) {

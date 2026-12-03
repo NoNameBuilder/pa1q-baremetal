@@ -770,6 +770,22 @@ static int reserve_warnings = 8;
 static int describe_budget = 32;
 static int cma_probes;
 
+// Bytes available from pa to the end of the reserved region that holds it, or
+// 0 when pa is not inside one. A caller-named framebuffer inside reserved
+// memory has a known size, so one frame that does not fit is a refused request
+// rather than a write past the buffer the bootloader reserved.
+static uint64_t reserved_bytes_at(uint64_t pa)
+{
+    uint32_t index;
+
+    for (index = 0; index < reserved_count; index++) {
+        if (pa >= reserved_ranges[index].start && pa < reserved_ranges[index].end) {
+            return reserved_ranges[index].end - pa;
+        }
+    }
+    return 0;
+}
+
 static void add_ram_range(uint64_t start, uint64_t end)
 {
     int index;
@@ -1518,6 +1534,22 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
+    // A replay is all three addresses or none: one typo used to fall back to
+    // the kprobe silently, which is the text-patching path the replay exists
+    // to avoid. A 4.14 kernel exports kallsyms_lookup_name and its "idmap" is
+    // module text that is gone by the next load, so a replay there is refused
+    // outright; the normal path already needs no kprobe.
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+    if (kln_idmap || kln_stop || kln_clean) {
+        pr_err("pa1q: --kln-* replay is only for a kernel that hides kallsyms\n");
+        return -EINVAL;
+    }
+#endif
+    if ((kln_idmap || kln_stop || kln_clean) &&
+        !(kln_idmap && kln_stop && kln_clean)) {
+        pr_err("pa1q: incomplete --kln-* replay; pass idmap, stop and clean\n");
+        return -EINVAL;
+    }
     if (kln_idmap && kln_stop && kln_clean) {
         // pa1qgo read the runtime addresses from /proc/kallsyms. Use them and
         // skip the kprobe: registering one patches kernel text through
@@ -1613,9 +1645,10 @@ static int __init pa1q_handoff_init(void)
     if (!kln_random && kln != 0) {
         kln_random = kln("get_random_bytes");
     }
-    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px random %px\n",
+    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px random %px%s\n",
             (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc,
-            (void *)font, (void *)kln_random);
+            (void *)font, (void *)kln_random,
+            idmap_page == idmap_page_builtin ? " (built-in idmap, not replayable)" : "");
 
     if (!image_ptr || !image_len || !adt_ptr || !adt_len) {
         pr_err("pa1q: image and adt are required\n");
@@ -1673,7 +1706,12 @@ static int __init pa1q_handoff_init(void)
             live_soc.seed = seed;
             have_seed = 1;
         } else {
-            pr_warn("pa1q: no get_random_bytes; the tree keeps its generated seed\n");
+            // XNU draws early_random() from this property. Keeping the host
+            // fixture would make every boot of this image identical, so a
+            // missing source refuses the jump instead of quietly shipping it.
+            pr_err("pa1q: no get_random_bytes; pass --kln-random for a fresh seed\n");
+            status = -EINVAL;
+            goto out;
         }
         if (pa1q_adt_set_live_soc(adt, adt_len, &live_soc) != PA1Q_OK) {
             // Pass 1 validates before pass 2 writes, so a failure here means
@@ -1771,12 +1809,20 @@ static int __init pa1q_handoff_init(void)
     }
     {
         struct pa1q_video_request request = {0};
+        int named_geometry = 0;
 
         request.address = fb_pa;
         request.row_bytes = fb_row;
         request.width = fb_width;
         request.height = fb_height;
         request.depth = fb_depth;
+        // A framebuffer inside a reserved region has a known size, so a frame
+        // that does not fit is refused below instead of written past it. The
+        // live scanout (a dma-buf) is not reserved and has no entry here; its
+        // size comes from the mapping the caller pinned.
+        if (fb_pa) {
+            request.region_bytes = reserved_bytes_at(fb_pa);
+        }
         if (fb_pid || fb_user_va) {
             struct pa1q_video probe = {0};
 
@@ -1804,6 +1850,13 @@ static int __init pa1q_handoff_init(void)
                 goto out;
             }
             request.address = fb_pa;
+            request.region_bytes = reserved_bytes_at(fb_pa);
+            if (request.region_bytes && probe.bytes > request.region_bytes) {
+                pr_err("pa1q: fb %lx+%llu overruns its reserved region\n",
+                       (unsigned long)fb_pa, (unsigned long long)probe.bytes);
+                status = -EINVAL;
+                goto out;
+            }
         }
         if (!fb_pa) {
             uint64_t splash = 0;
@@ -1825,6 +1878,7 @@ static int __init pa1q_handoff_init(void)
         }
         fb_pa = 0;
         fb_bytes = 0;
+        named_geometry = fb_row && fb_width && fb_height;
         switch (pa1q_video_setup(&request, &frame)) {
         case PA1Q_VIDEO_OK:
             fb_pa = frame.base;
@@ -1837,14 +1891,40 @@ static int __init pa1q_handoff_init(void)
         case PA1Q_VIDEO_NONE:
             break;
         case PA1Q_VIDEO_TOO_SMALL:
-            pr_warn("pa1q: the splash region is smaller than one frame: no bar\n");
-            break;
+            // The caller named a framebuffer inside a region whose size is
+            // known; one frame does not fit. Painting it would run past the
+            // buffer, so this is a refused request, not a headless run.
+            pr_err("pa1q: the named framebuffer is smaller than one frame\n");
+            status = -EINVAL;
+            goto out;
         case PA1Q_VIDEO_BAD_GEOMETRY:
             pr_err("pa1q: framebuffer geometry is inconsistent\n");
             status = -EINVAL;
             goto out;
         }
         pa1q_video_boot_args(&frame, video);
+        if (fb_pa) {
+            // pa1q_screen fills 32-bit pixels; any other depth would tell XNU a
+            // format the fill does not write.
+            if (fb_depth != 32) {
+                pr_err("pa1q: fb_depth=%lu is not the 32 the renderer writes\n",
+                       fb_depth);
+                status = -EINVAL;
+                goto out;
+            }
+            // The mapping is page based, so an offset inside a page cannot be
+            // represented; refusing beats painting the wrong bytes.
+            if (fb_pa & (PA1Q_PAGE - 1)) {
+                pr_err("pa1q: fb %lx is not page aligned\n", (unsigned long)fb_pa);
+                status = -EINVAL;
+                goto out;
+            }
+            if (!named_geometry) {
+                pr_warn("pa1q: fb geometry defaulted to %lux%lux%lu; pass fb_row, fb_width, fb_height\n",
+                        (unsigned long)fb_row, (unsigned long)fb_width,
+                        (unsigned long)fb_height);
+            }
+        }
         screen_log("pa1q handoff");
         screen_log("fb %lx +%llu", (unsigned long)fb_pa,
                    (unsigned long long)fb_bytes);
@@ -1862,14 +1942,17 @@ static int __init pa1q_handoff_init(void)
             status = 0;
             goto out;
         }
-        // fb=ADDR is taken on trust: the live scanout is a compositor dma-buf,
-        // not a reserved region, so a PG_reserved test would forbid the one
-        // path this option exists for. Use fb_pid/fb_va when the buffer must
-        // be pinned; the automatic splash region is never written.
-
-        // WB, not the go path's WC: a harness framebuffer inside System RAM
-        // cannot take a WC mapping, and the redraw's own clean (ram=1 below)
-        // makes the writes visible to the DPU just the same.
+        // fb=ADDR is taken on trust as an address, but a framebuffer the DPU
+        // can scan is always RAM: a stray address in MMIO or a hole is not a
+        // driver buffer, and painting it is a bus error or corruption. The
+        // live scanout is a dma-buf, i.e. still normal RAM.
+        if (!pfn_valid(fb_pa >> PAGE_SHIFT) ||
+            !pfn_valid((fb_pa + fb_bytes - 1) >> PAGE_SHIFT)) {
+            pr_err("pa1q: fb %lx+%llu is not RAM\n", (unsigned long)fb_pa,
+                   (unsigned long long)fb_bytes);
+            status = -EINVAL;
+            goto out;
+        }
         fb_va = memremap(fb_pa, fb_bytes, MEMREMAP_WB);
         if (!fb_va) {
             pr_err("pa1q: framebuffer %lx is not mappable\n", (unsigned long)fb_pa);
@@ -1892,6 +1975,19 @@ static int __init pa1q_handoff_init(void)
         screen.fb = NULL;
         memunmap(fb_va);
         fb_va = NULL;
+        // A kick that did not take the commit means the panel never re-fetched;
+        // the memory write alone is not a successful scanout test.
+        if (kick) {
+            int kicked = pa1q_dpu_kick();
+
+            if (kicked != 0) {
+                pr_err("pa1q: the DPU did not take the bar commit (%d)\n", kicked);
+                status = -EINVAL;
+                goto out;
+            }
+        } else {
+            pr_info("pa1q: bar=1: kick=0, the panel was not asked to re-fetch\n");
+        }
         pr_info("pa1q: bar=1: painted %lx+%llu, nothing else written, no CPU parked\n",
                 (unsigned long)fb_pa, (unsigned long long)fb_bytes);
         status = 0;
@@ -2057,17 +2153,16 @@ static int __init pa1q_handoff_init(void)
     }
     screen_log("entry %llx", (unsigned long long)layout.entry);
 
-    // The bar is painted through its own mapping; a splash region that overlaps
-    // the window would be painted into the payload instead of the panel. There
-    // is no reservation below the window any more: the stub's stack comes from
-    // alloc_pages(), so the framebuffer only has to clear the window itself.
+    // The bar is painted through its own mapping; a framebuffer region that
+    // overlaps the window would be painted into the payload instead of the
+    // panel, and XNU's console would overwrite it. The placement excludes it,
+    // so an overlap here means the claim could not respect it: refuse the jump
+    // rather than branch into a console that cannot work.
     if (pa1q_video_overlaps(&frame, base, size, 0)) {
-        pr_warn("pa1q: the splash region %lx+%llu overlaps the window: no bar\n",
-                (unsigned long)frame.base, (unsigned long long)frame.bytes);
-        memset(&frame, 0, sizeof(frame));
-        fb_pa = 0;
-        fb_bytes = 0;
-        pa1q_video_boot_args(&frame, video);
+        pr_err("pa1q: the framebuffer %lx+%llu overlaps the window; refusing the jump\n",
+               (unsigned long)frame.base, (unsigned long long)frame.bytes);
+        status = -EINVAL;
+        goto out;
     }
 
     pr_info("pa1q: kernel image %llu bytes, entry %llx\n",
