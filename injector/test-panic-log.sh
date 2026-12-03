@@ -71,6 +71,16 @@ truncate -s $((header + 10)) "$work/cut.bin"
 "$here"/panic-log.sh "$work/cut.bin" >/dev/null 2>&1 &&
     { echo "panic-log: FAIL: a truncated log was accepted" >&2; exit 1; }
 
+# An offset inside the header points at header bytes, not the log.
+make_region "$work/inside.bin" 20 'panic('
+"$here"/panic-log.sh "$work/inside.bin" >/dev/null 2>&1 &&
+    { echo "panic-log: FAIL: a log inside the header was accepted" >&2; exit 1; }
+
+# A valid header whose text is not a panic is not proof of a takeover.
+make_region "$work/quiet.bin" "$header" 'all good here'
+"$here"/panic-log.sh "$work/quiet.bin" >/dev/null 2>&1 &&
+    { echo "panic-log: FAIL: non-panic text was accepted" >&2; exit 1; }
+
 # Too small to hold a header at all.
 head -c 40 /dev/zero >"$work/tiny.bin"
 "$here"/panic-log.sh "$work/tiny.bin" >/dev/null 2>&1 &&

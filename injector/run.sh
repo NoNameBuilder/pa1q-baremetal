@@ -114,12 +114,28 @@ address PANIC_SIZE "$panic_size"
 number WDT "${WDT:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
+case "$su" in
+''|*[!A-Za-z0-9/._-]*) echo "run: SU must be a bare command: $su" >&2; exit 2 ;;
+esac
+case "$module" in
+''|*[!A-Za-z0-9/._-]*) echo "run: MODULE must be a plain path: $module" >&2; exit 2 ;;
+esac
+# The device shell parses this string again inside `su -c`, so a metacharacter
+# here runs on the phone as root. Spaces are the only separator allowed.
 case "$cmdline" in
-*"'"*) echo "run: CMDLINE must not contain a single quote" >&2; exit 2 ;;
+*\"*|*\'*|*\$*|*\`*|*\\*|*\;*|*\|*|*\&*|*\<*|*\>*|*\(*|*\)*)
+    echo "run: CMDLINE must not contain shell metacharacters" >&2
+    exit 2 ;;
 esac
-case "${KLN:-}" in
-*"'"*) echo "run: KLN must not contain a single quote" >&2; exit 2 ;;
+case "$cmdline" in
+*"	"*|*"
+"*) echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2 ;;
 esac
+if [ -n "${KLN:-}" ]; then
+    printf '%s' "$KLN" | grep -Eq \
+        '^(--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))( +--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))*$' ||
+        { echo "run: KLN must be '--kln-NAME ADDRESS' pairs" >&2; exit 2; }
+fi
 
 plan=0
 headless=0
@@ -139,7 +155,7 @@ done
 # FB is the bootloader splash, which the DPU does not scan; painting it is
 # invisible. Say so rather than let a screen run look like a failed port.
 if [ "$watch" = 1 ] && [ -z "${FB_PID:-}" ] && [ -z "${FB_VA:-}" ] &&
-   [ "$fb" = "0xa1500000" ]; then
+   [ $((fb)) -eq $((0xa1500000)) ]; then
     echo "run: --screen without FB_PID/FB_VA paints a buffer the panel does not scan" >&2
     exit 2
 fi
@@ -192,6 +208,13 @@ ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"
 fetch_panic() { "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
 fetch_screen() { "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
 
+# A plan that names files that are not there describes a run that cannot
+# happen. Check the inputs first, then print it.
+for file in "$loader" "$module" "$kernel" "$adt"; do
+    [ -f "$file" ] || { echo "run: missing $file" >&2; exit 1; }
+done
+mkdir -p "$out"
+
 if [ "$plan" = 1 ]; then
     echo "adb push $loader $device/pa1qgo"
     echo "adb push $module $device/pa1q_handoff.ko"
@@ -226,43 +249,72 @@ mkdir -p "$out"
 "$adb" push "$adt" "$device/pa1q.adt" >/dev/null
 "$adb" shell "chmod 755 $device/pa1qgo"
 
+# The panic region is not cleared by a reboot: Samsung's spare window keeps its
+# bytes, so a valid header there can be from an older jump. Record the current
+# content and the boot id; a readback proves a new takeover only if both
+# changed. A dump that fails here would leave no baseline, so stop instead of
+# reporting a stale log as this run's.
+if [ "$watch" = 0 ]; then
+    boot_before=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
+    [ -n "$boot_before" ] ||
+        { echo "run: cannot read the phone's boot id" >&2; exit 1; }
+    rm -f "$out/panic.before"
+    "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
+        { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
+fi
+
 # The jump parks every other CPU and branches into XNU. In the default run the
 # Gunyah watchdog resets the phone about 25 s later, which is what makes the
-# readback possible.
-"$adb" shell "$su -c '$jump'" >/dev/null 2>&1 || true
+# readback possible. If the loader returns instead, the module loaded and did
+# not branch, which is a failed run, not a quiet success.
+if "$adb" shell "$su -c '$jump'"; then
+    echo "run: the loader returned; the module did not jump" >&2
+    exit 1
+fi
 
 if [ "$watch" = 1 ]; then
     echo "run: jumped; the panic is on the panel (resets ~25 s unless WDT=1)."
     exit 0
 fi
 
-# adb comes back roughly 27-42 s after the jump. WAIT is a ceiling, and the
-# loop stops as soon as a root shell answers, so a clean reboot costs one
-# round trip.
+# adb comes back roughly 27-42 s after the jump. Wait for the boot id to change,
+# not merely for a shell to answer: a jump that never happened leaves the old
+# boot id, and the old shell answers on the first poll.
 waited=0
+boot_after=""
 while [ "$waited" -lt "$wait" ]; do
     sleep 3
     waited=$((waited + 3))
-    if "$adb" shell "$su -c id" >/dev/null 2>&1; then
+    boot_after=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
+    if [ -n "$boot_after" ] && [ "$boot_after" != "$boot_before" ]; then
         break
     fi
 done
-if [ "$waited" -ge "$wait" ]; then
-    echo "run: adb did not come back with a root shell in ${wait}s" >&2
+if [ -z "$boot_after" ] || [ "$boot_after" = "$boot_before" ]; then
+    echo "run: the phone did not reboot within ${wait}s; no readback" >&2
     exit 1
 fi
 echo "run: phone back after ${waited}s"
 
 fetch_panic
 
+if cmp -s "$out/panic.before" "$out/panic.bin"; then
+    rm -f "$out/panic.before"
+    echo "run: the panic region is unchanged from before the jump; no new panic" >&2
+    exit 1
+fi
+rm -f "$out/panic.before"
+
 # The panic log sits at the offset its header names, and the header is also the
-# only thing that says whether XNU panicked at all.
+# only thing that says whether XNU panicked at all. A region with no panic is a
+# failed takeover, not a successful run, so its decode failure is fatal.
 if "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err"; then
     echo "--- panic text ($out/panic.txt)"
     head -40 "$out/panic.txt"
 else
     cat "$out/panic.err"
-    echo "run: the region holds no panic; kept $out/panic.bin"
+    echo "run: the region holds no panic; kept $out/panic.bin" >&2
+    exit 1
 fi
 
 if [ "$headless" = 0 ]; then

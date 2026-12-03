@@ -56,11 +56,21 @@ if [ "$log_len" -eq 0 ]; then
     echo "panic-log: the header has no panic text" >&2
     exit 1
 fi
-if [ $((log_offset + log_len)) -gt "$size" ]; then
-    echo "panic-log: the log runs past the dump" >&2
+# The log lives below the header, inside the dump, and the text has to look
+# like a panic: a valid magic with a bogus offset used to print header bytes as
+# if they were the panic.
+if [ "$log_offset" -lt "$header" ] ||
+   [ $((log_offset + log_len)) -gt "$size" ]; then
+    echo "panic-log: the log $log_offset+$log_len does not fit the dump" >&2
     exit 1
 fi
 
-dd if="$file" bs=1 skip="$log_offset" count="$log_len" 2>/dev/null
-echo
+text=$(dd if="$file" bs=1 skip="$log_offset" count="$log_len" 2>/dev/null)
+case "$text" in
+*panic*|*Panic*|*PANIC*) ;;
+*)
+    echo "panic-log: the header's text does not look like a panic" >&2
+    exit 1 ;;
+esac
+printf '%s\n' "$text"
 exit 0

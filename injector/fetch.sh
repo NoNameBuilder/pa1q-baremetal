@@ -82,7 +82,9 @@ if [ "$plan" = 1 ]; then
 fi
 
 out=$3
-: >"$out.hex"
+# A stale output would be decoded as this run's evidence if the fetch below
+# fails, so remove both the result and the intermediate files first.
+rm -f "$out" "$out.hex"
 
 # su is Magisk's. On a freshly booted phone it is not up yet, and every peek
 # would then fail with an empty log instead of an error.
@@ -91,7 +93,21 @@ out=$3
     exit 1
 }
 
-generate_plan | "$adb" shell "$su -c 'sh -s'" | sed -n "$extract" >"$out.hex"
+# Run the chunk loop from a file so the adb exit status is visible: in a
+# pipeline the shell reports sed's status, and a failed chunk would look clean.
+script=$out.hex.script
+raw=$out.hex.raw
+generate_plan >"$script"
+"$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
+status=${status:-0}
+rm -f "$script"
+if [ "$status" -ne 0 ]; then
+    echo "fetch: the device read failed (adb exit $status)" >&2
+    rm -f "$raw" "$out.hex"
+    exit 1
+fi
+sed -n "$extract" <"$raw" >"$out.hex"
+rm -f "$raw"
 
 want=$((total * 2))
 # count hex digits only: one newline per 32-byte line is not payload
