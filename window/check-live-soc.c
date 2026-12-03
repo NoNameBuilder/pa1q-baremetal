@@ -46,6 +46,42 @@ static int name_is(const uint8_t *name, uint32_t length, const char *text) {
     return 1;
 }
 
+// Rewrite one field so a test can build the trees the generator never emits:
+// a node renamed (value != 0 matches the node's name property) or a property
+// renamed (value == 0). The walkers compare the whole 32-byte property name,
+// so a fresh name with NUL padding keeps the field well formed.
+static int mutate(uint8_t *data, uint64_t size, uint64_t *offset,
+                  const char *prop, const char *value, const char *replace) {
+    uint32_t properties = rd32(data + *offset);
+    uint32_t children = rd32(data + *offset + 4);
+    uint64_t at = *offset + 8;
+
+    for (uint32_t index = 0; index < properties; index++) {
+        uint8_t *field = data + at;
+        uint32_t length = rd32(field + 32);
+
+        if (at + 36 > size || (uint64_t)length > size - at - 36) { return 0; }
+        if (field_is(field, prop) &&
+            (value == 0 ||
+             (length >= strlen(value) + 1 &&
+              memcmp(field + 36, value, strlen(value) + 1) == 0))) {
+            if (value == 0) {
+                memset(field, 0, 32);
+                memcpy(field, replace, strlen(replace));
+            } else {
+                memcpy(field + 36, replace, strlen(replace) + 1);
+            }
+            return 1;
+        }
+        at += 36 + ((length + 3u) & ~3u);
+    }
+    *offset = at;
+    for (uint32_t index = 0; index < children; index++) {
+        if (mutate(data, size, offset, prop, value, replace) != 0) { return 1; }
+    }
+    return 0;
+}
+
 struct dump {
     uint64_t ranges_base;
     uint64_t ranges_span;
@@ -323,6 +359,67 @@ int main(void) {
         }
         CHECK(dump.have_model);
         CHECK(strcmp(dump.model, "Samsung Galaxy S25 (SM-S931B)") == 0);
+    }
+
+    // Every value the injector supplies needs a property to land in: a tree
+    // that lost the node, the property or the model must be refused, not
+    // patched halfway and booted on the generated fallback.
+    {
+        uint8_t broken[65536];
+        uint64_t broken_size = 0;
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = 1;
+        live.timebase = 19200000;
+        live.model = "Qualcomm Technologies, Inc. Sun SoC";
+
+        // No /psci: ArmCpu would keep the generated conduit.
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(broken, broken_size, &at, "name", "psci", "pscx"));
+        }
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+
+        // No /chosen/psci-method: the newer reader would keep it.
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(broken, broken_size, &at, "psci-method", 0,
+                         "psci-methoX"));
+        }
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+
+        // No timebase-frequency on the cpus.
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        {
+            uint64_t at = 0;
+            // Every cpu carries one; rename them all.
+            int renamed = 0;
+            while (mutate(broken, broken_size, &at, "timebase-frequency", 0,
+                          "xtimebase-frequency")) {
+                at = 0;
+                renamed++;
+            }
+            CHECK(renamed > 0);
+        }
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+
+        // No 32-byte root model to replace.
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(broken, broken_size, &at, "model", 0, "modex"));
+        }
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+
+        // A live tree that has the GIC node but no usable pair is refused:
+        // the generated phone windows are not this machine's.
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.gic_present = 1;
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
     }
 
     // pram.reg is read back from the same tree XNU gets: the panic path writes
