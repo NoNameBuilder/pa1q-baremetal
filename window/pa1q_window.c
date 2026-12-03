@@ -445,7 +445,8 @@ struct live_soc_fix {
 };
 
 static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
-                         struct live_soc_fix *fix, int depth) {
+                         struct live_soc_fix *fix, int depth,
+                         const uint8_t *parent, uint32_t parent_length) {
     uint32_t properties;
     uint32_t children;
     uint8_t *name = 0;
@@ -516,7 +517,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         fix->live->timebase != 0 && fix->write) {
         wr32(timebase, fix->live->timebase);
     }
-    if (name != 0 && name_length != 0 && name_is(name, name_length, "arm-io") != 0) {
+    if (name != 0 && name_length != 0 && depth == 1 &&
+        name_is(name, name_length, "arm-io") != 0) {
         if (ranges != 0 && ranges_length == 24 && fix->gic_ok) {
             // The span must cover the redistributors on every machine, so it is
             // the live end, not the larger of the live and generated values:
@@ -532,7 +534,9 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             fix->arm_io = 1;
         }
     }
-    if (name != 0 && name_length != 0 && name_is(name, name_length, "intc") != 0) {
+    if (name != 0 && name_length != 0 && depth == 2 && parent != 0 &&
+        parent_length != 0 && name_is(parent, parent_length, "arm-io") != 0 &&
+        name_is(name, name_length, "intc") != 0) {
         // The reg is relative to the arm-io range, so both must be rewritten
         // for the pair to name anything; the requirement is checked after the
         // pass, not by walk order (a tree may put intc before arm-io).
@@ -552,7 +556,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             fix->intc = 1;
         }
     }
-    if (name != 0 && name_length != 0 && name_is(name, name_length, "chosen") != 0) {
+    if (name != 0 && name_length != 0 && depth == 1 &&
+        name_is(name, name_length, "chosen") != 0) {
         // The newer xnu-12377 gic line reads the conduit from here; this
         // payload's ArmCpu reads /psci/method. Keep both in step. The live
         // value is at most three letters, so the length never changes.
@@ -578,7 +583,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             fix->seed = 1;
         }
     }
-    if (name != 0 && name_length != 0 && name_is(name, name_length, "psci") != 0) {
+    if (name != 0 && name_length != 0 && depth == 1 &&
+        name_is(name, name_length, "psci") != 0) {
         if (fix->live != 0 && method != 0 && method_length >= 4 &&
             fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
@@ -590,7 +596,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             fix->psci = 1;
         }
     }
-    if (name != 0 && name_length != 0 && name_is(name, name_length, "pram") != 0 &&
+    if (name != 0 && name_length != 0 && depth == 1 &&
+        name_is(name, name_length, "pram") != 0 &&
         reg != 0 && reg_length == 16) {
         // <address size> as two host-order 64-bit cells, the shape the
         // generator writes and pe_init reads.
@@ -614,7 +621,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     }
     if ((uint64_t)children > (size - *offset) / 8) { return -1; }
     for (uint32_t index = 0; index < children; index++) {
-        if (live_soc_walk(data, size, offset, fix, depth + 1) != 0) { return -1; }
+        if (live_soc_walk(data, size, offset, fix, depth + 1, name,
+                          name_length) != 0) { return -1; }
     }
     return 0;
 }
@@ -637,7 +645,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
                  live->gicr_base >= live->gic_base + live->gic_size;
     // First pass validates the whole tree, second applies the rewrite, so a
     // malformed tree is rejected before any byte of it has changed.
-    if (live_soc_walk(adt, size, &offset, &fix, 0) != 0 || offset != size) {
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     // A tree with no /chosen (or no seed in it) would otherwise report success
@@ -656,7 +664,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     offset = 0;
     fix.arm_io = fix.intc = fix.psci = 0;
     fix.write = 1;
-    if (live_soc_walk(adt, size, &offset, &fix, 0) != 0 || offset != size) {
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     return PA1Q_OK;
@@ -669,7 +677,7 @@ int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
 
     if (adt == 0 || size == 0 || pa == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
     zero((uint8_t *)&fix, sizeof(fix));
-    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0) != 0 ||
+    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0) != 0 ||
         offset != size) {
         return PA1Q_ERR_ADT;
     }
