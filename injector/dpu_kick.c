@@ -34,6 +34,7 @@
 #define PA1Q_MAX_SSPP  16
 
 /* Offsets inside a block, from dpu_hw_ctl.c. */
+#define CTL_TOP                 0x014
 #define CTL_START               0x01c
 #define CTL_FLUSH               0x018
 #define CTL_PREPARE             0x0d0
@@ -329,8 +330,18 @@ int pa1q_dpu_open(void)
         pr_info("pa1q: dpu kick: no CTL drives a DSI interface yet\n");
     }
     live = true;
-    pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x\n",
-            &res.start, &mdss_bytes, live_ctl_off, live_flush);
+    if (live_flush) {
+        // The panel's own mode decides whether a commit is needed for XNU's
+        // in-place paint to reach it: a command-mode panel holds the last
+        // frame until the next kick, a video-mode one scans the buffer.
+        pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x, %s mode\n",
+                &res.start, &mdss_bytes, live_ctl_off, live_flush,
+                (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) ?
+                "cmd" : "video");
+    } else {
+        pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x\n",
+                &res.start, &mdss_bytes, live_ctl_off, live_flush);
+    }
     of_node_put(np);
     return 0;
 
