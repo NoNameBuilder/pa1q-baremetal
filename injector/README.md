@@ -136,8 +136,12 @@ plain rehearsal paints nothing, so `--kick` has no effect there. The DPU base
 and every block offset come from the live "qcom,sde-kms" node; the DPU 12.0
 hardware facts are five static tables in dpu_kick.c: the VIG and DMA flush and
 fetch bits (`vig_flush`, `vig_fetch`, `dma_flush`, `dma_fetch`) and the
-layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets. The
-writes and a bounded poll are all register accesses, so they also run after
+layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets. Two
+independent sources pin those tables for this SoC: the kernel's dpu_hw_ctl.c
+and the payload's own `NativeMobileDisplay/NativeDpu.h` (SM8750), which also
+shows that the flush bits alone latch a command-mode frame and that they clear
+on their own, so the bounded poll below is the same wait its flip path makes.
+The writes and a bounded poll are all register accesses, so they also run after
 `smp_send_stop()`; without `--kick` the module only writes memory, which the
 panel does not show. Because the MDSS may be runtime-suspended and the other
 cores are parked, the go path commits the first stage while the kernel is

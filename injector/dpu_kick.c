@@ -369,6 +369,11 @@ int pa1q_dpu_kick(void)
         return -ENODEV;
     }
     writel(1, mdss + live_ctl_off + CTL_PREPARE);
+    // The framebuffer stores must be visible to the DPU before the flush that
+    // makes it fetch them. A WB mapping was cleaned with its own DSB, but a
+    // write-combined one is only ordered by this barrier. XNU's own flip path
+    // (NativeMobileDisplay, writeFlip) issues dsb sy in exactly this place.
+    wmb();
     writel(live_flush, mdss + live_ctl_off + CTL_FLUSH);
     writel(1, mdss + live_ctl_off + CTL_START);
     wmb();
