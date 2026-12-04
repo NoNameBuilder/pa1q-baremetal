@@ -221,4 +221,5 @@ run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
+rm -rf "$work"
 echo "run-test: pass"
