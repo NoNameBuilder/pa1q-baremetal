@@ -15,3 +15,4 @@ mkdir -p "$out"
 "$cc" -std=c99 -Wall -Wextra -Werror -Wno-format-truncation -O2 \
     -o "$out/test-params" "$here/test-params.c"
 "$out/test-params"
+rm -f "$out/test-params"

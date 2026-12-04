@@ -92,4 +92,5 @@ fi
     { echo "fetch: FAIL: the short read left its hex dump behind" >&2; exit 1; }
 
 rm -rf "$work"
+rm -f "$fake" "$short"
 echo "fetch: pass"
