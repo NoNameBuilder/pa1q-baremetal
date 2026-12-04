@@ -462,25 +462,38 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
     }
     {
         // Qualcomm trees put the PSCI node under /soc, so the path alone is
-        // not enough; the compatible strings are fixed by the binding. With
-        // neither, psci_hvc stays -1 and the generated conduit is kept, which
-        // is what older kernels that expose no node expect.
+        // not enough; the compatible strings are fixed by the binding. A node
+        // with no method is not usable either, so try every source before
+        // giving up: using /psci first and stopping there would discard a
+        // working arm,psci-1.0 node. With none, psci_hvc stays -1 and the
+        // generated conduit is kept, which is what older kernels that expose no
+        // node expect.
         static const char *const compatible[] = {
             "arm,psci-1.0", "arm,psci-0.2", "arm,psci",
         };
         struct device_node *psci = of_find_node_by_path("/psci");
+        unsigned int index = 0;
+        int seen = 0;
 
-        for (unsigned int index = 0; !psci && index < 3; index++) {
-            psci = of_find_compatible_node(NULL, NULL, compatible[index]);
-        }
-        if (psci) {
-            prop = of_get_property(psci, "method", &length);
-            if (prop && length >= 3) {
-                out->psci_hvc = strncmp((const char *)prop, "hvc", 3) == 0;
-            } else {
-                pr_warn("pa1q: the live PSCI node has no method; keeping the generated conduit\n");
+        for (;;) {
+            if (psci) {
+                seen = 1;
+                prop = of_get_property(psci, "method", &length);
+                if (prop && length >= 3) {
+                    out->psci_hvc = strncmp((const char *)prop, "hvc", 3) == 0;
+                    of_node_put(psci);
+                    break;
+                }
+                of_node_put(psci);
             }
-            of_node_put(psci);
+            if (index >= 3) {
+                break;
+            }
+            psci = of_find_compatible_node(NULL, NULL, compatible[index]);
+            index++;
+        }
+        if (seen && out->psci_hvc < 0) {
+            pr_warn("pa1q: the live PSCI node has no method; keeping the generated conduit\n");
         }
     }
     {
@@ -894,6 +907,13 @@ static uint64_t dram_bounds(uint64_t *low)
             uint64_t last = (uint64_t)resource.end + 1;
 
             if (last <= first) {
+                continue;
+            }
+            // The DTB in vendor_boot carries a zero /memory reg; the bootloader
+            // fills it at runtime. A zero pair is "unknown", not one byte of
+            // RAM at address 0, and accepting it would suppress the iomem
+            // fallback and leave the window search in [0, 1).
+            if (first == 0 && resource.end == 0) {
                 continue;
             }
             add_ram_range(first, last);

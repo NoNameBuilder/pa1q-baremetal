@@ -235,6 +235,9 @@ int main(void) {
     // Every tree carries /psci; the live method replaces the generated "smc"
     // and a live tree that does not name one leaves it alone.
     params.soc = pa1q_adt_qemu_soc();
+    // This block is about the conduit; the QEMU tree carries no stride
+    // property, so a live stride here would (correctly) be refused.
+    live.gicr_stride = 0;
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
     memset(&dump, 0, sizeof(dump));
@@ -259,6 +262,23 @@ int main(void) {
     CHECK(dump.have_psci_method);
     CHECK(strcmp(dump.psci_method, "smc") == 0);
     CHECK(strcmp(dump.method, "smc") == 0);
+
+    // A live stride with no property to land in must be refused: keeping the
+    // generated spacing would name the wrong redistributor frames.
+    {
+        uint8_t t[65536];
+        uint64_t n = 0;
+
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_build(t, sizeof(t), &params, &n) == 0);
+        CHECK(pa1q_adt_set_live_soc(t, n, &live) == PA1Q_ERR_ADT);
+    }
 
     // A live tree that names the distributor but no usable redistributor must
     // leave the windows alone: a child-relative offset taken from a missing

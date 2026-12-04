@@ -433,6 +433,7 @@ struct live_soc_fix {
     int gic_ok;   // the live distributor and redistributor windows are usable
     int arm_io;   // the arm-io ranges were rewritten this pass
     int intc;
+    int stride;   // the live redistributor stride had a property to go into
     int psci_chosen;
     int psci_node;
     int timebase; // a supplied timebase had a property to go into
@@ -556,15 +557,18 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             parent_arm_io) {
             // reg is relative to the arm-io range's parent base, and the range
             // above was just moved to gic_base, so the distributor offset is 0.
+            if (stride != 0 && stride_length == 8 &&
+                fix->live->gicr_stride != 0) {
+                if (fix->write) {
+                    wr64(stride, fix->live->gicr_stride);
+                }
+                fix->stride = 1;
+            }
             if (fix->write) {
                 wr64(reg + 0, 0);
                 wr64(reg + 8, fix->live->gic_size);
                 wr64(reg + 16, fix->live->gicr_base - fix->live->gic_base);
                 wr64(reg + 24, fix->live->gicr_size);
-                if (stride != 0 && stride_length == 8 &&
-                    fix->live->gicr_stride != 0) {
-                    wr64(stride, fix->live->gicr_stride);
-                }
             }
             fix->intc = 1;
         }
@@ -677,6 +681,11 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     if (fix.gic_ok && (!fix.arm_io || !fix.intc)) {
         return PA1Q_ERR_ADT;
     }
+    // A live stride with no property to land in would leave the redistributor
+    // frames at the generated spacing, which is a different machine's.
+    if (fix.gic_ok && live->gicr_stride != 0 && !fix.stride) {
+        return PA1Q_ERR_ADT;
+    }
     if (live->psci_hvc >= 0 && (!fix.psci_node || !fix.psci_chosen)) {
         return PA1Q_ERR_ADT;
     }
@@ -691,7 +700,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     }
     offset = 0;
     fix.arm_io = fix.intc = fix.psci_chosen = fix.psci_node = 0;
-    fix.timebase = fix.model = 0;
+    fix.timebase = fix.model = fix.stride = 0;
     fix.write = 1;
     if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
