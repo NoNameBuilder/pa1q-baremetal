@@ -14,6 +14,8 @@
 # injector/test-panic-log.sh  the embedded panic header and its log, host-side
 # injector/test-run.sh     the run script's readback proof, with a fake adb:
 #          a painted frame passes; unchanged, the stub bar and no reboot fail
+# injector/test-live-dt.sh a phone-shaped DTB passes the live preflight; a
+#          reversed two-cell stride is refused (dtc)
 # scanout/ the DRM UAPI sizes and ioctl numbers pa1qscan sends (host C)
 # safety/  no register, block-device or file-write primitive on the phone side
 # kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
@@ -43,6 +45,12 @@ fail=0
 "$here/injector/test-fetch.sh" || fail=1
 "$here/injector/test-panic-log.sh" || fail=1
 "$here/injector/test-run.sh" || fail=1
+"$here/injector/test-live-dt.sh" || fail=1
+if [ -n "${PA1Q_LIVE_DTB:-}" ]; then
+    "$here/injector/check-live-dt.sh" "$PA1Q_LIVE_DTB" || fail=1
+else
+    echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"
+fi
 "$here/scanout/test.sh" || fail=1
 "$here/safety/check.sh" || fail=1
 "$here/kernel/test.sh" || fail=1

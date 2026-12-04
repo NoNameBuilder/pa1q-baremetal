@@ -271,6 +271,12 @@ error, not a default:
   on the generated phone fallback. An `arm,gic-v3` node whose windows do not
   parse is a refusal, not a fallback.
 
+`injector/check-live-dt.sh PHONE.dtb` preflights a dumped tree against the same
+values: the GIC pair and its two-cell `redistributor-stride`, a PSCI `method`,
+the watchdog node, a `/memory` node and the root model. Set `PA1Q_LIVE_DTB` to
+have `test-all.sh` run it, so a firmware update that moves or re-encodes one is
+caught before a phone run.
+
 `run.sh` reads `/proc/sys/kernel/random/boot_id` and records a baseline for the
 channel it will read: the panic region before a `--headless` jump, or the first
 32 KiB of the frame before a painted one. A readback counts only if the boot id

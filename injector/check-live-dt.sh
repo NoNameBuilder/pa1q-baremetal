@@ -1,0 +1,173 @@
+#!/bin/sh
+# Preflight a phone device tree against the properties injector/handoff.c reads
+# before it builds the handoff. It catches a firmware update that moves or
+# re-encodes one of them while the change is still offline.
+#
+#   ./check-live-dt.sh PHONE.dtb
+#   PA1Q_LIVE_DTB=PHONE.dtb ./check-live-dt.sh
+#
+# Needs dtc. Skips (exit 0) when no tree is named, so it can sit in test-all.sh
+# without one.
+set -eu
+dtb=${1:-${PA1Q_LIVE_DTB:-}}
+[ -n "$dtb" ] || { echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"; exit 0; }
+[ -f "$dtb" ] || { echo "live-dt: no such file: $dtb" >&2; exit 2; }
+dtc=${DTC:-dtc}
+command -v "$dtc" >/dev/null 2>&1 ||
+    { echo "live-dt: skipped (no $dtc)"; exit 0; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-"$here/out"}
+mkdir -p "$out"
+dts=$out/live-dt.dts
+table=$out/live-dt.table
+"$dtc" -I dtb -O dts "$dtb" >"$dts" 2>/dev/null ||
+    { echo "live-dt: cannot decompile $dtb" >&2; exit 2; }
+
+# Flatten the tree to PATH|PROPERTY|VALUE, one property per line. A property
+# value never contains a pipe, so splitting on it is safe.
+awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+{
+    line = $0
+    if (line ~ /^[ \t]*\/dts-v1\/;/ || line ~ /^[ \t]*\/memreserve\//) next
+    if (line ~ /^[ \t]*\/[ \t]*\{/) { depth++; stack[depth] = "/"; next }
+    if (line ~ /\{[ \t]*$/) {
+        name = line
+        sub(/\{[ \t]*$/, "", name)
+        name = trim(name)
+        sub(/^[A-Za-z0-9_]+:[ \t]*/, "", name)
+        depth++
+        stack[depth] = trim(name)
+        next
+    }
+    if (line ~ /^[ \t]*\}/) { if (depth > 0) depth--; next }
+    if (depth > 0 && match(line, /^[ \t]*[A-Za-z0-9_,.#@-]+[ \t]*=/)) {
+        text = line
+        sub(/^[ \t]*/, "", text)
+        eq = index(text, "=")
+        prop = trim(substr(text, 1, eq - 1))
+        val = substr(text, eq + 1)
+        sub(/;[ \t]*$/, "", val)
+        path = ""
+        for (i = 1; i <= depth; i++) {
+            if (stack[i] == "/") continue
+            path = path "/" stack[i]
+        }
+        if (path == "") path = "/"
+        print path "|" prop "|" trim(val)
+    }
+}' "$dts" >"$table"
+
+status=0
+awk -F'|' '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function cells(v, a,   s) {
+    s = v
+    sub(/^</, "", s)
+    sub(/>$/, "", s)
+    return split(trim(s), a, /[ \t]+/)
+}
+function zero(v) { return v == "0" || v == "0x0" || v == "0x00" || v == "0x00000000" }
+function last(path,   a, n) { n = split(path, a, "/"); return a[n] }
+BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
+        have_model = 0; have_timebase = 0; have_stride = 0 }
+{
+    P[$1, $2] = $3
+    if ($2 == "compatible" && $3 ~ /"arm,gic-v3"/) gic[$1] = 1
+    if (($2 == "compatible" && $3 ~ /"arm,psci/) || last($1) == "psci") psci[$1] = 1
+    if (last($1) == "qcom,gh-watchdog" ||
+        ($2 == "compatible" && $3 ~ /"qcom,gh-watchdog"/)) have_wdt = 1
+    if ($2 == "device_type" && $3 == "\"memory\"") mem[$1] = 1
+    if ($2 == "compatible" && $3 ~ /"arm,armv8-timer"/) timer[$1] = 1
+}
+END {
+    for (p in gic) {
+        n_gic++
+        reg = P[p, "reg"]
+        if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
+        n = cells(reg, c)
+        if (n < 4 || n % 2 != 0) {
+            print "live-dt: FAIL: " p " reg has " n " cells; want two windows"
+            fail = 1
+        } else {
+            print "live-dt: pass: " p " reg " reg
+        }
+        stride = P[p, "redistributor-stride"]
+        if (stride == "") {
+            print "live-dt: note: " p " has no redistributor-stride; the generated value is kept"
+        } else {
+            n = cells(stride, s)
+            have_stride = 1
+            if (n == 2 && zero(s[1]) && !zero(s[2])) {
+                print "live-dt: pass: " p " redistributor-stride " stride " (two cells)"
+            } else if (n == 1 && !zero(s[1])) {
+                print "live-dt: pass: " p " redistributor-stride " stride
+            } else {
+                print "live-dt: FAIL: " p " redistributor-stride " stride " is not a usable value"
+                fail = 1
+            }
+        }
+    }
+    if (n_gic == 0) { print "live-dt: FAIL: no arm,gic-v3 node"; fail = 1 }
+
+    for (p in psci) {
+        m = P[p, "method"]
+        if (m == "\"smc\"" || m == "\"hvc\"") {
+            n_psci++
+            print "live-dt: pass: " p " method " m
+        }
+    }
+    if (n_psci == 0) { print "live-dt: FAIL: no usable PSCI method"; fail = 1 }
+
+    if (have_wdt) {
+        print "live-dt: pass: qcom,gh-watchdog present"
+    } else {
+        print "live-dt: note: no qcom,gh-watchdog; --wdt 1 will skip the SMC"
+    }
+
+    for (p in mem) {
+        have_mem++
+        reg = P[p, "reg"]
+        if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
+        n = cells(reg, c)
+        allzero = 1
+        for (i = 1; i <= n; i++) if (!zero(c[i])) allzero = 0
+        if (allzero) {
+            print "live-dt: note: " p " reg is a placeholder; the bootloader fills it at runtime"
+        } else {
+            print "live-dt: pass: " p " reg " reg
+        }
+    }
+    if (have_mem == 0) { print "live-dt: FAIL: no memory node"; fail = 1 }
+
+    if (P["/", "model"] != "" && P["/", "model"] != "\"\"") {
+        have_model = 1
+        print "live-dt: pass: root model " P["/", "model"]
+    } else {
+        print "live-dt: FAIL: root has no model"
+        fail = 1
+    }
+
+    if (P["/cpus", "timebase-frequency"] != "") {
+        have_timebase = 1
+        print "live-dt: pass: /cpus timebase-frequency " P["/cpus", "timebase-frequency"]
+    }
+    for (p in timer) {
+        if (P[p, "clock-frequency"] != "") {
+            have_timebase = 1
+            print "live-dt: pass: " p " clock-frequency " P[p, "clock-frequency"]
+        }
+    }
+    if (!have_timebase) { print "live-dt: FAIL: no timebase source"; fail = 1 }
+
+    if (fail) { print "live-dt: FAIL" }
+    else { print "live-dt: pass" }
+    exit fail
+}' "$table" || status=$?
+# Keep the decompiled tree only when something failed, for the message to point
+# at a real node.
+if [ "$status" -eq 0 ]; then
+    rm -f "$dts" "$table"
+fi
+exit "$status"

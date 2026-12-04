@@ -1,0 +1,63 @@
+#!/bin/sh
+# Host test of injector/check-live-dt.sh: a tree shaped like the phone passes,
+# and the two-cell stride written the wrong way is refused. Skips without dtc.
+#
+#   ./test-live-dt.sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-"$here/out"}
+command -v dtc >/dev/null 2>&1 ||
+    { echo "live-dt-test: skipped (no dtc)"; exit 0; }
+work=$out/live-dt-test
+rm -rf "$work"
+mkdir -p "$work"
+
+cat >"$work/tree.dts" <<'EOF'
+/dts-v1/;
+/ {
+    model = "Test SoC";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x80000000 0x80000000>;
+    };
+    cpus {
+        timebase-frequency = <0x124f800>;
+    };
+    soc {
+        interrupt-controller@17100000 {
+            compatible = "arm,gic-v3";
+            #address-cells = <1>;
+            #size-cells = <1>;
+            reg = <0x17100000 0x10000 0x17180000 0x200000>;
+            redistributor-stride = <0x00 0x40000>;
+        };
+        psci {
+            compatible = "arm,psci-1.0";
+            method = "smc";
+        };
+        qcom,gh-watchdog {
+        };
+    };
+};
+EOF
+dtc -I dts -O dtb -o "$work/good.dtb" "$work/tree.dts" 2>/dev/null
+
+sed 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x40000 0x00>/' \
+    "$work/tree.dts" >"$work/bad.dts"
+dtc -I dts -O dtb -o "$work/bad.dtb" "$work/bad.dts" 2>/dev/null
+
+fail=0
+if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
+    echo "live-dt-test: FAIL: a good tree was refused" >&2
+    sed -n '1,20p' "$work/good.log" >&2
+    fail=1
+fi
+if OUT="$work" "$here/check-live-dt.sh" "$work/bad.dtb" >"$work/bad.log" 2>&1; then
+    echo "live-dt-test: FAIL: a reversed stride was accepted" >&2
+    fail=1
+fi
+[ "$fail" = 0 ] || { echo "live-dt-test: FAIL" >&2; exit 1; }
+rm -rf "$work"
+echo "live-dt-test: pass"
