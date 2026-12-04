@@ -144,6 +144,12 @@ cores are parked, the go path commits the first stage while the kernel is
 still alive and turns `--kick` off if that commit fails, rather than spending
 later MMIO on a suspended block. Everything after `stop_cpus()` also masks
 FIQ and SError with the IRQs, since nothing is left that could handle them.
+The last kick is the module's: it latches the blue stage. XNU paints the same
+buffer after the branch, and `run.sh` proves that paint from the frame it
+fetches, but a command-mode panel keeps showing the latched stage until
+something kicks again, which the module cannot do once XNU owns the machine.
+`dpu_kick.c` logs the live CTL's cmd/video mode at open so a run says which of
+the two the panel is in.
 
 The module needs five unexported symbols (`trans_pgd_idmap_page`,
 `smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`,
