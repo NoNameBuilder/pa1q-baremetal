@@ -34,7 +34,10 @@ if [ "$1" = get-state ]; then
     echo device
     exit 0
 fi
-[ "$1" = push ] && exit 0
+[ "$1" = push ] && {
+    [ -f "$state/fail_push" ] && exit 1
+    exit 0
+}
 
 [ "$1" = shell ] || exit 2
 case $2 in
@@ -135,13 +138,14 @@ make_frame() {
 }
 
 run_case() {
-    name=$1 mode=$2 reboot=$3 expect=$4 want=$5
+    name=$1 mode=$2 reboot=$3 expect=$4 want=$5 failpush=${6:-no}
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
     printf '%s\n' "$reboot" >"$work/state/reboot"
     zeros "$work/state/frame_before" "$frame"
     make_frame "$work/state/frame_after" "$mode"
+    [ "$failpush" = no ] || : >"$work/state/fail_push"
 
     rc=0
     PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
@@ -211,6 +215,7 @@ run_case painted painted yes ok "run: done" || fail=1
 run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
 run_case no-reboot painted no fail "did not reboot" || fail=1
+run_case push-fail painted yes fail "cannot push" yes || fail=1
 run_headless panic valid ok "panic: xnu verifier" || fail=1
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1

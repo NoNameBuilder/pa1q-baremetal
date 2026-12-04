@@ -264,11 +264,16 @@ trap cleanup EXIT
 "$adb" shell "$su -c id" >/dev/null 2>&1 ||
     { echo "run: no root shell; boot the phone and let Magisk come up" >&2; exit 1; }
 
-"$adb" push "$loader" "$device/pa1qgo" >/dev/null
-"$adb" push "$module" "$device/pa1q_handoff.ko" >/dev/null
-"$adb" push "$kernel" "$device/pa1q-kernel.macho" >/dev/null
-"$adb" push "$adt" "$device/pa1q.adt" >/dev/null
-"$adb" shell "chmod 755 $device/pa1qgo"
+push() {
+    "$adb" push "$1" "$2" >/dev/null ||
+        { echo "run: cannot push $1 to $2" >&2; exit 1; }
+}
+push "$loader" "$device/pa1qgo"
+push "$module" "$device/pa1q_handoff.ko"
+push "$kernel" "$device/pa1q-kernel.macho"
+push "$adt" "$device/pa1q.adt"
+"$adb" shell "chmod 755 $device/pa1qgo" ||
+    { echo "run: cannot make $device/pa1qgo executable" >&2; exit 1; }
 
 # The panic region is not cleared by a reboot: Samsung's spare window keeps its
 # bytes, so a valid header there can be from an older jump. Record the current
