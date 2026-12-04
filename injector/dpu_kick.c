@@ -52,9 +52,10 @@ static const u32 vig_fetch[4] = {16, 17, 18, 19};
 static const u32 dma_flush[6] = {11, 12, 24, 25, 13, 14};
 static const u32 dma_fetch[6] = {0, 1, 2, 3, 4, 5};
 
-/* The LM flush bit of each layer mixer, from the vendor msm_drm.ko's
- * mixer_tbl (DPU 12.0): LM0..4 = 6..10, LM5..7 = 20, 21, 27; there is no
- * flush bit for LM8 and above. */
+/* The LM flush bit of each layer mixer. The kernel tree's dpu_hw_ctl.c
+ * confirms LM0..5 = 6,7,8,9,10,20; LM6/LM7 = 21,27 come from the vendor
+ * msm_drm.ko's mixer_tbl (DPU 12.0), which this tree does not carry. A primary
+ * mixer past the table is reported, not guessed. */
 #define PA1Q_MAX_LM  8
 static const u32 lm_flush[PA1Q_MAX_LM] = {6, 7, 8, 9, 10, 20, 21, 27};
 
@@ -263,15 +264,23 @@ int pa1q_dpu_open(void)
         int mixers = of_property_count_strings(np,
                                                "qcom,sde-mixer-display-pref");
 
-        for (index = 0; index < mixers && index < PA1Q_MAX_LM; index++) {
+        for (index = 0; index < mixers; index++) {
             if (of_property_read_string_index(np,
                                               "qcom,sde-mixer-display-pref",
                                               index, &type)) {
                 break;
             }
-            if (!strcmp(type, "primary")) {
-                mixer_flush |= BIT(lm_flush[index]);
+            if (strcmp(type, "primary")) {
+                continue;
             }
+            if (index >= PA1Q_MAX_LM) {
+                // A primary mixer with no bit in the table would otherwise be
+                // dropped silently, and the frame it feeds would not latch.
+                pr_info("pa1q: dpu kick: primary mixer %d is past the %d-bit table\n",
+                        index, PA1Q_MAX_LM);
+                continue;
+            }
+            mixer_flush |= BIT(lm_flush[index]);
         }
     }
 
