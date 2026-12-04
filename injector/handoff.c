@@ -401,7 +401,13 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
             out->gicr_size = (uint64_t)red.end - (uint64_t)red.start + 1;
         }
         prop = of_get_property(gic, "redistributor-stride", &length);
-        if (prop && length >= 4) {
+        if (prop && length >= 8) {
+            // This firmware writes the binding's one-cell property as a 64-bit
+            // value (two cells): reading the first cell alone sees 0 and would
+            // silently keep the generated stride on a machine that differs.
+            out->gicr_stride = ((uint64_t)be32_to_cpu(prop[0]) << 32) |
+                               be32_to_cpu(prop[1]);
+        } else if (prop && length >= 4) {
             out->gicr_stride = be32_to_cpu(prop[0]);
         }
         of_node_put(gic);
