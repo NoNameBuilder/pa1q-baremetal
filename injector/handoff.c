@@ -907,13 +907,10 @@ static uint64_t dram_bounds(uint64_t *low)
             uint64_t last = (uint64_t)resource.end + 1;
 
             if (last <= first) {
-                continue;
-            }
-            // The DTB in vendor_boot carries a zero /memory reg; the bootloader
-            // fills it at runtime. A zero pair is "unknown", not one byte of
-            // RAM at address 0, and accepting it would suppress the iomem
-            // fallback and leave the window search in [0, 1).
-            if (first == 0 && resource.end == 0) {
+                // A size-0 reg lands here: of_address_to_resource() sets
+                // end = start + 0 - 1, so last wraps to 0. The vendor_boot
+                // tree's /memory is exactly that placeholder; the bootloader
+                // fills it at runtime.
                 continue;
             }
             add_ram_range(first, last);
@@ -974,8 +971,10 @@ static uint64_t dram_bounds(uint64_t *low)
 }
 
 // The regions inside /memory that are not RAM to us: the bootloader's splash
-// carveout, the trusted-UI VM, and every other reserved-memory child. The
-// allocator would refuse their pages, but the *window* is what XNU will treat
+// carveout, the trusted-UI VM, and every reserved-memory child with a fixed
+// reg. Children sized at boot (size/alloc-ranges) have no address to exclude;
+// their pages are reserved, so alloc_contig_range() refuses a window over them.
+// The allocator would refuse their pages, but the *window* is what XNU will treat
 // as RAM, so it must not cover them either. "reusable" is a Linux promise, not
 // ours: a remote VM or the bootloader may still own those bytes, so they are
 // excluded too. The list is sized from the tree; a tree with more children than
