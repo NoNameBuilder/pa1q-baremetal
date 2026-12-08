@@ -197,6 +197,18 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
+# The fetch size below is height * fb_row in shell arithmetic. A geometry with
+# more digits than the module's own maxima (16384 wide/tall, 65536 pitch: all
+# five digits) wraps that product modulo 2^64, so --plan printed a fetch for a
+# different size than the run names. Refuse here, at the same bound the module
+# enforces; two five-digit values multiply to under 10^10 and cannot wrap.
+if [ "$headless" != 1 ]; then
+    if [ "${#width}" -gt 5 ] || [ "${#height}" -gt 5 ] || [ "${#fb_row}" -gt 5 ]; then
+        echo "run: W, H and FB_ROW must be at most five digits (the module's bound: 16384, 16384, 65536)" >&2
+        exit 2
+    fi
+fi
+
 # FB is the bootloader splash, which the DPU does not scan; painting it is
 # invisible. Say so rather than let a screen run look like a failed port.
 if [ "$watch" = 1 ] && [ -z "${FB_PID:-}" ] && [ -z "${FB_VA:-}" ] &&

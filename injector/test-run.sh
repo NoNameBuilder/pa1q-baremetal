@@ -220,6 +220,21 @@ run_headless panic valid ok "panic: xnu verifier" || fail=1
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
 
+# A geometry whose height*fb_row wraps shell arithmetic must be refused before
+# --plan prints it: the old code printed a fetch of 0 bytes for this run.
+geom_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB_ROW=4 H=4611686018427387904 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/geom.log" 2>&1 || geom_rc=$?
+if [ "$geom_rc" -ne 2 ] || ! grep -qF "at most five digits" "$work/geom.log"; then
+    echo "run-test: FAIL: a wrapping geometry gave rc=$geom_rc (want 2 with the digit bound)" >&2
+    sed -n '1,10p' "$work/geom.log" >&2
+    fail=1
+else
+    echo "run-test: pass: wrapping geometry refused at the digit bound"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "run-test: pass"
