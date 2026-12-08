@@ -124,6 +124,15 @@ number() {
     ''|*[!0-9]*) echo "run: $1 must be a decimal number: $2" >&2; exit 2 ;;
     esac
 }
+# Shell arithmetic reads a leading zero as octal (04352 is 2282, 08 an error),
+# so strip them from every decimal value before it is multiplied or passed on.
+decimal() {
+    v=$1
+    while [ "${#v}" -gt 1 ]; do
+        case $v in 0*) v=${v#0} ;; *) break ;; esac
+    done
+    printf '%s' "$v"
+}
 address() {
     case "$2" in
     0x*|0X*) hex=${2#0[xX]} ;;
@@ -144,6 +153,12 @@ address PANIC_SIZE "$panic_size"
 number WDT "${WDT:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
+fb_row=$(decimal "$fb_row")
+width=$(decimal "$width")
+height=$(decimal "$height")
+depth=$(decimal "$depth")
+wait=$(decimal "$wait")
+[ -n "${FB_PID:-}" ] && FB_PID=$(decimal "$FB_PID")
 case "$su" in
 ''|*[!A-Za-z0-9/._-]*) echo "run: SU must be a bare command: $su" >&2; exit 2 ;;
 esac

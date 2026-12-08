@@ -80,6 +80,22 @@ ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa
 ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4464" ||
     { echo "fetch: FAIL: the plan's tail chunk is wrong" >&2; exit 1; }
 
+# BYTES is decimal: a leading zero must not turn 0100 into octal 64 (or make
+# 08 a shell arithmetic error), and 17+ significant digits must be refused
+# instead of wrapping in shell arithmetic to a small size.
+"$fetch" --plan 0xa1b80000 0100 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=100" ||
+    { echo "fetch: FAIL: BYTES=0100 was not read as decimal 100" >&2; exit 1; }
+"$fetch" --plan 0xa1b80000 08 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=8" ||
+    { echo "fetch: FAIL: BYTES=08 was not read as decimal 8" >&2; exit 1; }
+if "$fetch" --plan 0x10000000000000000 4096 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a 65-bit ADDRESS was accepted" >&2
+    exit 1
+fi
+if "$fetch" --plan 0xa1b80000 0x10000000000000000 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a BYTES value past 64 bits was accepted" >&2
+    exit 1
+fi
+
 # A short read must fail loudly instead of writing a short file.
 short=$out/fake-adb-short
 sed 's/off < n; off += 32/off < n - 32; off += 32/' "$fake" >"$short"

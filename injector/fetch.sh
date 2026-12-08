@@ -48,6 +48,11 @@ esac
 case $hex in
 ''|*[!0-9a-fA-F]*) echo "fetch: ADDRESS is not hexadecimal" >&2; exit 2 ;;
 esac
+# More than 16 significant hex digits wraps in shell arithmetic and would
+# silently read a different range than the one named.
+hex=$(printf '%s' "$hex" | sed 's/^0*//')
+[ -n "$hex" ] || hex=0
+[ "${#hex}" -le 16 ] || { echo "fetch: ADDRESS is too large" >&2; exit 2; }
 address=0x$hex
 # BYTES is decimal, or hex with a 0x prefix (the documented calls pass
 # plain decimals like 70000); ADDRESS above is always hex.
@@ -57,17 +62,27 @@ case $bytes in
     case $bhex in
     ''|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
     esac
+    bhex=$(printf '%s' "$bhex" | sed 's/^0*//')
+    [ -n "$bhex" ] || bhex=0
+    [ "${#bhex}" -le 16 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }
     total=$((0x$bhex)) ;;
 *)
     case $bytes in
     ''|*[!0-9]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
     esac
+    # Decimal, not the shell's leading-zero octal: 0100 must be 100 bytes
+    # (and 08 must not die as an invalid octal digit).
+    bytes=$(printf '%s' "$bytes" | sed 's/^0*//')
+    [ -n "$bytes" ] || bytes=0
+    [ "${#bytes}" -le 18 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }
     total=$((bytes)) ;;
 esac
 [ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }
 case $chunk in
 ''|*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;
 esac
+chunk=$(printf '%s' "$chunk" | sed 's/^0*//')
+[ -n "$chunk" ] || chunk=0
 if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
     echo "fetch: CHUNK must be 1..32768" >&2
     exit 2

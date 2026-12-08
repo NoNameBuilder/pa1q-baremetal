@@ -127,6 +127,23 @@ static unsigned long number(const char *text)
     return value;
 }
 
+// Decimal-only twin for the geometry/pid/wdt values: number()'s base 0 reads
+// a leading zero as octal, so --fb-pid 0100 named pid 64 and --fb-row 04352
+// pitched the frame 2282 bytes. Addresses keep number(); these are counts.
+static unsigned long number_dec(const char *text)
+{
+    char *end;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(text, &end, 10);
+    if (text[0] == '\0' || text[0] == '-' || *end != '\0' || errno != 0) {
+        fprintf(stderr, "pa1qgo: not a decimal number: %s\n", text);
+        exit(2);
+    }
+    return value;
+}
+
 static int is_loaded(void)
 {
     struct stat st;
@@ -451,21 +468,21 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "--fb")) {
             fb = number(value);
         } else if (!strcmp(arg, "--fb-pid")) {
-            fb_pid = number(value);
+            fb_pid = number_dec(value);
         } else if (!strcmp(arg, "--fb-va")) {
             fb_va = number(value);
         } else if (!strcmp(arg, "--fb-row")) {
-            fb_row = number(value);
+            fb_row = number_dec(value);
         } else if (!strcmp(arg, "--fb-width")) {
-            fb_width = number(value);
+            fb_width = number_dec(value);
         } else if (!strcmp(arg, "--fb-height")) {
-            fb_height = number(value);
+            fb_height = number_dec(value);
         } else if (!strcmp(arg, "--fb-depth")) {
-            fb_depth = number(value);
+            fb_depth = number_dec(value);
         } else if (!strcmp(arg, "--cmdline")) {
             cmdline = value;
         } else if (!strcmp(arg, "--wdt")) {
-            wdt = number(value);
+            wdt = number_dec(value);
         } else if (!strcmp(arg, "--kln-idmap")) {
             kln_idmap = number(value);
         } else if (!strcmp(arg, "--kln-stop")) {
