@@ -269,9 +269,14 @@ static void *idmap_alloc(void *arg)
     if (!page) {
         return NULL;
     }
-    if (idmap_count < IDMAP_MAX) {
-        idmap_pages[idmap_count++] = (phys_addr_t)virt_to_phys((void *)page);
+    if (idmap_count >= IDMAP_MAX) {
+        // A table page past the record cap would never be freed on the error
+        // path and could not be checked against the window below. Refusing
+        // the allocation fails the identity map cleanly instead.
+        free_pages(page, 0);
+        return NULL;
     }
+    idmap_pages[idmap_count++] = (phys_addr_t)virt_to_phys((void *)page);
     return (void *)page;
 }
 
