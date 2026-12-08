@@ -129,31 +129,36 @@ The panel is in DSI command mode: it keeps re-sending the frame it last
 latched, so a write into the scanout buffer is not scanned again. `--kick`
 (injector/dpu_kick.c) makes the same CTL_PREPARE / CTL_FLUSH / CTL_START
 writes as a command-mode kickoff after each painted frame, so the DPU
-re-fetches the buffer and the next TE latches it. It is not a `--go`-only
-option: handoff.c opens the DPU under `if (kick)` in the `--bar` block and
-again on the go path before the stage paints, so both painting paths kick. A
-plain rehearsal paints nothing, so `--kick` has no effect there. The DPU base
-and every block offset come from the live "qcom,sde-kms" node; the DPU 12.0
-hardware facts are five static tables in dpu_kick.c: the VIG and DMA flush and
-fetch bits (`vig_flush`, `vig_fetch`, `dma_flush`, `dma_fetch`) and the
-layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets. Two
-independent sources pin those tables for this SoC: the kernel's dpu_hw_ctl.c
-and the payload's own `NativeMobileDisplay/NativeDpu.h` (SM8750), which also
-shows that the flush bits alone latch a command-mode frame and that they clear
-on their own, so the bounded poll below is the same wait its flip path makes.
-The writes and a bounded poll are all register accesses, so they also run after
-`smp_send_stop()`; without `--kick` the module only writes memory, which the
-panel does not show. Because the MDSS may be runtime-suspended and the other
-cores are parked, the go path commits the first stage while the kernel is
-still alive and turns `--kick` off if that commit fails, rather than spending
-later MMIO on a suspended block. Everything after `stop_cpus()` also masks
-FIQ and SError with the IRQs, since nothing is left that could handle them.
-The last kick is the module's: it latches the blue stage. XNU paints the same
-buffer after the branch, and `run.sh` proves that paint from the frame it
-fetches, but a command-mode panel keeps showing the latched stage until
-something kicks again, which the module cannot do once XNU owns the machine.
-`dpu_kick.c` logs the live CTL's cmd/video mode at open so a run says which of
-the two the panel is in.
+re-fetches the buffer and the next TE latches it. The live CTL decides that
+path: when its CTL_TOP mode bit says video, the DPU already scans the buffer,
+the kernel's own kickoff writes no CTL_PREPARE for it, and the module takes no
+commit at all — the paint reaches the panel without a TE latch. It is not a
+`--go`-only option: handoff.c opens the DPU under `if (kick)` in the `--bar`
+block and again on the go path before the stage paints, so both painting paths
+kick. A plain rehearsal paints nothing, so `--kick` has no effect there. The
+DPU base and every block offset come from the live "qcom,sde-kms" node; the
+DPU 12.0 hardware facts are five static tables in dpu_kick.c: the VIG and DMA
+flush and fetch bits (`vig_flush`, `vig_fetch`, `dma_flush`, `dma_fetch`) and
+the layer-mixer flush bits (`lm_flush`), alongside the CTL register offsets.
+Two independent sources pin those tables for this SoC: the kernel's
+dpu_hw_ctl.c and the payload's own `NativeMobileDisplay/NativeDpu.h` (SM8750),
+which also shows that the flush bits alone latch a command-mode frame and that
+they clear on their own, so the bounded poll below is the same wait its flip
+path makes. The writes and a bounded poll are all register accesses, so they
+also run after `smp_send_stop()`; without `--kick` the module only writes
+memory, which the panel does not show. Because the MDSS may be
+runtime-suspended and the other cores are parked, the go path commits the
+first stage while the kernel is still alive and turns `--kick` off if that
+commit fails, rather than spending later MMIO on a suspended block. Everything
+after `stop_cpus()` also masks FIQ and SError with the IRQs, since nothing is
+left that could handle them.
+In command mode the last kick is the module's: it latches the blue stage, XNU
+paints the same buffer after the branch, and `run.sh` proves that paint from the
+frame it fetches, but the panel keeps showing the latched stage until something
+kicks again, which the module cannot do once XNU owns the machine. In video
+mode the buffer is still being scanned, so the same readback is also what the
+panel shows. `dpu_kick.c` logs the live CTL's cmd/video mode at open so a run
+says which of the two the panel is in.
 
 The module needs five unexported symbols (`trans_pgd_idmap_page`,
 `smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`,

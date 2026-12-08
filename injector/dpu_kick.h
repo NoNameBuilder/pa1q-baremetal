@@ -8,7 +8,8 @@
 int pa1q_dpu_open(void);
 
 /* Flush the pipes so the DPU re-fetches the scanout at the next TE. No sleep,
- * no lock: safe after stop_cpus(). Returns 0 when the DPU took the commit,
+ * no lock: safe after stop_cpus(). A video-mode CTL already scans the buffer,
+ * takes no commit, and returns 0. Returns 0 when the DPU took the commit,
  * -ENODEV when no CTL drives the panel, -ETIMEDOUT when the flush never
  * cleared. Does nothing and returns -ENODEV until pa1q_dpu_open() wins. */
 int pa1q_dpu_kick(void);

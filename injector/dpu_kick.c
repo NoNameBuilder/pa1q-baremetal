@@ -79,6 +79,9 @@ static u32 mixer_flush;
 static u32 live_ctl_off;
 static u32 live_flush;
 static bool live;
+/* CTL_TOP bit 17: a command-mode CTL needs the kickoff, a video-mode one
+ * keeps scanning the buffer on its own. */
+static bool live_cmd;
 
 /* Drop everything a failed open or a close derived, so a second open starts
  * from the tree again instead of appending a second copy of the pipes. */
@@ -93,6 +96,7 @@ static void forget(void)
     live_ctl_off = 0;
     live_flush = 0;
     live = false;
+    live_cmd = false;
 }
 
 static int read_u32_list(struct device_node *np, const char *name, u32 *out,
@@ -334,10 +338,10 @@ int pa1q_dpu_open(void)
         // The panel's own mode decides whether a commit is needed for XNU's
         // in-place paint to reach it: a command-mode panel holds the last
         // frame until the next kick, a video-mode one scans the buffer.
+        live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;
         pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x, %s mode\n",
                 &res.start, &mdss_bytes, live_ctl_off, live_flush,
-                (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) ?
-                "cmd" : "video");
+                live_cmd ? "cmd" : "video");
     } else {
         pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x\n",
                 &res.start, &mdss_bytes, live_ctl_off, live_flush);
@@ -359,14 +363,18 @@ fail:
  * Commit the frame the caller just wrote and cleaned: the three CTL writes a
  * command-mode kickoff makes, then a bounded wait for the fetch. Only register
  * accesses and udelay: safe after the other CPUs are parked, so no printk and
- * no lock.
+ * no lock. A video-mode CTL is already scanning the buffer and the kernel's own
+ * kickoff writes no CTL_PREPARE for it, so that case takes no commit at all.
  */
 int pa1q_dpu_kick(void)
 {
     unsigned int polls = 0;
 
-    if (!live || pick()) {
+    if (!live || !live_flush || pick()) {
         return -ENODEV;
+    }
+    if (!live_cmd) {
+        return 0;
     }
     writel(1, mdss + live_ctl_off + CTL_PREPARE);
     // The framebuffer stores must be visible to the DPU before the flush that
