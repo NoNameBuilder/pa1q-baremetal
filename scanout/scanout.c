@@ -133,6 +133,15 @@ static int get_ids(int fd, uint32_t *connectors, uint32_t *crtcs,
     if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
         return -1;
     }
+    // The kernel sets count_* to the actual total even when the copy was
+    // truncated to the capacity given (drm_mode_config.c), so a count that
+    // grew between the two calls -- or a driver that disagrees with itself --
+    // reports more ids than the caller's MAX_IDS array holds. The first
+    // call's check alone does not bound this response.
+    if (res.count_connectors > MAX_IDS || res.count_crtcs > MAX_IDS) {
+        errno = E2BIG;
+        return -1;
+    }
     *connector_count = res.count_connectors;
     *crtc_count = res.count_crtcs;
     return 0;
@@ -1024,6 +1033,12 @@ static int cmd_query(int fd, const char *plan_path)
     if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
         die("GETRESOURCES ids");
     }
+    // As in get_ids(): the second response's counts are the kernel's actual
+    // totals, not bounded by the capacity just given.
+    if (res.count_connectors > 32 || res.count_crtcs > 32) {
+        fprintf(stderr, "pa1qscan: too many resources\n");
+        return 1;
+    }
 
     count = (int)res.count_connectors;
     crtc_count = res.count_crtcs;
@@ -1433,6 +1448,10 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
         res.count_crtcs = 32;
         if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
             die("GETRESOURCES ids");
+        }
+        if (res.count_connectors > 32 || res.count_crtcs > 32) {
+            fprintf(stderr, "pa1qscan: too many connectors or crtcs\n");
+            return 1;
         }
         for (index = 0; index < res.count_connectors; index++) {
             if (get_connector(fd, connector_ids[index], &conns[index]) < 0) {

@@ -387,6 +387,24 @@ status_of badmodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status badmodeplan 1
 check badmodeplan "not a plan file" "badmodeplan: a short mode is refused"
 
+echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
+# manyids mirrors the kernel: the counting call says 2/2, the filling call
+# copies 32 ids and reports the actual total, 40. Every second-call consumer
+# must refuse that instead of indexing its 32-entry arrays with it.
+status_of manyids FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous --
+check_status manyids 1
+check manyids "too many resources" "manyids: query refuses the oversized second response"
+status_of manypaint FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
+check_status manypaint 1
+check manypaint "GETRESOURCES: Argument list too long" \
+    "manypaint: get_ids refuses the oversized second response"
+status_of manydirect FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status manydirect 1
+check manydirect "too many connectors or crtcs" \
+    "manydirect: the direct path refuses the oversized second response"
+
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0

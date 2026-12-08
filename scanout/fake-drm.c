@@ -330,6 +330,32 @@ static void fill_mode(struct drm_mode_modeinfo *mode)
 
 static int card_resources(struct drm_mode_card_res *res)
 {
+    /* manyids: the counting call reports 2/2, the filling call reports
+     * 40/40 -- the real kernel's behaviour when the totals grew between the
+     * calls (count_* is the actual total; the copy truncates to capacity).
+     * The tool must refuse instead of walking past its 32-entry arrays. */
+    if (!strcmp(mode_name(), "manyids") && res->connector_id_ptr) {
+        uint32_t index;
+        uint32_t *conn = (void *)(uintptr_t)res->connector_id_ptr;
+        uint32_t *crtc = (void *)(uintptr_t)res->crtc_id_ptr;
+
+        for (index = 0; conn && index < res->count_connectors && index < 40; index++) {
+            conn[index] = 1000 + index;
+        }
+        for (index = 0; crtc && index < res->count_crtcs && index < 40; index++) {
+            crtc[index] = 2000 + index;
+        }
+        res->count_connectors = 40;
+        res->count_crtcs = 40;
+        res->count_encoders = 1;
+        res->count_fbs = 0;
+        res->min_width = 0;
+        res->min_height = 0;
+        res->max_width = 20480;
+        res->max_height = 8640;
+        return 0;
+    }
+
     static const uint32_t connectors[] = {DSI_CONNECTOR, DP_CONNECTOR};
     static const uint32_t crtcs[] = {DSI_CRTC, IDLE_CRTC};
     static const uint32_t encoders[] = {DSI_ENCODER};
