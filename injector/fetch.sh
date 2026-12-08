@@ -39,18 +39,35 @@ fi
 
 address=$1
 bytes=$2
+# Strip one optional 0x, then demand digits only: "0x" and "1x2" passed the
+# old character class and died later as a shell arithmetic error instead.
 case $address in
-0x*|0X*) ;;
-*) address=0x$address ;;
+0x*|0X*) hex=${address#0x}; hex=${hex#0X} ;;
+*) hex=$address ;;
 esac
-case $address in
-*[!0-9a-fA-FxX]*) echo "fetch: ADDRESS is not hexadecimal" >&2; exit 2 ;;
+case $hex in
+''|*[!0-9a-fA-F]*) echo "fetch: ADDRESS is not hexadecimal" >&2; exit 2 ;;
 esac
+address=0x$hex
+# BYTES is decimal, or hex with a 0x prefix (the documented calls pass
+# plain decimals like 70000); ADDRESS above is always hex.
 case $bytes in
-*[!0-9a-fA-FxX]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
+0x*|0X*)
+    bhex=${bytes#0x}; bhex=${bhex#0X}
+    case $bhex in
+    ''|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
+    esac
+    total=$((0x$bhex)) ;;
+*)
+    case $bytes in
+    ''|*[!0-9]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
+    esac
+    total=$((bytes)) ;;
 esac
-total=$((bytes))
 [ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }
+case $chunk in
+''|*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;
+esac
 if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
     echo "fetch: CHUNK must be 1..32768" >&2
     exit 2

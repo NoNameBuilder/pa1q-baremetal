@@ -1187,6 +1187,14 @@ static int surface_dumb(int fd, const struct drm_mode_modeinfo *mode,
     struct drm_mode_map_dumb map;
     struct drm_mode_fb_cmd fb;
 
+    // A mode is a kernel claim, not a fact to size allocations by blind:
+    // width*4 and pitch*height below wrap in 32 bits on an absurd mode.
+    if (mode->hdisplay == 0 || mode->vdisplay == 0 ||
+        mode->hdisplay > 16384 || mode->vdisplay > 16384) {
+        fprintf(stderr, "pa1qscan: implausible mode %ux%u\n",
+                mode->hdisplay, mode->vdisplay);
+        return -1;
+    }
     memset(&dumb, 0, sizeof dumb);
     dumb.width = mode->hdisplay;
     dumb.height = mode->vdisplay;
@@ -1250,9 +1258,18 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
     struct dma_heap_allocation_data alloc;
     struct drm_prime_handle prime;
     struct drm_mode_fb_cmd2 fb;
-    uint32_t width = align_up(mode->hdisplay, 64);
+    uint32_t width;
     uint32_t height = mode->vdisplay;
-    uint32_t pitch = align_up(width * 4, 256);
+    uint32_t pitch;
+
+    if (mode->hdisplay == 0 || mode->vdisplay == 0 ||
+        mode->hdisplay > 16384 || mode->vdisplay > 16384) {
+        fprintf(stderr, "pa1qscan: implausible mode %ux%u\n",
+                mode->hdisplay, mode->vdisplay);
+        return -1;
+    }
+    width = align_up(mode->hdisplay, 64);
+    pitch = align_up(width * 4, 256);
     int heap_fd;
 
     snprintf(path, sizeof path, "%s/%s", heap_dir(), heap);

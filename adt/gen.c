@@ -161,13 +161,11 @@ int main(int argc, char **argv) {
         free(buffer);
         return 1;
     }
-    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size) {
+    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size || fclose(file) != 0) {
         perror(output);
-        fclose(file);
         free(buffer);
         return 1;
     }
-    fclose(file);
 
     {
         uint32_t count = params.cpu_count == 0 ? 1 : params.cpu_count;

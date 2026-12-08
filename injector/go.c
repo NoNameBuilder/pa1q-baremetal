@@ -288,6 +288,9 @@ static int load_module(const void *image, size_t image_len, const char *params)
         while ((size_t)written < image_len) {
             ssize_t step = write(fd, (const char *)image + written, image_len - written);
 
+            if (step < 0 && errno == EINTR) {
+                continue;
+            }
             if (step <= 0) {
                 break;
             }
