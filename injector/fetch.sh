@@ -119,22 +119,34 @@ generate_plan >"$script"
 "$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
 status=${status:-0}
 rm -f "$script"
+# The device's own words are the diagnosis (insmod's refusal, su's error):
+# adb merges the phone's stdout and stderr into $raw, so show its tail
+# before deleting it. An exit 255 with the evidence thrown away is how the
+# first phone run failed blind.
+show_device_tail() {
+    if [ -s "$raw" ]; then
+        echo "fetch: device output (tail):" >&2
+        tail -20 "$raw" >&2
+    fi
+}
 if [ "$status" -ne 0 ]; then
     echo "fetch: the device read failed (adb exit $status)" >&2
+    show_device_tail
     rm -f "$raw" "$out.hex"
     exit 1
 fi
 sed -n "$extract" <"$raw" >"$out.hex"
-rm -f "$raw"
 
 want=$((total * 2))
 # count hex digits only: one newline per 32-byte line is not payload
 got=$(tr -d '\n' <"$out.hex" | wc -c | tr -d ' ')
 if [ "$got" -ne "$want" ]; then
     echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
-    rm -f "$out.hex"
+    show_device_tail
+    rm -f "$raw" "$out.hex"
     exit 1
 fi
+rm -f "$raw"
 
 xxd -r -p "$out.hex" >"$out"
 rm -f "$out.hex"

@@ -91,6 +91,29 @@ fi
 [ ! -e "$work/short.bin.hex" ] ||
     { echo "fetch: FAIL: the short read left its hex dump behind" >&2; exit 1; }
 
+# A dying device read (the first phone run's adb exit 255) must surface the
+# phone's own output, not just the host exit code: that text is the only
+# evidence of whether insmod or su refused.
+dying=$out/fake-adb-dying
+cat >"$dying" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+echo "insmod: failed to load /data/local/tmp/pa1q_handoff.ko: No such file or directory" >&2
+exit 255
+EOF
+chmod +x "$dying"
+if ADB=$dying "$fetch" 0xa1500000 4096 "$work/dying.bin" >"$work/dying.out" 2>&1; then
+    echo "fetch: FAIL: a dead device read was accepted" >&2
+    exit 1
+fi
+grep -q "failed to load" "$work/dying.out" ||
+    { echo "fetch: FAIL: the device error was not shown:" >&2; cat "$work/dying.out" >&2; exit 1; }
+[ ! -e "$work/dying.bin" ] ||
+    { echo "fetch: FAIL: the dead read left an output file behind" >&2; exit 1; }
+
 rm -rf "$work"
-rm -f "$fake" "$short"
+rm -f "$fake" "$short" "$dying"
 echo "fetch: pass"
