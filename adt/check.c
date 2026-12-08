@@ -99,6 +99,10 @@ static int parse_node(const uint8_t *data, uint64_t size, uint64_t *at,
         if (size - *at < 36) { return -1; }
         length = rd32(data + *at + 32);
         if (length > size - *at - 36) { return -1; }
+        // The 4-byte alignment advance must also fit: a length that exactly
+        // fills the buffer unaligned would move *at past size, and the child
+        // walk's size-*at check would wrap instead of rejecting.
+        if (align4(length) > size - *at - 36) { return -1; }
         if (node->count == MAX_PROPS) { return -1; }
 
         // The name is a NUL-terminated string inside name[32].
@@ -469,6 +473,24 @@ static void check_rejections(void) {
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "reopen a node");
     CHECK(adt_size(&builder) == 0, "an open tree has no size");
+
+    // One property whose 3-byte value exactly fills the buffer: the aligned
+    // advance (4) would carry the cursor past the end, and the child walk
+    // reads there. The window parser rejects this; so must this one.
+    {
+        struct tree tree;
+
+        memset(buffer, 0, sizeof(buffer));
+        buffer[0] = 1;              // one property
+        buffer[4] = 1;              // one child
+        memcpy(buffer + 8, "name", 4);
+        buffer[40] = 3;             // value length 3 (unaligned tail)
+        buffer[44] = 'x';
+        buffer[45] = 'y';
+        buffer[46] = 0;
+        CHECK(parse(buffer, 47, &tree) != 0,
+              "an unaligned property filling the buffer is rejected");
+    }
 }
 
 static int load_tree(const char *path, uint8_t **buffer, struct tree *tree) {
