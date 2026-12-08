@@ -1,0 +1,60 @@
+#!/bin/sh
+# Host test of board/kernel-args.sh: the boot args a late load sends must be the
+# board package's own list, not a copy that can drift.
+#
+#   ./test-kernel-args.sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${OUT:-"$here/out"}
+work=$out/kernel-args-test
+rm -rf "$work"
+mkdir -p "$work"
+trap 'rm -rf "$work"' EXIT INT TERM
+
+tool=$here/kernel-args.sh
+[ -x "$tool" ] || { echo "kernel-args-test: $tool is not executable" >&2; exit 1; }
+
+fail=0
+
+# 1. The actual shape: the array is wrapped over lines and every value is kept
+#    in order.
+cat >"$work/board.toml" <<'EOF'
+schema_version = 2
+[payload]
+title = "board"
+kernel_args = ["-v", "serial=0",
+  "cpus=8", "offline-legacy-pm=1"]
+EOF
+want='-v serial=0 cpus=8 offline-legacy-pm=1'
+got=$("$tool" "$work/board.toml") || { echo "FAIL: wrapped array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: wrapped array: got '$got'" >&2; fail=1; }
+
+# 2. One line, with a value that contains an equals sign and a dash.
+cat >"$work/one.toml" <<'EOF'
+kern = 1
+kernel_args = ["debug=0x14e", "-no_corpses"]
+EOF
+want='debug=0x14e -no_corpses'
+got=$("$tool" "$work/one.toml") || { echo "FAIL: one-line array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: one-line array: got '$got'" >&2; fail=1; }
+
+# 3. A file with no array is an error, not an empty command line: an empty
+#    string would silently boot with XNU's defaults.
+printf 'title = "no args"\n' >"$work/none.toml"
+if "$tool" "$work/none.toml" >/dev/null 2>&1; then
+    echo "FAIL: a missing kernel_args array was accepted" >&2; fail=1
+fi
+
+# 4. An empty array is the same failure.
+printf 'kernel_args = []\n' >"$work/empty.toml"
+if "$tool" "$work/empty.toml" >/dev/null 2>&1; then
+    echo "FAIL: an empty kernel_args array was accepted" >&2; fail=1
+fi
+
+# 5. A missing file is a usage error (2), not a silent empty line.
+if "$tool" "$work/absent.toml" >/dev/null 2>&1; then
+    echo "FAIL: a missing file was accepted" >&2; fail=1
+fi
+
+[ "$fail" -eq 0 ] || exit 1
+echo "kernel-args: pass"

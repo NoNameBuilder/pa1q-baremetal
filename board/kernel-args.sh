@@ -1,0 +1,47 @@
+#!/bin/sh
+# Print the boot arguments the board package gives XNU, as one line.
+#
+#   ./kernel-args.sh BOARD.TOML
+#
+# The board's `[payload] kernel_args` array is the configuration the kernel and
+# its drivers were built and tested for: `serial=0` stops XNU looking for a
+# console this phone does not expose, `cpus=8`/`sheng-smp=1` start the
+# secondaries, and the `offline-legacy-*` set is what lets NativeMobileDisplay
+# register and flip. A late load that passes only `-v` runs a different kernel
+# from the one the board port measured. Read the list from the package instead
+# of copying it here, so the two cannot drift.
+#
+# Exit status: 0 with a non-empty line, 1 when the file has no kernel_args array
+# or the array is empty, 2 on a usage or file error.
+set -eu
+
+usage() {
+    echo "usage: $0 BOARD.TOML" >&2
+    exit 2
+}
+
+[ $# -eq 1 ] || usage
+file=$1
+[ -f "$file" ] || { echo "kernel-args: no such file: $file" >&2; exit 2; }
+
+# One array, `kernel_args = [ "..." , "..." ]`, possibly wrapped over lines.
+# Values are plain boot args, so a quoted string is the whole grammar.
+line=$(awk '
+    function value(s) { return substr(s, RSTART + 1, RLENGTH - 2) }
+    /^[[:space:]]*kernel_args[[:space:]]*=/ { inside = 1 }
+    inside {
+        s = $0
+        while (match(s, /"[^"]*"/)) {
+            out = out (out == "" ? "" : " ") value(s)
+            s = substr(s, RSTART + RLENGTH)
+        }
+        if (index(s, "]") > 0) { inside = 0; done = 1 }
+    }
+    END { if (done) print out }
+' "$file")
+
+[ -n "$line" ] || {
+    echo "kernel-args: $file has no kernel_args array" >&2
+    exit 1
+}
+printf '%s\n' "$line"

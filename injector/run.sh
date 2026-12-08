@@ -28,7 +28,11 @@
 #   W 1088, H 1470, DEPTH 32               the panic screen's frame, 35 rows
 #                       With FB_PID/FB_VA these must be the pitch, width and
 #                       height pa1qscan prints for the held buffer, not 1088.
-#   CMDLINE                                boot-args handed to XNU
+#   CMDLINE                                boot-args handed to XNU; default is
+#                       the board package's [payload] kernel_args (serial=0,
+#                       cpus=8, sheng-smp, offline-legacy-*), because a run
+#                       with only -v is not the kernel the board was built for
+#   PA1Q_DEVICE         the board package (default ~/pa1q-kernel-build/device)
 #   KLN                                    unexported symbol addresses to pass
 #                       verbatim, e.g. "--kln-idmap 0x.. --kln-stop 0x.. \
 #                       --kln-clean 0x.. --kln-font 0x.. --kln-random 0x..".
@@ -88,7 +92,29 @@ fi
 # log is never written and a ramoops area would only collect bytes no reader
 # in this tree decodes. Leave both out: the panel is the record, and the
 # hypervisor watchdog resets the phone for the readback.
-cmdline=${CMDLINE:--v}
+#
+# The boot args are not ours to invent. The board package's kernel_args are the
+# configuration the kernel and its drivers were built for (serial=0 so XNU does
+# not hunt for a console that is not there, cpus=8/sheng-smp for the secondaries,
+# and the offline-legacy-* set that lets NativeMobileDisplay register and
+# flip). Taking them from the package keeps the late load on the same kernel
+# the board port measured; CMDLINE still overrides for a deliberate experiment.
+if [ -n "${CMDLINE:-}" ]; then
+    cmdline=$CMDLINE
+else
+    board_toml=${PA1Q_DEVICE:-$HOME/pa1q-kernel-build/device}/board.toml
+    args_tool=$root/board/kernel-args.sh
+    if [ -f "$board_toml" ] && [ -x "$args_tool" ]; then
+        cmdline=$("$args_tool" "$board_toml") ||
+            { echo "run: cannot read kernel_args from $board_toml" >&2; exit 1; }
+        [ -n "$cmdline" ] ||
+            { echo "run: $board_toml has no kernel_args" >&2; exit 1; }
+    else
+        cmdline=-v
+        echo "run: no board package at $board_toml; CMDLINE defaults to '-v'" >&2
+        echo "run: pass CMDLINE or set PA1Q_DEVICE for the board's own boot args" >&2
+    fi
+fi
 wait=${WAIT:-150}
 
 # Every value below is interpolated into a root `su -c` command; a typo must

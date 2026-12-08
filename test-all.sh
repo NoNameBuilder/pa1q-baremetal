@@ -41,6 +41,7 @@ fail=0
 "$here/window/test.sh" || fail=1
 "$here/adt/test.sh" || fail=1
 "$here/board/check.sh" || fail=1
+"$here/board/test-kernel-args.sh" || fail=1
 "$here/injector/test-params.sh" || fail=1
 "$here/injector/test-fetch.sh" || fail=1
 "$here/injector/test-panic-log.sh" || fail=1
