@@ -135,6 +135,9 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
     -device "loader,file=$work/funk.bin,addr=$panic_pa,force-raw=on" \
     > "$work/qemu.stderr" 2>&1 &
 pid=$!
+# A failed monitor pass (QEMU never came up, socket timeout) must not leave
+# the guest running orphaned past this script's exit.
+trap 'kill "$pid" 2>/dev/null || true' EXIT INT TERM
 
 python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" "$panic_pa" "$panic_size" \
     "$window_base" <<'PY'
