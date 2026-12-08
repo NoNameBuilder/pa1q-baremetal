@@ -148,18 +148,30 @@ static int try_exec_insmod(void) {
     return -1;
 }
 
-static void write_ko(void) {
+static int write_ko(void) {
     int fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    size_t done = 0;
+
     if (fd < 0) {
         say("cannot create %s: %s\n", KO_PATH, strerror(errno));
-        return;
+        return -1;
     }
-    ssize_t w = write(fd, ko_img, ko_img_len);
-    close(fd);
-    if (w != (ssize_t)ko_img_len)
-        say("short write to %s\n", KO_PATH);
-    else
-        chmod(KO_PATH, 0644);
+    while (done < ko_img_len) {
+        ssize_t w = write(fd, ko_img + done, ko_img_len - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            say("short write to %s (%s)\n", KO_PATH, strerror(errno));
+            close(fd);
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        say("cannot close %s: %s\n", KO_PATH, strerror(errno));
+        return -1;
+    }
+    chmod(KO_PATH, 0644);
+    return 0;
 }
 
 int main(void) {
@@ -189,7 +201,10 @@ int main(void) {
         return 0;
     }
 
-    write_ko();
+    if (write_ko() != 0) {
+        /* A truncated image would only be refused by the loader anyway. */
+        return 1;
+    }
     int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         say("cannot open %s: %s\n", KO_PATH, strerror(errno));

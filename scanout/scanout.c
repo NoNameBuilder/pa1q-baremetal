@@ -1096,6 +1096,7 @@ static enum page_report report_pages(void *base, size_t bytes, uint64_t *pa_out)
     uint64_t previous = 0;
     unsigned long runs = 0;
     unsigned long visible = 0;
+    unsigned long total = 0;
     size_t offset;
 
     *pa_out = 0;
@@ -1109,6 +1110,7 @@ static enum page_report report_pages(void *base, size_t bytes, uint64_t *pa_out)
         uint64_t pa;
         off_t at = (off_t)(((uintptr_t)base + offset) / PAGE_BYTES) * 8;
 
+        total++;
         if (pread(fd, &entry, sizeof entry, at) != (ssize_t)sizeof entry) {
             continue;
         }
@@ -1137,8 +1139,17 @@ static enum page_report report_pages(void *base, size_t bytes, uint64_t *pa_out)
         printf("pa1qscan: pagemap: PFNs hidden (need CAP_SYS_ADMIN)\n");
         return PAGES_HIDDEN;
     }
+    /* A skipped leading page shifts `first` onto the wrong page, and skipped
+     * trailing pages shorten the proven run: either way the suggested --fb
+     * base would name memory that is not this buffer. Unproven is not
+     * contiguous, whatever the visible pages look like. */
+    if (visible != total) {
+        printf("pa1qscan: pages %lu of %lu readable; contiguity not proven\n",
+               visible, total);
+        return PAGES_SCATTERED;
+    }
     printf("pa1qscan: pages %lu of %lu, first %#llx last %#llx, %lu run%s%s\n",
-           visible, (unsigned long)(bytes / PAGE_BYTES),
+           visible, total,
            (unsigned long long)first, (unsigned long long)previous, runs,
            runs == 1 ? "" : "s",
            runs == 1 ? " (contiguous)" : " (NOT contiguous)");

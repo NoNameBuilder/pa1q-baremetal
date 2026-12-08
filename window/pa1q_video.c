@@ -69,12 +69,25 @@ int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video
 int pa1q_video_overlaps(const struct pa1q_video *video, uint64_t window_base,
                         uint64_t window_size, uint64_t stack_reserve)
 {
+    uint64_t low;
+    uint64_t window_end;
+    uint64_t video_end;
+
     if (!video || !video->base || !video->bytes) {
         return 0;
     }
     // Half-open ranges: [base - reserve, base + size) is the handoff's memory.
-    return video->base < window_base + window_size &&
-           video->base + video->bytes > window_base - stack_reserve;
+    // Saturate each end instead of wrapping: a reserve larger than the
+    // window base underflowed the low end to the top of the address space
+    // (hiding a real overlap), and a base near 2^64 wrapped the high end.
+    low = stack_reserve > window_base ? 0 : window_base - stack_reserve;
+    window_end = window_size > ~(uint64_t)0 - window_base
+                     ? ~(uint64_t)0
+                     : window_base + window_size;
+    video_end = video->bytes > ~(uint64_t)0 - video->base
+                    ? ~(uint64_t)0
+                    : video->base + video->bytes;
+    return video->base < window_end && video_end > low;
 }
 
 void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6])

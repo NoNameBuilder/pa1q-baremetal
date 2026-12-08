@@ -188,6 +188,10 @@ static int pick(void)
     if (mixer_flush) {
         live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);
     }
+    /* Mode rides with the CTL pick, not the open: a panel dark at open (no
+     * live flush then) can come up later, and a stale video assumption would
+     * make pa1q_dpu_kick() report success without ever committing. */
+    live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;
     return live_flush ? 0 : -ENODEV;
 }
 
@@ -335,10 +339,7 @@ int pa1q_dpu_open(void)
     }
     live = true;
     if (live_flush) {
-        // The panel's own mode decides whether a commit is needed for XNU's
-        // in-place paint to reach it: a command-mode panel holds the last
-        // frame until the next kick, a video-mode one scans the buffer.
-        live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;
+        // pick() already read the mode bit for the CTL it chose.
         pr_info("pa1q: dpu kick: base %pa+%pa, ctl off %x, flush 0x%x, %s mode\n",
                 &res.start, &mdss_bytes, live_ctl_off, live_flush,
                 live_cmd ? "cmd" : "video");

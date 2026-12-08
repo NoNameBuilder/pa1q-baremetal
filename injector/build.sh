@@ -23,6 +23,7 @@ cc=${CC:-aarch64-linux-android26-clang}
 ld=${LD:-ld.lld}
 objcopy=${OBJCOPY:-llvm-objcopy}
 xxd=${XXD:-xxd}
+strip=${STRIP:-llvm-strip}
 
 # The stub the module copies into the window: the .stub section alone, as a
 # position-independent blob. It has to be linked first: the section is
@@ -55,7 +56,7 @@ make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
 # The modules are linked with debug sections; they are not needed on the phone.
 for module in pa1q_el1 pa1q_handoff; do
     cp "$here/$module.ko" "$here/$module.full.ko"
-    llvm-strip -d -o "$here/$module.ko" "$here/$module.full.ko"
+    "$strip" -d -o "$here/$module.ko" "$here/$module.full.ko"
 done
 
 "$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"

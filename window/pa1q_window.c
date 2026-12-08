@@ -325,7 +325,7 @@ struct pa1q_cpu_slot {
 };
 
 static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
-                    struct pa1q_cpu_slot *slots, uint32_t *count) {
+                    struct pa1q_cpu_slot *slots, uint32_t *count, int depth) {
     uint32_t properties;
     uint32_t children;
     uint8_t *reg = 0;
@@ -333,6 +333,9 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint8_t *type = 0;
     uint32_t type_length = 0;
 
+    // Same limit as the other ADT walkers: this runs on the kernel stack,
+    // and a tree nested past the scan's limit must not recurse past it here.
+    if (depth > 64) { return -1; }
     if (*offset > size || size - *offset < 8) { return -1; }
     properties = rd32(data + *offset);
     children = rd32(data + *offset + 4);
@@ -361,7 +364,7 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         (*count)++;
     }
     for (uint32_t index = 0; index < children; index++) {
-        if (cpu_walk(data, size, offset, slots, count) != 0) { return -1; }
+        if (cpu_walk(data, size, offset, slots, count, depth + 1) != 0) { return -1; }
     }
     return 0;
 }
@@ -377,7 +380,7 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr) {
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
     mpidr &= 0x00ffffffull; // AFF2 | AFF1 | AFF0
-    if (cpu_walk(adt, size, &offset, slots, &count) != 0 || offset != size) {
+    if (cpu_walk(adt, size, &offset, slots, &count, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     if (count == 0) { return PA1Q_ERR_ADT; }
@@ -401,7 +404,7 @@ int pa1q_adt_cpu_count(const uint8_t *adt, uint64_t size) {
     uint32_t count = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
-    if (cpu_walk((uint8_t *)adt, size, &offset, slots, &count) != 0 ||
+    if (cpu_walk((uint8_t *)adt, size, &offset, slots, &count, 0) != 0 ||
         offset != size) {
         return PA1Q_ERR_ADT;
     }
@@ -415,7 +418,7 @@ int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
     uint32_t nodes = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
-    if (cpu_walk(adt, size, &offset, slots, &nodes) != 0 || offset != size) {
+    if (cpu_walk(adt, size, &offset, slots, &nodes, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     if (count > nodes) { count = nodes; }
@@ -891,8 +894,8 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     // align_up() below must not wrap: each of these is placed by adding to the
     // one before it, and a wrapped length would pass the `used` check and then
     // copy past the window.
-    if (adt_size > PA1Q_MAX_WINDOW || ramdisk_size > PA1Q_MAX_WINDOW ||
-        trust_size > PA1Q_MAX_WINDOW) {
+    if (adt_size > window_size || ramdisk_size > window_size ||
+        trust_size > window_size) {
         return PA1Q_ERR_SPACE;
     }
     // The ADT names the window DarwinBoot would hand over. The late load may
@@ -930,6 +933,12 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     ramdisk_address = align_up(tree + adt_size, PA1Q_PAGE);
     ramdisk_bytes = align_up(ramdisk_size, PA1Q_PAGE);
     trust_address = ramdisk_address + ramdisk_bytes;
+    // A sum above wrapped past 2^64 breaks the chain's order; the used check
+    // below subtracts window_base and could wrap back to a small pass.
+    if (args < phys_base || tree < args || ramdisk_address < tree ||
+        trust_address < ramdisk_address) {
+        return PA1Q_ERR_SPACE;
+    }
     used = align_up(trust_address + trust_size, 16384) - window_base;
     if (used > window_size - PA1Q_BLOCK) { return PA1Q_ERR_SPACE; }
 

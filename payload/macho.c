@@ -110,8 +110,13 @@ int main(int argc, char **argv)
     put64(command + 272, PA1Q_PAYLOAD_VMADDR);
 
     out = fopen(argv[2], "wb");
-    if (out == NULL || fwrite(header, 1, sizeof(header), out) != sizeof(header) ||
-        fwrite(payload, 1, length, out) != length || fclose(out) != 0) {
+    int ok = out != NULL &&
+             fwrite(header, 1, sizeof(header), out) == sizeof(header) &&
+             fwrite(payload, 1, length, out) == length;
+    if (out != NULL && fclose(out) != 0) {
+        ok = 0;
+    }
+    if (!ok) {
         fprintf(stderr, "%s: cannot write\n", argv[2]);
         free(payload);
         return 1;

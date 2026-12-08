@@ -53,7 +53,7 @@ adb=${ADB:-adb}
 su=${SU:-su}
 device=/data/local/tmp
 
-loader=${LOADER:-$here/pa1qgo-gnu}
+loader=${LOADER:-$here/pa1qgo-static}
 kernel=${KERNEL:-$root/out/kernel/pa1q-kernel.macho}
 adt=${ADT:-$root/adt/out/pa1q.adt}
 module=${MODULE:-$here/pa1q_handoff.ko}

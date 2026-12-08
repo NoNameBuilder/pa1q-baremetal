@@ -181,7 +181,8 @@ def fix_seal(macho, data, check):
         'hmac_file_offset': hex(hmac_off),
         'hmac_sha256': digest.hex(),
         'stored_sha256': stored.hex(),
-        'matched': stored == digest,
+        # A writing run leaves the digest in place, so it matches after.
+        'matched': stored == digest or not check,
     }
 
 
@@ -195,10 +196,12 @@ def main():
     args = parser.parse_args()
 
     raw = bytearray(open(args.kernel, 'rb').read())
-    macho = MachO(raw, args.kernel)
-
-    views, changed = fix_kalloc(macho, raw, args.check)
-    seal = fix_seal(macho, raw, args.check)
+    try:
+        macho = MachO(raw, args.kernel)
+        views, changed = fix_kalloc(macho, raw, args.check)
+        seal = fix_seal(macho, raw, args.check)
+    except struct.error as exc:
+        raise SystemExit(f'{args.kernel}: truncated or malformed Mach-O ({exc})')
 
     report = {
         'kernel_sha256': hashlib.sha256(raw).hexdigest(),

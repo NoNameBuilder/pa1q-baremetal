@@ -296,7 +296,11 @@ static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
     // other granule the same table descriptors under TTBR0 would fault at the
     // branch, after the other CPUs are parked.
     __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
-    if (PAGE_SHIFT != 12 || (tcr & 0x3) != 0) {
+    // TG0 (bits 15:14) must name the 4 KiB granule (0b00, already implied by
+    // PAGE_SHIFT) and T0SZ (bits 5:0) must be 16 for a 48-bit VA. Testing
+    // T0SZ[1:0] alone accepted T0SZ 12/20 and refused 22/25 at this 4-level
+    // walk's top.
+    if (PAGE_SHIFT != 12 || ((tcr >> 14) & 0x3) != 0 || (tcr & 0x3f) != 16) {
         pr_err("pa1q: built-in identity map needs a 4 KiB granule and 48-bit VA\n");
         return -EINVAL;
     }
@@ -788,7 +792,8 @@ static int range_is_reserved(uint64_t pa, uint64_t bytes)
 {
     uint64_t page;
 
-    if (!bytes || (pa & (PA1Q_PAGE - 1)) || (bytes & (PA1Q_PAGE - 1))) {
+    if (!bytes || (pa & (PA1Q_PAGE - 1)) || (bytes & (PA1Q_PAGE - 1)) ||
+        pa + bytes < pa) {
         return 0;
     }
     for (page = pa; page < pa + bytes; page += PA1Q_PAGE) {
@@ -1082,7 +1087,11 @@ static int range_overlaps_cma(uint64_t start, uint64_t end)
     unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
     for (; pfn < last; pfn = pageblock_end_pfn(pfn)) {
-        if (is_migrate_cma_page(pfn_to_page(pfn))) {
+        // An invalid pfn has no struct page to read migrate type from.
+        // Treat it as overlapping: the wet-run CMA attempt it enables fails
+        // cleanly inside alloc_contig_range(), and reserve_range() already
+        // refused such a range before calling this.
+        if (!pfn_valid(pfn) || is_migrate_cma_page(pfn_to_page(pfn))) {
             return 1;
         }
     }
@@ -1100,7 +1109,7 @@ static int range_all_cma(uint64_t start, uint64_t end)
     unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
     for (; pfn < last; pfn = pageblock_end_pfn(pfn)) {
-        if (!is_migrate_cma_page(pfn_to_page(pfn))) {
+        if (!pfn_valid(pfn) || !is_migrate_cma_page(pfn_to_page(pfn))) {
             return 0;
         }
     }
@@ -1156,7 +1165,16 @@ static void describe_range(uint64_t start, uint64_t end)
     const char *why = "none";
 
     for (pfn = first_pfn; pfn < last_pfn; pfn++) {
-        const char *reason = page_reason(pfn_to_page(pfn));
+        const char *reason;
+
+        // The pageblock tail can run past the validated sub-range into
+        // non-RAM; pfn_to_page() there names no page to interrogate.
+        if (!pfn_valid(pfn)) {
+            first = pfn << PAGE_SHIFT;
+            why = "not-ram";
+            break;
+        }
+        reason = page_reason(pfn_to_page(pfn));
 
         if (strcmp(reason, "free") == 0 || strcmp(reason, "movable") == 0 ||
             strcmp(reason, "virt") == 0) {
@@ -1619,7 +1637,10 @@ static int __init pa1q_handoff_init(void)
         // the page that holds the address and index into it.
         // One peek prints its bytes as hex lines; 64 KiB keeps a screen dump
         // to a few dozen module loads without flooding the kernel log.
-        if (skip + n > 65536) {
+        // Compare before adding: skip + n overflows for a huge peek_bytes
+        // and wraps under the cap, so the memremap() below read far past
+        // the one mapped region. skip < PAGE_SIZE, so 65536 - skip is safe.
+        if (n > 65536 - skip) {
             n = 65536 - skip;
         }
         map = memremap(page, skip + n, MEMREMAP_WB);
@@ -2305,10 +2326,24 @@ static int __init pa1q_handoff_init(void)
             pr_err("pa1q: the kernel image does not parse (%d)\n", status);
             goto out;
         }
-        scratch_size = (scratch_probe.end - scratch_probe.base) + 2 * PA1Q_BLOCK +
-                       adt_len + ramdisk_len + trust_len + 4 * PA1Q_PAGE;
-        if (scratch_size > size) {
-            scratch_size = size;
+        // Saturate instead of summing blind: a crafted span near 2^64 wraps
+        // the total to a small vmalloc(), and the layout below would then
+        // write its validated `used` bytes past that undersized scratch.
+        // Every term over the window alone already forces a rejection in
+        // pa1q_layout(), so capping at the window loses nothing.
+        {
+            uint64_t span = scratch_probe.end - scratch_probe.base;
+
+            if (span > size || adt_len > size || ramdisk_len > size ||
+                trust_len > size) {
+                scratch_size = size;
+            } else {
+                scratch_size = span + 2 * PA1Q_BLOCK + adt_len +
+                               ramdisk_len + trust_len + 4 * PA1Q_PAGE;
+                if (scratch_size > size) {
+                    scratch_size = size;
+                }
+            }
         }
         scratch = vmalloc(scratch_size);
         if (scratch) {
