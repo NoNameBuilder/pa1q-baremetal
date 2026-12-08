@@ -579,6 +579,20 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
 
 static int card_plane_res(struct drm_mode_get_plane_res *res)
 {
+    /* manyplanes: counting call says 2, filling call copies capacity ids
+     * and reports the actual total, 80 -- the real kernel's behaviour when
+     * the total grew between the calls. */
+    if (!strcmp(mode_name(), "manyplanes") && res->plane_id_ptr) {
+        uint32_t index;
+        uint32_t *ids = (void *)(uintptr_t)res->plane_id_ptr;
+
+        for (index = 0; index < res->count_planes && index < 80; index++) {
+            ids[index] = 3000 + index;
+        }
+        res->count_planes = 80;
+        return 0;
+    }
+
     static const uint32_t planes[] = {PRIMARY_PLANE, OVERLAY_PLANE};
 
     if (is_sde()) {

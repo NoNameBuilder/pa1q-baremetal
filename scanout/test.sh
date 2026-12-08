@@ -404,6 +404,10 @@ status_of manydirect FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
 check_status manydirect 1
 check manydirect "too many connectors or crtcs" \
     "manydirect: the direct path refuses the oversized second response"
+status_of manyplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --planes
+check_status manyplanes 1
+check manyplanes "GETPLANERESOURCES: Argument list too long" \
+    "manyplanes: the plane list refuses the oversized second response"
 
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps

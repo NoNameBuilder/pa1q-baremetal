@@ -409,12 +409,20 @@ static int get_plane_ids(int fd, uint32_t *ids, uint32_t capacity,
         return -1;
     }
     if (res.count_planes > capacity) {
+        errno = E2BIG;
         return -1;
     }
     memset(&res, 0, sizeof res);
     res.plane_id_ptr = (uint64_t)(uintptr_t)ids;
     res.count_planes = capacity;
     if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res) < 0) {
+        return -1;
+    }
+    // Same kernel semantics as GETRESOURCES: count_planes is the actual
+    // total even when the copy truncated to capacity (drm_plane.c), so the
+    // filling call's reply needs the same bound as the counting call's.
+    if (res.count_planes > capacity) {
+        errno = E2BIG;
         return -1;
     }
     *count = res.count_planes;
