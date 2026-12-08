@@ -214,8 +214,8 @@ static int run_loader(int bar)
         // module must refuse it before it maps or paints anything.
         char *const huge[] = {
             "/pa1qgo", "--image", "/kernel.macho", "--adt", "/pa1q.adt",
-            "--fb", "0x50000000", "--fb-row", "0x100000000",
-            "--fb-height", "0x100000000", "--bar", NULL,
+            "--fb", "0x50000000", "--fb-row", "4294967296",
+            "--fb-height", "4294967296", "--bar", NULL,
         };
         // A stride shorter than 1080 pixels: the bar would be skewed, so this
         // is a wrong geometry, not a narrow screen.
