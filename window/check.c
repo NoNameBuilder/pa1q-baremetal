@@ -554,6 +554,13 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a wrapping ramdisk length is rejected");
 
+    // A window below the valid minimum (16 MiB, block-aligned) is refused
+    // before the used-bytes check subtracts a block from its size.
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                         sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                         window_base, 0x20000, video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_WINDOW, "a sub-minimum window is rejected");
+
     // The copy adds the segment span to phys_base, so per-segment bounds are
     // not enough: a segment far above __TEXT would make that sum land outside
     // the window. The span itself is refused. (A single segment whose own end
