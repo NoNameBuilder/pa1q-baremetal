@@ -30,3 +30,4 @@ scanout/pa1qscan
 
 # Local scratch (DT dumps, pulled images, logs); never part of a commit.
 tmp/
+injector/pa1qgo-gnu
