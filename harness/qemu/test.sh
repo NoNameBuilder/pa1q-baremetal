@@ -64,6 +64,16 @@ else
     "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" --cpus "$cpus"
 fi
 
+# A panic region past the DRAM top used to pass: top - panic_log wrapped to a
+# huge value, so the size comparison always succeeded and the tree named a
+# pram outside guest RAM. 0x40000000 + 0x20000000 is the top used above.
+if "$out/virt-dt" --output "$out/beyond.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log 0x100000000 --panic-log-size 0x100000 2>"$out/beyond.log"; then
+    echo "qemu-load: FAIL: a panic region past the DRAM top was accepted" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a panic region past the DRAM top is refused"
+
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
 window_base=0x60000000

@@ -131,6 +131,12 @@ int main(int argc, char **argv) {
         }
     }
     if (output == NULL) { usage(); return 2; }
+    // Bounded first: the panic-region arithmetic below adds dram_size to the
+    // DRAM base, which must not wrap before it is checked.
+    if (dram_size == 0 || dram_size > 0x200000000ull) {
+        fprintf(stderr, "virt-dt: --dram-size must be in 1..8 GiB\n");
+        return 2;
+    }
     // The Linux-side harness does not pass --panic-log, but the handoff refuses
     // a tree whose pram.reg XNU could not panic into. QEMU's DRAM top is free;
     // keep the last MiB for it.
@@ -142,17 +148,18 @@ int main(int argc, char **argv) {
         }
         panic_log = QEMU_DRAM_BASE + dram_size - panic_log_size;
     }
+    // The region's end is compared against the DRAM top, never subtracted
+    // from it: with panic_log past the top, top - panic_log wraps to a huge
+    // value and any size passes. dram_size is bounded above, so the top
+    // itself cannot wrap.
     if (panic_log != 0 &&
         ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
          (panic_log_size & 0xfffULL) ||
          panic_log < QEMU_DRAM_BASE ||
+         panic_log > QEMU_DRAM_BASE + dram_size ||
          panic_log_size > QEMU_DRAM_BASE + dram_size - panic_log)) {
         fprintf(stderr, "virt-dt: --panic-log needs a page-aligned region of at "
                         "least 64 KiB inside DRAM\n");
-        return 2;
-    }
-    if (dram_size == 0 || dram_size > 0x200000000ull) {
-        fprintf(stderr, "virt-dt: --dram-size must be in 1..8 GiB\n");
         return 2;
     }
     if (memory_size < 0x10000000ull || memory_size > 0x200000000ull ||
