@@ -371,7 +371,12 @@ int pa1q_dpu_kick(void)
 {
     unsigned int polls = 0;
 
-    if (!live || !live_flush || pick()) {
+    // pick() runs even when the open found no live CTL (live_flush == 0):
+    // the panel may have come up since, and latching that open-time answer
+    // is what the open comment above promises not to do. pick() recomputes
+    // live_flush and live_cmd for the CTL it chooses, and refuses when none
+    // drives a DSI interface.
+    if (!live || pick()) {
         return -ENODEV;
     }
     if (!live_cmd) {
