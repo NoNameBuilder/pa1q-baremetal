@@ -103,9 +103,16 @@ class MachO:
 
     def section(self, segment, name):
         try:
-            return self.sections[(segment, name)]
+            addr, size, fileoff = self.sections[(segment, name)]
         except KeyError:
             raise SystemExit(f'{self.path}: no {segment},{name} section')
+        # A crafted fileoff past EOF would slice short in fix_seal and, worse,
+        # bytearray slice assignment there would extend the file instead of
+        # overwriting. Name it malformed here, where offsets are claimed.
+        if fileoff + size > len(self.data):
+            raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
+                             f'({segment},{name} runs past the file)')
+        return addr, size, fileoff
 
     def has_symbol(self, name):
         return any(kind & 0x0e == 0x0e for _, kind in self.symbols.get(name, ()))
@@ -114,6 +121,9 @@ class MachO:
         """The first __text in __TEXT or __TEXT_EXEC, as fipspost_get_hmac picks it."""
         for (segment, name), (addr, size, fileoff) in self.sections.items():
             if name == '__text' and segment in ('__TEXT', '__TEXT_EXEC'):
+                if fileoff + size > len(self.data):
+                    raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
+                                     f'({segment},{name} runs past the file)')
                 return addr, size, fileoff
         raise SystemExit(f'{self.path}: no __TEXT,__text')
 
@@ -211,7 +221,9 @@ def main():
     }
     if not args.check:
         path = args.output or args.kernel
-        open(path, 'wb').write(raw)
+        with open(path, 'wb') as stream:
+            if stream.write(raw) != len(raw):
+                raise SystemExit(f'{path}: short write, kernel image is incomplete')
         report['kernel_sha256'] = hashlib.sha256(raw).hexdigest()
         with open(path + '.prepare.json', 'w') as stream:
             json.dump(report, stream, indent=2)
