@@ -554,6 +554,13 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a wrapping ramdisk length is rejected");
 
+    // boot_args deviceTreeLength is uint32_t: a tree past 4 GiB must be
+    // refused, not written into the window with a truncated length.
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, 0x100000000ull, (uint8_t *)ramdisk,
+                         sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                         window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_SPACE, "an ADT past the 32-bit DeviceTreeLength is rejected");
+
     // A window below the valid minimum (16 MiB, block-aligned) is refused
     // before the used-bytes check subtracts a block from its size.
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,

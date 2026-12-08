@@ -867,6 +867,10 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     uint64_t used;
     int status;
 
+    // boot_args carries the tree length in a uint32_t (deviceTreeLength), so
+    // a tree past 4 GiB would be handed to XNU truncated. Refuse it before
+    // the scan walks a claimed length the caller may not have backed.
+    if (adt_size > 0xffffffffull) { return PA1Q_ERR_SPACE; }
     status = pa1q_parse_kernel(image, image_size, kernel);
     if (status != PA1Q_OK) { return status; }
     status = pa1q_scan_adt(adt, adt_size, declarations);
