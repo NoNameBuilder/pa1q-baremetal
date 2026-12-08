@@ -88,6 +88,15 @@ if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
     exit 2
 fi
 base=$((address))
+# ADDRESS+BYTES past 2^64 wraps the generated peek= addresses into a different
+# region than the one named, silently reading the wrong memory as evidence.
+# Shell arithmetic and %x work modulo 2^64, so mid-range values above 2^63 are
+# fine; only the range end crossing 2^64 corrupts. In signed terms that is
+# base < 0 (address >= 2^63) with base > -total. total was bounded above.
+if [ "$base" -lt 0 ] && [ "$base" -gt $((-total)) ]; then
+    echo "fetch: ADDRESS+BYTES wraps past the 64-bit address space" >&2
+    exit 2
+fi
 
 # One dmesg line per 32 bytes of payload; the module's own header line has no
 # trailing colon-and-hex, so it cannot match this.

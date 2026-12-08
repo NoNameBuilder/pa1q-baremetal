@@ -95,6 +95,14 @@ if "$fetch" --plan 0xa1b80000 0x10000000000000000 >/dev/null 2>&1; then
     echo "fetch: FAIL: a BYTES value past 64 bits was accepted" >&2
     exit 1
 fi
+# ADDRESS+BYTES past 2^64 wrapped the later chunks' peek= addresses to small
+# values, silently reading a different region than the one named.
+if "$fetch" --plan 0xfffffffffffffff0 70000 >/dev/null 2>&1; then
+    echo "fetch: FAIL: an ADDRESS+BYTES range past 2^64 was accepted" >&2
+    exit 1
+fi
+"$fetch" --plan 0x8000000000000000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0x8000000000008000 peek_bytes=32768" ||
+    { echo "fetch: FAIL: a range above 2^63 with a valid end was refused or wrapped" >&2; exit 1; }
 
 # A short read must fail loudly instead of writing a short file.
 short=$out/fake-adb-short
