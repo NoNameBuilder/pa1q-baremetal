@@ -83,7 +83,10 @@ case $chunk in
 esac
 chunk=$(printf '%s' "$chunk" | sed 's/^0*//')
 [ -n "$chunk" ] || chunk=0
-if [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
+# Length first: a CHUNK with more digits than int64 makes `[` error out instead
+# of comparing, and the error status is false in this condition, so the cap
+# was bypassed and the plan printed a wrapped peek_bytes.
+if [ "${#chunk}" -gt 5 ] || [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then
     echo "fetch: CHUNK must be 1..32768" >&2
     exit 2
 fi

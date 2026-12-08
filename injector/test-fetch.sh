@@ -103,6 +103,18 @@ if "$fetch" --plan 0xfffffffffffffff0 70000 >/dev/null 2>&1; then
 fi
 "$fetch" --plan 0x8000000000000000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0x8000000000008000 peek_bytes=32768" ||
     { echo "fetch: FAIL: a range above 2^63 with a valid end was refused or wrapped" >&2; exit 1; }
+# A CHUNK past int64 made `[` error (status 2, false here), bypassing the
+# 1..32768 cap and printing a wrapped peek_bytes into the device script. The
+# refusal must be clean: exit 2 and no plan line at all (the old code exited 1
+# from printf after already printing the corrupt insmod line).
+chunk_rc=0
+chunk_out=$(CHUNK=99999999999999999999999999 "$fetch" --plan 0xa1500000 16 2>/dev/null) || chunk_rc=$?
+if [ "$chunk_rc" -ne 2 ] || [ -n "$chunk_out" ]; then
+    echo "fetch: FAIL: a CHUNK past 64 bits gave rc=$chunk_rc out='$chunk_out'" >&2
+    exit 1
+fi
+CHUNK=032768 "$fetch" --plan 0xa1500000 16 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=16" ||
+    { echo "fetch: FAIL: a CHUNK with leading zeros was refused or misread" >&2; exit 1; }
 
 # A short read must fail loudly instead of writing a short file.
 short=$out/fake-adb-short
