@@ -36,6 +36,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -953,7 +954,18 @@ static int plan_read(const char *path, struct panel *panel,
         } else if (!strncmp(line, "plane ", 6)) {
             format->plane_id = (uint32_t)strtoul(line + 6, NULL, 0);
         } else if (!strncmp(line, "format ", 7)) {
-            format->state = (enum format_state)strtol(line + 7, NULL, 0);
+            // Garbage must not map to FORMAT_OK (0): that is the one state
+            // that asserts the modeset can work. Anything unparseable is
+            // UNKNOWN, like an out-of-range value below.
+            char *end = NULL;
+            long value = strtol(line + 7, &end, 0);
+
+            if (end == line + 7 || *end != '\0' || value < 0 ||
+                value > FORMAT_UNKNOWN) {
+                format->state = FORMAT_UNKNOWN;
+            } else {
+                format->state = (enum format_state)value;
+            }
         } else if (!strncmp(line, "detail ", 7)) {
             size_t length = strlen(line + 7);
 
@@ -1612,6 +1624,27 @@ static void list_heaps(void)
     closedir(dir);
 }
 
+/*
+ * Strict unsigned parse for the numeric options. Plain strtoul turned
+ * garbage into 0 silently (--paint blue painted black, --seconds x held
+ * for 0 s) and truncated --seconds past UINT_MAX in the cast.
+ */
+static uint32_t arg_u32(const char *opt, const char *text, int base)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(text, &end, base);
+    if (text[0] == '\0' || text[0] == '-' || end == text || *end != '\0' ||
+        errno == ERANGE || value > UINT_MAX) {
+        fprintf(stderr, "pa1qscan: %s takes an unsigned number: %s\n",
+                opt, text);
+        exit(2);
+    }
+    return (uint32_t)value;
+}
+
 int main(int argc, char **argv)
 {
     const char *card = "/dev/dri/card0";
@@ -1635,7 +1668,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[index], "--heap") && index + 1 < argc) {
             heap = argv[++index];
         } else if (!strcmp(argv[index], "--crtc") && index + 1 < argc) {
-            crtc_arg = (uint32_t)strtoul(argv[++index], NULL, 0);
+            crtc_arg = arg_u32("--crtc", argv[++index], 0);
         } else if (!strcmp(argv[index], "--plan") && index + 1 < argc) {
             plan_path = argv[++index];
         } else if (!strcmp(argv[index], "--plan-file") && index + 1 < argc) {
@@ -1647,7 +1680,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[index], "--hold")) {
             hold = 1;
         } else if (!strcmp(argv[index], "--seconds") && index + 1 < argc) {
-            seconds = (unsigned)strtoul(argv[++index], NULL, 10);
+            seconds = arg_u32("--seconds", argv[++index], 10);
         } else if (!strcmp(argv[index], "--query")) {
             paint = NULL;
         } else {
@@ -1670,21 +1703,23 @@ int main(int argc, char **argv)
                         "--paint\n");
         return 2;
     }
+    {
+        uint32_t color = paint ? arg_u32("--paint", paint, 16) : 0;
 
-    fd = open(card, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        die(card);
-    }
+        fd = open(card, O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            die(card);
+        }
 
-    if (planes_only) {
-        return list_planes(fd);
-    }
+        if (planes_only) {
+            return list_planes(fd);
+        }
 
-    if (!paint) {
-        int status = cmd_query(fd, plan_path);
-        list_heaps();
-        return status;
+        if (!paint) {
+            int status = cmd_query(fd, plan_path);
+            list_heaps();
+            return status;
+        }
+        return cmd_paint(fd, color, hold, seconds, heap, crtc_arg, plan_file);
     }
-    return cmd_paint(fd, (uint32_t)strtoul(paint, NULL, 16), hold, seconds,
-                     heap, crtc_arg, plan_file);
 }
