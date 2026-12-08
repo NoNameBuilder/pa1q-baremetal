@@ -103,7 +103,16 @@ int main(int argc, char **argv) {
             }
             cpu_count = (uint32_t)value;
         } else if (strcmp(argv[index], "--nvram-size") == 0 && index + 1 < argc) {
-            nvram_size = (uint32_t)strtoull(argv[++index], NULL, 0);
+            uint64_t value;
+
+            // Unparsed, "abc" became 0 here and 0 is the deliberate-panic
+            // empty bank: a typo must not arm the fault the harness reserves
+            // for NVRAM_SIZE=0.
+            if (parse_size(argv[++index], &value) != 0 || value > 0xffffffffULL) {
+                fprintf(stderr, "virt-dt: bad --nvram-size\n");
+                return 2;
+            }
+            nvram_size = (uint32_t)value;
         } else if (strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
             seed_text = argv[++index];
         } else if (strcmp(argv[index], "--panic-log") == 0 && index + 1 < argc) {
@@ -127,14 +136,23 @@ int main(int argc, char **argv) {
     // keep the last MiB for it.
     if (panic_log == 0) {
         panic_log_size = 0x100000;
+        if (dram_size < panic_log_size) {
+            fprintf(stderr, "virt-dt: --dram-size is too small for the default panic region\n");
+            return 2;
+        }
         panic_log = QEMU_DRAM_BASE + dram_size - panic_log_size;
     }
     if (panic_log != 0 &&
         ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
          (panic_log_size & 0xfffULL) ||
-         panic_log + panic_log_size > QEMU_DRAM_BASE + dram_size)) {
+         panic_log < QEMU_DRAM_BASE ||
+         panic_log_size > QEMU_DRAM_BASE + dram_size - panic_log)) {
         fprintf(stderr, "virt-dt: --panic-log needs a page-aligned region of at "
                         "least 64 KiB inside DRAM\n");
+        return 2;
+    }
+    if (dram_size == 0 || dram_size > 0x200000000ull) {
+        fprintf(stderr, "virt-dt: --dram-size must be in 1..8 GiB\n");
         return 2;
     }
     if (memory_size < 0x10000000ull || memory_size > 0x200000000ull ||
@@ -182,13 +200,11 @@ int main(int argc, char **argv) {
 
     file = fopen(output, "wb");
     if (file == NULL) { perror(output); free(buffer); return 1; }
-    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size) {
+    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size || fclose(file) != 0) {
         perror(output);
-        fclose(file);
         free(buffer);
         return 1;
     }
-    fclose(file);
     printf("virt-dt: %llu bytes, %llu MiB ceiling, %u cpu%s, GIC %llx, timebase %u\n",
            (unsigned long long)size, (unsigned long long)(memory_size >> 20),
            cpu_count, cpu_count == 1 ? "" : "s",

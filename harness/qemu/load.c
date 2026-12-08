@@ -6,6 +6,7 @@
 // produced to OUTDIR/window.bin (loaded at WINDOW_BASE by QEMU), and writes
 // OUTDIR/layout.env with the addresses the EL1 entry fixture needs. No phone,
 // no kernel headers: this is the injector's own arithmetic on the host.
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +50,9 @@ static uint8_t *read_file(const char *path, uint64_t *size) {
 static int parse_size(const char *text, uint64_t *value) {
     char *end = NULL;
 
+    errno = 0;
     *value = strtoull(text, &end, 0);
-    return end != text && *end == 0 ? 0 : -1;
+    return errno == 0 && end != text && *end == 0 ? 0 : -1;
 }
 
 static uint32_t load_u32(const uint8_t *at) {
@@ -246,15 +248,14 @@ int main(int argc, char **argv) {
         free(adt);
         return 1;
     }
-    if (fwrite(window, 1, (size_t)window_size, file) != (size_t)window_size) {
+    if (fwrite(window, 1, (size_t)window_size, file) != (size_t)window_size ||
+        fclose(file) != 0) {
         perror(path);
-        fclose(file);
         free(window);
         free(image);
         free(adt);
         return 1;
     }
-    fclose(file);
 
     if (pa1q_parse_kernel(image, image_size, &parsed) != PA1Q_OK) {
         fprintf(stderr, "load: the Mach-O does not parse\n");
@@ -289,7 +290,15 @@ int main(int argc, char **argv) {
     fprintf(file, "VECTOR_END=0x%llx\n",
             (unsigned long long)(vector_symbol ? vector_symbol + 0x1000 : 0));
     fprintf(file, "DEVICE_TREE=0x%llx\n", (unsigned long long)layout.device_tree);
-    fclose(file);
+    if (ferror(file) || fclose(file) != 0) {
+        // boot.sh sources this file: a short write would surface there as a
+        // missing NEED, not as this write failing.
+        perror(path);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
 
     printf("load: window %llx+%llx, kernel phys %llx, args %llx, tree %llx, used %llx, need %llx\n",
            (unsigned long long)layout.physical_base,
