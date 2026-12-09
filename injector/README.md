@@ -388,11 +388,16 @@ tree built on the host names a placeholder slice in `adspslpi_region`
 (`0x9ee00000..0xa4a00000`); that slice is the ADSP firmware image itself, and
 AP reads into it abort on the fabric, which is what killed `insmod peek`
 there. Never peek the placeholder on the phone. The Samsung `adsp.mdt`
-(NON-HLOS) shows why: the image sits at `0x9f300000..0xa4f00000`, the old
-panic slice `0xa1b80000` lies in segment 37 (`0xa1a00000..0xa236c000`, R+X
-code, so AP reads of DSP code abort), and the fb slice `0xa1500000` lies in
-segment 25's BSS (`0xa0dfc000..0xa1795000`, RW, file size 0 -- ADSP-owned
-runtime memory, so painting there also fights the running DSP). The allocation is
+(NON-HLOS) shows why: every PT_LOAD segment carries
+`QCOM_MDT_RELOCATABLE` (BIT(27) in `p_flags`), so the vendor MDT loader
+places each segment at `region_base + (p_paddr - 0x9f300000)` and refuses
+any segment past `mem_size`. The live region (`0x9ee00000 + 0x5c00000`,
+above) fits the `0x5c00000` image span exactly -- the vendor DTB's
+`0x3a80000` would refuse the tail -- and relocated segment 37 (R+X code,
+`0xa1a00000..0xa236c000` by `p_paddr`) spans `0xa1500000..0xa1ec6000`
+physically: the fb slice `0xa1500000` is its first byte and the old panic
+slice `0xa1b80000` sits `0x680000` inside it, so AP reads of DSP code abort
+and painting the fb slice writes running DSP code. The allocation is
 deterministic (top-down memblock, fixed node order), so the same address
 comes back on the next boot of the same firmware -- which is what lets a
 post-jump fetch find the log XNU wrote. ABL does not zero the region on
