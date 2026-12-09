@@ -74,8 +74,11 @@ void pa1q_screen_redraw(struct pa1q_screen *s)
     for (index = 0; index < s->row_bytes * s->height / 4; index++) {
         pixels[index] = s->bar;
     }
+    // One byte per glyph row carries eight columns: a wider font would be
+    // read at the wrong stride (and shifted past the byte), so it draws
+    // colour only, exactly like a missing font.
     if (!s->font.present || !s->font.data || !s->font.width ||
-        !s->font.height) {
+        s->font.width > 8 || !s->font.height) {
         return;
     }
     ink = text_color(s->bar);

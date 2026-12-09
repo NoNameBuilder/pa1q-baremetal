@@ -218,6 +218,27 @@ static void test_no_font(void)
     free(f.base);
 }
 
+static void test_wide_font(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+
+    memset(&s, 0, sizeof s);
+    check(frame_init(&f, 4352, 2340) == 0, "allocate the wide-font frame");
+    make_font(&font);
+    font.width = 32;   // one byte per row carries eight columns, not 32
+    pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &font);
+    add(&s, "AAAAAAAAAAAAAAAA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(canary_intact(&f), "the wide-font redraw ran past the frame");
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 0, "a wider-than-a-byte font drew text");
+    free(f.base);
+}
+
 int main(void)
 {
     test_panel();
@@ -226,11 +247,12 @@ int main(void)
     test_log_cap();
     test_unmapped();
     test_no_font();
+    test_wide_font();
 
     if (failures) {
         fprintf(stderr, "screen: %d failure(s)\n", failures);
         return 1;
     }
-    printf("screen: pass (panel 1080x2340, short frames, log cap, no map)\n");
+    printf("screen: pass (panel 1080x2340, short frames, log cap, no map, wide font)\n");
     return 0;
 }
