@@ -1051,10 +1051,14 @@ static int collect_reserved(void)
             continue;
         }
         ranges[index].start = (uint64_t)resource.start;
-        ranges[index].end = (uint64_t)resource.end + 1;
+        // Saturate instead of wrapping: end+1 at the top of the address
+        // space would invert the range and the gap walker would silently
+        // drop the exclusion entirely.
+        ranges[index].end = resource.end == ~(uint64_t)0 ?
+            ~(uint64_t)0 : (uint64_t)resource.end + 1;
         pr_info("pa1q: reserved %llx..%llx %s\n",
                 (unsigned long long)resource.start,
-                (unsigned long long)resource.end + 1,
+                (unsigned long long)ranges[index].end,
                 node->name ? node->name : "?");
         index++;
     }
