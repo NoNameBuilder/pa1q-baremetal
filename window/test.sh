@@ -54,11 +54,15 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" -I"$here/../adt" \
         -o "$out/live-soc-check-san" "$here/pa1q_window.c" "$here/check-live-soc.c" \
         "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c"
+    "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" -I"$here/../adt" \
+        -o "$out/boot-cpu-check-san" "$here/pa1q_window.c" "$here/check-boot-cpu.c" \
+        "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c"
     "$out/window-check-san"
     "$out/map-check-san"
     "$out/video-check-san"
     "$out/screen-check-san"
     "$out/live-soc-check-san"
+    "$out/boot-cpu-check-san"
     echo "window: sanitizer pass clean"
 else
     echo "window: sanitizers skipped (no ASan/UBSan runtime)"
