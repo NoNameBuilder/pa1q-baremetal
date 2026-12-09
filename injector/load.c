@@ -47,8 +47,14 @@ static void say(const char *fmt, ...) {
 
 static int read_file(const char *path, char *buf, size_t n) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t r = 0;
     if (fd < 0) return -1;
-    ssize_t r = read(fd, buf, n - 1);
+    while ((size_t)r < n - 1) {
+        ssize_t step = read(fd, buf + r, n - 1 - (size_t)r);
+        if (step < 0 && errno == EINTR) continue;
+        if (step <= 0) break;
+        r += step;
+    }
     close(fd);
     if (r < 0) return -1;
     buf[r] = 0;
@@ -58,11 +64,15 @@ static int read_file(const char *path, char *buf, size_t n) {
 
 static int write_file(const char *path, const char *s) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
+    size_t len = strlen(s), done = 0;
     if (fd < 0) return -1;
-    ssize_t w = write(fd, s, strlen(s));
-    int e = errno;
+    while (done < len) {
+        ssize_t w = write(fd, s + done, len - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); return -1; }
+        done += (size_t)w;
+    }
     close(fd);
-    if (w != (ssize_t)strlen(s)) { errno = e; return -1; }
     return 0;
 }
 
