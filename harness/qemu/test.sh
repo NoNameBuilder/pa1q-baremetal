@@ -105,6 +105,10 @@ set +a
     ${panic_log:+-device "loader,file=$out/funk.bin,addr=$panic_log,force-raw=on"} \
     >"$out/qemu.stderr" 2>&1 &
 pid=$!
+# The monitor python below runs under set -e: if it fails (no monitor socket,
+# a recv timeout) the script exits at once, and without this trap the guest
+# keeps running behind it. boot.sh carries the same trap for the same reason.
+trap 'kill "$pid" 2>/dev/null || true' EXIT INT TERM
 wait=${PA1Q_WAIT:-12}
 
 python3 - "$out" "$wait" "$NEED" <<'PY'
