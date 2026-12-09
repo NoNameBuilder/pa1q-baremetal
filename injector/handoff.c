@@ -932,7 +932,8 @@ static uint64_t dram_bounds(uint64_t *low)
             }
             add_ram_range(first, last);
         }
-        of_node_put(node);
+        // No of_node_put here: the for_each_node_by_type increment puts this
+        // node's reference when it fetches the next one.
     }
     if (ram_range_count != 0) {
         for (index = 0; index < ram_range_count; index++) {
