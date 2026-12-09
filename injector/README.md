@@ -237,8 +237,12 @@ reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
 always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
 only the core it was entered on, which is the deliberate first-boot order. Add
 the switches when SMP is wanted. The other cores are powered off by the
-powered off by the loader via sysfs (`device_offline` → PSCI `CPU_OFF`), not parked:
-`CPU_ON` on a spinning parked core would come back `ALREADY_ON`.
+loader via sysfs (`device_offline` → PSCI `CPU_OFF`), not parked:
+`CPU_ON` on a spinning parked core would come back `ALREADY_ON`. XNU's
+`startCPU` issues that `CPU_ON` as SMC64 `0xc4000003` -- the same encoding
+Linux's own psci driver uses on a 64-bit kernel (`PSCI_FN_NATIVE` selects
+the FN64 id), so the phone's PSCI handler accepting it is proven by every
+secondary bring-up Linux itself does.
 
 ### Live platform values
 
