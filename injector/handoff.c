@@ -2082,7 +2082,9 @@ static int __init pa1q_handoff_init(void)
         }
         fb_pa = 0;
         fb_bytes = 0;
-        named_geometry = fb_row && fb_width && fb_height;
+        // From the request, not fb_*: the setup below overwrites those with
+        // the defaulted frame values, which would always look "named".
+        named_geometry = request.row_bytes && request.width && request.height;
         switch (pa1q_video_setup(&request, &frame)) {
         case PA1Q_VIDEO_OK:
             fb_pa = frame.base;
