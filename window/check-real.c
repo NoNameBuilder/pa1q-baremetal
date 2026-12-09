@@ -13,6 +13,8 @@
 // the image. Nothing here touches a phone.
 #include "pa1q_window.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +52,23 @@ static uint8_t *slurp(const char *path, uint64_t *size) {
     fclose(file);
     *size = (uint64_t)length;
     return bytes;
+}
+
+// RAM_START/RAM_END are operator hex: refuse the strtoull silent accepts
+// (leading space, minus negation, trailing junk, overflow) instead of
+// laying the window out in a nonsense range and blaming the kernel.
+static uint64_t parse_ram(const char *text, const char *name) {
+    char *end = 0;
+    uint64_t value;
+
+    errno = 0;
+    value = strtoull(text, &end, 0);
+    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        end == text || *end != '\0' || errno != 0) {
+        fprintf(stderr, "check-real: %s is not a number: %s\n", name, text);
+        exit(2);
+    }
+    return value;
 }
 
 static uint32_t load32(const uint8_t *p) {
@@ -161,8 +180,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc == 5) {
-        ram_start = strtoull(argv[3], 0, 0);
-        ram_end = strtoull(argv[4], 0, 0);
+        ram_start = parse_ram(argv[3], "RAM_START");
+        ram_end = parse_ram(argv[4], "RAM_END");
     }
     image = slurp(argv[1], &image_size);
     adt = slurp(argv[2], &adt_size);
@@ -214,7 +233,7 @@ int main(int argc, char **argv) {
                 status, (unsigned long long)image_size, (unsigned long long)window_size);
         return 1;
     }
-    if (layout.used > window_size - PA1Q_BLOCK) {
+    if (window_size < PA1Q_BLOCK || layout.used > window_size - PA1Q_BLOCK) {
         fprintf(stderr, "window: used %llu does not leave 2 MiB\n",
                 (unsigned long long)layout.used);
         return 1;
