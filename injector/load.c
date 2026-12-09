@@ -130,6 +130,14 @@ static int set_current(const char *ctx) {
     return write_file("/proc/self/attr/current", ctx);
 }
 
+static int wait_child(pid_t pid, int *status) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, 0);
+    } while (r < 0 && errno == EINTR);
+    return r < 0 ? -1 : 0;
+}
+
 /* Child execs the system insmod with an exec transition, like DirtyFrag does. */
 static int try_exec_insmod(void) {
     pid_t pid = fork();
@@ -143,7 +151,7 @@ static int try_exec_insmod(void) {
         _exit(127);
     }
     int st = 0;
-    waitpid(pid, &st, 0);
+    if (wait_child(pid, &st) != 0) return -1;
     if (WIFEXITED(st)) return WEXITSTATUS(st) ? -1 : 0;
     return -1;
 }
@@ -242,8 +250,7 @@ int main(void) {
             _exit(e ? 1 : 0);
         }
         int st = 0;
-        waitpid(pid, &st, 0);
-        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        if (wait_child(pid, &st) == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
             rc = 0;
             how = "finit_module as vendor_modprobe";
         } else {
