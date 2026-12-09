@@ -54,6 +54,11 @@ static int parse_size(const char *text, uint64_t *value) {
     if (isspace((unsigned char)text[0]) || text[0] == '-') {
         return -1;
     }
+    // Base 0 reads a leading zero as octal: "010" would be 8, not ten.
+    // Every caller passes decimal or 0x-hex, so refuse the trap form.
+    if (text[0] == '0' && text[1] != '\0' && text[1] != 'x' && text[1] != 'X') {
+        return -1;
+    }
     errno = 0;
     *value = strtoull(text, &end, 0);
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
