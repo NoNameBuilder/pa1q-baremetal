@@ -453,7 +453,7 @@ static const char *plane_type_name(uint32_t type)
     switch (type) {
     case DRM_PLANE_TYPE_PRIMARY: return "primary";
     case 2: return "cursor";
-    case 3: return "overlay";
+    case 0: return "overlay"; /* enum drm_plane_type: OVERLAY=0, PRIMARY=1, CURSOR=2 */
     default: return "?";
     }
 }

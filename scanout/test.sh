@@ -145,8 +145,8 @@ check sdeplanes "connector 68: DSI-1, encoder 67, 1 possible encoders" \
     "sdeplanes: the panel's encoder"
 check sdeplanes "plane 154: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
     "sdeplanes: the scanning plane and its fb"
-check sdeplanes "plane 154: type 0 (?)" \
-    "sdeplanes: no plane is marked primary"
+check sdeplanes "plane 154: type 0 (overlay)" \
+    "sdeplanes: no plane is marked primary (type 0 is overlay, not unknown)"
 run sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/sde.plan"
 check sdeplan "primary plane 154: ok (plane 154: XRGB8888 linear)" \
