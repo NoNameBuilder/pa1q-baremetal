@@ -102,6 +102,17 @@ for f in loader adt module; do
     : >"$work/$f"
 done
 printf 'embedded-panic-log-size\0' >"$work/kernel"
+# A real ADT fixture for the discovery cases: run.sh reads the tree pram size
+# from it (0x80000, as $panic_size below), so the empty $work/adt above is
+# only for cases that name PANIC+PANIC_SIZE deliberately.
+cc=${CC:-cc}
+"$cc" -std=c11 -O2 -I"$here/../adt" -I"$here/../window" -o "$work/adtgen" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" "$here/../adt/gen.c" ||
+    { echo "run-test: cannot build the ADT fixture generator" >&2; exit 1; }
+"$work/adtgen" --output "$work/adt.fixture" --memory 0x10000000 --cpus 8 \
+    --panic-log 0xa1b80000 --panic-log-size 0x80000 \
+    --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f ||
+    { echo "run-test: cannot build the ADT fixture" >&2; exit 1; }
 
 frame=65536
 panic=0xa1b80000
@@ -217,9 +228,8 @@ run_headless_ramoops() {
     PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
         FAKE_FB=0xa1500000 FAKE_PANIC=0x880b02000 FAKE_PANIC_SIZE="$panic_size" \
         FAKE_RAMOOPS=0x880b02000 FAKE_RAMOOPS_SIZE=0x200000 \
-        LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+        LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
         MODULE="$work/module" OUT="$work/run" \
-        PANIC_SIZE=0x80000 \
         FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
         "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
 
@@ -277,6 +287,24 @@ if [ "$badk_rc" -eq 0 ] || ! grep -qF "has no DT panic region" "$work/badkernel.
     fail=1
 else
     echo "run-test: pass: kernel without DT panic region refused"
+fi
+
+# Discovery fetches the tree pram size (0x80000 in the fixture). A PANIC_SIZE
+# below it would fetch a prefix of the panic XNU mapped and lose the rest,
+# so it is refused before anything is pushed.
+small_rc=0
+PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+    CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
+    MODULE="$work/module" OUT="$work/run" PANIC_SIZE=0x40000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --headless >"$work/smallpanic.log" 2>&1 || small_rc=$?
+if [ "$small_rc" -eq 0 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic.log"; then
+    echo "run-test: FAIL: PANIC_SIZE below the tree pram size gave rc=$small_rc (want refusal)" >&2
+    sed -n '1,10p' "$work/smallpanic.log" >&2
+    fail=1
+else
+    echo "run-test: pass: PANIC_SIZE below the tree pram size refused"
 fi
 
 # A geometry whose height*fb_row wraps shell arithmetic must be refused before

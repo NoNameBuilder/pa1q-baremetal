@@ -149,14 +149,21 @@ fi
 # headless run reads that line (discovery below, after the push) and
 # peeks there. The ADT's pram.reg pair is a host placeholder -- the module
 # rewrites it to the same region before the jump -- so only its size is
-# taken from the file here. PANIC/PANIC_SIZE override both, for a
-# deliberate look at some other range.
+# taken from the file here. PANIC and PANIC_SIZE together override both,
+# for a deliberate look at some other range; PANIC_SIZE alone (discovery)
+# may not shrink the fetched size below the tree's pram size.
 panic_discover=0
 [ -n "${PANIC:-}" ] || panic_discover=1
 panic=${PANIC:-}
-if [ -n "${PANIC_SIZE:-}" ]; then
-    panic_size=$PANIC_SIZE
-else
+# The tree's pram size is what XNU maps (embedded-panic-log-size equals it in
+# the generator), so a discovered fetch must read exactly that many bytes.
+# PANIC_SIZE alone (discovery on) may not shrink it -- a smaller fetch
+# truncates a valid long panic and panic-log.sh then rejects the fit -- nor
+# grow it. The full override is PANIC+PANIC_SIZE together, for a deliberate
+# look at some other range. The comparison happens below, once PANIC_SIZE
+# has passed address().
+tree_size=
+if [ "$panic_discover" = 1 ] || [ -z "${PANIC_SIZE:-}" ]; then
     adt_check=$root/adt/out/adt-check
     # Rebuilt unconditionally: a checker left by an older build would read
     # pram.reg with pre-edit sources and name a different size than the
@@ -168,9 +175,14 @@ else
         "$root/window/pa1q_window.c" ||
         { echo "run: cannot build $adt_check" >&2; exit 1; }
     reg=$("$adt_check" --reg "$adt" /device-tree/pram) ||
-        { echo "run: cannot read pram.reg from $adt; set PANIC_SIZE" >&2
+        { echo "run: cannot read pram.reg from $adt; set PANIC and PANIC_SIZE" >&2
           exit 1; }
-    panic_size=${reg#* }
+    tree_size=${reg#* }
+fi
+if [ -n "${PANIC_SIZE:-}" ]; then
+    panic_size=$PANIC_SIZE
+else
+    panic_size=$tree_size
 fi
 # A framebuffer makes boot_progress_panic() paint and halt, so the embedded
 # log is never written and a ramoops area would only collect bytes no reader
@@ -235,6 +247,16 @@ number WAIT "$wait"
 # A discovered PANIC is validated when it is read off the device below.
 [ "$panic_discover" = 1 ] || address PANIC "$panic"
 address PANIC_SIZE "$panic_size"
+# Discovery fetches the tree's pram size, the bytes XNU mapped. A PANIC_SIZE
+# below it would fetch a prefix of a valid panic and lose the rest; refuse
+# it here rather than decode a truncated dump after the jump.
+if [ "$panic_discover" = 1 ]; then
+    if [ -n "${PANIC_SIZE:-}" ] && [ "$((PANIC_SIZE))" -lt "$((tree_size))" ]; then
+        echo "run: PANIC_SIZE $PANIC_SIZE is smaller than the tree pram size $tree_size; the fetch would truncate the panic XNU mapped" >&2
+        exit 1
+    fi
+    panic_size=$tree_size
+fi
 number WDT "${WDT:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
@@ -482,7 +504,10 @@ if [ "$headless" = 1 ] && [ "$panic_discover" = 1 ]; then
     panic=0x${found%% *}
     address PANIC "$panic"
     ramoops_size=$((0x${found#* }))
-    [ "$ramoops_size" -ge "$((panic_size))" ] || panic_size=$ramoops_size
+    # A slice smaller than the tree pram size makes the module refuse the
+    # jump, so refuse here instead of fetching a prefix of nothing.
+    [ "$ramoops_size" -ge "$((panic_size))" ] ||
+        { echo "run: ramoops slice $ramoops_size bytes is smaller than the tree pram size $panic_size; the module would refuse the jump" >&2; exit 1; }
 fi
 
 # The panic region is not cleared by a reboot: ramoops keeps its bytes, so
