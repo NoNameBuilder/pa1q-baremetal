@@ -100,13 +100,15 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
     if (!video || !video->base) {
         return;
     }
-    // Mark the address physical. initialize_screen() treats v_baseAddr as an
-    // already-mapped virtual address unless bit 0 is set, in which case it
-    // clears the low bits, takes the rest as physical and maps it itself. The
-    // boot console is created before kernel_map exists, so it maps either way
-    // there; the mark matters when a display driver re-initializes the console
-    // later, after the VM is up.
-    video_block[0] = video->base | 1;
+    // Plain physical address. initialize_screen() treats v_baseAddr as a
+    // virtual address unless bit 0 is set, but at PE_create_console() the VM is
+    // not up yet (kernel_map is NULL), so it maps the physical address either
+    // way. BootProgress, the early screen console, reads this field before any
+    // mapping exists and refuses a base whose low bits are set, so the marker
+    // must stay off.
+    // shortcut: a display driver that re-initializes the console after the VM
+    // is up needs the address marked physical, add that when a driver exists.
+    video_block[0] = video->base;
     // Zero selects kPETextMode: PE_create_console() turns on the built-in 8x16
     // text console, so every kprintf is painted. Non-zero selects graphics
     // boot, which draws the logo and progress bar and, with no serial console,
