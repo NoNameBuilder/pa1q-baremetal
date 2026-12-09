@@ -211,8 +211,17 @@ fi
 
 # FB is the bootloader splash, which the DPU does not scan; painting it is
 # invisible. Say so rather than let a screen run look like a failed port.
+# address() accepts bare hex, and $((fb)) on that reads a variable (unset,
+# and fatal under set -u), so compare the stripped digits numerically: after
+# leading zeros go, only an eight-digit value can equal the splash base, and
+# eight digits cannot overflow the arithmetic.
+fb_hex=${fb#0x}
+fb_hex=${fb_hex#0X}
+while [ "${#fb_hex}" -gt 1 ]; do
+    case $fb_hex in 0*) fb_hex=${fb_hex#0} ;; *) break ;; esac
+done
 if [ "$watch" = 1 ] && [ -z "${FB_PID:-}" ] && [ -z "${FB_VA:-}" ] &&
-   [ $((fb)) -eq $((0xa1500000)) ]; then
+   [ "${#fb_hex}" -eq 8 ] && [ $((0x$fb_hex)) -eq $((0xa1500000)) ]; then
     echo "run: --screen without FB_PID/FB_VA paints a buffer the panel does not scan" >&2
     exit 2
 fi

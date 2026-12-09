@@ -235,6 +235,22 @@ else
     echo "run-test: pass: wrapping geometry refused at the digit bound"
 fi
 
+# --screen with the spare window spelled as bare hex (no 0x) must still be
+# refused: $((fb)) on a bare a1500000 evaluates the variable (0), so the old
+# comparison never fired and the run painted a buffer the panel does not scan.
+screen_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=a1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --screen --plan >"$work/screenfb.log" 2>&1 || screen_rc=$?
+if [ "$screen_rc" -ne 2 ] || ! grep -qF "does not scan" "$work/screenfb.log"; then
+    echo "run-test: FAIL: --screen with bare-hex FB gave rc=$screen_rc (want 2 with the scan warning)" >&2
+    sed -n '1,10p' "$work/screenfb.log" >&2
+    fail=1
+else
+    echo "run-test: pass: --screen with bare-hex FB refused"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "run-test: pass"
