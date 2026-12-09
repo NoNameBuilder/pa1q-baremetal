@@ -247,11 +247,27 @@ number WAIT "$wait"
 # A discovered PANIC is validated when it is read off the device below.
 [ "$panic_discover" = 1 ] || address PANIC "$panic"
 address PANIC_SIZE "$panic_size"
+# fetch.sh takes BYTES as decimal or 0x hex, so a bare PANIC_SIZE must be
+# decimal digits: address() alone lets bare hex letters through to the
+# $((panic_size)) comparisons below, where they are a dash syntax error.
+# Leading zeros are stripped like every other decimal here, or shell
+# arithmetic reads 080000 as (invalid) octal instead of decimal 80000.
+case "$panic_size" in
+0x*|0X*) ;;
+*[!0-9]*)
+    echo "run: PANIC_SIZE must be decimal or 0x hex: $panic_size" >&2
+    exit 2
+    ;;
+*) panic_size=$(decimal "$panic_size") ;;
+esac
+# 18 digits is fetch.sh's bound and stays inside int64 for the comparisons.
+[ "${#panic_size}" -le 18 ] ||
+    { echo "run: PANIC_SIZE is too large: $panic_size" >&2; exit 2; }
 # Discovery fetches the tree's pram size, the bytes XNU mapped. A PANIC_SIZE
 # below it would fetch a prefix of a valid panic and lose the rest; refuse
 # it here rather than decode a truncated dump after the jump.
 if [ "$panic_discover" = 1 ]; then
-    if [ -n "${PANIC_SIZE:-}" ] && [ "$((PANIC_SIZE))" -lt "$((tree_size))" ]; then
+    if [ -n "${PANIC_SIZE:-}" ] && [ "$((panic_size))" -lt "$((tree_size))" ]; then
         echo "run: PANIC_SIZE $PANIC_SIZE is smaller than the tree pram size $tree_size; the fetch would truncate the panic XNU mapped" >&2
         exit 1
     fi

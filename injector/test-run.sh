@@ -307,6 +307,24 @@ else
     echo "run-test: pass: PANIC_SIZE below the tree pram size refused"
 fi
 
+# The same refusal with a leading-zero decimal: 080000 is decimal 80000 to
+# fetch.sh, but unnormalized it is invalid octal to shell arithmetic and
+# used to abort with a dash error instead of this refusal.
+small_rc=0
+PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+    CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
+    MODULE="$work/module" OUT="$work/run" PANIC_SIZE=080000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --headless >"$work/smallpanic0.log" 2>&1 || small_rc=$?
+if [ "$small_rc" -eq 0 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic0.log"; then
+    echo "run-test: FAIL: PANIC_SIZE=080000 gave rc=$small_rc (want the smaller-than-tree refusal)" >&2
+    sed -n '1,10p' "$work/smallpanic0.log" >&2
+    fail=1
+else
+    echo "run-test: pass: PANIC_SIZE=080000 refused as decimal below tree size"
+fi
+
 # A geometry whose height*fb_row wraps shell arithmetic must be refused before
 # --plan prints it: the old code printed a fetch of 0 bytes for this run.
 geom_rc=0
