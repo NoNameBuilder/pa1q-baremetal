@@ -98,9 +98,10 @@ EOF
 chmod +x "$fake"
 
 # The script checks its inputs exist; these are never read by the fake.
-for f in loader kernel adt module; do
+for f in loader adt module; do
     : >"$work/$f"
 done
+printf 'embedded-panic-log-size\0' >"$work/kernel"
 
 frame=65536
 panic=0xa1b80000
@@ -258,6 +259,25 @@ run_headless panic valid ok "panic: xnu verifier" || fail=1
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
 run_headless_ramoops ramoops valid ok "panic: xnu verifier" || fail=1
+
+# A kernel built without the DT panic region keeps no embedded log, so a
+# headless jump would panic into a mailbox nothing fills. Refuse it before
+# anything is pushed.
+badk_rc=0
+: >"$work/kernel.bad"
+PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+    CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel.bad" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --headless >"$work/badkernel.log" 2>&1 || badk_rc=$?
+if [ "$badk_rc" -eq 0 ] || ! grep -qF "has no DT panic region" "$work/badkernel.log"; then
+    echo "run-test: FAIL: a kernel without DT panic region gave rc=$badk_rc (want refusal)" >&2
+    sed -n '1,10p' "$work/badkernel.log" >&2
+    fail=1
+else
+    echo "run-test: pass: kernel without DT panic region refused"
+fi
 
 # A geometry whose height*fb_row wraps shell arithmetic must be refused before
 # --plan prints it: the old code printed a fetch of 0 bytes for this run.

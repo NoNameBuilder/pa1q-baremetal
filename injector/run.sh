@@ -434,6 +434,16 @@ fi
 for file in "$loader" "$module" "$kernel" "$adt"; do
     [ -f "$file" ] || { echo "run: missing $file" >&2; exit 1; }
 done
+
+# A headless run's only record is the embedded panic log, and XNU writes it
+# only when the DT panic region path is compiled in (check_for_panic_log's
+# "embedded-panic-log-size" lookup; pa1q_defconfig sets
+# CONFIG_XNU_DT_PANIC_REGION=y for exactly this). Without the string the
+# jump would panic into a mailbox nothing fills. Refuse before pushing.
+if [ "$headless" = 1 ]; then
+    grep -a -q 'embedded-panic-log-size' "$kernel" ||
+        { echo "run: $kernel has no DT panic region (embedded-panic-log-size); rebuild it with CONFIG_XNU_DT_PANIC_REGION=y" >&2; exit 1; }
+fi
 mkdir -p "$out"
 
 # Either baseline is scratch and is consumed by the check it feeds; drop
