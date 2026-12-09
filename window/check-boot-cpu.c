@@ -58,7 +58,9 @@ static int walk(const uint8_t *data, uint64_t size, uint64_t *offset,
         if (size - *offset < 36) { return -1; }
         field = data + *offset;
         length = rd32(field + 32);
-        if ((uint64_t)length > size - *offset - 36) { return -1; }
+        // Bound the padded advance, not just the value: the padding belongs
+        // to the tree too, and length near 2^32 must not wrap the alignment.
+        if ((((uint64_t)length + 3u) & ~3ull) > size - *offset - 36) { return -1; }
         if (field_is(field, "reg") && length == 4) { reg = field + 36; }
         if (field_is(field, "state") && length == 8) { state = field + 36; }
         if (field_is(field, "device_type") && length >= 4 &&
