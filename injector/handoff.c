@@ -1674,6 +1674,16 @@ static int __init pa1q_handoff_init(void)
         if (n > 65536 - skip) {
             n = 65536 - skip;
         }
+        // The comment above is an invariant, not a hope: every other
+        // caller-named range here passes range_is_ram() before it is
+        // mapped (pram, fb=). Without it a peek at MMIO or a hole falls
+        // through memremap() to ioremap and the read faults the kernel
+        // instead of just failing. pfn_valid() still accepts reserved
+        // RAM, so the panic-region readback this exists for is unaffected.
+        if (!range_is_ram(page, skip + n)) {
+            pr_err("pa1q: peek %lx+%lu is not RAM\n", peek, n);
+            return -EINVAL;
+        }
         map = memremap(page, skip + n, MEMREMAP_WB);
         if (!map) {
             pr_err("pa1q: peek %lx: not mappable\n", peek);
