@@ -375,6 +375,12 @@ ADSP firmware image, and peeking it blind can abort the phone (the same
 fault that killed the old panic-slice peek). Name it with `FB=` knowingly,
 use `--screen` with `FB_PID`/`FB_VA` for the live scanout, or `--headless`.
 
+`run.sh` leaves the Gunyah watchdog armed by default (`WDT` unset passes
+`--wdt 0`): a hung or panicking XNU resets the phone about 25 s after the
+jump, which is also what brings Linux back for the fetch. `WDT=1` disables
+the watchdog before the jump (only on trees describing
+`qcom,gh-watchdog`) so a painted screen stays up long enough to be read.
+
 The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows);
 a headless jump writes the panic text into the phone's ramoops region. That
 region is AP-owned reserved RAM firmware allocates from `alloc-ranges` at
