@@ -398,6 +398,17 @@ status_of junkplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/junkplan.txt" --seconds 0
 check_status junkplan 1
 check junkplan "not a plan file" "junkplan: junk after an id is refused"
+# A junk digit in the recorded mode must not parse as the byte it precedes:
+# sscanf "%2x" took "0g" as the 0 the valid plan carries there.
+sed 's/^\(mode .*\)00$/\10g/' "$out/plan.txt" > "$out/junkmode.txt"
+if cmp -s "$out/junkmode.txt" "$out/plan.txt"; then
+    echo "scanout: FAIL: could not corrupt the plan's mode" >&2
+    fail=1
+fi
+status_of junkmode FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/junkmode.txt" --seconds 0
+check_status junkmode 1
+check junkmode "not a plan file" "junkmode: a junk hex digit in the mode is refused"
 
 echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
 # manyids mirrors the kernel: the counting call says 2/2, the filling call

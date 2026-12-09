@@ -890,6 +890,20 @@ static void report_connectors(const struct connector *conns, int count)
  */
 #define PLAN_HEADER "pa1qscan plan 1"
 
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
 static int hex_to_mode(const char *hex, struct drm_mode_modeinfo *mode)
 {
     size_t index;
@@ -897,13 +911,16 @@ static int hex_to_mode(const char *hex, struct drm_mode_modeinfo *mode)
     if (strlen(hex) != sizeof *mode * 2) {
         return -1;
     }
+    // sscanf "%2x" would take "0g" as 0 and "-1" as 255: a corrupted plan
+    // must be refused, not replayed with whatever bytes those parse to.
     for (index = 0; index < sizeof *mode; index++) {
-        unsigned value;
+        int hi = hex_digit(hex[index * 2]);
+        int lo = hex_digit(hex[index * 2 + 1]);
 
-        if (sscanf(hex + index * 2, "%2x", &value) != 1) {
+        if (hi < 0 || lo < 0) {
             return -1;
         }
-        ((unsigned char *)mode)[index] = (unsigned char)value;
+        ((unsigned char *)mode)[index] = (unsigned char)((hi << 4) | lo);
     }
     return 0;
 }
