@@ -32,6 +32,10 @@ rm -f "$scratch/injector/"*.o "$scratch/injector/"*.ko "$scratch/injector/"*.mod
       "$scratch/injector/modules.order" "$scratch/injector/Module.symvers" \
       "$scratch/injector/stub_img.h" "$scratch/injector/ko_img.h" \
       "$scratch/injector/go_img.h" 2>/dev/null || true
+# The *.cmd glob above misses kbuild's dotfile .cmd files (".handoff.o.cmd"
+# and friends); copied with cp -a they still name the phone build's kernel
+# tree, so the harness build could take deps/commands from the wrong tree.
+find "$scratch/injector" -maxdepth 1 -name '.*.cmd' -exec rm -f {} +
 
 # build.sh copies SYMVERS over $KERNEL_DIR/Module.symvers; passing the tree's
 # own file would be a same-file copy, so stage a copy under out/ first.
