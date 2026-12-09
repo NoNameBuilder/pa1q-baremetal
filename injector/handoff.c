@@ -1966,11 +1966,15 @@ static int __init pa1q_handoff_init(void)
     // The generated tree's pram pair names the host placeholder slice; the
     // phone's mailbox is the ramoops region resolved above. Rewrite the
     // pair in the tree XNU gets, then read it back: a patch that does not
-    // read back as the region checked here never reaches the jump.
+    // read back as the region checked here never reaches the jump. A
+    // ramoops smaller than the tree's panic size is refused, not clamped:
+    // chosen/embedded-panic-log-size still names the tree's size, and XNU
+    // (pe_init.c) maps no panic base at all when reg[1] is smaller than
+    // it, which would read back as a silent empty region after the jump.
     if (ramoops_pa) {
         uint64_t bytes = pram_bytes < ramoops_bytes ? pram_bytes : ramoops_bytes;
 
-        if (bytes < PA1Q_PAGE ||
+        if (bytes < PA1Q_PAGE || bytes != pram_bytes ||
             pa1q_adt_set_pram(adt, adt_len, ramoops_pa, bytes) != PA1Q_OK ||
             pa1q_adt_pram(adt, adt_len, &pram_start, &pram_bytes) != PA1Q_OK ||
             pram_start != ramoops_pa || pram_bytes != bytes ||

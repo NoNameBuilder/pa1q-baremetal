@@ -371,7 +371,10 @@ the jump, and `run.sh --headless` reads the same line to fetch it back. The
 tree built on the host names a placeholder slice in `adspslpi_region`
 (`0x9ee00000..0xa4a00000`); that slice is the ADSP firmware image itself, and
 AP reads into it abort on the fabric, which is what killed `insmod peek`
-there. Never peek the placeholder on the phone. Neither channel survives the
+there. Never peek the placeholder on the phone. The allocation is
+deterministic (top-down memblock, fixed node order), so the same address
+comes back on the next boot of the same firmware -- which is what lets a
+post-jump fetch find the log XNU wrote. Neither channel survives the
 next jump, so `run.sh` fetches it before anything else. The screen needs 630 px to reach the
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
