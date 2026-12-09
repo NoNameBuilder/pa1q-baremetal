@@ -352,6 +352,17 @@ status_of staleconn FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/staleconn.txt"
 check_status staleconn 1
 check staleconn "no longer has that connector" "staleconn: a stale connector is named"
+# A leading space is not part of a number: strtoul skips it, so "crtc  203"
+# used to replay as CRTC 203 instead of refusing the corrupted plan.
+sed 's/^crtc 203$/crtc  203/' "$out/plan.txt" > "$out/spacecrtc.txt"
+status_of spacecrtc FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/spacecrtc.txt"
+check_status spacecrtc 1
+check spacecrtc "not a plan file" "spacecrtc: a leading-space CRTC is refused as malformed"
+status_of spacearg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --crtc " 203"
+check_status spacearg 2
+check spacearg "takes an unsigned number" "spacearg: a leading-space --crtc is refused"
 
 echo "scanout: --- a plan is replayed, not rebuilt"
 # One byte in the recorded mode: the tool must forward the plan's bytes, and

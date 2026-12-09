@@ -33,6 +33,7 @@
  * colour until the tool exits (or until the jump, with --hold).
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -968,7 +969,8 @@ static int plan_u32(const char *text, uint32_t *out)
 
     errno = 0;
     value = strtoul(text, &end, 0);
-    if (text[0] == '\0' || text[0] == '-' || end == text || *end != '\0' ||
+    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        end == text || *end != '\0' ||
         errno == ERANGE || value > UINT_MAX) {
         return -1;
     }
@@ -1013,12 +1015,11 @@ static int plan_read(const char *path, struct panel *panel,
         } else if (!strncmp(line, "format ", 7)) {
             // Garbage must not map to FORMAT_OK (0): that is the one state
             // that asserts the modeset can work. Anything unparseable is
-            // UNKNOWN, like an out-of-range value below.
-            char *end = NULL;
-            long value = strtol(line + 7, &end, 0);
+            // UNKNOWN, like an out-of-range value below. plan_u32, not
+            // strtol: "-0" used to negate to the OK value 0.
+            uint32_t value;
 
-            if (end == line + 7 || *end != '\0' || value < 0 ||
-                value > FORMAT_UNKNOWN) {
+            if (plan_u32(line + 7, &value) < 0 || value > FORMAT_UNKNOWN) {
                 format->state = FORMAT_UNKNOWN;
             } else {
                 format->state = (enum format_state)value;
@@ -1708,7 +1709,8 @@ static uint32_t arg_u32(const char *opt, const char *text, int base)
 
     errno = 0;
     value = strtoul(text, &end, base);
-    if (text[0] == '\0' || text[0] == '-' || end == text || *end != '\0' ||
+    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        end == text || *end != '\0' ||
         errno == ERANGE || value > UINT_MAX) {
         fprintf(stderr, "pa1qscan: %s takes an unsigned number: %s\n",
                 opt, text);
