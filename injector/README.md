@@ -366,9 +366,14 @@ with no partition written.
 
 ```sh
 injector/run.sh --plan      # the exact commands
-injector/run.sh             # paint the screen, wait for the reset, fetch it
+FB=0xa1500000 injector/run.sh  # paint the screen, wait for the reset, fetch it
 injector/run.sh --headless  # no framebuffer: fetch the embedded log
 ```
+
+A bare painted run refuses: the default `0xa1500000` slice sits inside the
+ADSP firmware image, and peeking it blind can abort the phone (the same
+fault that killed the old panic-slice peek). Name it with `FB=` knowingly,
+use `--screen` with `FB_PID`/`FB_VA` for the live scanout, or `--headless`.
 
 The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows);
 a headless jump writes the panic text into the phone's ramoops region. That
