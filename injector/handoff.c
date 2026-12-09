@@ -1095,7 +1095,10 @@ static int exclude_range(uint64_t pa, uint64_t bytes, const char *what)
         return -ENOSPC;
     }
     reserved_ranges[reserved_count].start = pa;
-    reserved_ranges[reserved_count].end = pa + bytes;
+    // Saturate instead of wrapping: an inverted [pa, end) range would be
+    // silently dropped by the gap walker, losing the exclusion entirely.
+    reserved_ranges[reserved_count].end =
+        bytes > ~(uint64_t)0 - pa ? ~(uint64_t)0 : pa + bytes;
     reserved_count++;
     pr_info("pa1q: %s %lx+%llu excluded from the window search\n", what,
             (unsigned long)pa, (unsigned long long)bytes);
