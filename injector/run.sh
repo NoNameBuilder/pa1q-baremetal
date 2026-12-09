@@ -529,6 +529,20 @@ if [ -z "$boot_after" ] || [ "$boot_after" = "$boot_before" ]; then
 fi
 echo "run: phone back after ${waited}s"
 
+# boot_id answers as soon as adbd is up, before Magisk/KernelSU has published
+# su. Fetching then would fail at fetch.sh's one-shot su check and lose the
+# readback even though the panic bytes are still in RAM. Wait for the root
+# shell itself, for up to another WAIT, before either readback channel.
+root_wait=0
+while ! "$adb" shell "$su -c id" >/dev/null 2>&1; do
+    if [ "$root_wait" -ge "$wait" ]; then
+        echo "run: no root shell within ${wait}s of the reboot; no readback" >&2
+        exit 1
+    fi
+    sleep 3
+    root_wait=$((root_wait + 3))
+done
+
 # The two channels are exclusive: a framebuffer makes BootProgress paint the
 # panic and halt before SavePanicInfo runs, so only a headless jump fills the
 # embedded log. Requiring a log from a painted run would fail every real panic.

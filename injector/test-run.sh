@@ -46,6 +46,10 @@ case $2 in
     printf '[    0.000002] pa1q: ramoops %x+%x\n' "$((FAKE_RAMOOPS))" "$((FAKE_RAMOOPS_SIZE))"
     exit 0 ;;
 "su -c id")
+    if [ -f "$state/jumped" ] && [ -f "$state/su_lag" ]; then
+        rm -f "$state/su_lag"
+        exit 1
+    fi
     echo "uid=0(root) gid=0(root)"
     exit 0 ;;
 "cat /proc/sys/kernel/random/boot_id")
@@ -147,6 +151,7 @@ run_case() {
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
     printf '%s\n' "$reboot" >"$work/state/reboot"
+    : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
     make_frame "$work/state/frame_after" "$mode"
     [ "$failpush" = no ] || : >"$work/state/fail_push"
@@ -169,6 +174,7 @@ run_headless() {
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
+    : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
     zeros "$work/state/frame_after" "$frame"
     zeros "$work/state/panic_before" "$panic_size"
@@ -200,6 +206,7 @@ run_headless_ramoops() {
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
+    : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
     zeros "$work/state/frame_after" "$frame"
     zeros "$work/state/panic_before" "$panic_size"
