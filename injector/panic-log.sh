@@ -35,7 +35,13 @@ u32() {
 }
 
 magic=$(printf '%08x' "$(u32 0)")
-if [ "$magic" != "46554e4b" ]; then
+# 43474244 is "DBGC": Linux pstore init overwrites the first 12 bytes of the
+# ramoops pmsg zone with its persistent_ram_buffer header (sig/start/size)
+# when it zaps the zone on reboot, which replaces this magic and the version
+# field. The fields below that (from flags at 12 on) survive, and the
+# offset/length fit and panic-text checks below still gate the output, so a
+# zapped header is recoverable rather than a lost log.
+if [ "$magic" != "46554e4b" ] && [ "$magic" != "43474244" ]; then
     echo "panic-log: no embedded panic (magic 0x$magic, want 0x46554e4b)" >&2
     exit 1
 fi

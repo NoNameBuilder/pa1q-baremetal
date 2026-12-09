@@ -65,6 +65,16 @@ got=$("$here"/panic-log.sh "$work/gap.bin")
 echo "$got" | grep -qF "$text" ||
     { echo "panic-log: FAIL: an offset log did not print" >&2; exit 1; }
 
+# Linux pstore init on the next boot zaps the ramoops pmsg zone header
+# (sig "DBGC", start=0, size=0): the first 12 bytes lose the XNU magic and
+# version, the log fields and text must still print.
+make_region "$work/zapped.bin" "$header" "$text"
+printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
+    dd of="$work/zapped.bin" bs=1 conv=notrunc 2>/dev/null
+got=$("$here"/panic-log.sh "$work/zapped.bin")
+echo "$got" | grep -qF "$text" ||
+    { echo "panic-log: FAIL: a pstore-zapped log did not print" >&2; exit 1; }
+
 # A zeroed region is what a jump that never panicked leaves behind.
 head -c 4096 /dev/zero >"$work/empty.bin"
 "$here"/panic-log.sh "$work/empty.bin" >/dev/null 2>&1 &&

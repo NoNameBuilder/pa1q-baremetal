@@ -374,8 +374,11 @@ The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows);
 a headless jump writes the panic text into the phone's ramoops region. That
 region is AP-owned reserved RAM firmware allocates from `alloc-ranges` at
 boot, so its address exists only at runtime: the module resolves it on every
-load (`pa1q: ramoops <pa>+<bytes>`), points the tree's pram pair at it before
-the jump, and `run.sh --headless` reads the same line to fetch it back. The
+load (`pa1q: ramoops <pa>+<bytes>`, the mailbox slice one page past the
+region base, because pstore init on the next Linux boot rewrites the pmsg
+zone's first 12 bytes at the base and would take the panic header's magic
+with it), points the tree's pram pair at it before the jump, and
+`run.sh --headless` reads the same line to fetch it back. The
 tree built on the host names a placeholder slice in `adspslpi_region`
 (`0x9ee00000..0xa4a00000`); that slice is the ADSP firmware image itself, and
 AP reads into it abort on the fabric, which is what killed `insmod peek`
