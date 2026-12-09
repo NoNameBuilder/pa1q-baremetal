@@ -251,7 +251,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    snprintf(path, sizeof(path), "%s/window.bin", output_dir);
+    if (snprintf(path, sizeof(path), "%s/window.bin", output_dir) >=
+        (int)sizeof(path)) {
+        fprintf(stderr, "load: output path too long\n");
+        free(window);
+        free(image);
+        free(adt);
+        return 2;
+    }
     file = fopen(path, "wb");
     if (file == NULL) {
         perror(path);
@@ -278,7 +285,15 @@ int main(int argc, char **argv) {
     image_bytes = parsed.end - parsed.base;
     vector_symbol = find_symbol(image, image_size, "_ExceptionVectorsBase");
 
-    snprintf(path, sizeof(path), "%s/layout.env", output_dir);    file = fopen(path, "w");
+    if (snprintf(path, sizeof(path), "%s/layout.env", output_dir) >=
+        (int)sizeof(path)) {
+        fprintf(stderr, "load: output path too long\n");
+        free(window);
+        free(image);
+        free(adt);
+        return 2;
+    }
+    file = fopen(path, "w");
     if (file == NULL) {
         perror(path);
         free(window);
