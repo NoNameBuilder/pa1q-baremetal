@@ -1382,6 +1382,11 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
     out->pitch = pitch;
     out->fb_id = fb.fb_id;
     out->heap_fd = (int)alloc.fd;
+    /* Only the alloc result is kept: its fd holds the dma-buf on its own
+     * (kernel dma_buf_fd), so the heap chardev fd is done with. Every error
+     * path above already closes it; leaving it open leaked it for the
+     * process's life, --hold included. */
+    close(heap_fd);
     printf("pa1qscan: %s: %u bytes, %ux%u pitch %u\n", path,
            (unsigned)alloc.len, width, height, pitch);
     return 0;
