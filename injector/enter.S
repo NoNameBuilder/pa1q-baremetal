@@ -8,7 +8,9 @@
 // It runs with the MMU on, so every load before `mov sp` is a kernel virtual
 // address (TTBR1: code, data, stack) and every load after it would not be.
 // There is none after it, and the branch target is physical because the
-// identity map covers that one page.
+// identity map covers that one page. The stub touches no stack at all (its
+// cleans return through x30, not bl), so the physical SP set here is only
+// for a payload entry that pushes before installing its own stack.
 //
 //   x0 = ttbr0 (the identity map's table, already in phys_to_ttbr form)
 //   x1 = t0sz for TCR_EL1.T0SZ

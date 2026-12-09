@@ -27,8 +27,8 @@ strip=${STRIP:-llvm-strip}
 
 # The stub the module copies into the window: the .stub section alone, as a
 # position-independent blob. It has to be linked first: the section is
-# relocated by the linker (the two `bl pa1q_clean`), and objcopy on the
-# relocatable object would leave them as `bl .+0`, an endless loop that looks
+# relocated by the linker (the two calls to pa1q_clean), and objcopy on the
+# relocatable object would leave them as branch-to-self, an endless loop that looks
 # like a hung phone. stub/blob.ld keeps the section name and puts it at 0, so
 # the displacements stay valid wherever the module copies the blob.
 "$cc" -c -nostdlib -ffreestanding -DPA1Q_BAR_COLOR=0xFF123456 -o "$here/stub.o" "$here/../stub/entry.S"

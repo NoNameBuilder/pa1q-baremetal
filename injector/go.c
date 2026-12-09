@@ -69,7 +69,7 @@ static void usage(const char *program)
             "                      run required; exclusive with --fb)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default -v)\n"
-            "  --go                park the CPUs and enter the stub\n"
+            "  --go                power the other CPUs off and enter the stub\n"
             "  --bar               paint the --fb region and return; no window,\n"
             "                      no CPU parked, no jump (no reboot)\n"
             "  --kick              after each painted frame, flush the DPU pipes\n"
@@ -78,9 +78,9 @@ static void usage(const char *program)
             "                      SMC (N=1, the default) or skip it (N=0). A\n"
             "                      platform without Gunyah traps the SMC, so\n"
             "                      the QEMU go harness passes 0\n"
-            "  --kln-idmap ADDR --kln-stop ADDR --kln-clean ADDR [--kln-font ADDR]\n"
+            "  --kln-idmap ADDR --kln-clean ADDR [--kln-font ADDR]\n"
             "  [--kln-random ADDR]\n"
-            "                      pass the four kernel symbol addresses the\n"
+            "                      pass the kernel symbol addresses the\n"
             "                      module needs, so it skips the kprobe (the dry\n"
             "                      run prints them; /proc/kallsyms may hide them)\n",
             program);
@@ -354,17 +354,16 @@ static int load_module(const void *image, size_t image_len, const char *params)
 // kallsyms_lookup_name (not exported) only because these are not exported; if
 // the addresses are readable here, it can skip the kprobe, which patches
 // kernel text through stop_machine(). Addresses are hidden (all zero) when
-// kptr_restrict says so; then all five stay zero and the module falls back.
+// kptr_restrict says so; then all stay zero and the module falls back.
 static void read_kallsyms(struct handoff_params *p)
 {
-    static const char *const want[5] = {
+    static const char *const want[4] = {
         "trans_pgd_idmap_page",
-        "smp_send_stop",
         "dcache_clean_inval_poc",
         "font_vga_8x16",
         "get_random_bytes",
     };
-    unsigned long got[5] = {0, 0, 0, 0, 0};
+    unsigned long got[4] = {0, 0, 0, 0};
     char line[512];
     FILE *file;
     int i;
@@ -381,20 +380,20 @@ static void read_kallsyms(struct handoff_params *p)
         if (sscanf(line, "%lx %c %255s", &address, &type, name) != 3) {
             continue;
         }
-        for (i = 0; i < 5; i++) {
+        for (i = 0; i < 4; i++) {
             if (!got[i] && strcmp(name, want[i]) == 0) {
                 got[i] = address;
             }
         }
     }
     fclose(file);
-    // The seed source is independent of the three replay addresses: keep it
+    // The seed source is independent of the replay pair: keep it
     // even when kallsyms hides those, so a replay never has to fall back to
     // the tree's host-generated seed.
     if (!p->kln_random) {
-        p->kln_random = got[4];
+        p->kln_random = got[3];
     }
-    if (!got[0] || !got[1] || !got[2]) {
+    if (!got[0] || !got[1]) {
         return;
     }
     // Command-line values win; this fills the rest, including get_random_bytes
@@ -402,14 +401,11 @@ static void read_kallsyms(struct handoff_params *p)
     if (!p->kln_idmap) {
         p->kln_idmap = got[0];
     }
-    if (!p->kln_stop) {
-        p->kln_stop = got[1];
-    }
     if (!p->kln_clean) {
-        p->kln_clean = got[2];
+        p->kln_clean = got[1];
     }
     if (!p->kln_font) {
-        p->kln_font = got[3];
+        p->kln_font = got[2];
     }
 }
 
@@ -431,7 +427,7 @@ int main(int argc, char **argv)
     int bar = 0;
     int kick = 0;
     unsigned long wdt = 1;
-    unsigned long kln_idmap = 0, kln_stop = 0, kln_clean = 0, kln_font = 0;
+    unsigned long kln_idmap = 0, kln_clean = 0, kln_font = 0;
     unsigned long kln_random = 0;
     int status;
     int attempt;
@@ -490,8 +486,6 @@ int main(int argc, char **argv)
             wdt = number_dec(value);
         } else if (!strcmp(arg, "--kln-idmap")) {
             kln_idmap = number(value);
-        } else if (!strcmp(arg, "--kln-stop")) {
-            kln_stop = number(value);
         } else if (!strcmp(arg, "--kln-clean")) {
             kln_clean = number(value);
         } else if (!strcmp(arg, "--kln-font")) {
@@ -569,7 +563,6 @@ int main(int argc, char **argv)
             .kick = (unsigned long)kick,
             .wdt = wdt,
             .kln_idmap = kln_idmap,
-            .kln_stop = kln_stop,
             .kln_clean = kln_clean,
             .kln_font = kln_font,
             .kln_random = kln_random,
@@ -582,9 +575,9 @@ int main(int argc, char **argv)
         // even when the others were replayed, because a replay that omits it
         // would silently keep the tree's fixture seed.
         read_kallsyms(&p);
-        if (p.kln_idmap && p.kln_stop && p.kln_clean) {
-            printf("pa1qgo: symbols passed in: idmap %lx stop %lx clean %lx font %lx random %lx\n",
-                   p.kln_idmap, p.kln_stop, p.kln_clean, p.kln_font,
+        if (p.kln_idmap && p.kln_clean) {
+            printf("pa1qgo: symbols passed in: idmap %lx clean %lx font %lx random %lx\n",
+                   p.kln_idmap, p.kln_clean, p.kln_font,
                    p.kln_random);
         } else {
             printf("pa1qgo: no symbol addresses; the module will use a kprobe\n");

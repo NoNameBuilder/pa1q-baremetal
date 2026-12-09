@@ -38,7 +38,7 @@ flags="-c -nostdlib -ffreestanding -fno-pic -fno-stack-protector"
 "$cc" $flags -o "$out/entry.o" "$here/stub/entry.S"
 
 # The module embeds the .stub section alone, so it has to be linked before it
-# is cut out: on the relocatable object the two `bl pa1q_clean` are still
+# is cut out: on the relocatable object the two calls to pa1q_clean are still
 # zero-offset and would branch to themselves inside the phone's window.
 "$ld" -T "$here/stub/blob.ld" -e pa1q_handoff -o "$out/stub.elf" "$out/entry.o"
 "$objcopy" -O binary --only-section=.stub "$out/stub.elf" "$out/stub.bin"
@@ -46,8 +46,8 @@ if [ ! -s "$out/stub.bin" ]; then
     echo "baremetal: FAIL: the stub blob is empty" >&2
     exit 1
 fi
-if od -An -tx4 -v "$out/stub.bin" | grep -qw 94000000; then
-    echo "baremetal: FAIL: the stub blob has an unresolved bl" >&2
+if od -An -tx4 -v "$out/stub.bin" | grep -qwE '94000000|14000000'; then
+    echo "baremetal: FAIL: the stub blob has an unresolved branch" >&2
     exit 1
 fi
 echo "baremetal: stub blob $(wc -c < "$out/stub.bin") bytes, linked"

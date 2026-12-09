@@ -34,7 +34,7 @@
 #                       with only -v is not the kernel the board was built for
 #   PA1Q_DEVICE         the board package (default ~/pa1q-kernel-build/device)
 #   KLN                                    unexported symbol addresses to pass
-#                       verbatim, e.g. "--kln-idmap 0x.. --kln-stop 0x.. \
+#                       verbatim, e.g. "--kln-idmap 0x.. \
 #                       --kln-clean 0x.. --kln-font 0x.. --kln-random 0x..".
 #                       The dry run prints these; replaying them skips the
 #                       kprobe, which patches kernel text.

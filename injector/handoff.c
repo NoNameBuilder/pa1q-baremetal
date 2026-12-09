@@ -6,7 +6,8 @@
  * Mach-O, the Apple tree and (optionally) the trust cache and ramdisk from the
  * loader's address space, takes the memory it is about to overwrite away from
  * the page allocator, lays the window out with the same code the host tests
- * run, parks every other CPU, cleans what it wrote, and enters the stub at its
+ * run, powers every other CPU off (the forked kexec machine_shutdown),
+ * cleans what it wrote, and enters the stub at its
  * physical address with an identity mapping for the one page the stub itself
  * occupies.
  *
@@ -41,7 +42,8 @@
  *                                  contiguous PFN run. Both are required
  *                                  together, and they are exclusive with fb=.
  *   cmdline="..."                  boot-args (default "-v")
- *   go=1                           park the CPUs and enter the stub
+ *   go=1                           power the other CPUs off (the forked
+ *                                  machine_shutdown below) and enter the stub
  *   bar=1                          paint the fb= region and return; no window,
  *                                  no CPU parked, no jump. This is the scanout
  *                                  test that needs no reboot: if the panel
@@ -56,7 +58,10 @@
 #include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/cpu.h>
+#include <linux/cpumask.h>
 #if __has_include(<linux/sched/task.h>)
 #include <linux/sched/task.h>
 #endif
@@ -148,7 +153,6 @@ static unsigned int wdt = 1;
  * unexported symbols. All three of the required ones nonzero means the module
  * can skip the kprobe (which patches kernel text through stop_machine). */
 static unsigned long kln_idmap;
-static unsigned long kln_stop;
 static unsigned long kln_clean;
 static unsigned long kln_font;
 static unsigned long kln_random;
@@ -183,7 +187,6 @@ module_param(bar, uint, 0444);
 module_param(kick, uint, 0444);
 module_param(wdt, uint, 0444);
 module_param_named(kln_idmap, kln_idmap, ulong, 0444);
-module_param_named(kln_stop, kln_stop, ulong, 0444);
 module_param_named(kln_clean, kln_clean, ulong, 0444);
 module_param_named(kln_font, kln_font, ulong, 0444);
 module_param_named(kln_random, kln_random, ulong, 0444);
@@ -192,7 +195,6 @@ typedef unsigned long (*kln_t)(const char *);
 
 static kln_t kln;
 static int (*idmap_page)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *);
-static void (*stop_cpus)(void);
 static void (*clean_poc)(unsigned long, unsigned long);
 static void (*clean_area)(unsigned long, unsigned long);
 
@@ -1478,6 +1480,101 @@ static void halt(void)
     }
 }
 
+// Forked kexec, machine_shutdown() half (arch/arm64/kernel/process.c:91 calls
+// smp_shutdown_nonboot_cpus(), kernel/cpu.c:1526, which cpu_down()s every
+// secondary and BUG_ONs if one survives). A module cannot call that: it is
+// not exported, and its BUG_ON would panic the phone on the one failure this
+// path must survive. remove_cpu() is the exported half of the same path
+// (kernel/cpu.c:1514, EXPORT_SYMBOL_GPL): device_offline -> cpu_down ->
+// migrate tasks and IRQs off the dying CPU -> cpu_die -> PSCI CPU_OFF, so
+// the core is really OFF when it returns, which is the state XNU's PSCI
+// CPU_ON bring-up requires (ArmCpu::startCPU). A spin park is not a
+// substitute: smp_send_stop() leaves the core ON in cpu_park_loop, still
+// executing this image's memory, and CPU_ON answers ALREADY_ON.
+//
+// Failure is a refusal, not a fallback: offlined CPUs are put back with
+// add_cpu(), this task's affinity is restored, and the caller returns the
+// error with Linux still running uni-processor. CONFIG_HOTPLUG_CPU=n makes
+// remove_cpu() return -EPERM (include/linux/cpu.h), which lands here too.
+static unsigned int kexec_offlined[NR_CPUS];
+static int kexec_offlined_count;
+
+static int kexec_shutdown_cpus(void)
+{
+    unsigned int primary = 0;
+    unsigned int cpu;
+    int status = 0;
+    int tries;
+
+    kexec_offlined_count = 0;
+    if (!cpu_online(0)) {
+        primary = cpumask_first(cpu_online_mask);
+    }
+    if (primary >= nr_cpu_ids) {
+        return -ENODEV;
+    }
+    // migrate_to_reboot_cpu() (kernel/reboot.c:232), trimmed to what a
+    // returning caller needs: pin to the boot CPU, then migrate for real.
+    // set_cpus_allowed_ptr() only records the mask; the move happens when
+    // this task next reschedules, hence the bounded cond_resched() loop.
+    current->flags |= PF_NO_SETAFFINITY;
+    status = set_cpus_allowed_ptr(current, cpumask_of(primary));
+    if (status) {
+        goto restore_affinity;
+    }
+    for (tries = 0; tries < 1000 && smp_processor_id() != (int)primary;
+         tries++) {
+        cond_resched();
+    }
+    if (smp_processor_id() != (int)primary) {
+        pr_err("pa1q: cannot migrate to cpu %u (stuck on %d)\n", primary,
+               (int)smp_processor_id());
+        status = -EBUSY;
+        goto restore_affinity;
+    }
+    for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+        if (cpu == primary || !cpu_online(cpu)) {
+            continue;
+        }
+        status = remove_cpu(cpu);
+        if (status) {
+            pr_err("pa1q: cannot power off cpu %u (%d); refusing the jump\n",
+                   cpu, status);
+            goto online_again;
+        }
+        kexec_offlined[kexec_offlined_count++] = cpu;
+    }
+    if (num_online_cpus() != 1) {
+        pr_err("pa1q: %d CPUs still online after the shutdown; refusing\n",
+               num_online_cpus());
+        status = -EBUSY;
+        goto online_again;
+    }
+    // smp_shutdown_nonboot_cpus() tail: nobody may online a CPU behind the
+    // branch. Never re-enabled on the success path; Linux is gone. ponytail:
+    // no cpu_hotplug_enable on abort paths exists below because the disable
+    // is last, after every fallible step.
+    cpu_hotplug_disable();
+    pr_info("pa1q: kexec shutdown: cpu %u online, %d powered off (PSCI CPU_OFF)\n",
+            primary, kexec_offlined_count);
+    return 0;
+
+online_again:
+    while (kexec_offlined_count > 0) {
+        unsigned int off = kexec_offlined[--kexec_offlined_count];
+        int ret = add_cpu(off);
+
+        if (ret) {
+            pr_warn("pa1q: could not bring cpu %u back online (%d)\n", off,
+                    ret);
+        }
+    }
+restore_affinity:
+    current->flags &= ~PF_NO_SETAFFINITY;
+    set_cpus_allowed_ptr(current, cpu_possible_mask);
+    return status;
+}
+
 // dcache_clean_inval_poc() is an assembly alias (SYM_FUNC_ALIAS, not
 // SYM_TYPED_FUNC_START) with no kCFI type preamble. Calling it through the
 // kallsyms pointer makes kCFI compare the call site's type against whatever
@@ -1642,7 +1739,7 @@ static int __init pa1q_handoff_init(void)
     struct page *stack_page = NULL;
     unsigned int stack_order = 0;
     uint64_t x4 = 0;
-    // Set before stop_cpus(): the post-stop path must not call into OF.
+    // Set before the kexec shutdown: the post-shutdown path must not call into OF.
     int disable_wdt = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
@@ -1717,30 +1814,29 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
-    // A replay is all three addresses or none: one typo used to fall back to
+    // A replay is both addresses or none: one typo used to fall back to
     // the kprobe silently, which is the text-patching path the replay exists
     // to avoid. A 4.14 kernel exports kallsyms_lookup_name and its "idmap" is
     // module text that is gone by the next load, so a replay there is refused
     // outright; the normal path already needs no kprobe.
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-    if (kln_idmap || kln_stop || kln_clean) {
+    if (kln_idmap || kln_clean) {
         pr_err("pa1q: --kln-* replay is only for a kernel that hides kallsyms\n");
         return -EINVAL;
     }
 #endif
-    if ((kln_idmap || kln_stop || kln_clean) &&
-        !(kln_idmap && kln_stop && kln_clean)) {
-        pr_err("pa1q: incomplete --kln-* replay; pass idmap, stop and clean\n");
+    if ((kln_idmap || kln_clean) &&
+        !(kln_idmap && kln_clean)) {
+        pr_err("pa1q: incomplete --kln-* replay; pass idmap and clean\n");
         return -EINVAL;
     }
-    if (kln_idmap && kln_stop && kln_clean) {
+    if (kln_idmap && kln_clean) {
         // pa1qgo read the runtime addresses from /proc/kallsyms. Use them and
         // skip the kprobe: registering one patches kernel text through
         // stop_machine(), which is exactly the kind of thing that must not
         // happen on the way to the jump.
         idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *,
                               unsigned long *, void *))kln_idmap;
-        stop_cpus = (void (*)(void))kln_stop;
         clean_poc = (void (*)(unsigned long, unsigned long))kln_clean;
         font = (const struct font_desc *)kln_font;
         pr_info("pa1q: symbols passed in, no kprobe\n");
@@ -1778,7 +1874,6 @@ static int __init pa1q_handoff_init(void)
             idmap_page = idmap_page_builtin;
             pr_info("pa1q: no trans_pgd_idmap_page, using the built-in table\n");
         }
-        stop_cpus = (void (*)(void))kln("smp_send_stop");
         clean_poc = (void (*)(unsigned long, unsigned long))kln("dcache_clean_inval_poc");
         if (!clean_poc) {
             // 4.14 names the same routine after the area it cleans, and takes a
@@ -1791,9 +1886,9 @@ static int __init pa1q_handoff_init(void)
         // kernel without it still gets the colour, just no text.
         font = (const struct font_desc *)kln("font_vga_8x16");
     }
-    if (!idmap_page || !stop_cpus || !clean_poc) {
-        pr_err("pa1q: missing kernel symbols (idmap %px stop %px clean %px)\n",
-               (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc);
+    if (!idmap_page || !clean_poc) {
+        pr_err("pa1q: missing kernel symbols (idmap %px clean %px)\n",
+               (void *)idmap_page, (void *)clean_poc);
         return -EINVAL;
     }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
@@ -1834,8 +1929,8 @@ static int __init pa1q_handoff_init(void)
     if (!kln_random && kln != 0) {
         kln_random = kln("get_random_bytes");
     }
-    pr_info("pa1q: symbols idmap %px stop %px clean %px font %px random %px%s\n",
-            (void *)idmap_page, (void *)stop_cpus, (void *)clean_poc,
+    pr_info("pa1q: symbols idmap %px clean %px font %px random %px%s\n",
+            (void *)idmap_page, (void *)clean_poc,
             (void *)font, (void *)kln_random,
             idmap_page == idmap_page_builtin ? " (built-in idmap, not replayable)" : "");
 
@@ -2482,7 +2577,7 @@ static int __init pa1q_handoff_init(void)
         pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, fb_ram,
                           &screen_font);
         // Learn the DPU pipes before the stage paints start: the open may
-        // sleep, and after stop_cpus() nothing may. A failure leaves the
+        // sleep, and after the kexec shutdown nothing may. A failure leaves the
         // colours invisible, not the jump broken.
         if (kick && pa1q_dpu_open() != 0) {
             pr_warn("pa1q: dpu kick could not open; the stages will not be scanned\n");
@@ -2492,7 +2587,7 @@ static int __init pa1q_handoff_init(void)
         // painted it.
         screen_stage(PA1Q_STAGE_FB, "[1] fb %lx +%llu", (unsigned long)fb_pa,
                      (unsigned long long)fb_bytes);
-        // The MDSS may be runtime-suspended, and after stop_cpus() nothing can
+        // The MDSS may be runtime-suspended, and after the shutdown nothing can
         // wake it. If the first commit does not land while the kernel is still
         // alive, spend no further MMIO on the block and let the colours go
         // unseen instead of hanging on a suspended interconnect.
@@ -2564,7 +2659,7 @@ static int __init pa1q_handoff_init(void)
     // Lay the window out before the other CPUs are parked. The first layout
     // above proved the inputs; this one writes the same bytes into the window,
     // which is reserved and mapped, and it can still allocate or take a lock.
-    // After stop_cpus() the path must not, because a lock another CPU held when
+    // After the kexec shutdown the path must not, because a lock another CPU held when
     // it stopped would never be released.
     if (pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
                     trust, trust_len, base, size, video, cmdline, window_va,
@@ -2597,23 +2692,54 @@ static int __init pa1q_handoff_init(void)
     } else {
         disable_wdt = 1;
     }
+    // Forked kexec, machine_shutdown() + machine_kexec() entry
+    // (kernel/kexec_core.c:1270 calls machine_shutdown() then
+    // machine_kexec()). The phone kernel has CONFIG_KEXEC=n, so no syscall
+    // exists to fork from userspace with; the module is the kexec. EL1 only,
+    // like the reference loader's DarwinEnter: at EL2 the TTBR0_EL1 swap in
+    // enter.S would not be the translation regime executing this code, so
+    // refuse here, while refusing is still possible.
+    {
+        uint64_t el;
+
+        asm volatile("mrs %0, CurrentEL" : "=r"(el));
+        if ((el >> 2) == 2) {
+            pr_err("pa1q: running at EL2; the kexec fork enters at EL1, refusing\n");
+            status = -ENODEV;
+            goto out;
+        }
+    }
+    // The DMA masters the stub's contract names are not reset here: the
+    // display only reads the splash region (reserved in the ADT, outside
+    // the window), and an in-flight UFS/GPU write targets a Linux buffer,
+    // which the window is not, because it was free System RAM when it was
+    // claimed. Resetting those controllers from a module would take locks
+    // the machinery below may need; the XNU drivers reset them instead.
+    status = kexec_shutdown_cpus();
+    if (status) {
+        goto out;
+    }
     local_irq_disable();
-    // smp_send_stop() sends IPI_CPU_STOP and waits up to one second for the
-    // other CPUs to park. The DMA masters the stub's contract names are not
-    // reset here: the display only reads the splash region (reserved in the
-    // ADT, outside the window), and an in-flight UFS/GPU write targets a Linux
-    // buffer, which the window is not, because it was free System RAM when it
-    // was claimed. Resetting those controllers from a module would sleep and
-    // take locks the parked CPUs may hold; the XNU drivers reset them instead.
-    stop_cpus();
     // From here an IRQ, FIQ or SError has no CPU that can handle it: the
     // vectors live in the Linux image this jump is about to replace, and the
-    // other cores are parked. Mask all three (local_irq_disable() masks IRQ
-    // only) before the first post-stop MMIO, so a DPU bus error halts here
-    // instead of entering a kernel that can no longer run.
+    // other cores are off. Mask all three (local_irq_disable() masks IRQ
+    // only) before the first post-shutdown MMIO, so a DPU bus error halts
+    // here instead of entering a kernel that can no longer run.
     asm volatile("msr daifset, #0xf" ::: "memory");
-    // Yellow: the other CPUs are parked. A hang before this leaves orange.
-    screen_stage(PA1Q_STAGE_STOP, "[3] cpus parked");
+    // machine_kexec_mask_interrupts() (machine_kexec.c:221) walks every irq
+    // desc and masks it at the chip. The GICv3 fork that fits this module's
+    // no-MMIO rule (safety/check.sh) is the CPU-interface half: PMR and both
+    // IGRPENs to zero on the boot CPU, whose interface is the only live one.
+    // The distributor is left alone -- a pending SPI cannot be delivered to
+    // a masked interface or a powered-off core, the other cores' interfaces
+    // reset on CPU_OFF/CPU_ON, and XNU's ArmCpu::enableGic reprograms the
+    // distributor (`dist | 0x12`) at bring-up.
+    asm volatile("msr icc_pmr_el1, xzr\n"
+                 "msr icc_igrpen1_el1, xzr\n"
+                 "msr icc_igrpen0_el1, xzr\n"
+                 "isb" ::: "memory");
+    // Yellow: the other CPUs are off. A hang before this leaves orange.
+    screen_stage(PA1Q_STAGE_STOP, "[3] cpus off (kexec)");
 
     // From here on the phone is XNU's. Nothing may fail and nothing may block:
     // every input is already in the window.

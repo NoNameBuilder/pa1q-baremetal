@@ -20,7 +20,9 @@
 //
 // What the caller must have done already, because none of it can be done from
 // here once the MMU is off:
-//   - parked the other CPUs (PSCI CPU_OFF, or a spin with IRQs masked);
+//   - powered the other CPUs off (PSCI CPU_OFF; a spin park is not enough:
+//     CPU_ON on a spinning core answers ALREADY_ON and the core's memory
+//     still runs this image);
 //   - stopped or quiesced the DMA masters that write memory (the display's
 //     scanout and UFS are the two that matter);
 //   - copied the payload, the boot_args, the ADT, the ramdisk and the trust
@@ -31,7 +33,11 @@
 // What it does: masks the interrupts, leaves a blue bar over the top sixteenth
 // of the framebuffer (so a black screen is distinguishable from a stub that
 // never ran), cleans the bar and the window to the point of coherency,
-// invalidates the I-cache, clears SCTLR_EL1.M/C/I, and branches.
+// invalidates the I-cache, sets SCTLR_EL1 to the kexec INIT_SCTLR_EL1_MMU_OFF
+// value (cpu_soft_restart, arch/arm64/kernel/cpu-reset.S), and branches.
+// No path here touches SP: the caller's stack page is not identity-mapped
+// under the TTBR0 this runs with, so the cleans are reached by adr+b with
+// the return address in x30, never by bl.
 
 #include "handoff.inc"
 
@@ -61,14 +67,16 @@ pa1q_handoff:
     // Device mapping has nothing to clean, and the caller passes x4 = 0 then.
     mov     x8, x4
     add     x9, x4, x5, lsr #4
-    bl      pa1q_clean
+    adr     x30, 2f
+    b       pa1q_clean
 2:
     // The window: the payload's code and the args the caller built with the
     // MMU and the caches on. x3 = 0 means the caller cleaned it itself.
     cbz     x3, 3f
     mov     x8, x2
     add     x9, x2, x3
-    bl      pa1q_clean
+    adr     x30, 3f
+    b       pa1q_clean
 3:
 
     // No instruction we are about to fetch may come from a stale I-cache line.
@@ -76,11 +84,15 @@ pa1q_handoff:
     dsb     sy
     isb
 
-    // MMU, D-cache and I-cache off. The RES1 bits stay as the caller left them.
-    mrs     x9, sctlr_el1
-    bic     x9, x9, #1              // M
-    bic     x9, x9, #(1 << 2)       // C
-    bic     x9, x9, #(1 << 12)      // I
+    // MMU, D-cache and I-cache off, the value cpu_soft_restart writes
+    // (arch/arm64/kernel/cpu-reset.S:32-37): INIT_SCTLR_EL1_MMU_OFF
+    // (arch/arm64/include/asm/sysreg.h:806) for this little-endian kernel
+    // (CONFIG_CPU_BIG_ENDIAN unset, so ENDIAN_SET_EL1 is 0):
+    // LSMAOE bit29 | nTLSMD bit28 | EIS bit22 | TSCXT bit20 | EOS bit11.
+    // RES1 bits read as one whatever is written. Clearing only M/C/I would
+    // hand the next kernel Linux's A/SA/WXN state for the MMU-off window.
+    movz    x9, #0x0800
+    movk    x9, #0x3050, lsl #16
     msr     sctlr_el1, x9
     isb
 

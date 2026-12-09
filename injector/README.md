@@ -102,13 +102,16 @@ the phone was 14,328 bytes, sha256
    starts exactly at the window base be used.
 6. Without `go=1`, give the range and the stack back, print the addresses and
    unload. With `go=1`: build the identity map (`trans_pgd_idmap_page`), map
-   the framebuffer if there is one, `local_irq_disable()`, `smp_send_stop()`,
-   lay the window out again into the real range, copy the stub to the last page
-   of the claim, clean to the point of coherency, and call `pa1q_enter`.
+   the framebuffer if there is one, lay the window out again into the real
+   range, then forked-kexec `machine_shutdown`: migrate to the boot CPU and
+   power every other CPU off with `remove_cpu()` (PSCI `CPU_OFF` — a failure
+   puts them back and refuses), mask interrupts at the GIC, copy the stub to
+   the last page of the claim, clean to the point of coherency, and call
+   `pa1q_enter`.
 
 The go path fills the whole panel at each step and writes the log over it: red
 when the framebuffer is mapped, orange after the window layout, yellow after
-`smp_send_stop()`, green after the stub is copied, cyan after the cache clean,
+the kexec shutdown, green after the stub is copied, cyan after the cache clean,
 blue before the branch. A full-frame colour is used, not a strip, so a colour
 change is unmistakable on a phone held at arm's length. The kernel's own 8x16
 VGA font is resolved by name, so the panel also carries the module's log (`fb`,
@@ -145,7 +148,7 @@ dpu_hw_ctl.c and the payload's own `NativeMobileDisplay/NativeDpu.h` (SM8750),
 which also shows that the flush bits alone latch a command-mode frame and that
 they clear on their own, so the bounded poll below is the same wait its flip
 path makes. The writes and a bounded poll are all register accesses, so they
-also run after `smp_send_stop()`; without `--kick` the module only writes
+also run after the kexec shutdown; without `--kick` the module only writes
 memory, which the panel does not show. Because the MDSS may be
 runtime-suspended and the other cores are parked, the go path commits the
 first stage while the kernel is still alive and turns `--kick` off if that
@@ -160,14 +163,14 @@ mode the buffer is still being scanned, so the same readback is also what the
 panel shows. `dpu_kick.c` logs the live CTL's cmd/video mode at open so a run
 says which of the two the panel is in.
 
-The module needs five unexported symbols (`trans_pgd_idmap_page`,
-`smp_send_stop`, `dcache_clean_inval_poc`, `font_vga_8x16`,
-`get_random_bytes`). `pa1qgo` reads them from `/proc/kallsyms` and passes them
-as `kln_idmap`, `kln_stop`, `kln_clean`, `kln_font` and `kln_random`, so the
-module does not have to register a kprobe; a kprobe patches kernel text through
-`stop_machine()`, which must not happen on the way to the jump. When the table
-hides the addresses (kptr_restrict) all five are zero and the module falls back
-to the kprobe. `get_random_bytes` also replaces the seed the tree was generated
+The module needs four unexported symbols (`trans_pgd_idmap_page`,
+`dcache_clean_inval_poc`, `font_vga_8x16`, `get_random_bytes`). `pa1qgo` reads
+them from `/proc/kallsyms` and passes them as `kln_idmap`, `kln_clean`,
+`kln_font` and `kln_random`, so the module does not have to register a kprobe;
+a kprobe patches kernel text through `stop_machine()`, which must not happen
+on the way to the jump. When the table hides the addresses (kptr_restrict)
+all are zero and the module falls back to the kprobe. `get_random_bytes` also
+replaces the seed the tree was generated
 with, so XNU's `early_random()` does not see a fixture value.
 
 The framebuffer is only the one the caller names. With no `fb=`, the module
@@ -233,9 +236,9 @@ property and this image has no compiled-in default, so any switch the payload
 reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
 always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
 only the core it was entered on, which is the deliberate first-boot order. Add
-the switches when SMP is wanted. The other cores are parked by
-`smp_send_stop()`, not turned off: PSCI `CPU_ON` on a parked core can come back
-`ALREADY_ON`, so treat SMP as untested until the phone proves otherwise.
+the switches when SMP is wanted. The other cores are powered off by the
+forked-kexec shutdown (`remove_cpu()` → PSCI `CPU_OFF`), not parked:
+`CPU_ON` on a spinning parked core would come back `ALREADY_ON`.
 
 ### Live platform values
 
@@ -264,7 +267,7 @@ checked against the whole advertised range, because the branch uses them.
 The handoff is one-way, so every value it cannot get from this machine is an
 error, not a default:
 
-- A replayed symbol set is `--kln-idmap`, `--kln-stop` and `--kln-clean`
+- A replayed symbol set is `--kln-idmap` and `--kln-clean`
   together or none at all. On kernels below 5.16 a replay is refused: the
   built-in identity map is module text, which is gone by the next load, and
   those kernels export `kallsyms_lookup_name` anyway.
