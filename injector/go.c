@@ -193,15 +193,28 @@ static void describe(char *out, size_t n)
 static int write_text(const char *path, const char *text)
 {
     size_t len = strlen(text);
-    ssize_t written;
+    size_t done = 0;
     int fd = open(path, O_WRONLY | O_CLOEXEC);
 
     if (fd < 0) {
         return -errno;
     }
-    written = write(fd, text, len);
+    // One write is the norm for these tiny proc/sysfs strings, but an
+    // EINTR or short write must not read back as a failed cpu toggle.
+    while (done < len) {
+        ssize_t step = write(fd, text + done, len - done);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            close(fd);
+            return -EIO;
+        }
+        done += (size_t)step;
+    }
     close(fd);
-    return written == (ssize_t)len ? 0 : -EIO;
+    return 0;
 }
 
 static void meminfo(const char *tag)
@@ -323,7 +336,9 @@ static int load_module(const void *image, size_t image_len, const char *params)
             }
             written += step;
         }
-        close(fd);
+        if (close(fd) != 0) {
+            written = -1;
+        }
         if ((size_t)written != image_len) {
             fd = -1;
         } else {
@@ -506,9 +521,16 @@ static int offline_others(void)
         if (fd < 0) {
             continue; /* no such CPU */
         }
-        if (read(fd, one, sizeof one - 1) > 0 && one[0] == '0') {
-            close(fd);
-            continue; /* already off; not ours to bring back */
+        {
+            ssize_t got;
+
+            do {
+                got = read(fd, one, sizeof one - 1);
+            } while (got < 0 && errno == EINTR);
+            if (got > 0 && one[0] == '0') {
+                close(fd);
+                continue; /* already off; not ours to bring back */
+            }
         }
         close(fd);
         status = cpu_set_online(cpu, 0);
