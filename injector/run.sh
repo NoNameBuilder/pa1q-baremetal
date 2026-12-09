@@ -104,6 +104,45 @@ if [ -z "${ADT:-}" ]; then
     fi
 fi
 
+# The default module and loader are build products, and build.sh needs the
+# phone kernel tree, so this script cannot rebuild them -- but it can refuse
+# to push ones older than their sources, which would jump with yesterday's
+# handoff while saying so nowhere. A caller-named MODULE=/LOADER= is theirs
+# to keep fresh; this never touches it.
+check_fresh() {
+    # check_fresh ARTIFACT BUILD-HINT -- SOURCE...
+    artifact=$1
+    hint=$2
+    shift 2
+    if [ ! -f "$artifact" ]; then
+        echo "run: missing $artifact; build it first: $hint" >&2
+        exit 1
+    fi
+    for src in "$@"; do
+        if [ -e "$src" ] && [ "$src" -nt "$artifact" ]; then
+            echo "run: $artifact is older than $src; rebuild it first: $hint" >&2
+            exit 1
+        fi
+    done
+}
+if [ -z "${MODULE:-}" ]; then
+    check_fresh "$module" \
+        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
+        "$here"/handoff.c "$here"/pa1q_el1.c "$here"/dpu_kick.c "$here"/enter.S \
+        "$here"/params.h "$here"/compat.h "$here"/stub_img.h \
+        "$here"/window_kernel.c "$here"/video_kernel.c "$here"/screen_kernel.c \
+        "$here"/Makefile "$here"/build.sh \
+        "$root"/window/pa1q_window.c "$root"/window/pa1q_window.h \
+        "$root"/window/pa1q_video.c "$root"/window/pa1q_video.h \
+        "$root"/window/pa1q_screen.c "$root"/window/pa1q_screen.h \
+        "$root"/stub/entry.S "$root"/stub/handoff.inc "$root"/stub/blob.ld
+fi
+if [ -z "${LOADER:-}" ]; then
+    check_fresh "$loader" \
+        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
+        "$here"/go.c "$here"/params.h "$here"/go_img.h "$module"
+fi
+
 # The panic mailbox is the phone's ramoops region: AP-owned reserved RAM
 # firmware allocates from alloc-ranges at boot, so its address exists only
 # at runtime. The module resolves it on every load and prints it; a

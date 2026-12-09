@@ -368,6 +368,54 @@ else
     echo "run-test: pass: stale adt-check rebuilt, not trusted"
 fi
 
+# The default module and loader are build products. run.sh cannot rebuild
+# them (build.sh needs the phone kernel tree), but it must refuse to push
+# ones that are missing or older than their sources instead of jumping with
+# yesterday's handoff. Caller-named MODULE=/LOADER= bypass this, as above.
+fresh_rc=0
+module_default="$here/pa1q_handoff.ko"
+if [ -f "$module_default" ]; then
+    touch -d 'next hour' "$here/handoff.c"
+fi
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-module.log" 2>&1 || fresh_rc=$?
+if [ -f "$module_default" ]; then
+    touch -r "$module_default" "$here/handoff.c"
+    fresh_want="pa1q_handoff.ko is older than"
+else
+    fresh_want="missing $module_default; build it first"
+fi
+if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-module.log"; then
+    echo "run-test: FAIL: a missing/stale default module gave rc=$fresh_rc (want refusal)" >&2
+    sed -n '1,10p' "$work/fresh-module.log" >&2
+    fail=1
+else
+    echo "run-test: pass: missing/stale default module refused"
+fi
+
+fresh_rc=0
+loader_default="$here/pa1qgo-static"
+if [ -f "$loader_default" ]; then
+    touch -d 'next hour' "$here/go.c"
+fi
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-loader.log" 2>&1 || fresh_rc=$?
+if [ -f "$loader_default" ]; then
+    touch -r "$loader_default" "$here/go.c"
+    fresh_want="pa1qgo-static is older than"
+else
+    fresh_want="missing $loader_default; build it first"
+fi
+if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-loader.log"; then
+    echo "run-test: FAIL: a missing/stale default loader gave rc=$fresh_rc (want refusal)" >&2
+    sed -n '1,10p' "$work/fresh-loader.log" >&2
+    fail=1
+else
+    echo "run-test: pass: missing/stale default loader refused"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "run-test: pass"
