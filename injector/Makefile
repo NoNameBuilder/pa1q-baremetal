@@ -15,4 +15,5 @@ CFLAGS_window_kernel.o := -Wframe-larger-than=4096
 $(obj)/window_kernel.o: $(src)/../window/pa1q_window.c $(src)/../window/pa1q_window.h
 $(obj)/video_kernel.o: $(src)/../window/pa1q_video.c $(src)/../window/pa1q_video.h
 $(obj)/screen_kernel.o: $(src)/../window/pa1q_screen.c $(src)/../window/pa1q_screen.h
-$(obj)/handoff.o: $(src)/stub_img.h $(src)/../window/pa1q_video.h $(src)/../window/pa1q_screen.h $(src)/../window/pa1q_window.h
+$(obj)/handoff.o: $(src)/stub_img.h $(src)/compat.h $(src)/dpu_kick.h $(src)/../window/pa1q_video.h $(src)/../window/pa1q_screen.h $(src)/../window/pa1q_window.h
+$(obj)/dpu_kick.o: $(src)/dpu_kick.h
