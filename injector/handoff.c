@@ -2538,8 +2538,9 @@ static int __init pa1q_handoff_init(void)
     if (pa1q_layout(image, image_len, adt, adt_len, ramdisk, ramdisk_len,
                     trust, trust_len, base, size, video, cmdline, window_va,
                     &layout) != PA1Q_OK) {
-        pr_err("pa1q: the second layout failed; halted\n");
-        halt();
+        pr_err("pa1q: the second layout failed\n");
+        status = -EINVAL;
+        goto out;
     }
     // need and stub_pa were sized from the first layout's used. The inputs are
     // the same bytes, so a different answer means they were not, and the stub
