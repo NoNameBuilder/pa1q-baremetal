@@ -52,16 +52,22 @@ static uint8_t *slurp(const char *path, uint64_t *size) {
     return bytes;
 }
 
-// Feed the parser every prefix of the real image. The point is not that each
-// one is rejected -- trailing padding makes some prefixes valid -- but that
-// none of them reads past the bytes it was given. Under ASan/UBSan that is a
-// hard failure; on the phone the same read would be an oops before the window
-// is even claimed.
+static uint32_t load32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Feed the parser every header prefix of the real image, plus each segment's
+// file-end boundary. The parser reads only the header and its load commands
+// (pa1q_parse_kernel: rd32(image+20) bounds the walk before any command byte
+// is touched), and the only other size-dependent outcomes are its per-segment
+// file-range checks, which flip exactly at a segment's file end. So sweeping
+// every length below the commands' end, and +/-1 around each segment end,
+// covers every prefix whose result can differ; the tail samples below cover
+// the rest. Under ASan/UBSan an over-read at any swept length is a hard
+// failure; on the phone the same read would be an oops before the window is
+// even claimed.
 static int truncation_pass(const char *path) {
-    static const uint64_t samples[] = {
-        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 24, 28, 31, 32, 33, 40, 64,
-        128, 256, 512, 1024, 4096, 65536, 1048576,
-    };
     uint8_t *image;
     uint64_t size = 0;
     uint64_t index;
@@ -74,14 +80,42 @@ static int truncation_pass(const char *path) {
         fprintf(stderr, "cannot read %s\n", path);
         return 1;
     }
-    for (index = 0; index < sizeof(samples) / sizeof(samples[0]); index++) {
-        if (samples[index] > size) { continue; }
-        status = pa1q_parse_kernel(image, samples[index], &kernel);
-        if (samples[index] < 32 && status == PA1Q_OK) {
-            fprintf(stderr, "truncate: %llu bytes parsed as a Mach-O\n",
-                    (unsigned long long)samples[index]);
-            free(image);
-            return 1;
+    {
+        uint64_t commands_end = size >= 36 ? 32ull + load32(image + 20) : 32;
+        uint64_t sweep = commands_end < size ? commands_end : size;
+
+        if (sweep > 1048576) { sweep = 1048576; }
+        for (uint64_t n = 0; n < sweep; n++) {
+            status = pa1q_parse_kernel(image, n, &kernel);
+            if (status == PA1Q_OK) {
+                fprintf(stderr, "truncate: %llu bytes parsed as a Mach-O\n",
+                        (unsigned long long)n);
+                free(image);
+                return 1;
+            }
+        }
+        if (pa1q_parse_kernel(image, size, &kernel) == PA1Q_OK) {
+            uint64_t file_ends[PA1Q_MAX_SEGMENTS];
+            uint32_t segments = kernel.count;
+
+            // Copy the ends out first: each boundary parse overwrites kernel.
+            for (uint32_t segment = 0; segment < segments; segment++) {
+                file_ends[segment] = kernel.segments[segment].file_offset +
+                                     kernel.segments[segment].file_size;
+            }
+            for (uint32_t segment = 0; segment < segments; segment++) {
+                uint64_t file_end = file_ends[segment];
+
+                for (int step = -1; step <= 1; step++) {
+                    uint64_t n;
+
+                    if (step < 0 && file_end < (uint64_t)-step) { continue; }
+                    n = step < 0 ? file_end - (uint64_t)-step
+                                 : file_end + (uint64_t)step;
+                    if (n > size) { continue; }
+                    (void)pa1q_parse_kernel(image, n, &kernel);
+                }
+            }
         }
     }
     /* The tail: one byte short, half, and a page short. */

@@ -25,9 +25,10 @@ mkdir -p "$out"
 "$out/window-check-real" "$@"
 
 # The image is a file the loader reads from /data/local/tmp. The same parser
-# under ASan/UBSan on every prefix of the real image, so an overrun is a host
-# failure instead of an oops before the window is claimed. Skipped only if the
-# compiler has no sanitizer runtime.
+# under ASan/UBSan on every header prefix and segment boundary of the real
+# image (the only lengths whose parse result can differ), so an overrun is a
+# host failure instead of an oops before the window is claimed. Skipped only
+# if the compiler has no sanitizer runtime.
 san="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
 if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san \
         -o "$out/san-probe" 2>/dev/null; then
