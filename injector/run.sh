@@ -193,7 +193,7 @@ if [ -n "${KLN:-}" ]; then
 "*) echo "run: KLN must not contain tabs or newlines" >&2; exit 2 ;;
     esac
     printf '%s' "$KLN" | grep -Eq \
-        '^(--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))( +--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))*$' ||
+        '^(--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))( +--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))*$' ||
         { echo "run: KLN must be '--kln-NAME ADDRESS' pairs" >&2; exit 2; }
 fi
 
@@ -373,7 +373,7 @@ if [ "$watch" = 0 ]; then
     fi
 fi
 
-# The jump parks every other CPU and branches into XNU. In the default run the
+# The jump powers every other CPU off (loader sysfs writes) and branches into XNU. In the default run the
 # Gunyah watchdog resets the phone about 25 s later, which is what makes the
 # readback possible. If the loader returns instead, the module loaded and did
 # not branch, which is a failed run, not a quiet success.

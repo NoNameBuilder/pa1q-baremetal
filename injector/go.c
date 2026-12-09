@@ -353,7 +353,7 @@ static int load_module(const void *image, size_t image_len, const char *params)
     return load_as_vendor(params);
 }
 
-// Read the five addresses from /proc/kallsyms. The module needs
+// Read the four addresses from /proc/kallsyms. The module needs
 // kallsyms_lookup_name (not exported) only because these are not exported; if
 // the addresses are readable here, it can skip the kprobe, which patches
 // kernel text through stop_machine(). Addresses are hidden (all zero) when
@@ -481,7 +481,7 @@ static int offline_others(void)
     length = fread(online, 1, sizeof online - 1, file);
     fclose(file);
     online[length] = '\0';
-    if (sscanf(online, "%u", &primary) != 1) {
+    if (sscanf(online, "%u", &primary) != 1 || primary >= PA1Q_MAX_CPU) {
         fprintf(stderr, "pa1qgo: cannot parse %s (%s)\n", path, online);
         return -1;
     }
