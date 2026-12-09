@@ -71,14 +71,15 @@ depth=${DEPTH:-32}
 # still override, for a deliberate look at some other range.
 if [ -z "${PANIC:-}" ] || [ -z "${PANIC_SIZE:-}" ]; then
     adt_check=$root/adt/out/adt-check
-    if [ ! -x "$adt_check" ]; then
-        mkdir -p "$root/adt/out"
-        cc=${CC:-cc}
-        "$cc" -std=c11 -O2 -I"$root/adt" -I"$root/window" -o "$adt_check" \
-            "$root/adt/adt.c" "$root/adt/pa1q_adt.c" "$root/adt/check.c" \
-            "$root/window/pa1q_window.c" ||
-            { echo "run: cannot build $adt_check" >&2; exit 1; }
-    fi
+    # Rebuilt unconditionally: a checker left by an older build would read
+    # pram.reg with pre-edit sources and name a different region than the
+    # ADT this run hands the phone (test-run.sh plants a stale one).
+    mkdir -p "$root/adt/out"
+    cc=${CC:-cc}
+    "$cc" -std=c11 -O2 -I"$root/adt" -I"$root/window" -o "$adt_check" \
+        "$root/adt/adt.c" "$root/adt/pa1q_adt.c" "$root/adt/check.c" \
+        "$root/window/pa1q_window.c" ||
+        { echo "run: cannot build $adt_check" >&2; exit 1; }
     reg=$("$adt_check" --reg "$adt" /device-tree/pram) ||
         { echo "run: cannot read pram.reg from $adt; set PANIC and PANIC_SIZE" >&2
           exit 1; }

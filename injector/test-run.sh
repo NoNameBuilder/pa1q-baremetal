@@ -267,6 +267,25 @@ else
     echo "run-test: pass: huge WAIT refused"
 fi
 
+# A stale adt-check left in adt/out by an older build must not supply
+# pram.reg: run.sh reads the region from whatever binary happens to sit
+# there, so a checker built from pre-edit sources would silently name a
+# different region than the ADT the phone gets. Rebuild it every run.
+stale_rc=0
+mkdir -p "$here/../adt/out"
+printf '#!/bin/sh\necho "0xdead 0xbeef"\n' >"$here/../adt/out/adt-check"
+chmod +x "$here/../adt/out/adt-check"
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" WAIT=3 \
+    "$here/run.sh" --plan >"$work/stale.log" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -eq 0 ] || ! grep -qF "cannot read pram.reg" "$work/stale.log"; then
+    echo "run-test: FAIL: a stale adt-check supplied pram.reg (rc=$stale_rc, want refusal on the empty ADT)" >&2
+    sed -n '1,10p' "$work/stale.log" >&2
+    fail=1
+else
+    echo "run-test: pass: stale adt-check rebuilt, not trusted"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "run-test: pass"
