@@ -51,7 +51,17 @@ if "$tool" "$work/empty.toml" >/dev/null 2>&1; then
     echo "FAIL: an empty kernel_args array was accepted" >&2; fail=1
 fi
 
-# 5. A missing file is a usage error (2), not a silent empty line.
+# 5. A comment inside the array ends the line's content: a ']' in the comment
+#    must not close the array early, and a quoted word in it is not a value.
+cat >"$work/comment.toml" <<'EOF'
+kernel_args = ["-v", # done ] "not-a-value"
+  "serial=0"]
+EOF
+want='-v serial=0'
+got=$("$tool" "$work/comment.toml") || { echo "FAIL: comment array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: comment array: got '$got'" >&2; fail=1; }
+
+# 6. A missing file is a usage error (2), not a silent empty line.
 if "$tool" "$work/absent.toml" >/dev/null 2>&1; then
     echo "FAIL: a missing file was accepted" >&2; fail=1
 fi

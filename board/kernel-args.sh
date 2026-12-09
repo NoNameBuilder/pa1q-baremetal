@@ -31,7 +31,10 @@ line=$(awk '
     /^[[:space:]]*kernel_args[[:space:]]*=/ { inside = 1 }
     inside {
         s = $0
-        while (match(s, /"[^"]*"/)) {
+        # A '#' outside a value starts a TOML comment: nothing after it on
+        # the line is array content, quoted or not, ']' included.
+        while (match(s, /"[^"]*"|#/)) {
+            if (substr(s, RSTART, RLENGTH) == "#") { s = ""; break }
             out = out (out == "" ? "" : " ") value(s)
             s = substr(s, RSTART + RLENGTH)
         }
