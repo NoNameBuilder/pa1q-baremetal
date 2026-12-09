@@ -463,10 +463,43 @@ int main(void) {
         CHECK(pa1q_adt_set_pram(tree, size, 0, 0x80000) == PA1Q_ERR_ADT);
         CHECK(pa1q_adt_set_pram(tree, size, 0x880b02000ull, 0) == PA1Q_ERR_ADT);
 
+        // embedded-panic-log-size reads back from the same tree: pe_init
+        // maps nothing when it does not fit inside pram.reg, so the
+        // handoff compares the pair before the jump. The generator sets
+        // both from panic_log_size; patch the value bytes to build the
+        // disagreeing tree the generator never emits.
+        {
+            uint64_t embedded = 0;
+            uint64_t at = size;
+
+            CHECK(pa1q_adt_panic_embedded(tree, size, &embedded) == PA1Q_OK);
+            CHECK(embedded == params.panic_log_size);
+            for (uint64_t index = 0; index + 32 <= size; index++) {
+                if (memcmp(tree + index, "embedded-panic-log-size", 23) == 0) {
+                    at = index;
+                    break;
+                }
+            }
+            CHECK(at != size);
+            tree[at + 36] = 0;
+            tree[at + 37] = 0;
+            tree[at + 38] = 0x10;
+            tree[at + 39] = 0;
+            embedded = 0;
+            CHECK(pa1q_adt_panic_embedded(tree, size, &embedded) == PA1Q_OK);
+            CHECK(embedded == 0x100000);
+        }
+
         params.panic_log = 0;
         params.panic_log_size = 0;
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
         CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_ERR_ADT);
+        {
+            uint64_t embedded = 0xdead;
+
+            CHECK(pa1q_adt_panic_embedded(tree, size, &embedded) == PA1Q_OK);
+            CHECK(embedded == 0);
+        }
     }
 
     // A malformed tree is rejected before any byte of it is written: the first

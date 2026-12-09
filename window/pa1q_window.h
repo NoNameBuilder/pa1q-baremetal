@@ -172,6 +172,14 @@ int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
 int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
                       uint64_t bytes);
 
+// Read /chosen/embedded-panic-log-size: the byte count pe_init maps at
+// pram.reg[0]. Zero when the tree carries no such property. XNU maps no
+// panic base when the value is below its panic header or past pram.reg[1],
+// so the handoff refuses those trees before the jump instead of letting
+// the panic save spin on a null base until the watchdog.
+int pa1q_adt_panic_embedded(const uint8_t *adt, uint64_t size,
+                            uint64_t *bytes);
+
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to
 // ask: this is how the injector stays out of its own way.

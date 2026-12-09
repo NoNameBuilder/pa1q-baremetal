@@ -451,6 +451,7 @@ struct live_soc_fix {
     int pram_set; // rewrite pram.reg with pram_set_pa/size on the write pass
     uint64_t pram_set_pa;
     uint64_t pram_set_size;
+    uint32_t panic_embedded; // /chosen/embedded-panic-log-size, 0 when absent
 };
 
 static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
@@ -467,6 +468,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint8_t *method = 0;
     uint8_t *psci_method = 0;
     uint8_t *seed = 0;
+    uint8_t *embedded = 0;
     uint8_t *model = 0;
     uint32_t name_length = 0;
     uint32_t ranges_length = 0;
@@ -476,6 +478,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint32_t method_length = 0;
     uint32_t psci_method_length = 0;
     uint32_t seed_length = 0;
+    uint32_t embedded_length = 0;
     uint32_t model_length = 0;
 
     // Same limit as the generic node walker: this runs on the kernel stack.
@@ -522,6 +525,9 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         } else if (field_is(field, "model")) {
             model = field + 36;
             model_length = length;
+        } else if (field_is(field, "embedded-panic-log-size")) {
+            embedded = field + 36;
+            embedded_length = length;
         }
         *offset += 36 + (((uint64_t)length + 3) & ~3ull);
         if (*offset > size) { return -1; }
@@ -593,6 +599,12 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
                 psci_method[3] = 0;
             }
             fix->psci_chosen = 1;
+        }
+        // pe_init maps the panic base for exactly this many bytes at
+        // pram.reg[0] and maps nothing when it does not fit inside reg[1];
+        // collect it on every pass so the reader below can report it.
+        if (embedded != 0 && embedded_length == 4) {
+            fix->panic_embedded = rd32(embedded);
         }
         // The seed is the one property XNU consumes for early_random(); a
         // fixture value baked on the host would make its canary predictable.
@@ -765,6 +777,21 @@ int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
         fix.pram_pa != pa || fix.pram_size != bytes) {
         return PA1Q_ERR_ADT;
     }
+    return PA1Q_OK;
+}
+
+int pa1q_adt_panic_embedded(const uint8_t *adt, uint64_t size,
+                            uint64_t *bytes) {
+    struct live_soc_fix fix;
+    uint64_t offset = 0;
+
+    if (adt == 0 || size == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
+    zero((uint8_t *)&fix, sizeof(fix));
+    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+        offset != size) {
+        return PA1Q_ERR_ADT;
+    }
+    *bytes = fix.panic_embedded;
     return PA1Q_OK;
 }
 

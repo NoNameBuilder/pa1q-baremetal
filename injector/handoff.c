@@ -2002,6 +2002,31 @@ static int __init pa1q_handoff_init(void)
                 (unsigned long long)pram_start,
                 (unsigned long long)pram_bytes);
     }
+    // pe_init maps the panic base only when embedded-panic-log-size covers
+    // the 169-byte panic header and fits inside the final pram.reg[1]
+    // (post-rewrite above); past either bound it maps nothing and the
+    // panic save spins on a null base until the watchdog resets the phone.
+    // The generated tree sets both halves from one size, so this refuses
+    // only a hand-built tree whose pair disagree -- here, where the refusal
+    // is readable, not after the jump.
+    {
+        uint64_t panic_embedded = 0;
+
+        if (pa1q_adt_panic_embedded(adt, adt_len, &panic_embedded) != PA1Q_OK) {
+            pr_err("pa1q: cannot read embedded-panic-log-size\n");
+            status = -EINVAL;
+            goto out;
+        }
+        if (panic_embedded != 0 &&
+            (panic_embedded < 169 || panic_embedded > pram_bytes)) {
+            pr_err("pa1q: embedded-panic-log-size %llx does not fit pram %llx+%llx\n",
+                   (unsigned long long)panic_embedded,
+                   (unsigned long long)pram_start,
+                   (unsigned long long)pram_bytes);
+            status = -EINVAL;
+            goto out;
+        }
+    }
     // A tree generated on the host carries the host's GIC, counter and PSCI
     // conduit. The firmware's own tree is the only authority for this machine,
     // so rewrite those properties before anything reads them.
