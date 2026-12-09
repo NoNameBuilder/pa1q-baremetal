@@ -1035,6 +1035,17 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     if (window == 0 || out == 0) { return PA1Q_ERR_WINDOW; }
     if ((ramdisk != 0) != (ramdisk_size != 0)) { return PA1Q_ERR_ADT; }
     if ((trust != 0) != (trust_size != 0)) { return PA1Q_ERR_ADT; }
+    // boot_args' commandLine field holds 1023 chars plus the NUL. The loader
+    // refuses longer strings, but a direct insmod bypasses it; refuse here
+    // too instead of silently booting XNU on a mid-token truncated string.
+    if (command_line != 0) {
+        uint64_t length = 0;
+
+        while (command_line[length] != 0) {
+            length++;
+            if (length > 1023) { return PA1Q_ERR_TRUNCATED; }
+        }
+    }
     status = layout_prepare(image, image_size, adt, adt_size, ramdisk_size,
                             trust_size, window_size, window_base, &placement);
     if (status != PA1Q_OK) { return status; }

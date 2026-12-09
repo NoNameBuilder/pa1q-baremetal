@@ -561,6 +561,20 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "an ADT past the 32-bit DeviceTreeLength is rejected");
 
+    // boot_args' commandLine holds 1023 chars plus NUL. A longer string must
+    // be refused, not truncated mid-token into a boot XNU was never asked for.
+    {
+        static char long_line[1025];
+
+        memset(long_line, 'a', sizeof(long_line) - 1);
+        long_line[sizeof(long_line) - 1] = '\0';
+        CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, long_line,
+                          window, &layout) == PA1Q_ERR_TRUNCATED,
+              "a command line past the boot_args field is rejected, not truncated");
+    }
+
     // A window below the valid minimum (16 MiB, block-aligned) is refused
     // before the used-bytes check subtracts a block from its size.
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
