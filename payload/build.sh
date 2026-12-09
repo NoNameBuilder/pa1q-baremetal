@@ -49,6 +49,8 @@ if od -An -tx1 -v "$out/phone.bin" | tr -d ' \n' | grep -q '0000000001000000'; t
     exit 1
 fi
 
-"$cc" -O2 -Wall -Wextra -Werror -o "$out/mkpayload" "$here/macho.c"
+# mkpayload runs on this host, so the HOST compiler builds it: with the NDK's
+# aarch64 clang as CC that produced an aarch64 binary the host cannot exec.
+"${HOSTCC:-cc}" -O2 -Wall -Wextra -Werror -o "$out/mkpayload" "$here/macho.c"
 "$out/mkpayload" "$out/phone.bin" "$out/pa1q-test.macho"
 echo "payload: $(wc -c < "$out/phone.bin") bytes of code, $(wc -c < "$out/pa1q-test.macho") bytes Mach-O"
