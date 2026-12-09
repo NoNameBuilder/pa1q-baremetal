@@ -7,7 +7,8 @@ the symbols it keys on, then checks:
   - prepare.py fixes both and --check then passes,
   - the seal it writes is HMAC-SHA256(0x00, __TEXT,__text),
   - a second run changes nothing (idempotent),
-  - the static_if initializer and a kernelcache member are refused.
+  - the static_if initializer, a kernelcache member and a truncated image
+    are refused.
 """
 import hashlib
 import hmac
@@ -184,6 +185,14 @@ def main():
         result = run(broken_path)
         expect(result.returncode != 0 and 'not a parsed kalloc_type_view' in result.stderr,
                'prepare must refuse an unparsed view', result)
+
+        # A truncated image: the symtab walk runs past the buffer and the
+        # struct.error is reported as a malformed Mach-O, not a traceback.
+        truncated_path = os.path.join(tmp, 'truncated.macho')
+        open(truncated_path, 'wb').write(image[:0x1000])
+        result = run(truncated_path)
+        expect(result.returncode != 0 and 'truncated or malformed' in result.stderr,
+               'prepare must refuse a truncated image', result)
 
     print('prepare-test: pass: 3 views, seal, idempotence and five refusals')
     return 0
