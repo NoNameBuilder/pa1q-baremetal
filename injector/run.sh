@@ -73,6 +73,37 @@ width=${W:-1088}
 height=${H:-1470}
 depth=${DEPTH:-32}
 
+# The default ADT is generated, not shipped: a missing file stops the run
+# and a stale one pushes a tree built from older generator sources. Rebuild
+# it the way adt/test.sh does when it is absent or older than a source, before
+# anything reads pram.reg from it (adt-check below is rebuilt unconditionally
+# for the same reason). A caller-named ADT (ADT=) is theirs to keep fresh;
+# this never touches it.
+if [ -z "${ADT:-}" ]; then
+    adt_stale=0
+    [ -f "$adt" ] || adt_stale=1
+    if [ "$adt_stale" = 0 ]; then
+        for src in "$root"/adt/adt.c "$root"/adt/pa1q_adt.c "$root"/adt/gen.c \
+                   "$root"/adt/*.h "$root"/window/pa1q_window.c \
+                   "$root"/window/pa1q_window.h; do
+            [ "$src" -nt "$adt" ] && adt_stale=1
+        done
+    fi
+    if [ "$adt_stale" = 1 ]; then
+        mkdir -p "$root/adt/out"
+        cc=${CC:-cc}
+        "$cc" -std=c11 -O2 -I"$root/adt" -I"$root/window" \
+            -o "$root/adt/out/adtgen" \
+            "$root/adt/adt.c" "$root/adt/pa1q_adt.c" "$root/adt/gen.c" ||
+            { echo "run: cannot build adtgen" >&2; exit 1; }
+        "$root/adt/out/adtgen" --output "$adt" --memory 0x10000000 --cpus 8 \
+            --panic-log 0xa1b80000 --panic-log-size 0x80000 \
+            --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f ||
+            { echo "run: cannot generate $adt" >&2; exit 1; }
+        echo "run: generated $adt"
+    fi
+fi
+
 # The panic mailbox is the phone's ramoops region: AP-owned reserved RAM
 # firmware allocates from alloc-ranges at boot, so its address exists only
 # at runtime. The module resolves it on every load and prints it; a
