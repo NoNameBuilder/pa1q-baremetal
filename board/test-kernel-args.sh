@@ -61,7 +61,17 @@ want='-v serial=0'
 got=$("$tool" "$work/comment.toml") || { echo "FAIL: comment array rejected" >&2; fail=1; }
 [ "$got" = "$want" ] || { echo "FAIL: comment array: got '$got'" >&2; fail=1; }
 
-# 6. A missing file is a usage error (2), not a silent empty line.
+# 6. The mirror case: the closing ']' comes before a trailing comment on
+#    the same line (discarding the line at '#' must not lose it), and a '#'
+#    or ']' inside a quoted value is content, not comment or close.
+cat >"$work/tail.toml" <<'EOF'
+kernel_args = [ "a#b", "x]y", "-v" ] # done ]
+EOF
+want='a#b x]y -v'
+got=$("$tool" "$work/tail.toml") || { echo "FAIL: trailing-comment array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: trailing-comment array: got '$got'" >&2; fail=1; }
+
+# 7. A missing file is a usage error (2), not a silent empty line.
 if "$tool" "$work/absent.toml" >/dev/null 2>&1; then
     echo "FAIL: a missing file was accepted" >&2; fail=1
 fi

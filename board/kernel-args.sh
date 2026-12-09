@@ -32,9 +32,10 @@ line=$(awk '
     inside {
         s = $0
         # A '#' outside a value starts a TOML comment: nothing after it on
-        # the line is array content, quoted or not, ']' included.
+        # the line is array content, quoted or not, ']' included. Keep the
+        # pre-'#' remainder so a ']' before the comment still closes here.
         while (match(s, /"[^"]*"|#/)) {
-            if (substr(s, RSTART, RLENGTH) == "#") { s = ""; break }
+            if (substr(s, RSTART, RLENGTH) == "#") { s = substr(s, 1, RSTART - 1); break }
             out = out (out == "" ? "" : " ") value(s)
             s = substr(s, RSTART + RLENGTH)
         }
