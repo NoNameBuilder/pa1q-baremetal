@@ -281,8 +281,10 @@ static int load_as_vendor(const char *params)
         close(fd);
         _exit(0);
     }
-    if (waitpid(pid, &status, 0) < 0) {
-        return -errno;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -errno;
+        }
     }
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
