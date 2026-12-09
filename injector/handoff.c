@@ -108,6 +108,13 @@ struct trans_pgd_info {
 // base is not rejected for the pageblock below it.
 #define PA1Q_STACK_BYTES (16 * PA1Q_PAGE)
 
+// PA1Q_PAGE is the layout's page (window/pa1q_window.h, freestanding for XNU),
+// but the kernel side mixes it with PAGE_SIZE pfn walks throughout this file.
+// A 16K-page kernel build would silently mis-size the stack, the stub page and
+// the reserved-range checks. Fail the build instead of the jump.
+static_assert(PA1Q_PAGE == PAGE_SIZE,
+              "PA1Q_PAGE must match the kernel page size");
+
 static unsigned long image_ptr;
 static unsigned long image_len;
 static unsigned long adt_ptr;
