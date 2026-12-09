@@ -53,8 +53,10 @@ struct pa1q_video {
 enum pa1q_video_result {
     PA1Q_VIDEO_OK = 0,
     PA1Q_VIDEO_NONE,         // no address: no bar, and that is not an error
-    PA1Q_VIDEO_BAD_GEOMETRY, // no height, a row too short or too wide, or a
-                             // frame larger than PA1Q_VIDEO_MAX_BYTES
+    PA1Q_VIDEO_BAD_GEOMETRY, // no height, a row too short or too wide, a
+                             // frame larger than PA1Q_VIDEO_MAX_BYTES, a
+                             // depth other than the 32 the renderer writes,
+                             // or a frame that wraps the address space
     PA1Q_VIDEO_TOO_SMALL,    // the region cannot hold one frame
 };
 

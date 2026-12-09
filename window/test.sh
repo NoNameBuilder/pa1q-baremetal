@@ -22,6 +22,8 @@ mkdir -p "$out"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/video-check" "$here/pa1q_video.c" "$here/video-check.c"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
+    -o "$out/video-depth-check" "$here/pa1q_video.c" "$here/check-video-depth.c"
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/screen-check" "$here/pa1q_screen.c" "$here/check-screen.c"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" -I"$here/../adt" \
     -o "$out/boot-cpu-check" "$here/pa1q_window.c" "$here/check-boot-cpu.c" \
@@ -33,6 +35,7 @@ mkdir -p "$out"
 "$out/window-check"
 "$out/map-check"
 "$out/video-check"
+"$out/video-depth-check"
 "$out/screen-check"
 "$out/boot-cpu-check"
 "$out/live-soc-check"
@@ -50,6 +53,8 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/video-check-san" "$here/pa1q_video.c" "$here/video-check.c"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
+        -o "$out/video-depth-check-san" "$here/pa1q_video.c" "$here/check-video-depth.c"
+    "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/screen-check-san" "$here/pa1q_screen.c" "$here/check-screen.c"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" -I"$here/../adt" \
         -o "$out/live-soc-check-san" "$here/pa1q_window.c" "$here/check-live-soc.c" \
@@ -60,6 +65,7 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
     "$out/window-check-san"
     "$out/map-check-san"
     "$out/video-check-san"
+    "$out/video-depth-check-san"
     "$out/screen-check-san"
     "$out/live-soc-check-san"
     "$out/boot-cpu-check-san"

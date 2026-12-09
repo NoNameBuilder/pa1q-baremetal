@@ -35,7 +35,8 @@ int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video
     // paint another. No real panel is anywhere near these limits.
     if (!video->width || !video->height ||
         video->width > PA1Q_VIDEO_MAX_DIM ||
-        video->height > PA1Q_VIDEO_MAX_DIM) {
+        video->height > PA1Q_VIDEO_MAX_DIM ||
+        video->depth != PA1Q_PANEL_DEPTH) {
         zero_video(video);
         return PA1Q_VIDEO_BAD_GEOMETRY;
     }
@@ -56,6 +57,13 @@ int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video
         return PA1Q_VIDEO_BAD_GEOMETRY;
     }
     video->bytes = video->row_bytes * video->height;
+    // The frame must not wrap the address space: a base within one frame of
+    // 2^64 would butt against the top while the bytes run past it, and every
+    // later range check (overlap, RAM, memremap) would read the wrapped end.
+    if (video->bytes > ~(uint64_t)0 - video->base) {
+        zero_video(video);
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
 
     // A region read from the tree has a known size: one frame has to fit, or the
     // bar would run off the end of the buffer the bootloader reserved.
