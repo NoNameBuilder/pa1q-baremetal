@@ -1703,11 +1703,24 @@ static int __init pa1q_handoff_init(void)
         p = map + skip;
         pr_info("pa1q: peek %lx+%lu\n", peek, n);
         for (i = 0; i < n; i += 32) {
+            unsigned char raw[32];
             char line[3 * 32 + 1];
+            unsigned long chunk = n - i < 32 ? n - i : 32;
             unsigned long at = 0;
 
-            for (j = 0; j < 32 && i + j < n; j++) {
-                at += sprintf(line + at, "%02x", p[i + j]);
+            // Copy through the fault-recovering accessor, never a plain
+            // dereference: a reserved carveout page can pass every RAM
+            // check above and still abort on the read if the fabric
+            // refuses that slice. A plain load panics the kernel there;
+            // copy_from_kernel_nofault() turns the abort into -EFAULT.
+            if (copy_from_kernel_nofault(raw, p + i, chunk) != 0) {
+                pr_err("pa1q: peek %lx+%lu: read fault at +%lu\n",
+                       peek, n, i);
+                memunmap(map);
+                return -EFAULT;
+            }
+            for (j = 0; j < chunk; j++) {
+                at += sprintf(line + at, "%02x", raw[j]);
             }
             line[at] = '\0';
             pr_info("pa1q: %04lx: %s\n", i, line);
