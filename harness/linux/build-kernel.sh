@@ -35,6 +35,10 @@ if [ -e "$build/.git" ]; then
     git -C "$src" worktree remove --force "$build" 2>/dev/null || rm -rf "$build"
 fi
 rm -rf "$build"
+# If the remove above failed and the rm -rf fallback ran instead, the tree is
+# still registered as a worktree of $src; re-adding the same path then fails
+# with "already registered". Prune clears exactly that stale registration.
+git -C "$src" worktree prune
 git -C "$src" worktree add --detach "$build" HEAD
 cp "$src/.config" "$build/.config"
 
