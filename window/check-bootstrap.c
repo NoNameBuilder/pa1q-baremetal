@@ -19,6 +19,8 @@
 // the wrong kernel.
 #include "pa1q_window.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,6 +277,23 @@ static int check_kernel(const struct build *build, const struct pa1q_kernel *ker
     return 0;
 }
 
+// Operator addresses are hex: refuse the strtoull silent accepts (leading
+// space, minus negation, trailing junk, overflow) instead of modelling a
+// nonsense map. Same parser as check-real.
+static uint64_t parse_addr(const char *text, const char *name) {
+    char *end = 0;
+    uint64_t value;
+
+    errno = 0;
+    value = strtoull(text, &end, 0);
+    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        end == text || *end != '\0' || errno != 0) {
+        fprintf(stderr, "check-bootstrap: %s is not a number: %s\n", name, text);
+        exit(2);
+    }
+    return value;
+}
+
 int main(int argc, char **argv) {
     static uint64_t video[6];
     uint8_t *image;
@@ -303,12 +322,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc >= 5) {
-        ram_start = strtoull(argv[3], 0, 0);
-        ram_end = strtoull(argv[4], 0, 0);
+        ram_start = parse_addr(argv[3], "RAM_START");
+        ram_end = parse_addr(argv[4], "RAM_END");
     }
     if (argc == 7) {
-        fb_pa = strtoull(argv[5], 0, 0);
-        fb_bytes = strtoull(argv[6], 0, 0);
+        fb_pa = parse_addr(argv[5], "FB_PA");
+        fb_bytes = parse_addr(argv[6], "FB_BYTES");
     }
     image = slurp(argv[1], &image_size);
     adt = slurp(argv[2], &adt_size);
@@ -330,6 +349,10 @@ int main(int argc, char **argv) {
     memcpy(excludes, reserved, sizeof(reserved));
     exclude_count = sizeof(reserved) / sizeof(reserved[0]);
     if (fb_pa != 0) {
+        if (fb_bytes > ~0ull - fb_pa) {
+            fprintf(stderr, "check-bootstrap: FB_PA+FB_BYTES wraps\n");
+            return 2;
+        }
         excludes[exclude_count].start = fb_pa;
         excludes[exclude_count].end = fb_pa + fb_bytes;
         exclude_count++;
