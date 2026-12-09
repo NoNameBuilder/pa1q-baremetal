@@ -158,6 +158,12 @@ width=$(decimal "$width")
 height=$(decimal "$height")
 depth=$(decimal "$depth")
 wait=$(decimal "$wait")
+# The reboot-wait loop compares against WAIT in `[`: more digits than int64
+# holds makes that test error out (rc 2, false), so the loop is skipped and a
+# jumped run reports "did not reboot" with no readback. Five digits is ~27 h,
+# far past any reboot wait.
+[ "${#wait}" -gt 5 ] &&
+    { echo "run: WAIT must be at most five digits" >&2; exit 2; }
 [ -n "${FB_PID:-}" ] && FB_PID=$(decimal "$FB_PID")
 case "$su" in
 ''|*[!A-Za-z0-9/._-]*) echo "run: SU must be a bare command: $su" >&2; exit 2 ;;

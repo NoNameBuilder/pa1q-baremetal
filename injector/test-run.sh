@@ -251,6 +251,22 @@ else
     echo "run-test: pass: --screen with bare-hex FB refused"
 fi
 
+# A WAIT with more digits than int64 makes the reboot-wait loop's `[` test
+# error out (rc 2, false), so after a real jump the loop never ran and the
+# readback was skipped as "did not reboot". Refuse it at the parser instead.
+wait_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=99999999999999999999 \
+    "$here/run.sh" --plan >"$work/wait.log" 2>&1 || wait_rc=$?
+if [ "$wait_rc" -ne 2 ] || ! grep -qF "WAIT must be at most five digits" "$work/wait.log"; then
+    echo "run-test: FAIL: huge WAIT gave rc=$wait_rc (want 2 with the WAIT bound)" >&2
+    sed -n '1,10p' "$work/wait.log" >&2
+    fail=1
+else
+    echo "run-test: pass: huge WAIT refused"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "run-test: pass"
