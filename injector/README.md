@@ -379,6 +379,16 @@ next jump, so `run.sh` fetches it before anything else. The screen needs 630 px 
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
 
+The panel is command-mode (the bootloader leaves DSI in CMD_MODE_EN with
+the DMA trigger on software), and INTF_1's tear-check autorefresh resends
+the scanned buffer every frame while it stays enabled -- the board args
+set no `pagani-te-ar-off`, and XNU's CPU display path writes buffer 0
+with no flush. BootProgress paint therefore becomes visible with no
+latch step exactly when `fb` is the buffer the pipes already scan
+(`FB_PID`/`FB_VA` live scanout); paint into the spare `FB` is proof by
+peek only, never by eye. `--kick` (PREPARE/FLUSH/START before the jump)
+covers the module's own bar frame the same way.
+
 The two channels are exclusive. With a framebuffer, `boot_progress_panic()`
 paints the panic and halts (or the hypervisor watchdog resets), so XNU never
 runs `SavePanicInfo` and the embedded log stays empty; `run.sh` therefore
