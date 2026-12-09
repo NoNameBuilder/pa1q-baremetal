@@ -2445,7 +2445,8 @@ static int __init pa1q_handoff_init(void)
             // Linux instead, with interrupts on, so dmesg explains it.
             pr_err("pa1q: framebuffer %lx is not mappable: halted before the jump\n",
                    (unsigned long)fb_pa);
-            halt();
+            status = -ENOMEM;
+            goto out;
         }
         pa1q_screen_begin(&screen, fb_va, fb_row, fb_height, fb_ram,
                           &screen_font);
