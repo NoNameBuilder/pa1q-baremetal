@@ -112,6 +112,11 @@ int main(void)
     check(n > 0, "formatting with a spaced cmdline", NULL);
     check(strstr(params, " cmdline=\"-v pagani-ramoops=1\" ") != NULL,
           "a spaced cmdline is not quoted", params);
+    p.cmdline = "-v\nserial=0";
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0, "formatting with a newline cmdline", NULL);
+    check(strstr(params, " cmdline=\"-v\nserial=0\" ") != NULL,
+          "a newline cmdline is not quoted", params);
     p.cmdline = "a\"b";
     check(handoff_params_format(params, sizeof params, &p) < 0,
           "a quote in the cmdline is accepted", NULL);

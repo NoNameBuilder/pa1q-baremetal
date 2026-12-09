@@ -79,7 +79,10 @@ static int handoff_cmdline_token(char *out, size_t size, const char *cmdline)
     if (length > PA1Q_CMDLINE_BYTES || strchr(cmdline, '"') != NULL) {
         return -1;
     }
-    if (strpbrk(cmdline, " \t") != NULL) {
+    /* next_arg splits on any isspace, not just blank/tab: a newline that
+     * went unquoted would end the token early and leak the rest of the
+     * boot-args as further module parameters. */
+    if (strpbrk(cmdline, " \t\n\v\f\r") != NULL) {
         int n = snprintf(out, size, "\"%s\"", cmdline);
 
         return (n < 0 || (size_t)n >= size) ? -1 : 0;
