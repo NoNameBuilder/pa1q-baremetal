@@ -1752,8 +1752,10 @@ static int __init pa1q_handoff_init(void)
         return -EINVAL;
     }
 #endif
-    if ((kln_idmap || kln_clean) &&
+    if ((kln_idmap || kln_clean || kln_font) &&
         !(kln_idmap && kln_clean)) {
+        // A font on its own is not a replay: without the pair the kprobe
+        // path below would silently overwrite it with its own lookup.
         pr_err("pa1q: incomplete --kln-* replay; pass idmap and clean\n");
         return -EINVAL;
     }
