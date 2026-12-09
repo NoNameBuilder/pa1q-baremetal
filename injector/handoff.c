@@ -1709,10 +1709,10 @@ static int __init pa1q_handoff_init(void)
             unsigned long at = 0;
 
             // Copy through the fault-recovering accessor, never a plain
-            // dereference: a reserved carveout page can pass every RAM
-            // check above and still abort on the read if the fabric
-            // refuses that slice. A plain load panics the kernel there;
-            // copy_from_kernel_nofault() turns the abort into -EFAULT.
+            // dereference: it turns a translation fault on this read into
+            // -EFAULT instead of a kernel panic. It does not cover a
+            // synchronous external abort (SError) from a fabric-refused
+            // slice; no module accessor recovers that class.
             if (copy_from_kernel_nofault(raw, p + i, chunk) != 0) {
                 pr_err("pa1q: peek %lx+%lu: read fault at +%lu\n",
                        peek, n, i);
