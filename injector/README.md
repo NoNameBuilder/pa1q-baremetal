@@ -386,7 +386,12 @@ there. Never peek the placeholder on the phone. The allocation is
 deterministic (top-down memblock, fixed node order), so the same address
 comes back on the next boot of the same firmware -- which is what lets a
 post-jump fetch find the log XNU wrote. Neither channel survives the
-next jump, so `run.sh` fetches it before anything else. The screen needs 630 px to reach the
+next jump, so `run.sh` fetches it before anything else. Nothing else
+writes this region under the board args: Pagani's own RamoopsLog stays
+off without `pagani-ramoops=1` (its headless panic path then records
+nothing itself and returns), so the standard embedded-panic save into
+pram is the only writer -- do not add `pagani-ramoops` to a headless
+run's args without rethinking the mailbox placement. The screen needs 630 px to reach the
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
 
