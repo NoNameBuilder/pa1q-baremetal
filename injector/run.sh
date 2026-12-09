@@ -265,7 +265,7 @@ fi
 # --screen does not fetch, so the panel is what it is about. The hypervisor
 # watchdog still resets the phone about 25 s after the jump; WDT=1 disables it
 # before the branch (the Gunyah SMC) if the screen has to stay longer.
-wdt=${WDT:-0}
+wdt=$(decimal "${WDT:-0}")
 
 # A command-mode panel keeps the frame the display driver latched until the
 # DPU pipes are flushed for the new one. --screen paints the live scanout and

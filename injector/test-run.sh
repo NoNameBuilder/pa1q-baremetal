@@ -267,6 +267,21 @@ else
     echo "run-test: pass: huge WAIT refused"
 fi
 
+# WDT is passed on like every other decimal: a leading zero must not reach
+# pa1qgo, where an octal-reading parser would turn 08 into an error or 0.
+wdt_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 WDT=08 \
+    "$here/run.sh" --plan >"$work/wdt.log" 2>&1 || wdt_rc=$?
+if [ "$wdt_rc" -ne 0 ] || ! grep -qF -- "--wdt 8" "$work/wdt.log"; then
+    echo "run-test: FAIL: WDT=08 gave rc=$wdt_rc (want --wdt 8 in the plan)" >&2
+    sed -n '1,10p' "$work/wdt.log" >&2
+    fail=1
+else
+    echo "run-test: pass: WDT leading zero stripped"
+fi
+
 # KLN rides inside the su -c string the device shell re-parses, and grep
 # validates one line at a time: a KLN whose first line is a well-formed pair
 # but which carries a second line passes the regex and puts a newline -- a
