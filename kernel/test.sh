@@ -9,6 +9,9 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-command -v python3 >/dev/null 2>&1 || { echo "prepare: skipped (no python3)"; exit 0; }
+# Not a skip: prepare.py is a production step needing python3, and this is
+# an unconditional host test in test-all.sh (payload/test.sh fails the same
+# way without its cc). Missing python3 here must read red, not green.
+command -v python3 >/dev/null 2>&1 || { echo "prepare: missing python3" >&2; exit 1; }
 
 python3 "$here/test-prepare.py"
