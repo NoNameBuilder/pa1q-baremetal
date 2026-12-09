@@ -55,6 +55,22 @@ if grep -qx "/device-tree/cpus/cpu8" "$out/pa1q.paths"; then
     exit 1
 fi
 
+# parse_size refuses a leading space and a minus sign at the parser: strtoull
+# used to skip the space (rc 0) and negate "-1" to 2^64-1 (refused later by
+# the builder, rc 1). Both must now fail as a bad --memory, rc 2.
+for bad in " 0x10000000" "-1"; do
+    if "$out/adtgen" --output "$out/neg.adt" --memory "$bad" 2>"$out/neg.err"; then
+        echo "adt: FAIL: adtgen accepted --memory '$bad'" >&2
+        exit 1
+    else
+        rc=$?
+    fi
+    [ "$rc" = 2 ] || { echo "adt: FAIL: --memory '$bad' gave rc $rc, not 2" >&2; exit 1; }
+    grep -qx "adtgen: bad --memory" "$out/neg.err" ||
+        { echo "adt: FAIL: --memory '$bad' was not refused at the parser" >&2; exit 1; }
+done
+echo "adt: pass: a leading-space or negative --memory is refused at the parser"
+
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
 # marks the core it runs on as the boot CPU before the branch.

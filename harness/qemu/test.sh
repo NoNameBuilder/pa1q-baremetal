@@ -74,6 +74,20 @@ if "$out/virt-dt" --output "$out/beyond.adt" --memory 0x10000000 --dram-size 0x2
 fi
 echo "qemu-load: pass: a panic region past the DRAM top is refused"
 
+# parse_size refuses a leading space, and --cpus goes through it too: a
+# space-prefixed size used to parse because strtoull skips the space, so a
+# typoed harness argument silently named the same machine by luck instead of
+# failing. "-1" negated to 2^64-1 the same way.
+if "$out/virt-dt" --output "$out/neg.adt" --memory " 0x10000000" 2>/dev/null; then
+    echo "qemu-load: FAIL: virt-dt accepted a leading-space --memory" >&2
+    exit 1
+fi
+if "$out/virt-dt" --output "$out/neg.adt" --cpus " 8" 2>/dev/null; then
+    echo "qemu-load: FAIL: virt-dt accepted a leading-space --cpus" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a leading-space size is refused at the parser"
+
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
 window_base=0x60000000

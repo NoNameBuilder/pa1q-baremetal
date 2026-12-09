@@ -14,6 +14,7 @@
 //           [--cpus 1] [--seed HEX128]
 //
 // The seed defaults to 00..3f so a failing run is reproducible.
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,12 @@ static int parse_seed(const char *text, uint8_t *seed) {
 static int parse_size(const char *text, uint64_t *value) {
     char *end = NULL;
 
+    // strtoull skips leading space and negates a leading '-': " 8" and "-1"
+    // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
+    // the parser, like pa1qgo's number() does.
+    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+        return -1;
+    }
     errno = 0;
     *value = strtoull(text, &end, 0);
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
@@ -95,9 +102,9 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else if (strcmp(argv[index], "--cpus") == 0 && index + 1 < argc) {
-            char *end = NULL;
-            unsigned long value = strtoul(argv[++index], &end, 0);
-            if (end == argv[index] || *end != 0 || value == 0 || value > 32) {
+            uint64_t value;
+
+            if (parse_size(argv[++index], &value) != 0 || value == 0 || value > 32) {
                 fprintf(stderr, "virt-dt: bad --cpus\n");
                 return 2;
             }

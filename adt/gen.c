@@ -5,6 +5,7 @@
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,12 @@ static int parse_seed(const char *text, uint8_t *seed) {
 static int parse_size(const char *text, uint64_t *value) {
     char *end = NULL;
 
+    // strtoull skips leading space and negates a leading '-': " 8" and "-1"
+    // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
+    // the parser, like pa1qgo's number() does.
+    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+        return -1;
+    }
     errno = 0;
     *value = strtoull(text, &end, 0);
     return errno == 0 && end != text && *end == 0 ? 0 : -1;

@@ -6,6 +6,7 @@
 // produced to OUTDIR/window.bin (loaded at WINDOW_BASE by QEMU), and writes
 // OUTDIR/layout.env with the addresses the EL1 entry fixture needs. No phone,
 // no kernel headers: this is the injector's own arithmetic on the host.
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,12 @@ static uint8_t *read_file(const char *path, uint64_t *size) {
 static int parse_size(const char *text, uint64_t *value) {
     char *end = NULL;
 
+    // strtoull skips leading space and negates a leading '-': " 8" and "-1"
+    // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
+    // the parser, like pa1qgo's number() does.
+    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+        return -1;
+    }
     errno = 0;
     *value = strtoull(text, &end, 0);
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
