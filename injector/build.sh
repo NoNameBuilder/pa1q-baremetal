@@ -49,7 +49,11 @@ fi
 
 "$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"
 
-cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
+# Same-file copy would fail outright; the tree's own Module.symvers is
+# already where modpost reads it.
+if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
+    cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
+fi
 make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
      CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules
 
