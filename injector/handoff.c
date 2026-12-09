@@ -337,12 +337,6 @@ static int idmap_page_builtin(struct trans_pgd_info *info, phys_addr_t *ttbr0,
     return 0;
 }
 
-// The bootloader leaves the panel showing its own splash in a reserved region
-// it adds to the tree -- the node the vendor's display driver maps for
-// continuous splash. It is not in the static DTBs (the bootloader patches it
-// in), so ask the live tree rather than carry an address that would be wrong
-// on another build. The node's name and label have not stayed the same: this
-// firmware names it "splash_region" and labels it "cont_splash_region", so
 // The live /cpus children carry the firmware's own "reg" values: the affinity
 // MPIDR_EL1 holds on each core and the value PSCI takes to start one. A tree
 // built on the host numbers the cores 0..N-1 instead, so XNU's secondary
@@ -530,6 +524,12 @@ static int live_soc_from_dt(struct pa1q_adt_live_soc *out)
     return found ? 0 : -ENOENT;
 }
 
+// The bootloader leaves the panel showing its own splash in a reserved region
+// it adds to the tree -- the node the vendor's display driver maps for
+// continuous splash. It is not in the static DTBs (the bootloader patches it
+// in), so ask the live tree rather than carry an address that would be wrong
+// on another build. The node's name and label have not stayed the same: this
+// firmware names it "splash_region" and labels it "cont_splash_region", so
 // match either, by name or by the label the display driver looks for.
 static int find_splash(uint64_t *pa, uint64_t *size)
 {
