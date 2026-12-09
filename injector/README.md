@@ -411,7 +411,10 @@ that reboot either: `abl.elf`'s LinuxLoader never names ramoops, and its
 `/reserved-memory` code only reads `reg` of `no-map` children to compute
 RAM partitions and patches splash/demura `reg` properties -- the pstore
 page zap is the only contents rewrite, which the one-page offset already
-avoids. Neither channel survives the
+avoids. The DXE stage before it (`uefi_a`, three nested FV layers, 187
+files) has no ramoops/pstore/scrub strings at all once decompressed, and
+its driver list has no memory-init scrubber; the ramoops address is a
+memblock allocation ABL's DT creates after DXE has run. Neither channel survives the
 next jump, so `run.sh` fetches it before anything else. Nothing else
 writes this region under the board args: Pagani's own RamoopsLog stays
 off without `pagani-ramoops=1` (its headless panic path then records
