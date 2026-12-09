@@ -6,7 +6,7 @@
  * Mach-O, the Apple tree and (optionally) the trust cache and ramdisk from the
  * loader's address space, takes the memory it is about to overwrite away from
  * the page allocator, lays the window out with the same code the host tests
- * run, powers every other CPU off (the forked kexec machine_shutdown),
+ * run, with every other CPU already powered off by the loader (sysfs),
  * cleans what it wrote, and enters the stub at its
  * physical address with an identity mapping for the one page the stub itself
  * occupies.
@@ -42,8 +42,8 @@
  *                                  contiguous PFN run. Both are required
  *                                  together, and they are exclusive with fb=.
  *   cmdline="..."                  boot-args (default "-v")
- *   go=1                           power the other CPUs off (the forked
- *                                  machine_shutdown below) and enter the stub
+ *   go=1                           verify the loader powered the other CPUs
+ *                                  off (sysfs), and enter the stub
  *   bar=1                          paint the fb= region and return; no window,
  *                                  no CPU parked, no jump. This is the scanout
  *                                  test that needs no reboot: if the panel
@@ -58,7 +58,6 @@
 #include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
-#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
@@ -1480,100 +1479,14 @@ static void halt(void)
     }
 }
 
-// Forked kexec, machine_shutdown() half (arch/arm64/kernel/process.c:91 calls
-// smp_shutdown_nonboot_cpus(), kernel/cpu.c:1526, which cpu_down()s every
-// secondary and BUG_ONs if one survives). A module cannot call that: it is
-// not exported, and its BUG_ON would panic the phone on the one failure this
-// path must survive. remove_cpu() is the exported half of the same path
-// (kernel/cpu.c:1514, EXPORT_SYMBOL_GPL): device_offline -> cpu_down ->
-// migrate tasks and IRQs off the dying CPU -> cpu_die -> PSCI CPU_OFF, so
-// the core is really OFF when it returns, which is the state XNU's PSCI
-// CPU_ON bring-up requires (ArmCpu::startCPU). A spin park is not a
-// substitute: smp_send_stop() leaves the core ON in cpu_park_loop, still
-// executing this image's memory, and CPU_ON answers ALREADY_ON.
-//
-// Failure is a refusal, not a fallback: offlined CPUs are put back with
-// add_cpu(), this task's affinity is restored, and the caller returns the
-// error with Linux still running uni-processor. CONFIG_HOTPLUG_CPU=n makes
-// remove_cpu() return -EPERM (include/linux/cpu.h), which lands here too.
-static unsigned int kexec_offlined[NR_CPUS];
-static int kexec_offlined_count;
-
-static int kexec_shutdown_cpus(void)
-{
-    unsigned int primary = 0;
-    unsigned int cpu;
-    int status = 0;
-    int tries;
-
-    kexec_offlined_count = 0;
-    if (!cpu_online(0)) {
-        primary = cpumask_first(cpu_online_mask);
-    }
-    if (primary >= nr_cpu_ids) {
-        return -ENODEV;
-    }
-    // migrate_to_reboot_cpu() (kernel/reboot.c:232), trimmed to what a
-    // returning caller needs: pin to the boot CPU, then migrate for real.
-    // set_cpus_allowed_ptr() only records the mask; the move happens when
-    // this task next reschedules, hence the bounded cond_resched() loop.
-    current->flags |= PF_NO_SETAFFINITY;
-    status = set_cpus_allowed_ptr(current, cpumask_of(primary));
-    if (status) {
-        goto restore_affinity;
-    }
-    for (tries = 0; tries < 1000 && smp_processor_id() != (int)primary;
-         tries++) {
-        cond_resched();
-    }
-    if (smp_processor_id() != (int)primary) {
-        pr_err("pa1q: cannot migrate to cpu %u (stuck on %d)\n", primary,
-               (int)smp_processor_id());
-        status = -EBUSY;
-        goto restore_affinity;
-    }
-    for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
-        if (cpu == primary || !cpu_online(cpu)) {
-            continue;
-        }
-        status = remove_cpu(cpu);
-        if (status) {
-            pr_err("pa1q: cannot power off cpu %u (%d); refusing the jump\n",
-                   cpu, status);
-            goto online_again;
-        }
-        kexec_offlined[kexec_offlined_count++] = cpu;
-    }
-    if (num_online_cpus() != 1) {
-        pr_err("pa1q: %d CPUs still online after the shutdown; refusing\n",
-               num_online_cpus());
-        status = -EBUSY;
-        goto online_again;
-    }
-    // smp_shutdown_nonboot_cpus() tail: nobody may online a CPU behind the
-    // branch. Never re-enabled on the success path; Linux is gone. ponytail:
-    // no cpu_hotplug_enable on abort paths exists below because the disable
-    // is last, after every fallible step.
-    cpu_hotplug_disable();
-    pr_info("pa1q: kexec shutdown: cpu %u online, %d powered off (PSCI CPU_OFF)\n",
-            primary, kexec_offlined_count);
-    return 0;
-
-online_again:
-    while (kexec_offlined_count > 0) {
-        unsigned int off = kexec_offlined[--kexec_offlined_count];
-        int ret = add_cpu(off);
-
-        if (ret) {
-            pr_warn("pa1q: could not bring cpu %u back online (%d)\n", off,
-                    ret);
-        }
-    }
-restore_affinity:
-    current->flags &= ~PF_NO_SETAFFINITY;
-    set_cpus_allowed_ptr(current, cpu_possible_mask);
-    return status;
-}
+// Secondaries are powered off by the loader before this module loads
+// (go.c writes sysfs online=0: device_offline -> cpu_down -> PSCI CPU_OFF,
+// the machine_shutdown() path, kernel/cpu.c). All this module does about
+// CPUs is refuse the jump unless exactly one is online (below), then
+// cpu_hotplug_disable() at the one-way door so nothing onlines a core
+// behind the branch. A spin park is not a substitute: smp_send_stop()
+// leaves the core ON in cpu_park_loop executing this image's memory, and
+// XNU's PSCI CPU_ON answers ALREADY_ON.
 
 // dcache_clean_inval_poc() is an assembly alias (SYM_FUNC_ALIAS, not
 // SYM_TYPED_FUNC_START) with no kCFI type preamble. Calling it through the
@@ -1741,6 +1654,7 @@ static int __init pa1q_handoff_init(void)
     uint64_t x4 = 0;
     // Set before the kexec shutdown: the post-shutdown path must not call into OF.
     int disable_wdt = 0;
+    int hotplug_off = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
     int status;
@@ -2692,10 +2606,10 @@ static int __init pa1q_handoff_init(void)
     } else {
         disable_wdt = 1;
     }
-    // Forked kexec, machine_shutdown() + machine_kexec() entry
-    // (kernel/kexec_core.c:1270 calls machine_shutdown() then
-    // machine_kexec()). The phone kernel has CONFIG_KEXEC=n, so no syscall
-    // exists to fork from userspace with; the module is the kexec. EL1 only,
+    // Forked kexec entry (kernel/kexec_core.c:1270 calls machine_shutdown()
+    // then machine_kexec()). The phone kernel has CONFIG_KEXEC=n, so no
+    // syscall exists; shutdown is the loader's sysfs writes above, checked
+    // here. EL1 only,
     // like the reference loader's DarwinEnter: at EL2 the TTBR0_EL1 swap in
     // enter.S would not be the translation regime executing this code, so
     // refuse here, while refusing is still possible.
@@ -2715,10 +2629,19 @@ static int __init pa1q_handoff_init(void)
     // which the window is not, because it was free System RAM when it was
     // claimed. Resetting those controllers from a module would take locks
     // the machinery below may need; the XNU drivers reset them instead.
-    status = kexec_shutdown_cpus();
-    if (status) {
+    if (num_online_cpus() != 1) {
+        pr_err("pa1q: %d CPUs online; the loader must power the others off first\n",
+               num_online_cpus());
+        status = -EBUSY;
         goto out;
     }
+    // One-way door, taken while IRQs are still on: cpu_hotplug_disable()
+    // takes cpu_maps_update_lock (a mutex), and close it now so nothing
+    // onlines a core between the check above and the branch. Reversed in
+    // out: if the jump is refused below; the loader then puts the cores
+    // back through sysfs, which cpu_up() refuses while this is held.
+    cpu_hotplug_disable();
+    hotplug_off = 1;
     local_irq_disable();
     // From here an IRQ, FIQ or SError has no CPU that can handle it: the
     // vectors live in the Linux image this jump is about to replace, and the
@@ -2791,6 +2714,9 @@ static int __init pa1q_handoff_init(void)
     halt();
 
 out:
+    if (hotplug_off) {
+        cpu_hotplug_enable();
+    }
     pa1q_dpu_close();
     // Every error exit before the branch must put back what it mapped or
     // allocated; the go path only reaches here when the jump is refused.

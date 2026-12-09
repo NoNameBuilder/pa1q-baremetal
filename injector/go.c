@@ -14,7 +14,9 @@
  * addresses and every check, and unloads. Nothing is written over live RAM and
  * no CPU is parked.
  *
- * --go: the module parks the other CPUs, writes the window, and branches to
+ * --go: this loader powers the other CPUs off through sysfs (the kernel's
+ * own device_offline -> cpu_down -> PSCI CPU_OFF path), the module verifies
+ * one CPU is left and refuses otherwise, writes the window, and branches to
  * the stub. The phone is XNU's from that point; only a reboot comes back.
  *
  * The loader does not exec: a module's init runs in the process that called
@@ -36,6 +38,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sched.h>
 
 #include "go_img.h"
 #include "params.h"
@@ -409,6 +412,132 @@ static void read_kallsyms(struct handoff_params *p)
     }
 }
 
+// Power off every CPU but the first online one, through the kernel's own
+// sysfs hotplug interface: drivers/base/core.c online_store() is
+// device_offline(), i.e. remove_cpu()'s path (device_offline -> cpu_down ->
+// migrate tasks/IRQs -> PSCI CPU_OFF), with the result returned to this
+// process instead of BUG_ON inside the module. This process is pinned to
+// the surviving CPU first, so the writes never run on a CPU going away.
+// A failure puts back every CPU this call took down and refuses the load;
+// the module independently refuses the jump unless exactly one CPU is
+// online, so a loader that skipped this (direct insmod) cannot jump either.
+#define PA1Q_CPU_DIR "/sys/devices/system/cpu"
+#define PA1Q_MAX_CPU 64
+static unsigned int offlined_cpus[PA1Q_MAX_CPU];
+static int offlined_count;
+
+static int cpu_set_online(unsigned int cpu, int on)
+{
+    char path[64];
+    char value[2] = {on ? '1' : '0', '\0'};
+    int fd;
+
+    snprintf(path, sizeof path, PA1Q_CPU_DIR "/cpu%u/online", cpu);
+    fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    if (write(fd, value, 1) != 1) {
+        int error = errno;
+
+        close(fd);
+        return -error;
+    }
+    close(fd);
+    return 0;
+}
+
+static void online_restore(void)
+{
+    while (offlined_count > 0) {
+        unsigned int cpu = offlined_cpus[--offlined_count];
+        int status = cpu_set_online(cpu, 1);
+
+        if (status) {
+            fprintf(stderr, "pa1qgo: could not bring cpu%u back (%s)\n", cpu,
+                    strerror(-status));
+        }
+    }
+}
+
+static int offline_others(void)
+{
+    char path[sizeof PA1Q_CPU_DIR + 32];
+    char online[64];
+    unsigned int primary;
+    unsigned int cpu;
+    cpu_set_t set;
+    FILE *file;
+    size_t length;
+    int status;
+
+    snprintf(path, sizeof path, PA1Q_CPU_DIR "/online");
+    file = fopen(path, "r");
+    if (!file) {
+        fprintf(stderr, "pa1qgo: cannot read %s: %s (sysfs mounted?)\n", path,
+                strerror(errno));
+        return -1;
+    }
+    length = fread(online, 1, sizeof online - 1, file);
+    fclose(file);
+    online[length] = '\0';
+    if (sscanf(online, "%u", &primary) != 1) {
+        fprintf(stderr, "pa1qgo: cannot parse %s (%s)\n", path, online);
+        return -1;
+    }
+    CPU_ZERO(&set);
+    CPU_SET(primary, &set);
+    if (sched_setaffinity(0, sizeof set, &set) != 0) {
+        fprintf(stderr, "pa1qgo: cannot pin to cpu%u: %s\n", primary,
+                strerror(errno));
+        return -1;
+    }
+    for (cpu = 0; cpu < PA1Q_MAX_CPU; cpu++) {
+        char one[4] = {0};
+        int fd;
+
+        if (cpu == primary) {
+            continue;
+        }
+        snprintf(path, sizeof path, PA1Q_CPU_DIR "/cpu%u/online", cpu);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue; /* no such CPU */
+        }
+        if (read(fd, one, sizeof one - 1) > 0 && one[0] == '0') {
+            close(fd);
+            continue; /* already off; not ours to bring back */
+        }
+        close(fd);
+        status = cpu_set_online(cpu, 0);
+        if (status) {
+            fprintf(stderr, "pa1qgo: cannot power off cpu%u: %s\n", cpu,
+                    strerror(-status));
+            online_restore();
+            return -1;
+        }
+        offlined_cpus[offlined_count++] = cpu;
+        printf("pa1qgo: cpu%u off\n", cpu);
+    }
+    {
+        char want[16];
+
+        snprintf(want, sizeof want, "%u\n", primary);
+        file = fopen(PA1Q_CPU_DIR "/online", "r");
+        length = file ? fread(online, 1, sizeof online - 1, file) : 0;
+        if (file) {
+            fclose(file);
+        }
+        online[length] = '\0';
+        if (strcmp(online, want) != 0) {
+            fprintf(stderr, "pa1qgo: still online: %s (want %s)", online, want);
+            online_restore();
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     // The device can go away mid-load (a kernel oops, a watchdog, a reboot),
@@ -593,6 +722,10 @@ int main(int argc, char **argv)
            adt.len, go ? ", ARMED" : bar ? ", bar only" : ", dry run");
     fflush(stdout);
 
+    if (go && offline_others() != 0) {
+        fprintf(stderr, "pa1qgo: CPUs not powered off; refusing the jump\n");
+        return 1;
+    }
     meminfo("memory before:");
     for (attempt = 0; attempt < 3; attempt++) {
         if (attempt != 0) {
@@ -609,6 +742,7 @@ int main(int argc, char **argv)
             // handed off; reporting success here would hide a failed jump.
             if (go) {
                 fprintf(stderr, "pa1qgo: the module returned instead of jumping\n");
+                online_restore();
                 return 1;
             }
             printf("pa1qgo: module loaded; see dmesg, then rmmod it\n");
@@ -628,5 +762,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "pa1qgo: not root; run this under su\n");
         }
     }
+    online_restore();
     return 1;
 }

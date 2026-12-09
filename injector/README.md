@@ -103,11 +103,11 @@ the phone was 14,328 bytes, sha256
 6. Without `go=1`, give the range and the stack back, print the addresses and
    unload. With `go=1`: build the identity map (`trans_pgd_idmap_page`), map
    the framebuffer if there is one, lay the window out again into the real
-   range, then forked-kexec `machine_shutdown`: migrate to the boot CPU and
-   power every other CPU off with `remove_cpu()` (PSCI `CPU_OFF` — a failure
-   puts them back and refuses), mask interrupts at the GIC, copy the stub to
-   the last page of the claim, clean to the point of coherency, and call
-   `pa1q_enter`.
+   range, verify the loader already powered every other CPU off through sysfs
+   (`online=0` → `device_offline` → PSCI `CPU_OFF`; a failure there puts
+   them back and refuses before the load), mask this CPU's GIC interface,
+   copy the stub to the last page of the claim, clean to the point of
+   coherency, and call `pa1q_enter`.
 
 The go path fills the whole panel at each step and writes the log over it: red
 when the framebuffer is mapped, orange after the window layout, yellow after
@@ -237,7 +237,7 @@ reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
 always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
 only the core it was entered on, which is the deliberate first-boot order. Add
 the switches when SMP is wanted. The other cores are powered off by the
-forked-kexec shutdown (`remove_cpu()` → PSCI `CPU_OFF`), not parked:
+powered off by the loader via sysfs (`device_offline` → PSCI `CPU_OFF`), not parked:
 `CPU_ON` on a spinning parked core would come back `ALREADY_ON`.
 
 ### Live platform values
