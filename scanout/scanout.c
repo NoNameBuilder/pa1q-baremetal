@@ -1197,6 +1197,12 @@ static enum page_report report_pages(void *base, size_t bytes, uint64_t *pa_out)
         if (!pfn) {
             continue;
         }
+        /* pfn is a 55-bit field; past 2^52 the byte address wraps and a
+         * wrapped first page would suggest a --fb base that names nothing.
+         * Count such a page not visible: contiguity stays unproven. */
+        if (pfn > UINT64_MAX / PAGE_BYTES) {
+            continue;
+        }
         pa = pfn * PAGE_BYTES;
         visible++;
         if (!first) {
@@ -1348,7 +1354,16 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
     pitch = align_up(width * 4, 256);
     int heap_fd;
 
-    snprintf(path, sizeof path, "%s/%s", heap_dir(), heap);
+    {
+        int written = snprintf(path, sizeof path, "%s/%s", heap_dir(), heap);
+
+        /* A truncated heap name could open a different (or directory) path
+         * than the caller named; refuse instead of aiming at a prefix. */
+        if (written < 0 || (size_t)written >= sizeof path) {
+            fprintf(stderr, "pa1qscan: heap path too long\n");
+            return -1;
+        }
+    }
     heap_fd = open(path, O_RDONLY | O_CLOEXEC);
     if (heap_fd < 0) {
         fprintf(stderr, "pa1qscan: %s: %s\n", path, strerror(errno));
