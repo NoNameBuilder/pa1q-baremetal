@@ -83,7 +83,7 @@ if [ -z "${ADT:-}" ]; then
     adt_stale=0
     [ -f "$adt" ] || adt_stale=1
     if [ "$adt_stale" = 0 ]; then
-        for src in "$root"/adt/adt.c "$root"/adt/pa1q_adt.c "$root"/adt/gen.c \
+        for src in "$here/run.sh" "$root"/adt/adt.c "$root"/adt/pa1q_adt.c "$root"/adt/gen.c \
                    "$root"/adt/*.h "$root"/window/pa1q_window.c \
                    "$root"/window/pa1q_window.h; do
             [ "$src" -nt "$adt" ] && adt_stale=1
