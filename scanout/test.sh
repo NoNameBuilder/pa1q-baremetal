@@ -490,11 +490,17 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
         --seconds 0
     san_run sanbad FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
         --paint 0000ff --plan-file "$out/badmode.txt"
+    san_run sanmany FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous --
+    san_run sanplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --planes
     check sanquery "panel connector 68 on crtc 203" "asan: query runs clean"
     check sanplan "plan written" "asan: plan write runs clean"
     check sanpaint "painted 0000ff into fb 501" "asan: replay runs clean"
     check sanbad "not a plan file" "asan: a truncated plan is rejected"
+    check sanmany "too many resources" "asan: an oversized second GETRESOURCES is refused"
+    check sanplanes "GETPLANERESOURCES: Argument list too long" "asan: an oversized second GETPLANERESOURCES is refused"
     check_absent sanquery "AddressSanitizer" "asan: no report in the query"
+    check_absent sanmany "AddressSanitizer" "asan: no report in the oversized query"
+    check_absent sanplanes "AddressSanitizer" "asan: no report in the oversized plane list"
     check_absent sanpaint "runtime error" "asan: no UBSan report in the replay"
 else
     echo "scanout: sanitizers skipped (no ASan/UBSan runtime)"
