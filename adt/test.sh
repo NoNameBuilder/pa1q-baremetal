@@ -105,6 +105,9 @@ for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 64 100 200 \
         exit 1
     fi
 done
-echo "adt: pass: every truncated prefix is rejected"
+echo "adt: pass: sampled truncated prefixes are rejected"
+# The same claim at every length, in-process (the loop above is the CLI path
+# at sampled lengths only).
+"$parse_check" --truncate "$out/pa1q.adt"
 
 echo "adt: pass"

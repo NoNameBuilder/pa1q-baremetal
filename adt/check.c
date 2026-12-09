@@ -3,6 +3,7 @@
 //
 //   adt-check                 run every check
 //   adt-check --parse FILE    decode FILE and print its paths
+//   adt-check --truncate FILE require every proper prefix of FILE to fail
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -559,15 +560,63 @@ static int reg_file(const char *path, const char *node_path) {
     return status;
 }
 
+// Feed the strict decoder every proper prefix of FILE, in-process. A prefix
+// shorter than the whole tree must always lose: parse() demands the walk end
+// exactly at the buffer end with every counted child present, so no cut can
+// satisfy it. Under the sanitizer build an over-read at any length is a hard
+// failure instead of a kernel oops on the phone.
+static int truncate_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    uint8_t *buffer;
+    long length;
+    struct tree tree;
+
+    if (file == NULL) { perror(path); return 1; }
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        fclose(file);
+        return 1;
+    }
+    buffer = malloc(length > 0 ? (size_t)length : 1);
+    if (buffer == NULL ||
+        fread(buffer, 1, (size_t)length, file) != (size_t)length) {
+        perror(path);
+        fclose(file);
+        free(buffer);
+        return 1;
+    }
+    fclose(file);
+    if (parse(buffer, (uint64_t)length, &tree) != 0) {
+        fprintf(stderr, "%s: not a flat device tree\n", path);
+        free(buffer);
+        return 1;
+    }
+    for (uint64_t n = 0; n < (uint64_t)length; n++) {
+        if (parse(buffer, n, &tree) == 0) {
+            fprintf(stderr, "adt: FAIL: a %llu-byte prefix parsed as a tree\n",
+                    (unsigned long long)n);
+            free(buffer);
+            return 1;
+        }
+    }
+    printf("adt: truncation sweep clean (%ld bytes)\n", length);
+    free(buffer);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--parse") == 0) {
         return print_file(argv[2]);
+    }
+    if (argc == 3 && strcmp(argv[1], "--truncate") == 0) {
+        return truncate_file(argv[2]);
     }
     if (argc == 4 && strcmp(argv[1], "--reg") == 0) {
         return reg_file(argv[2], argv[3]);
     }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [--parse FILE] [--reg FILE NODE]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--parse FILE] [--truncate FILE] [--reg FILE NODE]\n", argv[0]);
         return 2;
     }
 
