@@ -942,6 +942,23 @@ static int plan_write(const char *path, const struct panel *panel,
     return 0;
 }
 
+/* Strict like arg_u32: strtoul alone wraps past UINT_MAX into a valid id
+ * and stops at junk, so a corrupted plan would replay as another CRTC. */
+static int plan_u32(const char *text, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(text, &end, 0);
+    if (text[0] == '\0' || text[0] == '-' || end == text || *end != '\0' ||
+        errno == ERANGE || value > UINT_MAX) {
+        return -1;
+    }
+    *out = (uint32_t)value;
+    return 0;
+}
+
 static int plan_read(const char *path, struct panel *panel,
                      struct plane_check *format)
 {
@@ -965,11 +982,17 @@ static int plan_read(const char *path, struct panel *panel,
         if (!strcmp(line, PLAN_HEADER)) {
             header = 1;
         } else if (!strncmp(line, "crtc ", 5)) {
-            panel->crtc_id = (uint32_t)strtoul(line + 5, NULL, 0);
+            if (plan_u32(line + 5, &panel->crtc_id) < 0) {
+                panel->crtc_id = 0;
+            }
         } else if (!strncmp(line, "connector ", 10)) {
-            panel->connector_id = (uint32_t)strtoul(line + 10, NULL, 0);
+            if (plan_u32(line + 10, &panel->connector_id) < 0) {
+                panel->connector_id = 0;
+            }
         } else if (!strncmp(line, "plane ", 6)) {
-            format->plane_id = (uint32_t)strtoul(line + 6, NULL, 0);
+            if (plan_u32(line + 6, &format->plane_id) < 0) {
+                format->plane_id = 0;
+            }
         } else if (!strncmp(line, "format ", 7)) {
             // Garbage must not map to FORMAT_OK (0): that is the one state
             // that asserts the modeset can work. Anything unparseable is

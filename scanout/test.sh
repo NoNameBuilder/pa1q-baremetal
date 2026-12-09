@@ -386,6 +386,18 @@ status_of badmodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/badmode.txt"
 check_status badmodeplan 1
 check badmodeplan "not a plan file" "badmodeplan: a short mode is refused"
+# 2^32+203 must not wrap back to crtc 203, and junk after the number must
+# not parse as the number: a corrupted plan is refused, not replayed.
+sed 's/^crtc 203$/crtc 4294967499/' "$out/plan.txt" > "$out/wrapplan.txt"
+status_of wrapplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/wrapplan.txt" --seconds 0
+check_status wrapplan 1
+check wrapplan "not a plan file" "wrapplan: an id past UINT_MAX is refused, not wrapped"
+sed 's/^connector 68$/connector 68x/' "$out/plan.txt" > "$out/junkplan.txt"
+status_of junkplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/junkplan.txt" --seconds 0
+check_status junkplan 1
+check junkplan "not a plan file" "junkplan: junk after an id is refused"
 
 echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
 # manyids mirrors the kernel: the counting call says 2/2, the filling call
