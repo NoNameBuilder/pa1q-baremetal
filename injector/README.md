@@ -107,7 +107,11 @@ the phone was 14,328 bytes, sha256
    (`online=0` → `device_offline` → PSCI `CPU_OFF`; a failure there puts
    them back and refuses before the load), mask this CPU's GIC interface,
    copy the stub to the last page of the claim, clean to the point of
-   coherency, and call `pa1q_enter`.
+   coherency, and call `pa1q_enter`. The distributor itself is left
+   untouched here: the mask above covers the window until XNU's own
+   `initDistributor` runs, which disables both groups and every SPI
+   before anything is re-enabled, so an interrupt Linux left pending
+   cannot deliver into early XNU.
 
 The go path fills the whole panel at each step and writes the log over it: red
 when the framebuffer is mapped, orange after the window layout, yellow after
