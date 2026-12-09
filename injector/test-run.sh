@@ -449,6 +449,29 @@ else
     echo "run-test: pass: missing/stale default module refused"
 fi
 
+# The header half of the same check: dpu_kick.h is included by handoff.c
+# and dpu_kick.c, so a .ko older than it is stale even with sources untouched.
+fresh_rc=0
+if [ -f "$module_default" ]; then
+    touch -d 'next hour' "$here/dpu_kick.h"
+fi
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-header.log" 2>&1 || fresh_rc=$?
+if [ -f "$module_default" ]; then
+    touch -r "$module_default" "$here/dpu_kick.h"
+    fresh_want="pa1q_handoff.ko is older than"
+else
+    fresh_want="missing $module_default; build it first"
+fi
+if [ -f "$module_default" ] && { [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-header.log"; }; then
+    echo "run-test: FAIL: a module older than dpu_kick.h was accepted (rc=$fresh_rc)" >&2
+    sed -n '1,10p' "$work/fresh-header.log" >&2
+    fail=1
+elif [ -f "$module_default" ]; then
+    echo "run-test: pass: module older than dpu_kick.h refused"
+fi
+
 fresh_rc=0
 loader_default="$here/pa1qgo-static"
 if [ -f "$loader_default" ]; then

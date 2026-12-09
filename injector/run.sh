@@ -128,7 +128,7 @@ check_fresh() {
 if [ -z "${MODULE:-}" ]; then
     check_fresh "$module" \
         "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
-        "$here"/handoff.c "$here"/pa1q_el1.c "$here"/dpu_kick.c "$here"/enter.S \
+        "$here"/handoff.c "$here"/pa1q_el1.c "$here"/dpu_kick.c "$here"/dpu_kick.h "$here"/enter.S \
         "$here"/params.h "$here"/compat.h "$here"/stub_img.h \
         "$here"/window_kernel.c "$here"/video_kernel.c "$here"/screen_kernel.c \
         "$here"/Makefile "$here"/build.sh \
