@@ -588,11 +588,20 @@ static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
         unsigned long want = (unsigned long)((span - offset) >> PAGE_SHIFT);
         int got;
         int index;
+        int locked = 1;
 
         if (want > FB_GUP_PAGES) {
             want = FB_GUP_PAGES;
         }
-        got = (int)pa1q_gup_remote(mm, va + offset, want, FOLL_GET, pages);
+        // GUP expects mmap_lock held on entry and clears *locked if a fault
+        // retry made it drop and reacquire the lock internally; unlock only
+        // when it says the lock is still ours (mm/process_vm_access.c idiom).
+        down_read(PA1Q_MMAP_LOCK(mm));
+        got = (int)pa1q_gup_remote(mm, va + offset, want, FOLL_GET, pages,
+                                   &locked);
+        if (locked) {
+            up_read(PA1Q_MMAP_LOCK(mm));
+        }
         if (got <= 0) {
             pr_err("pa1q: fb_va=%lx+%llu: get_user_pages_remote failed (%d)\n",
                    va, (unsigned long long)offset, got ? got : -EFAULT);
@@ -725,8 +734,10 @@ static int resolve_fb_mapping(unsigned long pid, unsigned long va,
         goto unlock;
     }
     if (!(vma->vm_flags & (VM_IO | VM_PFNMAP))) {
-        // A normal mapping, not a remap_pfn_range() one. GUP takes its own
-        // mmap_lock, so drop ours first; the VMA coverage was checked above.
+        // A normal mapping, not a remap_pfn_range() one. Drop our read lock
+        // here: resolve_fb_pages() takes it per GUP batch, because 6.6's
+        // get_user_pages_remote() expects it held on entry and may drop it
+        // internally on a fault retry (reported via its locked out-param).
         up_read(PA1Q_MMAP_LOCK(mm));
         status = resolve_fb_pages(pid, mm, va, span, pa_out);
         if (status == 0) {
