@@ -176,6 +176,10 @@ echo "scanout: --- a different base address comes back"
 run base FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0x80000000 -- \
     --paint 0000ff --heap system --seconds 0
 check base "jump with --fb 0x80000000 --fb-row 4352" "base: the PA is the one the heap gave"
+status_of badbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=garbage -- \
+    --paint 0000ff --heap system --seconds 0
+check_status badbase 97
+check badbase "FAKE_DRM_PA is not a number" "badbase: a garbage PA is refused, not served as 0"
 
 echo "scanout: --- a heap that does not exist"
 status_of noheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \

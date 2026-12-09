@@ -23,6 +23,7 @@
  *   PA1Q_HEAP_DIR   the directory the tool reads heaps from
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -176,8 +177,22 @@ static const char *pages_name(void)
 static uint64_t base_pa(void)
 {
     const char *value = getenv("FAKE_DRM_PA");
+    char *end = NULL;
+    uint64_t parsed;
 
-    return value && *value ? strtoull(value, NULL, 0) : 0x90000000ull;
+    if (!value || !*value) {
+        return 0x90000000ull;
+    }
+    // Garbage used to become a partial address (or 0) and the test then
+    // proved a run nobody asked for. Refuse like resolve() refuses.
+    errno = 0;
+    parsed = strtoull(value, &end, 0);
+    if (value[0] == '-' || isspace((unsigned char)value[0]) || end == value ||
+        *end != '\0' || errno != 0) {
+        fprintf(stderr, "fake-drm: FAKE_DRM_PA is not a number: %s\n", value);
+        _exit(97);
+    }
+    return parsed;
 }
 
 static const char *heap_dir(void)
