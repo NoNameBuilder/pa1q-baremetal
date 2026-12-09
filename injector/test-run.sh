@@ -41,6 +41,10 @@ fi
 
 [ "$1" = shell ] || exit 2
 case $2 in
+"su -c 'dmesg -C; insmod /data/local/tmp/pa1q_handoff.ko; dmesg'")
+    echo "[    0.000001] pa1q: init go=0 bar=0 kick=0 image 0 bytes adt 0 bytes"
+    printf '[    0.000002] pa1q: ramoops %x+%x\n' "$((FAKE_RAMOOPS))" "$((FAKE_RAMOOPS_SIZE))"
+    exit 0 ;;
 "su -c id")
     echo "uid=0(root) gid=0(root)"
     exit 0 ;;
@@ -187,6 +191,33 @@ run_headless() {
     check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
 }
 
+# The discovered-mailbox case: PANIC unset, so run.sh learns the address
+# from the module's ramoops line (a slice far from the old placeholder)
+# and peeks there. FAKE_PANIC moves with it, as the real region would.
+run_headless_ramoops() {
+    name=$1 kind=$2 expect=$3 want=$4
+    rm -rf "$work/run" "$work/state"
+    mkdir -p "$work/run" "$work/state"
+    printf 'boot-a\n' >"$work/state/boot_id"
+    printf 'yes\n' >"$work/state/reboot"
+    zeros "$work/state/frame_before" "$frame"
+    zeros "$work/state/frame_after" "$frame"
+    zeros "$work/state/panic_before" "$panic_size"
+    make_panic "$work/state/panic_after" "panic: xnu verifier"
+
+    rc=0
+    PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+        FAKE_FB=0xa1500000 FAKE_PANIC=0x880b02000 FAKE_PANIC_SIZE="$panic_size" \
+        FAKE_RAMOOPS=0x880b02000 FAKE_RAMOOPS_SIZE=0x200000 \
+        LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+        MODULE="$work/module" OUT="$work/run" \
+        PANIC_SIZE=0x80000 \
+        FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+        "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
+
+    check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
+}
+
 check() {
     name=$1 expect=$2 want=$3 rc=$4 baseline=$5
     if [ "$expect" = ok ] && [ "$rc" -ne 0 ]; then
@@ -219,6 +250,7 @@ run_case push-fail painted yes fail "cannot push" yes || fail=1
 run_headless panic valid ok "panic: xnu verifier" || fail=1
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
+run_headless_ramoops ramoops valid ok "panic: xnu verifier" || fail=1
 
 # A geometry whose height*fb_row wraps shell arithmetic must be refused before
 # --plan prints it: the old code printed a fetch of 0 bytes for this run.
@@ -249,6 +281,24 @@ if [ "$screen_rc" -ne 2 ] || ! grep -qF "does not scan" "$work/screenfb.log"; th
     fail=1
 else
     echo "run-test: pass: --screen with bare-hex FB refused"
+fi
+
+# A painted readback with no FB= named peeks the default slice inside the
+# ADSP firmware image -- the blind peek that kills the phone. Refuse it
+# before anything is pushed; --headless (ramoops) and --screen need no peek.
+fbdefault_rc=0
+PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+    CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" >"$work/fbdefault.log" 2>&1 || fbdefault_rc=$?
+if [ "$fbdefault_rc" -ne 2 ] || ! grep -qF "blind peek" "$work/fbdefault.log"; then
+    echo "run-test: FAIL: default FB gave rc=$fbdefault_rc (want 2 with the blind-peek refusal)" >&2
+    sed -n '1,10p' "$work/fbdefault.log" >&2
+    fail=1
+else
+    echo "run-test: pass: default FB blind peek refused"
 fi
 
 # A WAIT with more digits than int64 makes the reboot-wait loop's `[` test

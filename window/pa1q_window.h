@@ -165,6 +165,13 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
 int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
                   uint64_t *bytes);
 
+// Point pram.reg at another region, in place. The generated tree is built on
+// the host, which cannot name a region the phone's firmware allocates at
+// boot (ramoops): the injector rewrites the pair with the runtime address
+// before the jump, and a tree with no pram.reg to rewrite is PA1Q_ERR_ADT.
+int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
+                      uint64_t bytes);
+
 // Pick the highest 2 MiB-aligned window of `size` bytes below `memory_end` that
 // does not intersect any exclude range. The late load has no memory manager to
 // ask: this is how the injector stays out of its own way.

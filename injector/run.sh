@@ -18,12 +18,20 @@
 # the screen is only "panic entry reached" and the message is what is needed.
 # Addresses and geometry come from the probe work and are overridable:
 #
-#   PANIC, PANIC_SIZE   default: read from pram.reg in the ADT the phone gets
+#   PANIC, PANIC_SIZE   the embedded-log mailbox. Default: the phone's
+#                       ramoops region, named by the module's own
+#                       "pa1q: ramoops <pa>+<bytes>" line on a bare load
+#                       (firmware allocates it, so no host file knows it);
+#                       the size comes from pram.reg in the ADT. PANIC
+#                       overrides with a deliberate other range.
 #   FB_PID, FB_VA       the scanout mapping pa1qscan --hold prints: the live
 #                       panel. Use this for text on the screen; FB is only the
 #                       bootloader splash and is not what the DPU scans.
-#   FB (0xa1500000)     the spare window the probe proved writable, not the
-#                       bootloader splash (0xfc800000) and not scanned
+#   FB (0xa1500000)     the spare window, not the bootloader splash
+#                       (0xfc800000) and not scanned. It defaults to refusing
+#                       a painted readback run: that slice sits inside the
+#                       ADSP firmware image, and a blind peek there can
+#                       abort the phone. Set FB= deliberately to override.
 #   FB_ROW 4352 is --fb-row: the frame's pitch in bytes, 1088 * 4, not a row
 #   W 1088, H 1470, DEPTH 32               the panic screen's frame, 35 rows
 #                       With FB_PID/FB_VA these must be the pitch, width and
@@ -65,14 +73,23 @@ width=${W:-1088}
 height=${H:-1470}
 depth=${DEPTH:-32}
 
-# The panic region is whatever pram.reg says in the very ADT the phone is given,
-# the same <address size> cells XNU maps in pe_init.c. Reading them from the
-# file leaves no second copy here to drift from the tree. PANIC and PANIC_SIZE
-# still override, for a deliberate look at some other range.
-if [ -z "${PANIC:-}" ] || [ -z "${PANIC_SIZE:-}" ]; then
+# The panic mailbox is the phone's ramoops region: AP-owned reserved RAM
+# firmware allocates from alloc-ranges at boot, so its address exists only
+# at runtime. The module resolves it on every load and prints it; a
+# headless run reads that line (discovery below, after the push) and
+# peeks there. The ADT's pram.reg pair is a host placeholder -- the module
+# rewrites it to the same region before the jump -- so only its size is
+# taken from the file here. PANIC/PANIC_SIZE override both, for a
+# deliberate look at some other range.
+panic_discover=0
+[ -n "${PANIC:-}" ] || panic_discover=1
+panic=${PANIC:-}
+if [ -n "${PANIC_SIZE:-}" ]; then
+    panic_size=$PANIC_SIZE
+else
     adt_check=$root/adt/out/adt-check
     # Rebuilt unconditionally: a checker left by an older build would read
-    # pram.reg with pre-edit sources and name a different region than the
+    # pram.reg with pre-edit sources and name a different size than the
     # ADT this run hands the phone (test-run.sh plants a stale one).
     mkdir -p "$root/adt/out"
     cc=${CC:-cc}
@@ -81,13 +98,9 @@ if [ -z "${PANIC:-}" ] || [ -z "${PANIC_SIZE:-}" ]; then
         "$root/window/pa1q_window.c" ||
         { echo "run: cannot build $adt_check" >&2; exit 1; }
     reg=$("$adt_check" --reg "$adt" /device-tree/pram) ||
-        { echo "run: cannot read pram.reg from $adt; set PANIC and PANIC_SIZE" >&2
+        { echo "run: cannot read pram.reg from $adt; set PANIC_SIZE" >&2
           exit 1; }
-    panic=${PANIC:-${reg%% *}}
-    panic_size=${PANIC_SIZE:-${reg#* }}
-else
-    panic=$PANIC
-    panic_size=$PANIC_SIZE
+    panic_size=${reg#* }
 fi
 # A framebuffer makes boot_progress_panic() paint and halt, so the embedded
 # log is never written and a ramoops area would only collect bytes no reader
@@ -149,7 +162,8 @@ number W "$width"
 number H "$height"
 number DEPTH "$depth"
 number WAIT "$wait"
-address PANIC "$panic"
+# A discovered PANIC is validated when it is read off the device below.
+[ "$panic_discover" = 1 ] || address PANIC "$panic"
 address PANIC_SIZE "$panic_size"
 number WDT "${WDT:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
@@ -222,6 +236,18 @@ if [ "$headless" != 1 ]; then
         echo "run: W, H and FB_ROW must be at most five digits (the module's bound: 16384, 16384, 65536)" >&2
         exit 2
     fi
+fi
+
+# The default FB slice (0xa1500000) sits inside the ADSP firmware image:
+# the painted readback peeks it before and after the jump, and a peek into
+# a firmware-owned slice is exactly what killed the phone on the old panic
+# slice. Refuse the blind default; --headless peeks ramoops instead,
+# --screen with FB_PID/FB_VA never peeks, and FB= set deliberately names
+# the range knowingly.
+if [ "$plan" != 1 ] && [ "$headless" != 1 ] && [ "$watch" != 1 ] && [ -z "${FB_PID:-}" ] &&
+   [ -z "${FB_VA:-}" ] && [ -z "${FB:-}" ]; then
+    echo "run: FB defaults to 0xa1500000 inside the ADSP firmware image; a blind peek there can abort the phone. Use --headless, --screen with FB_PID/FB_VA, or set FB= deliberately" >&2
+    exit 2
 fi
 
 # FB is the bootloader splash, which the DPU does not scan; painting it is
@@ -309,13 +335,22 @@ if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
         exit 0
     fi
     if [ "$headless" = 1 ]; then
-        echo "$here/fetch.sh $panic $panic_size $out/panic.before"
+        if [ "$panic_discover" = 1 ]; then
+            echo "adb shell $su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'  # read the 'pa1q: ramoops <pa>+<bytes>' line"
+            echo "$here/fetch.sh <ramoops-pa> $panic_size $out/panic.before"
+        else
+            echo "$here/fetch.sh $panic $panic_size $out/panic.before"
+        fi
     else
         echo "$here/fetch.sh $fb 32768 $out/screen.before"
     fi
     echo "adb shell $su -c '$jump'"
     if [ "$headless" = 1 ]; then
-        echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
+        if [ "$panic_discover" = 1 ]; then
+            echo "$here/fetch.sh <ramoops-pa> $panic_size $out/panic.bin"
+        else
+            echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
+        fi
         echo "$here/panic-log.sh $out/panic.bin"
     else
         echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
@@ -352,8 +387,26 @@ push "$adt" "$device/pa1q.adt"
 "$adb" shell "chmod 755 $device/pa1qgo" ||
     { echo "run: cannot make $device/pa1qgo executable" >&2; exit 1; }
 
-# The panic region is not cleared by a reboot: Samsung's spare window keeps its
-# bytes, so a valid header there can be from an older jump. Record the current
+# Learn the mailbox address from the module itself: a bare load resolves
+# ramoops and prints it before refusing the missing image/adt, so this
+# costs one failed insmod and no peek. The fetched size is the smaller of
+# the tree's pram size and the region -- the same slice the module points
+# pram at before the jump. No ramoops line means no discovery: refuse
+# here rather than fall back to peeking the placeholder ADSP slice.
+if [ "$headless" = 1 ] && [ "$panic_discover" = 1 ]; then
+    found=$("$adb" shell "$su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'" 2>/dev/null |
+        sed -n 's/.*pa1q: ramoops \([0-9a-fA-F][0-9a-fA-F]*\)+\([0-9a-fA-F][0-9a-fA-F]*\).*/\1 \2/p' |
+        tail -n 1)
+    [ -n "$found" ] ||
+        { echo "run: the module named no ramoops region; refusing to peek the placeholder slice" >&2; exit 1; }
+    panic=0x${found%% *}
+    address PANIC "$panic"
+    ramoops_size=$((0x${found#* }))
+    [ "$ramoops_size" -ge "$((panic_size))" ] || panic_size=$ramoops_size
+fi
+
+# The panic region is not cleared by a reboot: ramoops keeps its bytes, so
+# a valid header there can be from an older jump. Record the current
 # content and the boot id; a readback proves a new takeover only if both
 # changed. A dump that fails here would leave no baseline, so stop instead of
 # reporting a stale log as this run's.

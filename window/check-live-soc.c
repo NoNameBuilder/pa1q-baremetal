@@ -454,6 +454,14 @@ int main(void) {
         CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
         CHECK(pa == params.panic_log);
         CHECK(bytes == params.panic_log_size);
+        // The injector points pram at the phone's runtime ramoops region:
+        // the rewrite lands in the same cells the read-back names.
+        CHECK(pa1q_adt_set_pram(tree, size, 0x880b02000ull, 0x80000) == PA1Q_OK);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == 0x880b02000ull);
+        CHECK(bytes == 0x80000);
+        CHECK(pa1q_adt_set_pram(tree, size, 0, 0x80000) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_pram(tree, size, 0x880b02000ull, 0) == PA1Q_ERR_ADT);
 
         params.panic_log = 0;
         params.panic_log_size = 0;

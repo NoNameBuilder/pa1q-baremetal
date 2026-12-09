@@ -75,6 +75,7 @@
 #include <linux/irqflags.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/font.h>
 #if __has_include(<linux/stdarg.h>)
 #include <linux/stdarg.h>
@@ -858,6 +859,41 @@ static int reserved_capacity;
 static int reserve_warnings = 8;
 static int describe_budget = 32;
 static int cma_probes;
+
+static uint64_t ramoops_pa;
+static uint64_t ramoops_bytes;
+
+// The panic mailbox sits in the region ramoops reserves for exactly this:
+// AP-owned reserved RAM that survives a warm reboot and that nothing writes
+// at boot (this tree configures pmsg only). Firmware allocates it from
+// alloc-ranges, so its address exists only at runtime and the static tree
+// carries no reg for it. The old mailbox slice inside adspslpi_region is
+// the ADSP firmware image itself (its ELF load span is the whole carveout),
+// and AP reads into that span abort on the fabric.
+static void resolve_ramoops(void)
+{
+    struct device_node *node;
+    struct reserved_mem *rmem;
+
+    ramoops_pa = 0;
+    ramoops_bytes = 0;
+    node = of_find_node_by_path("/reserved-memory/ramoops-region");
+    if (!node) {
+        pr_info("pa1q: ramoops none\n");
+        return;
+    }
+    rmem = of_reserved_mem_lookup(node);
+    of_node_put(node);
+    if (!rmem || rmem->base == 0 || rmem->size == 0) {
+        pr_info("pa1q: ramoops none\n");
+        return;
+    }
+    ramoops_pa = (uint64_t)rmem->base;
+    ramoops_bytes = (uint64_t)rmem->size;
+    pr_info("pa1q: ramoops %llx+%llx\n",
+            (unsigned long long)ramoops_pa,
+            (unsigned long long)ramoops_bytes);
+}
 
 // Is every page of [pa, pa + bytes) System RAM? A hole in the middle of a
 // caller-named framebuffer would make the first/last-page test call the range
@@ -1665,6 +1701,10 @@ static int __init pa1q_handoff_init(void)
     // loader, not in this function.
     pr_info("pa1q: init go=%u bar=%u kick=%u image %lu bytes adt %lu bytes\n",
             go, bar, kick, image_len, adt_len);
+    // Resolved on every load, before peek: run.sh reads this line to learn
+    // where the panic mailbox is on this boot, and the jump path below
+    // points pram at the same region.
+    resolve_ramoops();
 
     if (peek) {
         unsigned long n = peek_bytes ? peek_bytes : 256;
@@ -1922,6 +1962,29 @@ static int __init pa1q_handoff_init(void)
                (unsigned long long)pram_bytes);
         status = -EINVAL;
         goto out;
+    }
+    // The generated tree's pram pair names the host placeholder slice; the
+    // phone's mailbox is the ramoops region resolved above. Rewrite the
+    // pair in the tree XNU gets, then read it back: a patch that does not
+    // read back as the region checked here never reaches the jump.
+    if (ramoops_pa) {
+        uint64_t bytes = pram_bytes < ramoops_bytes ? pram_bytes : ramoops_bytes;
+
+        if (bytes < PA1Q_PAGE ||
+            pa1q_adt_set_pram(adt, adt_len, ramoops_pa, bytes) != PA1Q_OK ||
+            pa1q_adt_pram(adt, adt_len, &pram_start, &pram_bytes) != PA1Q_OK ||
+            pram_start != ramoops_pa || pram_bytes != bytes ||
+            !range_is_ram(pram_start, pram_bytes)) {
+            pr_err("pa1q: cannot point pram at ramoops %llx+%llx (slice %llx)\n",
+                   (unsigned long long)ramoops_pa,
+                   (unsigned long long)ramoops_bytes,
+                   (unsigned long long)bytes);
+            status = -EINVAL;
+            goto out;
+        }
+        pr_info("pa1q: pram in ramoops %llx+%llx\n",
+                (unsigned long long)pram_start,
+                (unsigned long long)pram_bytes);
     }
     // A tree generated on the host carries the host's GIC, counter and PSCI
     // conduit. The firmware's own tree is the only authority for this machine,

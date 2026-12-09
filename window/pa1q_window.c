@@ -448,6 +448,9 @@ struct live_soc_fix {
     int pram;
     uint64_t pram_pa;
     uint64_t pram_size;
+    int pram_set; // rewrite pram.reg with pram_set_pa/size on the write pass
+    uint64_t pram_set_pa;
+    uint64_t pram_set_size;
 };
 
 static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
@@ -624,6 +627,15 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         fix->pram_pa = rd64(reg);
         fix->pram_size = rd64(reg + 8);
         fix->pram = fix->pram_pa != 0 && fix->pram_size != 0;
+        if (fix->pram_set) {
+            if (fix->write) {
+                wr64(reg, fix->pram_set_pa);
+                wr64(reg + 8, fix->pram_set_size);
+            }
+            fix->pram_pa = fix->pram_set_pa;
+            fix->pram_size = fix->pram_set_size;
+            fix->pram = fix->pram_pa != 0 && fix->pram_size != 0;
+        }
     }
     // The root model names the SoC the firmware is running on; the generated
     // one names the board. Replace it when the live tree has one that fits the
@@ -725,6 +737,34 @@ int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
     if (!fix.pram) { return PA1Q_ERR_ADT; }
     *pa = fix.pram_pa;
     *bytes = fix.pram_size;
+    return PA1Q_OK;
+}
+
+int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
+                      uint64_t bytes) {
+    struct live_soc_fix fix;
+    uint64_t offset = 0;
+
+    if (adt == 0 || size == 0 || pa == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
+    zero((uint8_t *)&fix, sizeof(fix));
+    fix.pram_set = 1;
+    fix.pram_set_pa = pa;
+    fix.pram_set_size = bytes;
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+        offset != size || !fix.pram) {
+        return PA1Q_ERR_ADT;
+    }
+    offset = 0;
+    zero((uint8_t *)&fix, sizeof(fix));
+    fix.pram_set = 1;
+    fix.pram_set_pa = pa;
+    fix.pram_set_size = bytes;
+    fix.write = 1;
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+        offset != size || !fix.pram ||
+        fix.pram_pa != pa || fix.pram_size != bytes) {
+        return PA1Q_ERR_ADT;
+    }
     return PA1Q_OK;
 }
 

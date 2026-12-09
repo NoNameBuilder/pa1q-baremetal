@@ -29,11 +29,13 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
 # a native-only build), and the layout refuses a tree that names one while the
 # caller passes none. The trust pair is exercised by adt-check's own cases; a
 # tree with it comes back with `--trust` when there is a cache to stage.
-# The panic log lives in the spare reserved window the probe proved writable and
-# persistent (sec_debug_region, 0xa1400000..0xa1c00000). XNU's panic path writes
-# through panic_info without a null check, so a tree without this node makes every
-# panic unresolvable. 0xa1b80000 leaves the 35-row framebuffer band that starts at
-# 0xa1500000 its full 0x61a000 bytes.
+# pram.reg's host placeholder: only its size is meaningful to the phone run.
+# The module rewrites the pair at load to the runtime ramoops region (the
+# AP-owned region firmware allocates from alloc-ranges), because this slice
+# sits inside adspslpi_region -- the ADSP firmware image itself -- and AP
+# reads into that span abort on the fabric. XNU's panic path writes through
+# panic_info without a null check, so a tree without this node makes every
+# panic unresolvable.
 "$out/adtgen" --output "$out/pa1q.adt" --memory 0x10000000 --cpus 8 \
     --panic-log 0xa1b80000 --panic-log-size 0x80000 \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f

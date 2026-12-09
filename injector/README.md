@@ -363,14 +363,16 @@ injector/run.sh --headless  # no framebuffer: fetch the embedded log
 ```
 
 The jump paints the panic screen into `0xa1500000` (1088x1470, 35 text rows);
-a headless jump writes the panic text to `0xa1b80000`. Both are in the reserved
-window the probe proved writable and persistent, and neither survives the next
-jump, so `run.sh` fetches it before anything else. The live map puts that window
-inside `adspslpi_region` (`0x9ee00000..0xa4a00000`), not in a Samsung log
-region: the probe found this slice unused by the DSP and left alone across a
-reboot, which is what makes it usable as a mailbox. Do not move it into
-`sec_log_buf_region` or `sec_debug_bl_region`; those are rewritten on the next
-boot, so the panic would be gone before `run.sh` can fetch it. The screen needs 630 px to reach the
+a headless jump writes the panic text into the phone's ramoops region. That
+region is AP-owned reserved RAM firmware allocates from `alloc-ranges` at
+boot, so its address exists only at runtime: the module resolves it on every
+load (`pa1q: ramoops <pa>+<bytes>`), points the tree's pram pair at it before
+the jump, and `run.sh --headless` reads the same line to fetch it back. The
+tree built on the host names a placeholder slice in `adspslpi_region`
+(`0x9ee00000..0xa4a00000`); that slice is the ADSP firmware image itself, and
+AP reads into it abort on the fabric, which is what killed `insmod peek`
+there. Never peek the placeholder on the phone. Neither channel survives the
+next jump, so `run.sh` fetches it before anything else. The screen needs 630 px to reach the
 `MESSAGE` line (`BootProgress.c`, row 11/12) and 1470 px to also reach the
 register block, which is why the frame is that tall.
 
