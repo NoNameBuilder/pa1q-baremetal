@@ -184,6 +184,14 @@ case "$cmdline" in
 "*) echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2 ;;
 esac
 if [ -n "${KLN:-}" ]; then
+    # grep checks one line at a time: a KLN whose first line matches but
+    # which carries a second line would pass and put a newline -- a command
+    # separator in the su -c string -- into the jump command. Refuse the
+    # separator itself, as CMDLINE is refused above.
+    case "$KLN" in
+    *"	"*|*"
+"*) echo "run: KLN must not contain tabs or newlines" >&2; exit 2 ;;
+    esac
     printf '%s' "$KLN" | grep -Eq \
         '^(--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))( +--kln-(idmap|stop|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))*$' ||
         { echo "run: KLN must be '--kln-NAME ADDRESS' pairs" >&2; exit 2; }

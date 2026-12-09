@@ -267,6 +267,23 @@ else
     echo "run-test: pass: huge WAIT refused"
 fi
 
+# KLN rides inside the su -c string the device shell re-parses, and grep
+# validates one line at a time: a KLN whose first line is a well-formed pair
+# but which carries a second line passes the regex and puts a newline -- a
+# command separator -- into the jump command on the phone.
+kln_rc=0
+KLN=$(printf -- '--kln-idmap 0x1\nid') CMDLINE=-v LOADER="$work/loader" \
+    KERNEL="$work/kernel" ADT="$work/adt" MODULE="$work/module" \
+    OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/kln.log" 2>&1 || kln_rc=$?
+if [ "$kln_rc" -ne 2 ] || ! grep -qF "KLN must not contain" "$work/kln.log"; then
+    echo "run-test: FAIL: a KLN with a newline gave rc=$kln_rc (want 2 with the newline refusal)" >&2
+    sed -n '1,10p' "$work/kln.log" >&2
+    fail=1
+else
+    echo "run-test: pass: KLN with a newline refused"
+fi
+
 # A stale adt-check left in adt/out by an older build must not supply
 # pram.reg: run.sh reads the region from whatever binary happens to sit
 # there, so a checker built from pre-edit sources would silently name a
