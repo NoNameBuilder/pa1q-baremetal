@@ -4,7 +4,12 @@
 
 /* Map the display processor from the live tree and learn which pipes the
  * panel's CTL is fetching. Must be called before the CPUs are parked (it may
- * sleep). 0: a kick is ready. */
+ * sleep). 0: the MDSS is mapped and the pipes are learned. That is NOT a
+ * promise a kick is ready: no CTL may drive a DSI interface yet (panel off
+ * at open time), in which case pa1q_dpu_kick() re-picks and returns -ENODEV
+ * at kick time. Callers must handle kick failure separately, as handoff.c
+ * does; the deliberate late pick is what lets a panel that comes up between
+ * open and kick still be kicked. */
 int pa1q_dpu_open(void);
 
 /* Flush the pipes so the DPU re-fetches the scanout at the next TE. No sleep,

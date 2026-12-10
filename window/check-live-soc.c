@@ -285,6 +285,7 @@ int main(void) {
     // generated spacing would name the wrong redistributor frames.
     {
         uint8_t t[65536];
+        uint8_t before[65536];
         uint64_t n = 0;
 
         memset(&live, 0, sizeof(live));
@@ -295,7 +296,9 @@ int main(void) {
         live.gicr_stride = 0x00020000;
         live.psci_hvc = -1;
         CHECK(pa1q_adt_build(t, sizeof(t), &params, &n) == 0);
+        memcpy(before, t, n);
         CHECK(pa1q_adt_set_live_soc(t, n, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, t, n) == 0);
     }
 
     // A live tree that names the distributor but no usable redistributor must
