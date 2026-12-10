@@ -106,7 +106,7 @@ pa1q_handoff:
 
 // Clean the D-cache over [x8, x9) to the point of coherency. x8 is rounded
 // down to a cache line; x9 is exclusive and rounded up by the loop. Clobbers
-// x10, x11 only, so x0..x7 survive.
+// x8 (rounded, then advanced to the end), x10, x11 and NZCV, so x0..x7 survive.
     .globl pa1q_clean
     .type  pa1q_clean, %function
 pa1q_clean:

@@ -14,3 +14,9 @@ SECTIONS
     .stub 0 : { *(.stub) }
     /DISCARD/ : { *(.text) *(.data) *(.bss) *(.note*) *(.comment) *(.ARM.attributes) }
 }
+
+/* The module copies the section bytes and jumps to their first byte, so the
+ * entry must sit at blob offset 0: any padding or section placed before
+ * pa1q_handoff would start execution in the wrong place on the phone. */
+ASSERT(pa1q_handoff == 0, "pa1q_handoff is not at stub blob offset 0")
+ASSERT(SIZEOF(.stub) > 0, "the stub section is empty")

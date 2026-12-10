@@ -128,7 +128,22 @@ _start:
     ldr     x0, =ARGS_PA
     ldr     x1, =payload_entry
     ldr     x2, =WINDOW_VA
+#ifdef PA1Q_HOST_CLEANED
+    // The caller cleaned the window itself, so it passes x3 = 0 and the stub
+    // must skip its window clean. Clean by VA here (the magic above is still
+    // only in cache until this runs).
+    ldr     x9, =WINDOW_VA
+    ldr     x10, =WINDOW_SIZE
+    add     x10, x9, x10
+1:  dc      civac, x9
+    add     x9, x9, #64
+    cmp     x9, x10
+    b.lo    1b
+    dsb     sy
+    mov     x3, #0
+#else
     ldr     x3, =WINDOW_SIZE
+#endif
     ldr     x9, =pa1q_handoff
     // An arbitrary-write injector would not have masked anything, and the stub
     // must not rely on its caller for that: enter with every interrupt open.

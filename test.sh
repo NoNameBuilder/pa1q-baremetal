@@ -47,10 +47,28 @@ if [ ! -s "$out/stub.bin" ]; then
     echo "baremetal: FAIL: the stub blob is empty" >&2
     exit 1
 fi
-if od -An -tx4 -v "$out/stub.bin" | grep -qwE '94000000|14000000'; then
+# od gets its own file and status check: in a pipeline under /bin/sh the
+# grep alone decides, and a failed od (short read) would look exactly like
+# "no unresolved branch".
+od_status=0
+od -An -tx4 -v "$out/stub.bin" >"$out/stub.dump" || od_status=$?
+if [ "$od_status" != 0 ]; then
+    echo "baremetal: FAIL: cannot dump the stub blob (od exit $od_status)" >&2
+    exit 1
+fi
+if grep -qwE '94000000|14000000' "$out/stub.dump"; then
     echo "baremetal: FAIL: the stub blob has an unresolved branch" >&2
     exit 1
 fi
+# The I-cache invalidate and the TLB invalidate are the two instructions the
+# runs below cannot observe (the harness leaves no stale line to catch), so
+# their encodings are pinned in the blob: ic ialluis, tlbi vmalle1(is).
+for word in d508751f d508871f; do
+    grep -qw "$word" "$out/stub.dump" || {
+        echo "baremetal: FAIL: the stub blob is missing $word (ic iallu / tlbi vmalle1)" >&2
+        exit 1
+    }
+done
 stub_bytes=$(wc -c < "$out/stub.bin")
 echo "baremetal: stub blob $stub_bytes bytes, linked"
 
@@ -70,7 +88,9 @@ run_case() { # NAME, extra cppflags
     status=$?
     set -e
 
-    if grep -q "PA1Q PASS" "$out/serial-$name.log"; then
+    # A PASS followed by a hang (timeout 124) or a crash is not a pass: the
+    # payload switches QEMU off, so a clean run exits 0.
+    if grep -q "PA1Q PASS" "$out/serial-$name.log" && [ "$status" = 0 ]; then
         grep "PA1Q" "$out/serial-$name.log" | sed "s/^/[$name] /"
         echo "baremetal: $name: pass (qemu exit $status)"
     else
@@ -85,3 +105,9 @@ run_case() { # NAME, extra cppflags
 # green back -- so a stub that painted anyway (blue) fails.
 run_case stub -DPA1Q_BAR_COLOR=0xFF0000FF
 run_case module -DPA1Q_HOST_PAINTS -DPA1Q_BAR_COLOR=0xFF00FF00
+# Edge shapes of the same contract: a frame too small for one bar pair (the
+# stub must skip, not write), x3 = 0 (the caller cleaned the window itself),
+# and sizes that are not multiples of the rounding the bar/window cleans use.
+run_case tiny -DPA1Q_TINY_FB -DFB_BYTES=64 -DPA1Q_BAR_COLOR=0xFF0000FF
+run_case cleaned -DPA1Q_HOST_CLEANED -DPA1Q_BAR_COLOR=0xFF0000FF
+run_case unaligned -DFB_BYTES=0x10040 -DWINDOW_SIZE=0x100400 -DPA1Q_BAR_COLOR=0xFF0000FF

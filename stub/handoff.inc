@@ -37,11 +37,15 @@
 // The window this harness hands over. On the phone the injector picks it; the
 // numbers here are only the harness's.
 .equ WINDOW_PA,            0x48000000
+#ifndef WINDOW_SIZE
 .equ WINDOW_SIZE,          0x00100000
+#endif
 .equ ARGS_PA,              0x48070000
 .equ MAGIC_PA,             0x48080000
 .equ FB_PA,                0x47000000
+#ifndef FB_BYTES
 .equ FB_BYTES,             0x00010000
+#endif
 
 // The harness maps physical 0x40000000..0x80000000 a second time at
 // 0x80000000..0xC0000000, so the window and the framebuffer have a virtual

@@ -23,6 +23,13 @@ payload_entry:
     b.ne    fail_dcache
     tst     x9, #(1 << 12)
     b.ne    fail_icache
+    // And the RES1/promised bits of INIT_SCTLR_EL1_MMU_OFF are still set:
+    // LSMAOE (29) | nTLSMD (28) | EIS (22) | TSCXT (20) | EOS (11). Clearing
+    // only M/C/I would hand XNU Linux's A/SA/WXN state for the MMU-off window.
+    ldr     x10, =0x30500800
+    and     x11, x9, x10
+    cmp     x11, x10
+    b.ne    fail_sctlr
 
     // Every interrupt is masked: no exception may land on the vector table
     // Linux left behind. 0x3c0 is D, A, I and F.
@@ -148,14 +155,25 @@ tree_ok:
     b.ne    fail_magic
 
     // The breadcrumb: the bar is in memory, and the word after it is not.
+#ifdef PA1Q_TINY_FB
+    // A frame smaller than 128 bytes rounds the bar to nothing: the stub
+    // must skip the store entirely (the frame is zero-filled), not write
+    // one pair into a buffer the caller sized exactly.
+    ldr     x9, =FB_PA
+    ldr     w10, [x9]
+    cbnz    w10, fail_bar
+    b       bar_done
+#endif
     ldr     x9, =FB_PA
     ldr     w10, [x9]
     ldr     w11, =PA1Q_BAR_COLOR
     cmp     w10, w11
     b.ne    fail_bar
-    add     x9, x9, #(FB_BYTES / 16)
+    ldr     x10, =(FB_BYTES / 16)
+    add     x9, x9, x10
     ldr     w10, [x9]
     cbnz    w10, fail_bar_past
+bar_done:
 
     ldr     x0, =msg_pass
     bl      puts
@@ -165,6 +183,7 @@ fail_el:         ldr x0, =tag_el;         b fail
 fail_mmu:        ldr x0, =tag_mmu;        b fail
 fail_dcache:     ldr x0, =tag_dcache;     b fail
 fail_icache:     ldr x0, =tag_icache;     b fail
+fail_sctlr:      ldr x0, =tag_sctlr;      b fail
 fail_daif:       ldr x0, =tag_daif;       b fail
 fail_sp:         ldr x0, =tag_sp;         b fail
 fail_entry:      ldr x0, =tag_entry;      b fail
@@ -225,6 +244,7 @@ tag_el:          .asciz "not at EL1"
 tag_mmu:         .asciz "MMU still on"
 tag_dcache:      .asciz "D-cache still on"
 tag_icache:      .asciz "I-cache still on"
+tag_sctlr:       .asciz "SCTLR_EL1 lost its INIT_SCTLR_EL1_MMU_OFF bits"
 tag_daif:        .asciz "interrupts are not masked"
 tag_sp:          .asciz "the stack is not a usable stack"
 tag_entry:       .asciz "the payload is not in the window"
