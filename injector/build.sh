@@ -25,6 +25,10 @@ objcopy=${OBJCOPY:-llvm-objcopy}
 xxd=${XXD:-xxd}
 strip=${STRIP:-llvm-strip}
 
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip"; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
+done
+
 # The stub the module copies into the window: the .stub section alone, as a
 # position-independent blob. It has to be linked first: the section is
 # relocated by the linker (the two calls to pa1q_clean), and objcopy on the
