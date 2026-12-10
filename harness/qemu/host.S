@@ -67,6 +67,11 @@ from_el2:
     eret
 
 el1_entry:
+    // _start set SP at the boot EL (EL2 under virtualization=on, and eret
+    // to EL1h selects EL1's own SP bank, still at its reset value). Set it
+    // again here so the bl/ret below push to the reserved stack, not VA 0.
+    ldr     x0, =stack_top
+    mov     sp, x0
     bl      mmu_on
     ldr     x0, =msg_mmu
     bl      puts
@@ -123,9 +128,24 @@ mmu_on:
     lsr     x2, x1, #30
     and     x2, x2, #0x1ff
     cmp     x2, #2                  // 0x0..0x80000000 are already identity
-    b.lo    9f
+    b.lo    7f
     str     x1, [x0, x2, lsl #3]
-9:
+7:
+    // The stub's own block, same reasoning: the stub sits at the window's
+    // last page, so a window whose used end crosses a 1 GiB boundary puts
+    // the stub in the next block, which the window entry does not cover
+    // (and L1[2]'s preset alias would fetch RAM at 0x40000000 instead).
+    ldr     x1, =STUB_PA
+    ldr     x3, =0x3fffffff
+    bic     x1, x1, x3
+    ldr     x4, =0x705
+    orr     x1, x1, x4
+    lsr     x2, x1, #30
+    and     x2, x2, #0x1ff
+    cmp     x2, #2
+    b.lo    8f
+    str     x1, [x0, x2, lsl #3]
+8:
 
     ldr     x1, =0xFF00             // MAIR: 0 = Device nGnRnE, 1 = Normal WB
     msr     mair_el1, x1
