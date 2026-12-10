@@ -86,7 +86,6 @@ static int ko_read_fd(int wfd, size_t want_len)
     close(fd);
     errno = error;
     return -1;
-    return fd;
 }
 #define CTX_VENDOR "u:r:vendor_modprobe:s0"
 

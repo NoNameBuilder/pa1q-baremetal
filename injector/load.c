@@ -412,7 +412,7 @@ int main(void) {
     dump_klog();
 
     say("\n=== verdict ===\n");
-    if (!rc && (loaded || how))
+    if (!rc && loaded)
         say("MODULE INJECTION WORKS (%s)\n"
             "The module's init ran in EL1. A loaded module can call\n"
             "kallsyms_lookup_name and read/write any kernel address, so the\n"
@@ -426,5 +426,5 @@ int main(void) {
             "missing CAP_SYS_MODULE.\n",
             errname(first_err ? first_err : EPERM));
     /* A caller checking $? must see the verdict, not unconditional success. */
-    return (!rc && (loaded || how)) ? 0 : 1;
+    return (!rc && loaded) ? 0 : 1;
 }

@@ -1,0 +1,338 @@
+#!/bin/sh
+# Host driver for go.c (pa1qgo): builds it with test-fakes.c (--wrap
+# syscall/open/fopen/stat/sched_setaffinity/execve) so argument parsing,
+# validation refusals, the handoff_params wiring and the
+# finit/init_module/vendor fallback chain all run on the host without
+# ever asking the host kernel to load a module. Needs a host C compiler
+# (CC, defaults to cc) only: no phone, no NDK, no QEMU.
+#
+#   ./test-go.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+cc=${CC:-cc}
+out=${OUT:-"$here/out"}
+work=$out/test-go-work
+fail=0
+rm -rf "$work"
+mkdir -p "$work/in"
+
+bin=$work/pa1qgo-test
+if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
+        -D_FORTIFY_SOURCE=0 -o "$bin" "$here/go.c" \
+        "$here/test-fakes.c" \
+        -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
+--wrap=sched_setaffinity,--wrap=execve 2> "$work/build.log"; then
+    echo "go: FAIL: host build of go.c failed" >&2
+    cat "$work/build.log" >&2
+    exit 1
+fi
+
+# Inputs of known sizes: image 4000, adt 3000, trust 2000, ramdisk 1000.
+head -c 4000 /dev/zero | tr '\0' 'I' > "$work/in/image.bin"
+head -c 3000 /dev/zero | tr '\0' 'A' > "$work/in/adt.bin"
+head -c 2000 /dev/zero | tr '\0' 'T' > "$work/in/trust.bin"
+head -c 1000 /dev/zero | tr '\0' 'R' > "$work/in/ramdisk.bin"
+: > "$work/in/empty.bin"
+image=$work/in/image.bin
+adt=$work/in/adt.bin
+
+root=$work/root
+log=$work/log
+capture=$root/capture
+rc=0
+
+setup_root() {
+    rm -rf "$root"
+    mkdir -p "$root/data/local/tmp" "$root/proc/self/attr" \
+        "$root/proc/sys/vm" "$root/proc/sys/kernel" \
+        "$root/sys/devices/system/cpu" "$root/sys/fs/selinux"
+    printf 'testctx\n' > "$root/proc/self/attr/current"
+    printf '1\n' > "$root/sys/fs/selinux/enforce"
+    printf '0\n' > "$root/proc/sys/kernel/modules_disabled"
+    : > "$root/proc/sys/vm/drop_caches"
+    : > "$root/proc/sys/vm/compact_memory"
+    printf '0\n' > "$root/sys/devices/system/cpu/online"
+}
+
+# go_run [NAME=value ...] -- runs $bin with the fake root; sets $rc, $log.
+go_run() {
+    rc=0
+    env FAKE_ROOT="$root" FAKE_CAPTURE="$capture" "$@" \
+        > "$log" 2>&1 || rc=$?
+}
+
+check() { # check <condition-rc> <name>
+    if [ "$1" -eq 0 ]; then
+        echo "go: pass: $2"
+    else
+        echo "go: FAIL: $2" >&2
+        fail=1
+    fi
+}
+
+expect_rc() { # expect_rc <want> <name>
+    [ "$rc" -eq "$1" ]
+    check $? "$2 (rc=$rc want $1)"
+}
+
+has() { # has <needle> <name>: $log contains the exact string
+    grep -qF -e "$1" "$log"
+    check $? "$2"
+}
+
+cap_has() { # cap_has <token> <name>: first capture line contains token
+    line=$(sed -n '1p' "$capture" 2>/dev/null || true)
+    case "$line" in
+        *"$1"*) check 0 "$2" ;;
+        *) check 1 "$2 (token [$1] not in first capture line)" ;;
+    esac
+}
+
+cap_lines() { # cap_lines <n> <name>
+    n=0
+    [ -f "$capture" ] && n=$(wc -l < "$capture")
+    [ "$n" -eq "$1" ]
+    check $? "$2 (capture lines=$n want $1)"
+}
+
+usage_first() { # usage_first <name>
+    first=$(sed -n '1p' "$log")
+    case "$first" in
+        "usage: "*" --image FILE --adt FILE [options]") check 0 "$1" ;;
+        *) check 1 "$1 (first line [$first])" ;;
+    esac
+}
+
+setup_root
+
+# --- argument parsing and validation refusals ---------------------------
+
+go_run "$bin"
+expect_rc 2 "no arguments prints usage"
+usage_first "no-arguments usage line"
+
+go_run "$bin" --bogus x
+expect_rc 2 "an unknown option prints usage"
+
+go_run "$bin" --fb
+expect_rc 2 "a trailing option without a value prints usage, no crash"
+
+go_run "$bin" --image "$work/in/nope.bin" --adt "$adt"
+expect_rc 1 "a missing image file is refused"
+has "$work/in/nope.bin: No such file or directory" "missing image names the path and errno"
+
+go_run "$bin" --image "$work/in/empty.bin" --adt "$adt"
+expect_rc 1 "an empty image file is refused"
+has "$work/in/empty.bin: not a file with bytes" "empty image message"
+
+go_run "$bin" --image "$image"
+expect_rc 2 "an image without an ADT prints usage"
+
+for bad in x -1 +1 " 1" 1x 99999999999999999999999999; do
+    go_run "$bin" --image "$image" --adt "$adt" --window "$bad"
+    expect_rc 2 "malformed --window [$bad] exits 2"
+    has "pa1qgo: not a number: $bad" "malformed --window [$bad] is named"
+done
+
+for bad in 0x10 12x; do
+    go_run "$bin" --image "$image" --adt "$adt" --fb-pid "$bad" --fb-va 0x1000
+    expect_rc 2 "malformed --fb-pid [$bad] exits 2"
+    has "pa1qgo: not a decimal number: $bad" "malformed --fb-pid [$bad] is named as decimal"
+done
+
+go_run "$bin" --image "$image" --adt "$adt" --wdt 08
+expect_rc 2 "--wdt 08 reads decimal 8 and refuses"
+has "pa1qgo: --wdt takes 0 or 1, not 8" "--wdt 08 refusal names 8"
+
+go_run "$bin" --image "$image" --adt "$adt" --wdt 2
+expect_rc 2 "--wdt 2 exits 2"
+has "pa1qgo: --wdt takes 0 or 1, not 2" "--wdt 2 refusal message"
+
+go_run "$bin" --image "$image" --adt "$adt" --cmdline ""
+expect_rc 2 "an empty --cmdline exits 2"
+has "pa1qgo: --cmdline must not be empty" "empty --cmdline message"
+
+go_run "$bin" --image "$image" --adt "$adt" --cmdline 'a"b'
+expect_rc 2 "a quoted --cmdline exits 2"
+has "pa1qgo: --cmdline must not contain quotes or whitespace other than space" "quoted --cmdline message"
+
+tab=$(printf 'a\tb')
+go_run "$bin" --image "$image" --adt "$adt" --cmdline "$tab"
+expect_rc 2 "a tabbed --cmdline exits 2"
+has "pa1qgo: --cmdline must not contain quotes or whitespace other than space" "tabbed --cmdline message"
+
+go_run "$bin" --image "$image" --adt "$adt" --cmdline "a'b"
+expect_rc 2 "a single-quoted --cmdline exits 2"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100
+expect_rc 2 "--fb-pid without --fb-va exits 2"
+has "pa1qgo: --fb-pid and --fb-va must be given together" "--fb-pid alone message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-va 0x1000
+expect_rc 2 "--fb-va without --fb-pid exits 2"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-pid 100 --fb-va 0x1000
+expect_rc 2 "--fb with --fb-pid/--fb-va exits 2"
+has "pa1qgo: --fb is exclusive with --fb-pid/--fb-va" "--fb exclusivity message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-depth 24
+expect_rc 2 "--fb-depth 24 exits 2"
+has "pa1qgo: --fb-depth must be 32" "--fb-depth message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-row 100
+expect_rc 2 "framebuffer geometry without --fb exits 2"
+has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry-without-fb message"
+
+go_run "$bin" --image "$image" --adt "$adt" --kick
+expect_rc 2 "--kick without --fb exits 2"
+
+long=$(head -c 1100 /dev/zero | tr '\0' 'a')
+go_run "$bin" --image "$image" --adt "$adt" --cmdline "$long"
+expect_rc 2 "an over-long --cmdline exits 2"
+has "pa1qgo: the parameter string does not fit" "over-long --cmdline message"
+
+setup_root
+: > "$root/.module-loaded"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "an already-loaded module is refused"
+has "pa1q_handoff is already loaded; rmmod it first" "already-loaded message"
+cap_lines 0 "already-loaded refusal loads nothing"
+
+# --- parameter wiring through the fake finit_module ----------------------
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a dry run loads through finit_module"
+has "pa1qgo: module loaded; see dmesg, then rmmod it" "dry-run success line"
+cap_lines 1 "dry run makes exactly one finit call"
+line=$(sed -n '1p' "$capture")
+case "$line" in
+    "finit accmode=0 params=image=0x"*) check 0 "finit fd is read-only and image is hex" ;;
+    *) check 1 "finit fd is read-only and image is hex (line [$line])" ;;
+esac
+for tok in image_len=4000 adt_len=3000 "trust=0x0 " trust_len=0 \
+           "ramdisk=0x0 " ramdisk_len=0 "window=0x0 " "ram_end=0x0 " \
+           "fb=0x0 " fb_pid=0 "fb_va=0x0 " fb_row=0 fb_width=0 \
+           fb_height=0 fb_depth=0 cmdline=-v go=0 bar=0 kick=0 wdt=1 \
+           kln_idmap=0x0 kln_clean=0x0 kln_font=0x0; do
+    cap_has "$tok" "default params carry $tok"
+done
+case "$line" in
+    *" kln_random=0x0") check 0 "default params end with kln_random=0x0" ;;
+    *) check 1 "default params end with kln_random=0x0" ;;
+esac
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" \
+    --trust "$work/in/trust.bin" --ramdisk "$work/in/ramdisk.bin" \
+    --window 0x100000000 --ram-end 0x200000000 --fb 0xa1500000 \
+    --fb-row 04352 --fb-width 1080 --fb-height 2340 --fb-depth 32 \
+    --kick --bar --wdt 0 --cmdline "a b c" \
+    --kln-idmap 0x1111 --kln-clean 0x2222 --kln-font 0x3333 \
+    --kln-random 0x4444
+expect_rc 0 "a fully-optioned bar run loads"
+has "pa1qgo: symbols passed in: idmap 1111 clean 2222 font 3333 random 4444" "symbols-passed line"
+has ", bar only" "bar-only banner"
+for tok in trust_len=2000 ramdisk_len=1000 window=0x100000000 \
+           ram_end=0x200000000 fb=0xa1500000 fb_row=4352 fb_width=1080 \
+           fb_height=2340 fb_depth=32 'cmdline="a b c"' go=0 bar=1 \
+           kick=1 wdt=0 kln_idmap=0x1111 kln_clean=0x2222 \
+           kln_font=0x3333; do
+    cap_has "$tok" "full params carry $tok"
+done
+line=$(sed -n '1p' "$capture")
+case "$line" in
+    *" kln_random=0x4444") check 0 "full params end with kln_random=0x4444" ;;
+    *) check 1 "full params end with kln_random=0x4444" ;;
+esac
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 0100 --fb-va 0x7f000000
+expect_rc 0 "a --fb-pid/--fb-va run loads"
+cap_has "fb_pid=100 " "--fb-pid 0100 reads decimal 100, not octal 64"
+cap_has "fb_va=0x7f000000 " "--fb-va hex value wired"
+
+# --- load fallback chain --------------------------------------------------
+
+setup_root
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "finit EINVAL refuses the load"
+cap_lines 1 "finit EINVAL does not fall back to init_module"
+has "pa1qgo: load failed: Invalid argument (22); " "finit EINVAL failure line"
+has "ctx=testctx modules_disabled=0" "failure line describes context and modules_disabled"
+
+setup_root
+go_run FAKE_FINIT_ERR=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "finit EPERM falls back to init_module"
+cap_lines 2 "finit EPERM then init_module"
+second=$(sed -n '2p' "$capture")
+case "$second" in
+    "init len="?*" params=image=0x"*) check 0 "second attempt is init_module with the image" ;;
+    *) check 1 "second attempt is init_module with the image (line [$second])" ;;
+esac
+
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "finit+init refusal reaches the vendor fallback and fails there"
+cap_lines 3 "vendor fallback makes a third finit attempt"
+first=$(sed -n '1p' "$capture"); second=$(sed -n '2p' "$capture")
+third=$(sed -n '3p' "$capture")
+case "$first" in "finit "*) check 0 "attempt 1 is finit" ;; *) check 1 "attempt 1 is finit" ;; esac
+case "$second" in "init "*) check 0 "attempt 2 is init" ;; *) check 1 "attempt 2 is init" ;; esac
+case "$third" in "finit "*) check 0 "attempt 3 is the vendor finit" ;; *) check 1 "attempt 3 is the vendor finit" ;; esac
+has "pa1qgo: load failed: Operation not permitted (1); " "vendor errno travels back over the pipe, not the exit code"
+
+setup_root
+printf 'keepme' > "$root/target.txt"
+ln -s "$root/target.txt" "$root/data/local/tmp/pa1q_handoff.ko"
+go_run FAKE_INIT_ERR=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "a symlinked KO_PATH is refused by both opens"
+has "load failed: Too many levels of symbolic links (40); " "symlink refusal is ELOOP from O_NOFOLLOW"
+cap_lines 1 "symlink refusal never reaches finit_module"
+[ "$(cat "$root/target.txt")" = "keepme" ]
+check $? "symlink target is untouched"
+
+setup_root
+printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
+go_run FAKE_KO_SWAP=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a swapped reopen falls back to init_module"
+cap_lines 1 "swapped reopen skips finit_module"
+first=$(sed -n '1p' "$capture")
+case "$first" in "init "*) check 0 "the one attempt is init_module" ;; *) check 1 "the one attempt is init_module" ;; esac
+
+# --- --go CPU power-off wiring --------------------------------------------
+
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a module that returns instead of jumping is a failed jump"
+has "pa1qgo: cpu1 off" "cpu1 powered off"
+has "pa1qgo: cpu3 off" "cpu3 powered off"
+has "pa1qgo: the module returned instead of jumping" "returned-jump refusal"
+cap_has "go=1 " "--go wires go=1 into the parameters"
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu is brought back online after the refusal"
+done
+
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1" \
+    "$root/sys/devices/system/cpu/cpu2/online"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an unreadable CPU state refuses the jump"
+has "pa1qgo: CPUs not powered off; refusing the jump" "unreadable-CPU refusal"
+cap_lines 0 "unreadable-CPU refusal loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 restored after the unreadable-CPU refusal"
+
+if [ "$fail" -eq 0 ]; then
+    rm -rf "$work"
+    echo "go: PASS"
+else
+    echo "go: FAIL (kept $work)" >&2
+fi
+exit $fail
