@@ -72,6 +72,10 @@ hex=$(printf '%s' "$hex" | sed 's/^0*//')
 [ -n "$hex" ] || hex=0
 [ "${#hex}" -le 16 ] || { echo "fetch: ADDRESS is too large" >&2; exit 2; }
 address=0x$hex
+# peek=0 is the module's no-peek sentinel (the `if (peek)` gate in handoff.c):
+# a 0 address would load the module normally, print no lines, and only fail
+# as a short read after an unintended insmod. Refuse it like the --plan line.
+[ "$hex" != 0 ] || { echo "fetch: ADDRESS 0 is the module's no-peek sentinel; refusing" >&2; exit 2; }
 # BYTES is decimal, or hex with a 0x prefix (the documented calls pass
 # plain decimals like 70000); ADDRESS above is always hex.
 case $bytes in
@@ -127,9 +131,13 @@ if [ "$base" -lt 0 ] && [ "$base" -gt $((-total)) ]; then
     exit 2
 fi
 
-# One dmesg line per 32 bytes of payload; the module's own header line has no
-# trailing colon-and-hex, so it cannot match this.
-extract='s/^.*pa1q: [0-9a-f]*: \([0-9a-f]*\)$/\1/p'
+# The device stream keeps each chunk's header (peek ADDR+COUNT) and each
+# data line's offset, as H/D records. Validating only the aggregate hex
+# count let a duplicated earlier chunk (dmesg -C failed to clear, its
+# insmod failed, the next dmesg reprinted chunk 1) pass as a full read:
+# two equal chunks total the same with chunk 1's bytes written twice.
+# The header records pin which chunk answered; the D offsets pin the
+# order inside it (see the validation below).
 
 generate_plan() {
     offset=0
@@ -166,8 +174,22 @@ rm -f "$out" "$out.hex"
 
 # Run the chunk loop from a file so the adb exit status is visible: in a
 # pipeline the shell reports sed's status, and a failed chunk would look clean.
-script=$out.hex.script
-raw=$out.hex.raw
+# Intermediates are mktemp files, never $out-derived names: those shared one
+# path between concurrent runs with the same $out (each truncating the
+# other's script/raw, so one extracted the other's bytes) and followed a
+# preplanted symlink at the name. The EXIT trap also covers the set -e exits
+# and a SIGTERM during the adb read, which used to bypass the rm calls below
+# and leave partial intermediates readable as evidence.
+script=$(mktemp) || { echo "fetch: mktemp failed" >&2; exit 1; }
+raw=$(mktemp) || { rm -f "$script"; echo "fetch: mktemp failed" >&2; exit 1; }
+stream=$(mktemp) || { rm -f "$script" "$raw"; echo "fetch: mktemp failed" >&2; exit 1; }
+hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fetch: mktemp failed" >&2; exit 1; }
+heads=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata"; echo "fetch: mktemp failed" >&2; exit 1; }
+cleanup_fetch() {
+    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads" "$out.hex"
+}
+trap cleanup_fetch 0
+trap 'exit 1' INT TERM HUP
 generate_plan >"$script"
 status=0
 "$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
@@ -190,18 +212,91 @@ if [ "$status" -ne 0 ]; then
 fi
 # A failed extraction must not exit past the cleanup under set -e and
 # leave the partial hex and raw device output readable as evidence.
-if ! sed -n "$extract" <"$raw" >"$out.hex"; then
+if ! sed -n -e 's/^.*pa1q: peek \([0-9a-f]*\)+\([0-9]*\)$/H \1 \2/p' \
+            -e 's/^.*pa1q: \([0-9a-f]*\): \([0-9a-f]*\)$/D \1 \2/p' \
+        <"$raw" >"$stream"; then
     echo "fetch: could not extract the peek lines from the device output" >&2
     show_device_tail
-    rm -f "$raw" "$out.hex"
+    exit 1
+fi
+# Offsets restart at 0 in every chunk and climb by each line's byte count;
+# a swapped, duplicated or dropped line breaks that climb (or the chunk's
+# promised count) here, where the old aggregate digit count passed all
+# three. Payload goes to $hexdata only for lines in sequence.
+if ! awk '
+    function hexval(s,    v, i, d) {
+        v = 0
+        for (i = 1; i <= length(s); i++) {
+            d = index("0123456789abcdef", substr(s, i, 1))
+            if (d == 0) return -1
+            v = v * 16 + (d - 1)
+        }
+        return v
+    }
+    $1 == "H" {
+        if (inchunk && acc != chunkn) bad = 1
+        inchunk = 1; acc = 0; chunkn = $3; expect = 0
+        next
+    }
+    $1 == "D" {
+        if (!inchunk || hexval($2) != expect || length($3) == 0 || length($3) % 2 != 0) bad = 1
+        else { print $3; acc += length($3) / 2; expect = acc }
+        next
+    }
+    { bad = 1 }
+    END {
+        if (!inchunk || acc != chunkn) bad = 1
+        exit bad ? 1 : 0
+    }
+' "$stream" >"$hexdata"; then
+    echo "fetch: peek lines are out of order or incomplete within a chunk" >&2
+    show_device_tail
+    exit 1
+fi
+# Chunk headers must answer in plan order, at the plan addresses: a chunk
+# whose dmesg -C failed reprints the previous chunk's header and lines,
+# which the offset climb above accepts (it restarts cleanly) and only the
+# address sequence exposes. Compared in shell arithmetic, so addresses
+# past 2^53 keep their exact 64-bit values (awk doubles would round).
+if ! awk '$1 == "H" { print $2, $3 }' "$stream" >"$heads"; then
+    echo "fetch: could not read the peek chunk headers" >&2
+    show_device_tail
+    exit 1
+fi
+exp_off=0
+exp_addr=$base
+heads_bad=0
+while read -r h_addr h_count; do
+    case $h_addr in
+    ''|*[!0-9a-f]*) heads_bad=1; break ;;
+    esac
+    exp_count=$chunk
+    if [ $((total - exp_off)) -lt "$chunk" ]; then
+        exp_count=$((total - exp_off))
+    fi
+    if [ $((0x$h_addr)) -ne "$exp_addr" ] || [ "$h_count" -ne "$exp_count" ]; then
+        heads_bad=1
+        break
+    fi
+    exp_off=$((exp_off + exp_count))
+    exp_addr=$((exp_addr + exp_count))
+done <"$heads"
+if [ "$heads_bad" -ne 0 ] || [ "$exp_off" -ne "$total" ]; then
+    echo "fetch: the device answered with the wrong chunk addresses" >&2
+    show_device_tail
     exit 1
 fi
 
 want=$((total * 2))
 # Count hex digits only (one newline per 32-byte line is not payload).
 # awk alone, no pipeline: a first-stage tr failure was masked by wc and
-# could count a truncated stream as complete.
-got=$(awk '{ n += length($0) } END { print n + 0 }' "$out.hex")
+# could count a truncated stream as complete. A failing awk must refuse
+# by name here, not exit past the tail display under set -e.
+if ! got=$(awk '{ n += length($0) } END { print n + 0 }' "$hexdata"); then
+    echo "fetch: could not count the extracted bytes" >&2
+    show_device_tail
+    exit 1
+fi
 if [ "$got" -ne "$want" ]; then
     echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
     show_device_tail
@@ -210,7 +305,7 @@ if [ "$got" -ne "$want" ]; then
 fi
 rm -f "$raw"
 
-xxd -r -p "$out.hex" >"$out" || {
+xxd -r -p "$hexdata" >"$out" || {
     echo "fetch: xxd failed to decode the read; output removed" >&2
     rm -f "$out" "$out.hex"
     exit 1

@@ -80,6 +80,10 @@ su\ -c\ \'sh\ -s\')
                 file=$state/frame_$which
                 skip=$((at - fb))
             fi
+            # The real peek path prints its header line before the data
+            # lines (handoff.c peek block); fetch validates chunk headers
+            # now, so the fake must print one or every painted run refuses.
+            printf '[    0.000001] pa1q: peek %x+%s\n' "$((at))" "$n"
             xxd -p -s "$skip" -l "$n" "$file" | tr -d '\n' |
                 awk -v n="$n" '{
                     for (off = 0; off < n; off += 32)

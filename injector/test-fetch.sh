@@ -32,15 +32,27 @@ fi
 [ "$1" = shell ] && [ "$2" = "su -c 'sh -s'" ] || exit 2
 ring=$FAKE_RING
 loaded=$FAKE_RING.loaded
+tryfile=$FAKE_RING.try
+keepfile=$FAKE_RING.keep
 : >"$ring"
-rm -f "$loaded"
+rm -f "$loaded" "$keepfile"
+echo 0 >"$tryfile"
 while IFS= read -r line; do
     case "$line" in
     'dmesg -C')
-        : >"$ring"
+        # FAKE_DUPCHUNK: after a good chunk the next clear silently does
+        # nothing, modelling a failed clear on the phone.
+        if [ -e "$keepfile" ]; then
+            rm -f "$keepfile"
+        else
+            : >"$ring"
+        fi
         ;;
     'insmod '*)
-        if [ -e "$loaded" ]; then
+        tries=$(cat "$tryfile" 2>/dev/null || echo 0)
+        if [ "${FAKE_DUPCHUNK:-0}" = 1 ] && [ "$tries" -ge 1 ]; then
+            echo "insmod: ERROR: failed to load pa1q_handoff"
+        elif [ -e "$loaded" ]; then
             echo "insmod: ERROR: module already loaded"
         else
             rest=${line#*peek=}
@@ -48,9 +60,14 @@ while IFS= read -r line; do
             rest=${line#*peek_bytes=}
             n=${rest%% *}
             page=$(($at / 4096))
-            printf '[    0.000000] pa1q: peek %s+%s\n' "$at" "$n" >>"$ring"
+            # The real module prints the header address with %lx (no 0x);
+            # printing the plan's 0x form here would pass a header check
+            # the phone's lines could never satisfy.
+            printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$n" >>"$ring"
             awk -v page="$page" -v n="$n" 'BEGIN { for (off = 0; off < n; off += 32) { s = ""; for (j = 0; j < 32 && off + j < n; j++) s = s sprintf("%02x", (page + off + j) % 256); printf "[    0.000001] pa1q: %04x: %s\n", off, s } }' >>"$ring"
             : >"$loaded"
+            echo 1 >"$tryfile"
+            if [ "${FAKE_DUPCHUNK:-0}" = 1 ]; then : >"$keepfile"; fi
         fi
         ;;
     'rmmod '*)
@@ -61,7 +78,13 @@ while IFS= read -r line; do
         fi
         ;;
     'dmesg')
-        cat "$ring"
+        # FAKE_SWAP: the first two payload lines of the chunk change
+        # places (ring line 1 is the header, lines 2-3 the first data).
+        if [ "${FAKE_SWAP:-0}" = 1 ]; then
+            awk 'NR==2{a=$0; next} NR==3{print; print a; next} {print}' "$ring"
+        else
+            cat "$ring"
+        fi
         ;;
     *)
         echo "fake-adb: unknown plan line: $line" >&2
@@ -212,6 +235,22 @@ case $zero_out in
 *"BYTES must be positive"*) ;;
 *) echo "fetch: FAIL: BYTES=0 was not refused by name: $zero_out" >&2; exit 1 ;;
 esac
+# ADDRESS=0 is the module's peek=0 sentinel: the plan must refuse it, not
+# print an insmod line that loads the module normally and reads nothing.
+addr0_rc=0
+addr0_out=$("$fetch" --plan 0 4096 2>&1 >/dev/null) || addr0_rc=$?
+{ [ "$addr0_rc" -eq 2 ] && [ -n "$addr0_out" ]; } ||
+    { echo "fetch: FAIL: ADDRESS=0 gave rc=$addr0_rc out='$addr0_out'" >&2; exit 1; }
+case $addr0_out in
+*"no-peek sentinel"*) ;;
+*) echo "fetch: FAIL: ADDRESS=0 was not refused by name: $addr0_out" >&2; exit 1 ;;
+esac
+if ADB=$fake "$fetch" 0x0 4096 "$work/addr0.bin" >/dev/null 2>&1; then
+    echo "fetch: FAIL: a production ADDRESS=0 fetch was accepted" >&2
+    exit 1
+fi
+[ ! -e "$work/addr0.bin" ] ||
+    { echo "fetch: FAIL: the ADDRESS=0 refusal left output behind" >&2; exit 1; }
 chunk0_rc=0
 chunk0_out=$(CHUNK=0 "$fetch" --plan 0xa1b80000 16 2>&1 >/dev/null) || chunk0_rc=$?
 { [ "$chunk0_rc" -eq 2 ] && [ -n "$chunk0_out" ]; } ||
@@ -284,6 +323,31 @@ if ADB=$short "$fetch" 0xa1500000 4096 "$work/short.bin" >/dev/null 2>&1; then
 fi
 [ ! -e "$work/short.bin.hex" ] && [ ! -e "$work/short.bin" ] ||
     { echo "fetch: FAIL: the short read left output behind" >&2; exit 1; }
+
+# A duplicated chunk must refuse: chunk 2's dmesg -C fails to clear and its
+# insmod fails, so its dmesg reprints chunk 1. Two equal full chunks keep
+# the aggregate hex count exact, so only the header address sequence (or
+# the content) exposes the copy; fetch must refuse, never write chunk 1
+# twice as a full read.
+dup_rc=0
+dup_out=$(FAKE_DUPCHUNK=1 ADB=$fake "$fetch" 0xa1500000 65536 "$work/dup.bin" 2>&1 >/dev/null) || dup_rc=$?
+{ [ "$dup_rc" -eq 1 ] && [ ! -e "$work/dup.bin" ]; } ||
+    { echo "fetch: FAIL: a duplicated chunk gave rc=$dup_rc or left output" >&2; exit 1; }
+case $dup_out in
+*"wrong chunk addresses"*) ;;
+*) echo "fetch: FAIL: a duplicated chunk was not refused by name: $dup_out" >&2; exit 1 ;;
+esac
+
+# Two payload lines swapped inside a chunk keep the byte count and every
+# chunk total: only the per-line offset climb refuses this.
+swap_rc=0
+swap_out=$(FAKE_SWAP=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/swap.bin" 2>&1 >/dev/null) || swap_rc=$?
+{ [ "$swap_rc" -eq 1 ] && [ ! -e "$work/swap.bin" ]; } ||
+    { echo "fetch: FAIL: swapped peek lines gave rc=$swap_rc or left output" >&2; exit 1; }
+case $swap_out in
+*"out of order"*) ;;
+*) echo "fetch: FAIL: swapped peek lines were not refused by name: $swap_out" >&2; exit 1 ;;
+esac
 
 # A dying device read (the first phone run's adb exit 255) must surface the
 # phone's own output, not just the host exit code: that text is the only
