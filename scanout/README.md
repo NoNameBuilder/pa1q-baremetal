@@ -118,11 +118,12 @@ adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap <cma-heap> \
     --crtc 203 --seconds 15'
 
 # 3. jump. The module resolves the held mapping to a physical run, paints the
-#    same buffer before it enters the kernel, so a colour change here proves
-#    the address is right.
+#    same buffer before it enters the kernel, and --kick flushes the DPU pipes
+#    so the command-mode panel re-fetches it; a colour change here proves the
+#    address is right. Without --kick the paint can sit unseen in memory.
 adb shell su -c '/data/local/tmp/pa1qgo --image /data/local/tmp/kernel.macho \
     --adt /data/local/tmp/pa1q.adt --fb-pid <pid> --fb-va <va> \
-    --fb-row <pitch> --fb-width <width> --fb-height <height> --go'
+    --fb-row <pitch> --fb-width <width> --fb-height <height> --kick --go'
 ```
 
 The module refuses a mapping that is not one contiguous System RAM run, so
