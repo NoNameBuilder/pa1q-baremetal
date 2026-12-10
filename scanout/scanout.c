@@ -351,8 +351,12 @@ static int pick_panel(int fd, const struct connector *conns, int count,
  */
 static int name_adds_info(const char *name)
 {
-    for (; *name; name++) {
-        char c = *name;
+    // Bounded by the field: a mode from a plan file is hex-decoded bytes and
+    // need not contain a NUL inside name[32] at all.
+    size_t index;
+
+    for (index = 0; index < 32 && name[index]; index++) {
+        char c = name[index];
 
         if (!((c >= '0' && c <= '9') || c == 'x' || c == '@' || c == '.')) {
             return 1;
@@ -365,7 +369,7 @@ static void print_mode(const struct drm_mode_modeinfo *mode)
 {
     printf("%ux%u@%u", mode->hdisplay, mode->vdisplay, mode->vrefresh);
     if (mode->name[0] && name_adds_info(mode->name)) {
-        printf(" (%s)", mode->name);
+        printf(" (%.32s)", mode->name);
     }
 }
 
@@ -794,6 +798,16 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
                 break;
             }
         }
+        if (prop == 64 && plane.count_format_types > 64) {
+            // The reply was truncated at the 64-entry buffer: XRGB8888 may
+            // sit past it. Unknown, not absent -- refusing here would block
+            // a modeset that works.
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u lists over 64 formats; cannot check",
+                     out->plane_id);
+            return;
+        }
         if (prop == plane.count_format_types || prop == 64) {
             out->state = FORMAT_NOT_LISTED;
             snprintf(out->detail, sizeof out->detail,
@@ -825,7 +839,11 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
                      "IN_FORMATS blob is %d bytes", length);
             return;
         }
-        data = malloc((size_t)length);
+        // Zeroed, not mallocced: the second reply's length is the kernel's
+        // word for how much it copied, and a reply shorter than the first
+        // call promised must not let blob_supports parse uninitialised heap
+        // as a format table.
+        data = calloc(1, (size_t)length);
         if (!data) {
             snprintf(out->detail, sizeof out->detail, "out of memory");
             return;
@@ -837,6 +855,13 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
         if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0) {
             snprintf(out->detail, sizeof out->detail,
                      "GETPROPBLOB data: %s", strerror(errno));
+            free(data);
+            return;
+        }
+        if (blob.length < (uint32_t)length) {
+            snprintf(out->detail, sizeof out->detail,
+                     "GETPROPBLOB data came back %u of %d bytes",
+                     blob.length, length);
             free(data);
             return;
         }
@@ -907,22 +932,26 @@ static int hex_digit(char c)
 
 static int hex_to_mode(const char *hex, struct drm_mode_modeinfo *mode)
 {
+    unsigned char decoded[sizeof *mode];
     size_t index;
 
     if (strlen(hex) != sizeof *mode * 2) {
         return -1;
     }
-    // sscanf "%2x" would take "0g" as 0 and "-1" as 255: a corrupted plan
-    // must be refused, not replayed with whatever bytes those parse to.
-    for (index = 0; index < sizeof *mode; index++) {
+    // Decode aside first: writing into *mode as we go left a hybrid mode
+    // when a valid mode line was followed by a corrupt one of the same
+    // length -- the prefix was overwritten, the rest kept, and the earlier
+    // mode=1 still accepted the plan.
+    for (index = 0; index < sizeof decoded; index++) {
         int hi = hex_digit(hex[index * 2]);
         int lo = hex_digit(hex[index * 2 + 1]);
 
         if (hi < 0 || lo < 0) {
             return -1;
         }
-        ((unsigned char *)mode)[index] = (unsigned char)((hi << 4) | lo);
+        decoded[index] = (unsigned char)((hi << 4) | lo);
     }
+    memcpy(mode, decoded, sizeof decoded);
     return 0;
 }
 
@@ -974,7 +1003,8 @@ static int plan_u32(const char *text, uint32_t *out)
 
     errno = 0;
     value = strtoul(text, &end, 0);
-    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+    if (text[0] == '\0' || text[0] == '-' || text[0] == '+' ||
+        isspace((unsigned char)text[0]) ||
         (text[0] == '0' && text[1] != '\0' && text[1] != 'x' && text[1] != 'X') ||
         end == text || *end != '\0' ||
         errno == ERANGE || value > UINT_MAX) {
@@ -991,6 +1021,7 @@ static int plan_read(const char *path, struct panel *panel,
     char line[512];
     int header = 0;
     int mode = 0;
+    int bad_mode = 0;
 
     memset(panel, 0, sizeof *panel);
     memset(format, 0, sizeof *format);
@@ -1041,6 +1072,12 @@ static int plan_read(const char *path, struct panel *panel,
         } else if (!strncmp(line, "mode ", 5)) {
             if (hex_to_mode(line + 5, &panel->crtc.mode) == 0) {
                 mode = 1;
+            } else {
+                // A corrupt mode line poisons the plan even after a valid
+                // one: keeping the earlier bytes would replay a recording
+                // the file no longer describes.
+                mode = 0;
+                bad_mode = 1;
             }
         }
     }
@@ -1052,7 +1089,8 @@ static int plan_read(const char *path, struct panel *panel,
         return -1;
     }
     fclose(file);
-    if (!header || !panel->crtc_id || !panel->connector_id || !mode) {
+    if (!header || !panel->crtc_id || !panel->connector_id || !mode ||
+        bad_mode) {
         fprintf(stderr,
                 "pa1qscan: %s: not a plan file (write one with --plan)\n",
                 path);
@@ -1579,10 +1617,22 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
                             "set a mode without one\n");
             return 1;
         }
-        for (index = 0; index < res.count_crtcs; index++) {
-            if (crtc_ids[index] == panel.crtc_id) {
-                crtc_index = (uint32_t)index;
-                break;
+        {
+            int found_crtc = 0;
+
+            for (index = 0; index < res.count_crtcs; index++) {
+                if (crtc_ids[index] == panel.crtc_id) {
+                    crtc_index = (uint32_t)index;
+                    found_crtc = 1;
+                    break;
+                }
+            }
+            if (!found_crtc) {
+                // Without this the mask check below silently tested CRTC
+                // index 0, a different CRTC than the one being programmed.
+                fprintf(stderr, "pa1qscan: crtc %u is not in the resource "
+                                "list; refusing\n", panel.crtc_id);
+                return 1;
             }
         }
         check_primary_format(fd, panel.crtc_id, crtc_index, &format);
@@ -1688,7 +1738,13 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
 
     if (hold) {
         printf("pa1qscan: holding the scanout; run the jump now\n");
-        fflush(stdout);
+        if (fflush(stdout) != 0) {
+            // Holding invisibly is worse than not holding: the jump lines
+            // never reached the operator, but the buffer stays pinned.
+            fprintf(stderr, "pa1qscan: cannot flush the jump instructions "
+                            "(%s); not holding\n", strerror(errno));
+            return 1;
+        }
         for (;;) {
             pause();
         }
@@ -1737,7 +1793,8 @@ static uint32_t arg_u32(const char *opt, const char *text, int base)
 
     errno = 0;
     value = strtoul(text, &end, base);
-    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+    if (text[0] == '\0' || text[0] == '-' || text[0] == '+' ||
+        isspace((unsigned char)text[0]) ||
         (base == 0 && text[0] == '0' && text[1] != '\0' && text[1] != 'x' &&
          text[1] != 'X') ||
         end == text || *end != '\0' ||

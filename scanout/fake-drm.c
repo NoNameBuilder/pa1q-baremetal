@@ -216,7 +216,7 @@ static uint64_t base_pa(void)
     // refuse a leading zero too: base 0 would read 010000000 as octal.
     errno = 0;
     parsed = strtoull(value, &end, 0);
-    if (value[0] == '-' || isspace((unsigned char)value[0]) ||
+    if (value[0] == '-' || value[0] == '+' || isspace((unsigned char)value[0]) ||
         (value[0] == '0' && value[1] != '\0' && value[1] != 'x' &&
          value[1] != 'X') ||
         end == value || *end != '\0' || errno != 0) {
@@ -471,6 +471,11 @@ static int card_connector(struct drm_mode_get_connector *conn)
      * here so the harness cannot miss it again.
      */
     if (conn->count_props && !conn->props_ptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (conn->count_props >= CONNECTOR_PROPS && conn->props_ptr &&
+        !conn->prop_values_ptr) {
         errno = EFAULT;
         return -1;
     }
@@ -735,6 +740,11 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
         /* Every SDE plane reports type 0 (overlay); the blob is id + 1. */
         values[0] = 0;
         values[1] = props->obj_id + 1;
+        if (props->props_ptr && props->count_props >= count &&
+            !props->prop_values_ptr) {
+            errno = EFAULT;
+            return -1;
+        }
         if (props->props_ptr && props->count_props >= count) {
             memcpy((void *)(uintptr_t)props->props_ptr, ids,
                    count * sizeof(uint32_t));

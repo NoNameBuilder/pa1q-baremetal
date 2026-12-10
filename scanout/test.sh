@@ -395,6 +395,26 @@ status_of octcrtc FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/octcrtc.txt"
 check_status octcrtc 1
 check octcrtc "not a plan file" "octcrtc: a leading-zero CRTC is refused as malformed"
+# A leading '+' is strtoul-valid too, and "+0103" would slip past the
+# leading-zero guard as octal: refuse the sign like the space above.
+sed 's/^crtc 203$/crtc +203/' "$out/plan.txt" > "$out/pluscrtc.txt"
+status_of pluscrtc FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/pluscrtc.txt"
+check_status pluscrtc 1
+check pluscrtc "not a plan file" "pluscrtc: a signed CRTC is refused as malformed"
+status_of plusarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --crtc +203
+check_status plusarg 2
+check plusarg "takes an unsigned number" "plusarg: a signed --crtc is refused"
+# A corrupt mode line after the valid one must poison the plan, not leave
+# the valid prefix standing: hex_to_mode used to overwrite byte by byte
+# and plan_read kept the first line's mode=1.
+{ cat "$out/plan.txt"; grep '^mode ' "$out/plan.txt" | sed 's/00$/zz/'; } \
+    > "$out/hybrid.txt"
+status_of hybridplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/hybrid.txt"
+check_status hybridplan 1
+check hybridplan "not a plan file" "hybridplan: a corrupt second mode line refuses the plan"
 
 echo "scanout: --- a plan is replayed, not rebuilt"
 # One byte in the recorded mode: the tool must forward the plan's bytes, and
