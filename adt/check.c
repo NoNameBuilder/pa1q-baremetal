@@ -4,6 +4,12 @@
 //   adt-check                 run every check
 //   adt-check --parse FILE    decode FILE and print its paths
 //   adt-check --truncate FILE require every proper prefix of FILE to fail
+//                             the fixture decoder
+//   adt-check --scan-truncate FILE
+//                             require every proper prefix of FILE to fail
+//                             the production scanner (pa1q_scan_adt)
+//   adt-check --prop FILE NODE NAME
+//                             print a property's cells
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -302,6 +308,33 @@ static void check_tree(void) {
     CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "SM-S931B"),
           "product name");
     CHECK(string_is(property(&tree, ROOT "/product", "model"), "SM-S931B"), "product model");
+
+    // The panic region pair: chosen/embedded-panic-log-size must equal the
+    // pram reg size the same build emits. The fixture build() above never
+    // sets panic_log, so without this block a wrong or missing size
+    // property passes every check while pram.reg stays right.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES];
+
+        memset(&params, 0, sizeof(params));
+        memset(seed, 0, sizeof(seed));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.panic_log = 0xa1b80000ull;
+        params.panic_log_size = 0x80000;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a panic-region tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the panic tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "embedded-panic-log-size")) == 0x80000,
+              "embedded-panic-log-size equals the pram size");
+        prop = property(&tree, ROOT "/pram", "reg");
+        CHECK(prop != NULL && prop->length == 16 &&
+              rd64(prop->value) == 0xa1b80000ull && rd64(prop->value + 8) == 0x80000ull,
+              "pram reg names the panic region");
+        CHECK(property(&tree, ROOT "/chosen", "embedded-panic-log-size") != NULL,
+              "the panic size property is present");
+    }
 
     // XNU parses the proxy image using the size property, so a caller-chosen
     // bank size must move both records together.
@@ -605,6 +638,83 @@ static int truncate_file(const char *path) {
     return 0;
 }
 
+// Print any property's cells (u64 when the length allows, else u32): the
+// shell pins chosen sizes the same way it pins reg pairs, instead of
+// trusting the generator's own --memory/--panic-log-size plumbing.
+static int prop_file(const char *path, const char *node_path, const char *name) {
+    uint8_t *buffer;
+    struct tree tree;
+    struct prop *prop;
+    int status = 1;
+
+    if (load_tree(path, &buffer, &tree) != 0) { return 1; }
+    prop = property(&tree, node_path, name);
+    if (prop == NULL || prop->length == 0) {
+        fprintf(stderr, "%s: %s has no %s\n", path, node_path, name);
+    } else if (prop->length % sizeof(uint64_t) == 0) {
+        for (uint32_t at = 0; at < prop->length; at += (uint32_t)sizeof(uint64_t)) {
+            printf("%s0x%llx", at == 0 ? "" : " ",
+                   (unsigned long long)rd64(prop->value + at));
+        }
+        putchar('\n');
+        status = 0;
+    } else if (prop->length % sizeof(uint32_t) == 0) {
+        for (uint32_t at = 0; at < prop->length; at += (uint32_t)sizeof(uint32_t)) {
+            printf("%s0x%x", at == 0 ? "" : " ", rd32(prop->value + at));
+        }
+        putchar('\n');
+        status = 0;
+    } else {
+        fprintf(stderr, "%s: %s %s is %u bytes, not whole cells\n",
+                path, node_path, name, prop->length);
+    }
+    free(buffer);
+    return status;
+}
+
+// The production scanner (pa1q_scan_adt) over every proper prefix: the
+// fixture decoder's truncation sweep says nothing about the scanner the
+// injector actually runs on a short read.
+static int scan_truncate_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    uint8_t *buffer;
+    long length;
+    struct pa1q_adt declarations;
+
+    if (file == NULL) { perror(path); return 1; }
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        fclose(file);
+        return 1;
+    }
+    buffer = malloc(length > 0 ? (size_t)length : 1);
+    if (buffer == NULL ||
+        fread(buffer, 1, (size_t)length, file) != (size_t)length) {
+        perror(path);
+        fclose(file);
+        free(buffer);
+        return 1;
+    }
+    fclose(file);
+    if (pa1q_scan_adt(buffer, (uint64_t)length, &declarations) != PA1Q_OK) {
+        fprintf(stderr, "adt: FAIL: the production scanner refuses the whole tree\n");
+        free(buffer);
+        return 1;
+    }
+    for (uint64_t n = 0; n < (uint64_t)length; n++) {
+        if (pa1q_scan_adt(buffer, n, &declarations) == PA1Q_OK) {
+            fprintf(stderr, "adt: FAIL: a %llu-byte prefix scans as a tree\n",
+                    (unsigned long long)n);
+            free(buffer);
+            return 1;
+        }
+    }
+    printf("adt: scanner truncation sweep clean (%ld bytes)\n", length);
+    free(buffer);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--parse") == 0) {
         return print_file(argv[2]);
@@ -612,11 +722,17 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--truncate") == 0) {
         return truncate_file(argv[2]);
     }
+    if (argc == 3 && strcmp(argv[1], "--scan-truncate") == 0) {
+        return scan_truncate_file(argv[2]);
+    }
     if (argc == 4 && strcmp(argv[1], "--reg") == 0) {
         return reg_file(argv[2], argv[3]);
     }
+    if (argc == 5 && strcmp(argv[1], "--prop") == 0) {
+        return prop_file(argv[2], argv[3], argv[4]);
+    }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [--parse FILE] [--truncate FILE] [--reg FILE NODE]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--parse FILE] [--truncate FILE] [--scan-truncate FILE] [--reg FILE NODE] [--prop FILE NODE NAME]\n", argv[0]);
         return 2;
     }
 

@@ -275,7 +275,7 @@ static void check_window_choice(void) {
 // shapes that rule has to get right, including the phone's own 192 MiB bank.
 static void check_gaps(void) {
     struct pa1q_exclude exclude[PA1Q_MAX_EXCLUDE + 1];
-    struct pa1q_gap gaps[8];
+    struct pa1q_gap gaps[PA1Q_MAX_EXCLUDE + 1];
     uint32_t count;
 
     // A count without the array is a caller bug, refused as zero gaps
@@ -427,6 +427,15 @@ static void check_gaps(void) {
               "a full exclusion table: first gap contents");
         CHECK(gaps[7].start == 0x41E00000ull && gaps[7].end == 0x42000000ull,
               "a full exclusion table: eighth gap contents");
+        // Uncapped, every exclusion leaves its hole: dropping the tail
+        // exclusions would pass the capped checks above unchanged.
+        CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE,
+                        gaps, PA1Q_MAX_EXCLUDE + 1) == PA1Q_MAX_EXCLUDE,
+              "a full exclusion table yields one gap per exclusion");
+        CHECK(gaps[PA1Q_MAX_EXCLUDE - 1].start ==
+                  0x40000000ull + (uint64_t)(PA1Q_MAX_EXCLUDE - 1) * PA1Q_BLOCK * 2 + PA1Q_BLOCK &&
+              gaps[PA1Q_MAX_EXCLUDE - 1].end == high,
+              "a full exclusion table: last gap contents");
         CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE + 1, gaps, 8) == 0,
               "more exclusions than the table holds are refused");
     }
@@ -434,6 +443,7 @@ static void check_gaps(void) {
 
 int main(void) {
     static uint8_t image[IMAGE_SIZE];
+    static uint8_t big_image[0x20000];
     struct adt_builder adt;
     uint8_t *window;
     uint64_t adt_size;
@@ -629,8 +639,14 @@ int main(void) {
         }
         CHECK(bad == 0, "the fileless LINKEDIT span is zeroed");
         bad = 0;
-        for (at = layout.args; at < layout.args + PA1Q_PAGE; at += PA1Q_PAGE - 1) {
-            if (window[at - window_base] != 0 && at >= layout.args + 0x480) { bad++; }
+        for (at = phys_base + (LINK_VMADDR - TEXT_VMADDR) + LINK_VMSIZE;
+             at < layout.args; at++) {
+            if (window[at - window_base] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "the gap between the last segment and boot_args is zeroed");
+        bad = 0;
+        for (at = layout.args + 0x480; at < layout.args + PA1Q_PAGE; at++) {
+            if (window[at - window_base] != 0) { bad++; }
         }
         CHECK(bad == 0, "boot_args tail past the written words is zeroed");
     }
@@ -712,18 +728,27 @@ int main(void) {
     put32(image + 32 + 4, 72 + 72 + 72 + 288 + 8);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS, "a command past the end is rejected");
 
-    // LC_UNIXTHREAD: wrong flavor/count, and a second one. The duplicate is
-    // __LINKEDIT rewritten as a thread command (length 288 reaches the real
-    // thread, which then reads as the duplicate).
+    // LC_UNIXTHREAD: wrong flavor/count, and a second well-formed one
+    // appended after the real thread.
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put32(image + 248 + 8, 7);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a wrong thread flavor is rejected");
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put32(image + 248 + 12, 67);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a wrong thread count is rejected");
+    // A second, well-formed thread command after the real one (at 248,
+    // length 288): flavor/count are right, so only the duplicate clause
+    // can reject it. (Rewriting the __LINKEDIT command as a thread lands
+    // before the real one and pins the flavor clause instead.)
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
-    put32(image + 176 + 0, 5);
-    put32(image + 176 + 4, 288);
+    put32(image + 0x10, 5);
+    put32(image + 0x14, 72 + 72 + 72 + 288 + 288);
+    memset(image + 536, 0, 288);
+    put32(image + 536 + 0, 5);
+    put32(image + 536 + 4, 288);
+    put32(image + 536 + 8, 6);
+    put32(image + 536 + 12, 68);
+    put64(image + 536 + 272, ENTRY_VMADDR);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a duplicate thread command is rejected");
 
     // Entry placement: segment start accepts; +2, the first BSS byte, a
@@ -757,9 +782,12 @@ int main(void) {
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put64(image + 32 + 0x18, ~(uint64_t)0 - 0x8000ull);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "a wrapping segment end is rejected");
-    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
-    put64(image + 32 + 0x30, TEXT_VMSIZE + 0x1000);
-    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past vmsize are rejected");
+    // Past vmsize but inside a larger image: inside IMAGE_SIZE the same
+    // mutation also runs past end-of-file, and the EOF clause alone would
+    // reject it with the vmsize clause deleted.
+    build_macho(big_image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(big_image + 32 + 0x30, TEXT_VMSIZE + 0x1000);
+    CHECK(pa1q_parse_kernel(big_image, sizeof(big_image), &kernel) == PA1Q_ERR_SEGMENT, "file bytes past vmsize are rejected");
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put64(image + 104 + 0x28, IMAGE_SIZE + 0x1000ull);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past the image are rejected");
@@ -992,11 +1020,13 @@ int main(void) {
               "a command line past the boot_args field is rejected, not truncated");
     }
 
-    // A window below the valid minimum (16 MiB, block-aligned) is refused
-    // before the used-bytes check subtracts a block from its size.
+    // A window below the valid minimum (16 MiB) is refused before the
+    // used-bytes check subtracts a block from its size. The size is
+    // block-aligned (2 MiB): an unaligned size would be refused by the
+    // alignment clause alone and never pin the minimum.
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
-                         window_base, 0x20000, video, command_line, window, &layout);
+                         window_base, 0x200000, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_WINDOW, "a sub-minimum window is rejected");
 
     // The copy adds the segment span to phys_base, so per-segment bounds are
@@ -1038,12 +1068,14 @@ int main(void) {
               "a DeviceTree VA wrapping past 2^64 is rejected");
     }
 
-    // Same shape, end only: a page-aligned base one block-delta below the
-    // top (offset 0x1f8000, delta 0x5000) puts the DeviceTree VA at
-    // 2^64-0x3000 -- the VA start fits -- but a tree longer than 0x3000
-    // wraps VA+length past 2^64. The tiny fixture tree is too short for
-    // that (the smallest positive headroom the 16 KiB args alignment
-    // allows is 0x3000), so this copy carries a pad property past it.
+    // Same shape, end only: base 2^64-0x5000 puts the segment offset at
+    // 0x1fb000 in its 2 MiB block; offset+span (0x1000) aligns to 0x1fc000,
+    // so the tree delta is 0x2000 and the DeviceTree VA starts at
+    // 2^64-0x3000 -- the VA start fits -- with 0x2fff of headroom. A tree
+    // longer than that wraps VA+length past 2^64, and only the end term
+    // of the guard refuses it (deleting -adt_size lets this layout pass).
+    // The tiny fixture tree is too short for that, so this copy carries a
+    // pad property past the headroom.
     {
         static const uint8_t pad[0x3100];
         struct adt_builder big;
@@ -1052,7 +1084,7 @@ int main(void) {
         uint64_t zero = 0;
         uint64_t memwin = PA1Q_DEFAULT_WINDOW;
         uint64_t big_size;
-        uint64_t top_base = 0xffffffffffff8000ull;
+        uint64_t top_base = 0xffffffffffffb000ull;
 
         memset(&big, 0, sizeof(big));
         adt_node(&big, "device-tree", 1, 1);

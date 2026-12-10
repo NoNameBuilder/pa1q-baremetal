@@ -96,7 +96,11 @@ int main(int argc, char **argv)
     size_t code_size = 0;
     struct pa1q_kernel kernel;
     struct pa1q_window layout;
-    uint64_t video[6] = {0};
+    /* Distinct nonzero words in pa1q_video_boot_args order (base, display,
+     * row bytes, width, height, depth; display 0 = text mode) plus the
+     * offset checks below: an all-zero array matched a deleted copy loop
+     * in pa1q_layout, which zeroes boot_args before copying. */
+    uint64_t video[6] = {0x50000000ull, 0, 4320, 1080, 2400, 32};
     uint8_t *window;
     int status;
 
@@ -181,29 +185,54 @@ int main(int argc, char **argv)
     {
         struct pa1q_kernel mutated;
         struct pa1q_window mutated_layout;
-        uint8_t *copy = malloc(image_size);
+        /* Slack past the image: the sizeofcmds-past-file case below puts a
+         * third command in it, so deleting that one bound still parses
+         * cleanly instead of tripping a later clause with the same code. */
+        uint8_t *copy = malloc(image_size + 4096);
 
         CHECK(copy != NULL, "a mutation copy");
+        memset(copy + image_size, 0, 4096);
 
         /* Truncated below the 32-byte Mach-O header. */
         CHECK(pa1q_parse_kernel(image, 20, &mutated) == PA1Q_ERR_TRUNCATED,
               "a truncated header is refused");
 
-        /* sizeofcmds running past the file. */
+        /* sizeofcmds running past the file. The span ends in a third,
+         * well-formed unknown command inside the slack above, so with
+         * the past-file bound deleted this parses instead of refusing. */
         memcpy(copy, image, image_size);
-        put32(copy + 20, (uint32_t)image_size);
+        {
+            uint32_t past = (uint32_t)(image_size - 32) + 512;
+
+            past += (8 - (past & 7)) & 7;
+            put32(copy + 16, 3);
+            put32(copy + 20, past);
+            memset(copy + 392, 0, 72);
+            put32(copy + 392 + 0, 0x99);
+            put32(copy + 392 + 4, 32 + past - 392);
+        }
         CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
               "commands past the file are refused");
 
-        /* A third command the sizeofcmds span does not hold. */
+        /* A third command starting in a 4-byte fragment past sizeofcmds:
+         * the bounds guard refuses it before the length is even read. */
         memcpy(copy, image, image_size);
         put32(copy + 16, 3);
+        put32(copy + 20, 72 + 288 + 4);
+        memset(copy + 392, 0, 72);
+        put32(copy + 392 + 0, 0x99);
+        put32(copy + 392 + 4, 8);
         CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
               "a trailing command past sizeofcmds is refused");
 
-        /* A command length that is not a multiple of 8. */
+        /* A misaligned length on the last command: deleting the alignment
+         * clause would land exactly on the span end and parse. */
         memcpy(copy, image, image_size);
-        put32(copy + 32 + 4, 73);
+        put32(copy + 16, 3);
+        put32(copy + 20, 72 + 288 + 73);
+        memset(copy + 392, 0, 72);
+        put32(copy + 392 + 0, 0x99);
+        put32(copy + 392 + 4, 73);
         CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
               "a misaligned command length is refused");
 

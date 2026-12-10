@@ -55,6 +55,15 @@ mem=${PA1Q_MEM:-1024}
 dram=${PA1Q_DRAM:-0x20000000}
 panic_log=${PA1Q_PANIC_LOG:-}
 
+# PA1Q_ADT replaces the generated tree below, whose pram PA is what
+# PA1Q_PANIC_LOG asserts. Both set would load FUNK at PA1Q_PANIC_LOG into
+# a tree naming some other PA and fail as a kernel FUNK-read failure;
+# refuse the inconsistent combination by name instead.
+if [ -n "${PA1Q_ADT:-}" ] && [ -n "$panic_log" ]; then
+    echo "qemu-load: FAIL: PA1Q_ADT and PA1Q_PANIC_LOG both set; the override tree's pram PA is not PA1Q_PANIC_LOG by construction -- drop one" >&2
+    exit 2
+fi
+
 if [ -n "$panic_log" ]; then
     "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" \
         --cpus "$cpus" --panic-log "$panic_log" --panic-log-size 0x100000
@@ -179,7 +188,11 @@ if [ -w /dev/full ]; then
     }
     echo "qemu-load: pass: a write to /dev/full is refused by name"
 else
-    echo "qemu-load: WARNING: /dev/full write case skipped (not writable); a short-write mutant would slip here" >&2
+    # /dev/full is part of a working Linux /dev; unwritable means the
+    # environment cannot prove the short-write refusal, so fail by name
+    # rather than pass a short-write mutant in silence.
+    echo "qemu-load: FAIL: /dev/full is not writable; the short-write case cannot run in this environment" >&2
+    exit 1
 fi
 
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the

@@ -49,12 +49,30 @@ if ! reg_out=$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram); then
 fi
 [ "$reg_out" = "0xa1b80000 0x80000" ] ||
     { echo "adt: FAIL: pram.reg does not name the panic region" >&2; exit 1; }
+# The XNU side needs the pair too: chosen/embedded-panic-log-size must
+# exist and equal the pram reg size, or pe_init refuses the region.
+if ! panic_size=$("$out/adt-check" --prop "$out/pa1q.adt" /device-tree/chosen embedded-panic-log-size); then
+    echo "adt: FAIL: adt-check --prop embedded-panic-log-size failed" >&2; exit 1
+fi
+[ "$panic_size" = "0x80000" ] ||
+    { echo "adt: FAIL: embedded-panic-log-size is '$panic_size', want 0x80000" >&2; exit 1; }
+# --memory must reach darwinboot-memory-size, not just validate: every
+# successful case above used the 0x10000000 default, so a generator that
+# discards --memory passed. A non-default size read back pins it.
+"$out/adtgen" --output "$out/mem.adt" --memory 0x20000000 --cpus 8 \
+    --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+if ! mem_size=$("$out/adt-check" --prop "$out/mem.adt" /device-tree/chosen darwinboot-memory-size); then
+    echo "adt: FAIL: adt-check --prop darwinboot-memory-size failed" >&2; exit 1
+fi
+[ "$mem_size" = "0x20000000" ] ||
+    { echo "adt: FAIL: darwinboot-memory-size is '$mem_size', want 0x20000000" >&2; exit 1; }
+echo "adt: pass: --memory and the panic pair are read back from the generated tree"
 # The seed must come back byte for byte: a nibble-swapped or zeroed --seed
 # left every path and pram.reg untouched, so nothing read it back.
 python3 - "$out/pa1q.adt" <<'PY'
 import sys
 data = open(sys.argv[1], 'rb').read()
-if data.find(bytes(range(32))) < 0:
+if data.find(bytes(range(64))) < 0:
     print('adt: FAIL: chosen/random-seed does not hold the --seed bytes', file=sys.stderr)
     sys.exit(1)
 PY
@@ -145,7 +163,8 @@ if [ -w /dev/full ]; then
         { echo "adt: FAIL: a write to /dev/full was not refused by name" >&2; exit 1; }
     echo "adt: pass: a write to /dev/full is refused by name"
 else
-    echo "adt: WARNING: /dev/full write case skipped (not writable); a short-write mutant would slip here" >&2
+    echo "adt: FAIL: /dev/full is not writable; the short-write case cannot run in this environment" >&2
+    exit 1
 fi
 
 # Builder refusals that used to emit a tree: a panic region wrapping past
@@ -220,6 +239,19 @@ fi
 [ "$phone_reg" = "0x0 0x10000 0x80000 0x200000" ] ||
     { echo "adt: FAIL: phone intc reg is '$phone_reg', want the phone GIC offsets" >&2; exit 1; }
 echo "adt: pass: --soc qemu names the QEMU interrupt controller, the phone tree its own"
+# The QEMU SoC's timer rate moves with --soc too; the phone value is pinned
+# by adt-check's direct build, this pins the generated qemu tree's own.
+if ! qemu_tb=$("$out/adt-check" --prop "$out/pa1q-qemu.adt" /device-tree/cpus/cpu0 timebase-frequency); then
+    echo "adt: FAIL: adt-check --prop qemu timebase-frequency failed" >&2; exit 1
+fi
+[ "$qemu_tb" = "0x3b9aca0" ] ||
+    { echo "adt: FAIL: qemu timebase-frequency is '$qemu_tb', want 0x3b9aca0 (62500000)" >&2; exit 1; }
+if ! phone_tb=$("$out/adt-check" --prop "$out/pa1q.adt" /device-tree/cpus/cpu0 timebase-frequency); then
+    echo "adt: FAIL: adt-check --prop phone timebase-frequency failed" >&2; exit 1
+fi
+[ "$phone_tb" = "0x124f800" ] ||
+    { echo "adt: FAIL: phone timebase-frequency is '$phone_tb', want 0x124f800 (19200000)" >&2; exit 1; }
+echo "adt: pass: generated trees name their own timebase-frequency"
 
 # The decoder runs on a file from the phone's filesystem, in the kernel. The
 # same checks and the same real tree under ASan/UBSan, where an out-of-bounds
@@ -237,10 +269,13 @@ if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"
     parse_check=$out/adt-check-san
     echo "adt: sanitizer pass clean"
 else
-    # The plain build above already proved the tree logic; only the
-    # memory-safety evidence is missing, and only here. Say WARNING so a
-    # sanitizer-less host never reads as a clean sanitizer pass.
-    echo "adt: WARNING: sanitizers unavailable (probe failed: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
+    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+        echo "adt: WARNING: sanitizers unavailable (probe failed: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
+    else
+        echo "adt: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2
+        cat "$out/san-probe.err" >&2
+        exit 1
+    fi
 fi
 
 # A truncated tree is the realistic corruption: a short read, a copy that was
@@ -274,5 +309,8 @@ echo "adt: pass: sampled truncated prefixes are rejected"
 # The same claim at every length, in-process (the loop above is the CLI path
 # at sampled lengths only).
 "$parse_check" --truncate "$out/pa1q.adt"
+# Same sweep against the production scanner the injector runs (pa1q_scan_adt
+# in window/pa1q_window.c), which the fixture decoder's sweep never touches.
+"$parse_check" --scan-truncate "$out/pa1q.adt"
 
 echo "adt: pass"

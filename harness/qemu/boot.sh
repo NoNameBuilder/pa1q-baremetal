@@ -49,6 +49,10 @@ adt_cpus=${ADT_CPUS:-$smp}
 cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}
 video_pa=${VIDEO_PA:-0x50000000}
 keep=${KEEP:-0}
+# Remember explicitness: with ADT_FILE the tree names its own pram PA, and
+# an implicit PANIC_PA default would silently read the wrong region.
+panic_explicit=0
+[ -n "${PANIC_PA:-}" ] && panic_explicit=1
 panic_pa=${PANIC_PA:-0x51000000}
 panic_size=0x80000
 # Where the window lands. The phone's window sits at 0xae0c4000, past the 32-bit
@@ -70,6 +74,14 @@ for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
 done
 [ -f "$kernel" ] || { echo "qemu-boot: missing kernel $kernel" >&2; exit 1; }
 [ -f "$root/injector/stub.bin" ] || { echo "qemu-boot: missing $root/injector/stub.bin (run injector/build.sh)" >&2; exit 1; }
+# The stub lands on the claim's last page; the phone refuses a stub that
+# does not fit one page (handoff.c), so a padded/oversized blob must
+# refuse here by name instead of loading past the page into the harness.
+stub_bytes=$(wc -c <"$root/injector/stub.bin" | tr -d ' ')
+if [ "$stub_bytes" -lt 1 ] || [ "$stub_bytes" -gt 4096 ]; then
+    echo "qemu-boot: FAIL: $root/injector/stub.bin is $stub_bytes bytes, not 1..4096 (one page)" >&2
+    exit 1
+fi
 
 mkdir -p "$out"
 rm -rf "$out/boot"
@@ -90,6 +102,14 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 # painted the bands. Refuse the combination by name instead.
 if [ -n "${ADT_FILE:-}" ] && [ -n "$nvram_size" ]; then
     echo "qemu-boot: FAIL: NVRAM_SIZE=$nvram_size has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE" >&2
+    exit 2
+fi
+# With a fixed tree the FUNK bytes must sit at the PA the tree names for
+# pram. PANIC_PA is that assertion; an implicit default would silently
+# dump (and load FUNK at) a region the tree may not name. Require the
+# explicit setting, then hold the run to the warning like a generated tree.
+if [ -n "${ADT_FILE:-}" ] && [ "$panic_explicit" != 1 ]; then
+    echo "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE" >&2
     exit 2
 fi
 # The embedded panic log is the read-back channel the phone lacks: XNU writes
@@ -115,10 +135,18 @@ if running != 1 or waiting != cpus - 1:
     sys.exit(1)
 PY
 
-# VIDEO_PA=0 (or 0x0) disables: drop any inherited PA1Q_VIDEO too, or load
-# would enable a framebuffer this script then never dumps or checks.
-case "$video_pa" in
-    0|0x0)
+# Any zero spelling (0, 0x0, 0x00, 00) disables: drop any inherited
+# PA1Q_VIDEO too, or load would enable a framebuffer this script then
+# never dumps or checks (and load.c refuses a numeric zero outright).
+video_digits=$video_pa
+case $video_digits in
+    0[xX]*) video_digits=${video_digits#0[xX]} ;;
+esac
+while [ "${#video_digits}" -gt 1 ]; do
+    case $video_digits in 0*) video_digits=${video_digits#0} ;; *) break ;; esac
+done
+case "$video_digits" in
+    0|'')
         video_pa=0
         unset PA1Q_VIDEO
         ;;
@@ -199,11 +227,10 @@ if [ "$qemu_status" -ne 0 ]; then
     exit 1
 fi
 
-# With a generated tree the FUNK bytes sit exactly at the pram PA the tree
-# names, so the kernel's previous-panic warning must appear in the log; with
-# a fixed ADT_FILE the tree may name a different PA than PANIC_PA.
-funk_expected=0
-[ -n "${ADT_FILE:-}" ] || funk_expected=1
+# The FUNK bytes sit exactly at the pram PA the tree names (generated
+# tree, or ADT_FILE with the explicit PANIC_PA asserted above), so the
+# kernel's previous-panic warning must appear in either case.
+funk_expected=1
 python3 - "$work" "$video_pa" "$nvram_size" "$funk_expected" <<'PY'
 import array, os, re, sys
 work, video_pa = sys.argv[1], int(sys.argv[2], 0)
@@ -224,8 +251,10 @@ print(log)
 # A panic writes its text into the embedded log; when this run panicked, print
 # what the phone-side readback would return.
 region = open(work + '/panic.bin', 'rb').read()
+region_panic = False
 for needle in (b'Assertion failed', b'panic('):
     if needle in region:
+        region_panic = True
         text = region[region.find(needle):]
         end = text.find(b'\0')
         if end >= 0:
@@ -292,6 +321,13 @@ for needle in ('Assertion failed', 'panic(', 'FIPSPOST_KEXT'):
         if needle in line and (needle != 'FIPSPOST_KEXT' or 'FAILED' in line):
             print('qemu-boot: FAIL: %s' % line, file=sys.stderr)
             sys.exit(1)
+# A panic that reached the embedded region but not the extracted early-log
+# segment (printed above) fails the normal run too; printing it is not a
+# verdict. The deliberate-panic branch already exited on its own channel.
+if region_panic:
+    print('qemu-boot: FAIL: a panic is present in the embedded region '
+          '(see panic log read back above)', file=sys.stderr)
+    sys.exit(1)
 # The boot_args Video block is the simple-framebuffer path: XNU maps the
 # physical address the module hands it and paints its console there. The guest
 # RAM starts zero, so white glyph pixels (0xffffffff) on an opaque black

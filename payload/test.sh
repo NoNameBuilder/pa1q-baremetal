@@ -24,11 +24,19 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$here/../adt -I$here/../wind
 
 # mkpayload must refuse a short write by name, not report success with a
 # truncated Mach-O (same /dev/full regression as adtgen and qemu-load).
-if "$out/mkpayload" "$out/phone.bin" /dev/full >"$out/full.log" 2>&1; then
-    echo "payload: FAIL: mkpayload accepted a write to /dev/full" >&2
+# rc 1 pinned like the other generator tests: any-nonzero would also pass
+# an fopen failure on an unwritable /dev/full, which never writes at all.
+if [ ! -w /dev/full ]; then
+    echo "payload: FAIL: /dev/full is not writable; the short-write case cannot run in this environment" >&2
     exit 1
 fi
-grep -q "cannot write" "$out/full.log" || {
+full_rc=0
+"$out/mkpayload" "$out/phone.bin" /dev/full >"$out/full.log" 2>&1 || full_rc=$?
+[ "$full_rc" = 1 ] || {
+    echo "payload: FAIL: a write to /dev/full gave rc $full_rc, not 1" >&2
+    exit 1
+}
+grep -qxF "/dev/full: cannot write" "$out/full.log" || {
     echo "payload: FAIL: mkpayload gave the wrong refusal for /dev/full" >&2
     exit 1
 }

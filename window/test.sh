@@ -83,7 +83,15 @@ if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"
     "$out/boot-cpu-check-san"
     echo "window: sanitizer pass clean"
 else
-    # Named, not silent: a skip here means no parser overrun below would be
-    # caught, so the reason is printed instead of a bare "skipped".
-    echo "window: WARNING: sanitizer pass skipped (probe failed: $(sed -n '1p' "$out/san-probe.err"))" >&2
+    # Only a missing sanitizer runtime is the documented skip. Any other
+    # probe failure (disk full, compiler crash) means the environment is
+    # broken: skipping then would let the whole suite pass with no
+    # sanitizer coverage, so fail by name instead. Named, not silent.
+    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+        echo "window: WARNING: sanitizer pass skipped (no runtime: $(sed -n '1p' "$out/san-probe.err"))" >&2
+    else
+        echo "window: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2
+        cat "$out/san-probe.err" >&2
+        exit 1
+    fi
 fi
