@@ -54,6 +54,29 @@ host_cc=${HOSTCC:-cc}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 
+# An env var that explicitly names a tool which does not exist is a failed
+# gate, not a skip: DTC=nope used to skip the board compile, QEMU=nope every
+# QEMU gate, and the suite still printed all: pass. An unset var (or a
+# default that is absent) keeps the documented skip.
+explicit_missing() {
+    missing=0
+    for kv in "$@"; do
+        name=${kv%%=*}
+        value=${kv#*=}
+        if [ -n "$value" ] && ! command -v "$value" >/dev/null 2>&1; then
+            echo "all: FAIL: $name=$value names no tool" >&2
+            fail=1
+            missing=1
+        fi
+    done
+    [ "$missing" = 1 ]
+}
+if explicit_missing "HOSTCC=${HOSTCC:-}" "CROSS_CC=${CROSS_CC:-}" \
+        "CROSS_LD=${CROSS_LD:-}" "PAYLOAD_CC=${PAYLOAD_CC:-}" \
+        "DTC=${DTC:-}" "QEMU=${QEMU:-}" "LD=${LD:-}" "OBJCOPY=${OBJCOPY:-}"; then
+    :
+fi
+
 # adt/test.sh writes under ${OUT:-adt/out}; follow it to the pa1q.adt the
 # real-kernel checks read, instead of a hardcoded adt/out path that a fresh
 # OUT= build never creates (or a stale tree satisfies).

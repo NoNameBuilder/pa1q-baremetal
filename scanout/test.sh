@@ -119,7 +119,8 @@ check query "qcom,display" "query: qcom,display is listed"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
 
 echo "scanout: --- the plane list is readable without master"
-run planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
+status_of planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
+check_status planes 0
 check planes "2 planes, 2 crtcs" "planes: the list is read"
 check planes "crtc[0] 203: fb 394, mode 1080x2340@120" \
     "planes: the live CRTC and its fb are reported"
@@ -143,7 +144,8 @@ check planes "connector 39: DP-1, encoder 0, 0 possible encoders" \
 check_absent planes "SET_MASTER taken" "planes: no master is taken"
 
 echo "scanout: --- SDE marks every plane overlay, so the bound plane is used"
-run sdeplanes FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- --planes
+status_of sdeplanes FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- --planes
+check_status sdeplanes 0
 check sdeplanes "12 planes, 8 crtcs" "sdeplanes: the phone's plane count"
 check sdeplanes "crtc[0] 203: fb 0, mode 1080x2340@120" \
     "sdeplanes: GETCRTC reports fb 0 while scanning"
@@ -233,9 +235,12 @@ check busy "another process holds DRM master" "busy: names the real problem"
 check busy "setprop ctl.stop vendor.qti.hardware.display.composer" "busy: names the composer service"
 
 echo "scanout: --- the PFN is hidden"
-run hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- --paint 0000ff --heap qcom,display
+status_of hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status hidden 0
 check hidden "PFNs hidden" "hidden: pagemap is explained"
 check hidden "cannot read the physical address" "hidden: refuses to invent one"
+check_absent hidden "jump with --fb" "hidden: no --fb base is invented from unreadable pages"
 
 # Half the PFNs hidden: contiguity is unproven even though the visible half
 # is one run. The visible!=total refusal must fire, not a --fb suggestion
@@ -535,6 +540,19 @@ status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0
 check list "qcom,display" "list: qcom,display"
 check list "qcom,camera" "list: qcom,camera"
+# Every heap file is listed exactly once, as a whole word: "system" as a
+# substring would also match inside "qcom,system", and duplicates would pass
+# a substring check while doubling a name on the phone.
+for heap_name in system qcom,system qcom,display qcom,camera; do
+    heap_count=$(grep -oE "(^| )$heap_name( |\$)" "$out/list.log" | wc -l)
+    heap_count=$(printf '%s' "$heap_count" | tr -d ' ')
+    if [ "$heap_count" = 1 ]; then
+        echo "scanout: pass: list: $heap_name listed exactly once"
+    else
+        echo "scanout: FAIL: list: $heap_name listed $heap_count times, wanted 1" >&2
+        fail=1
+    fi
+done
 # A heap directory that cannot be opened is an error, not an empty list:
 # the tool must exit 1 and name the path, not print "(none)" and exit 0.
 status_of listbad PA1Q_HEAP_DIR=/nonexistent-pa1q-heaps -- --list-heaps
@@ -549,12 +567,22 @@ LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
     > "$out/hold.log" 2>&1 &
 hold_pid=$!
 sleep 2
+# The hold is the pause loop itself: the process must still be alive (and
+# must not have run to its release line) while the operator jumps. Checking
+# only the printed lines would pass a build whose pause loop was deleted.
+if kill -0 "$hold_pid" 2>/dev/null; then
+    echo "scanout: pass: hold: the process is still holding after 2 s"
+else
+    echo "scanout: FAIL: hold: the process exited instead of holding" >&2
+    fail=1
+fi
+check_absent hold "done; the CRTC is released" "hold: the CRTC is not released before the kill"
 kill "$hold_pid" 2>/dev/null || true
 wait "$hold_pid" 2>/dev/null || true
 check hold "holding the scanout; run the jump now" "hold: says it is holding"
-check hold "jump with --fb 0x90000000" "hold: prints the address before holding"
+check hold "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
+    "hold: the full jump line carries the surface geometry (aligned width and pitch)"
 check hold "live mapping pid" "hold: names the process that holds the mapping"
-check hold "--fb-width 1080" "hold: the suggested width is the panel's, not the aligned pitch"
 
 echo "scanout: --- a bad argument"
 status_of badarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --bogus
@@ -575,6 +603,8 @@ if [ -w /dev/full ]; then
         --plan /dev/full
     check_status fullplan 1
     check fullplan "write failed" "fullplan: a plan write to /dev/full is refused"
+else
+    echo "scanout: WARNING: /dev/full plan-write case skipped (not writable); a close-error mutant would slip here" >&2
 fi
 # A paint whose stdout cannot be flushed must fail before the hold sleep,
 # not sleep on the pinned CRTC and exit 0 with the output lost.
@@ -595,6 +625,8 @@ if [ -w /dev/full ]; then
         sed 's/^/    | /' "$out/fullflush.log" >&2
         fail=1
     fi
+else
+    echo "scanout: WARNING: /dev/full flush case skipped (not writable); a flush-error mutant would slip here" >&2
 fi
 
 echo "scanout: --- the same paths under ASan/UBSan"
