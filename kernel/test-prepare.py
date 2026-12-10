@@ -46,7 +46,7 @@ def segment(name, vmaddr, vmsize, fileoff, filesize, sections, maxprot=7, initpr
                        fileoff, filesize, maxprot, initprot, len(sections), 0) + body
 
 
-def build(with_static_if=False, kind=2, drop_view=False):
+def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False):
     """A Mach-O with __TEXT (__text, __fips_hmacs) and __DATA_CONST (views)."""
     text = bytes((index * 7 + 3) & 0xff for index in range(TEXT_SIZE))
     hmac_field = bytes(32)                       # the placeholder
@@ -97,7 +97,10 @@ def build(with_static_if=False, kind=2, drop_view=False):
     symtab = struct.pack('<IIII', symoff, len(entries), stroff, len(strtab))
 
     cmds = b''.join(text_cmds) + struct.pack('<II', 0x2, 24) + symtab
-    header = struct.pack('<7I', 0xfeedfacf, 0x0100000c, 0, kind, 3, len(cmds), 0x200001)
+    if dup_symtab:
+        cmds += struct.pack('<II', 0x2, 24) + symtab
+    header = struct.pack('<7I', 0xfeedfacf, 0x0100000c, 0, kind,
+                         4 if dup_symtab else 3, len(cmds), 0x200001)
     header += b'\0' * 4
     image = bytearray(header + cmds)
     image += b'\0' * (text_off - len(image))
@@ -298,7 +301,79 @@ def main():
                and bytes(overlap) == open(overlap_path, 'rb').read(),
                'prepare must refuse a partially overlapping HMAC field', result)
 
-    print('prepare-test: pass: 3 views, seal, idempotence, --output and fourteen refusals')
+        # __fips_hmacs fileoff inside the file but outside __TEXT's file
+        # range: the digest would land on bytes the VA never maps.
+        outside = bytearray(image)
+        struct.pack_into('<I', outside, 232, 0x2500)
+        outside_path = os.path.join(tmp, 'outside.macho')
+        open(outside_path, 'wb').write(outside)
+        result = run(outside_path)
+        expect(result.returncode != 0 and 'outside its segment' in result.stderr
+               and bytes(outside) == open(outside_path, 'rb').read(),
+               'prepare must refuse a section outside its segment', result)
+
+        # __kalloc_var claiming the __kalloc_type bytes: clearing/checking
+        # the same flag words twice must not pass as two sections.
+        data_off = (0x400 + TEXT_SIZE + 32 + 0xf) & ~0xf
+        koverlap = bytearray(image)
+        struct.pack_into('<I', koverlap, 464, data_off)
+        koverlap_path = os.path.join(tmp, 'koverlap.macho')
+        open(koverlap_path, 'wb').write(koverlap)
+        result = run(koverlap_path)
+        expect(result.returncode != 0 and 'overlaps __kalloc_type' in result.stderr
+               and bytes(koverlap) == open(koverlap_path, 'rb').read(),
+               'prepare must refuse overlapping kalloc sections', result)
+
+        # sizeofcmds shrunk to 0: commands past the declared area are not
+        # genuine, however well-formed they look.
+        badsize = bytearray(image)
+        struct.pack_into('<I', badsize, 20, 0)
+        badsize_path = os.path.join(tmp, 'badsize.macho')
+        open(badsize_path, 'wb').write(badsize)
+        result = run(badsize_path)
+        expect(result.returncode != 0 and 'sizeofcmds' in result.stderr,
+               'prepare must refuse commands past sizeofcmds', result)
+
+        # A second LC_SYMTAB must not silently replace the first table.
+        dupsym, _ = build(dup_symtab=True)
+        dupsym_path = os.path.join(tmp, 'dupsym.macho')
+        open(dupsym_path, 'wb').write(dupsym)
+        result = run(dupsym_path)
+        expect(result.returncode != 0 and 'duplicate LC_SYMTAB' in result.stderr,
+               'prepare must refuse a duplicate LC_SYMTAB', result)
+
+        # Stride scan near the section end: a view-shaped word just past
+        # the section (at +168 of a 160-byte section) is not a skipped
+        # view and must not refuse a well-formed image. Driven in-process
+        # against a fake MachO, since the fixture's own sections sit back
+        # to back in the file and cannot grow the first one.
+        spec = importlib.util.spec_from_file_location('prepare', TOOL)
+        prepare = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prepare)
+
+        class FakeMachO:
+            def __init__(self):
+                self.symbols = {
+                    '_v0': {(0x1000, 2)}, '_v1': {(0x1040, 2)},
+                }
+                self.extents = {
+                    ('__DATA_CONST', '__kalloc_type'): (0x1000, 160, 0),
+                    ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+                }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake_data = bytearray(2000)
+        viewflags = KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY
+        struct.pack_into('<I', fake_data, 40, viewflags)
+        struct.pack_into('<I', fake_data, 120, viewflags)
+        struct.pack_into('<I', fake_data, 168, KT_CHANGED | KT_CHANGED2)
+        struct.pack_into('<I', fake_data, 1000 + 72, viewflags)
+        views, _ = prepare.fix_kalloc(FakeMachO(), fake_data, False)
+        expect(views == 3, 'stride scan must stay inside the section', result)
+
+    print('prepare-test: pass: 3 views, seal, idempotence, --output and eighteen refusals')
     return 0
 
 

@@ -34,12 +34,25 @@ fi
 if [ "$plan" = 1 ]; then
     [ $# -eq 2 ] || usage
 else
-    [ $# -eq 3 ] || usage
     # Remove stale output before every validation below: a refusal must
-    # leave no old file readable as this run's evidence.
+    # leave no old file readable as this run's evidence. A call with extra
+    # arguments names its output at $3 too, so sweep that before refusing.
+    if [ $# -ge 3 ]; then
+        rm -f "$3" "$3.hex"
+    fi
+    [ $# -eq 3 ] || usage
     out=$3
-    rm -f "$out" "$out.hex"
 fi
+
+# SU and MODULE land unquoted in the device shell text (the su -c string,
+# the generated insmod lines), so a metacharacter in either runs on the
+# phone as root instead of refusing here. Same bare-command rule as run.sh.
+case "$su" in
+''|*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
+esac
+case "$module" in
+''|*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
+esac
 
 address=$1
 bytes=$2

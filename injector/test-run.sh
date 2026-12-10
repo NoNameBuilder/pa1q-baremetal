@@ -547,4 +547,23 @@ fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
+# A refusal before the readback (here the blind default FB) must not leave
+# the previous run's readback files readable as this run's evidence.
+mkdir -p "$work/run"
+printf 'old panic\n' >"$work/run/panic.txt"
+printf 'old\n' >"$work/run/panic.bin"
+printf 'old\n' >"$work/run/screen.png"
+stale_rc=0
+env -u FB -u FB_PID -u FB_VA CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" >"$work/stale-evidence.log" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -ne 2 ] || [ -e "$work/run/panic.txt" ] || [ -e "$work/run/panic.bin" ] ||
+   [ -e "$work/run/screen.png" ] || ! grep -qF "FB defaults to 0xa1500000" "$work/stale-evidence.log"; then
+    echo "run-test: FAIL: a blind-FB refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-evidence.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a refusal drops the previous run's evidence files"
+fi
+
 echo "run-test: pass"

@@ -348,6 +348,14 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
+# A non-plan run replaces the readback evidence at the end; drop the
+# previous run's files now so a refusal from here on (blind default FB,
+# no reboot, unchanged region) cannot leave them readable as this run's.
+if [ "$plan" != 1 ]; then
+    rm -f "$out/panic.bin" "$out/panic.txt" "$out/panic.err" \
+          "$out/screen.bin" "$out/screen.png"
+fi
+
 # The fetch size below is height * fb_row in shell arithmetic. A geometry with
 # more digits than the module's own maxima (16384 wide/tall, 65536 pitch: all
 # five digits) wraps that product modulo 2^64, so --plan printed a fetch for a

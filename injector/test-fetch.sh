@@ -136,6 +136,34 @@ if ADB=$fake "$fetch" nothex 4096 "$work/stale.bin" >/dev/null 2>&1; then
 fi
 [ ! -e "$work/stale.bin" ] && [ ! -e "$work/stale.bin.hex" ] ||
     { echo "fetch: FAIL: a refused fetch left stale output behind" >&2; exit 1; }
+# An extra argument is a usage refusal, but $3 still names this run's output:
+# the stale file there must be swept before refusing, not left readable.
+printf 'stale\n' >"$work/stale.bin"
+if ADB=$fake "$fetch" 0xa1500000 4096 "$work/stale.bin" extra >/dev/null 2>&1; then
+    echo "fetch: FAIL: an extra argument was accepted" >&2
+    exit 1
+fi
+[ ! -e "$work/stale.bin" ] ||
+    { echo "fetch: FAIL: a usage refusal left stale output behind" >&2; exit 1; }
+# SU/MODULE land unquoted in the device shell text: a metacharacter is a
+# root command on the phone, so both refuse before any device command.
+printf 'stale\n' >"$work/stale.bin"
+meta_rc=0
+meta_out=$(MODULE='mod;id' ADB=$fake "$fetch" 0xa1500000 4096 "$work/stale.bin" 2>&1 >/dev/null) || meta_rc=$?
+{ [ "$meta_rc" -eq 2 ] && [ ! -e "$work/stale.bin" ]; } ||
+    { echo "fetch: FAIL: a MODULE with ';' gave rc=$meta_rc or left output" >&2; exit 1; }
+case $meta_out in
+*"MODULE must be a plain path"*) ;;
+*) echo "fetch: FAIL: a MODULE with ';' was not refused by name: $meta_out" >&2; exit 1 ;;
+esac
+meta_rc=0
+meta_out=$(SU='su;id' ADB=$fake "$fetch" 0xa1500000 4096 "$work/stale.bin" 2>&1 >/dev/null) || meta_rc=$?
+{ [ "$meta_rc" -eq 2 ]; } ||
+    { echo "fetch: FAIL: an SU with ';' gave rc=$meta_rc" >&2; exit 1; }
+case $meta_out in
+*"SU must be a bare command"*) ;;
+*) echo "fetch: FAIL: an SU with ';' was not refused by name: $meta_out" >&2; exit 1 ;;
+esac
 # A CHUNK past int64 made `[` error (status 2, false here), bypassing the
 # 1..32768 cap and printing a wrapped peek_bytes into the device script. The
 # refusal must be clean: exit 2 and no plan line at all (the old code exited 1
