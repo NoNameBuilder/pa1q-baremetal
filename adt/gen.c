@@ -189,10 +189,17 @@ int main(int argc, char **argv) {
         free(buffer);
         return 1;
     }
-    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size || fclose(file) != 0) {
-        perror(output);
-        free(buffer);
-        return 1;
+    // Always close, even after a short write: || would skip fclose and
+    // perror would then report whatever errno the short write left.
+    {
+        int written = fwrite(buffer, 1, (size_t)size, file) == (size_t)size;
+        int closed = fclose(file) == 0;
+
+        if (!written || !closed) {
+            fprintf(stderr, "adtgen: cannot write %s\n", output);
+            free(buffer);
+            return 1;
+        }
     }
 
     {

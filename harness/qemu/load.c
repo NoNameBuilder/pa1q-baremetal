@@ -267,13 +267,20 @@ int main(int argc, char **argv) {
         free(adt);
         return 1;
     }
-    if (fwrite(window, 1, (size_t)window_size, file) != (size_t)window_size ||
-        fclose(file) != 0) {
-        perror(path);
-        free(window);
-        free(image);
-        free(adt);
-        return 1;
+    // Always close, even after a short write: || would skip fclose and
+    // perror would then report whatever errno the short write left.
+    {
+        int written = fwrite(window, 1, (size_t)window_size, file) ==
+                      (size_t)window_size;
+        int closed = fclose(file) == 0;
+
+        if (!written || !closed) {
+            fprintf(stderr, "load: cannot write %s\n", path);
+            free(window);
+            free(image);
+            free(adt);
+            return 1;
+        }
     }
 
     if (pa1q_parse_kernel(image, image_size, &parsed) != PA1Q_OK) {
@@ -317,14 +324,20 @@ int main(int argc, char **argv) {
     fprintf(file, "VECTOR_END=0x%llx\n",
             (unsigned long long)(vector_symbol ? vector_symbol + 0x1000 : 0));
     fprintf(file, "DEVICE_TREE=0x%llx\n", (unsigned long long)layout.device_tree);
-    if (ferror(file) || fclose(file) != 0) {
-        // boot.sh sources this file: a short write would surface there as a
-        // missing NEED, not as this write failing.
-        perror(path);
-        free(window);
-        free(image);
-        free(adt);
-        return 1;
+    // Always close, even after a failed write: || would skip fclose.
+    {
+        int written = !ferror(file);
+        int closed = fclose(file) == 0;
+
+        if (!written || !closed) {
+            // boot.sh sources this file: a short write would surface there as a
+            // missing NEED, not as this write failing.
+            fprintf(stderr, "load: cannot write %s\n", path);
+            free(window);
+            free(image);
+            free(adt);
+            return 1;
+        }
     }
 
     printf("load: window %llx+%llx, kernel phys %llx, args %llx, tree %llx, used %llx, need %llx\n",

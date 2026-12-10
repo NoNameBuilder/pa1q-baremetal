@@ -97,6 +97,19 @@ grep -qx "adtgen: --panic-log-size 0 is not a panic region" "$out/zero.err" ||
     { echo "adt: FAIL: --panic-log-size 0 was not refused by name" >&2; exit 1; }
 echo "adt: pass: a lone or zero --panic-log-size is refused at the parser"
 
+# A full device refuses the write: adtgen must say so by name, not leave a
+# partial tree behind a success exit.
+if [ -w /dev/full ]; then
+    if "$out/adtgen" --output /dev/full --memory 0x10000000 --cpus 8 \
+            --panic-log 0xa1b80000 --panic-log-size 0x80000 2>"$out/full.err"; then
+        echo "adt: FAIL: adtgen accepted a write to /dev/full" >&2
+        exit 1
+    fi
+    grep -qx "adtgen: cannot write /dev/full" "$out/full.err" ||
+        { echo "adt: FAIL: a write to /dev/full was not refused by name" >&2; exit 1; }
+    echo "adt: pass: a write to /dev/full is refused by name"
+fi
+
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
 # marks the core it runs on as the boot CPU before the branch.

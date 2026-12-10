@@ -114,6 +114,21 @@ if "$out/virt-dt" --output "$out/neg.adt" --cpus " 8" 2>/dev/null; then
 fi
 echo "qemu-load: pass: a leading-space size is refused at the parser"
 
+# A full device refuses the write: virt-dt must say so by name, not leave a
+# partial tree behind a success exit.
+if [ -w /dev/full ]; then
+    if "$out/virt-dt" --output /dev/full --memory 0x10000000 --dram-size 0x20000000 \
+            2>"$out/full.log"; then
+        echo "qemu-load: FAIL: virt-dt accepted a write to /dev/full" >&2
+        exit 1
+    fi
+    grep -qx "virt-dt: cannot write /dev/full" "$out/full.log" || {
+        echo "qemu-load: FAIL: a write to /dev/full was not refused by name" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: a write to /dev/full is refused by name"
+fi
+
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
 window_base=0x60000000

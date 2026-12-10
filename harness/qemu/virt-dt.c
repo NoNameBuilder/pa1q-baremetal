@@ -232,10 +232,17 @@ int main(int argc, char **argv) {
 
     file = fopen(output, "wb");
     if (file == NULL) { perror(output); free(buffer); return 1; }
-    if (fwrite(buffer, 1, (size_t)size, file) != (size_t)size || fclose(file) != 0) {
-        perror(output);
-        free(buffer);
-        return 1;
+    // Always close, even after a short write: || would skip fclose and
+    // perror would then report whatever errno the short write left.
+    {
+        int written = fwrite(buffer, 1, (size_t)size, file) == (size_t)size;
+        int closed = fclose(file) == 0;
+
+        if (!written || !closed) {
+            fprintf(stderr, "virt-dt: cannot write %s\n", output);
+            free(buffer);
+            return 1;
+        }
     }
     printf("virt-dt: %llu bytes, %llu MiB ceiling, %u cpu%s, GIC %llx, timebase %u\n",
            (unsigned long long)size, (unsigned long long)(memory_size >> 20),
