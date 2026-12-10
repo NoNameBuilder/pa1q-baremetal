@@ -150,13 +150,32 @@ static int wait_child(pid_t pid, int *status) {
 
 /* Child execs the system insmod with an exec transition, like DirtyFrag does. */
 static int try_exec_insmod(void) {
+    int pipefd[2];
+    int child_error = 0;
+    size_t got = 0;
+
+    /* The child's own setup/exec errno travels back over a pipe, like
+       go.c's vendor fallback: exit codes would collapse ENOENT (no insmod
+       shipped) and an attr failure into the same EIO as insmod running
+       and failing, which the kernel's own refusal text already covers. */
+    if (pipe(pipefd) < 0) return errno;
     pid_t pid = fork();
-    if (pid < 0) return errno;
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return errno;
+    }
     if (pid == 0) {
+        close(pipefd[0]);
+#define INSFAIL(e) do { \
+        int v = (e); \
+        (void)!write(pipefd[1], &v, sizeof v); \
+        _exit(1); \
+    } while (0)
         /* attr/exec only takes effect on the next execve(). */
         if (write_file("/proc/self/attr/exec", ctx_vendor) != 0) {
             say("    attr/exec setcon failed: %s\n", strerror(errno));
-            _exit(2);
+            INSFAIL(errno);
         }
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
@@ -169,13 +188,32 @@ static int try_exec_insmod(void) {
             argv[0] = argv2[0];
         }
         say("    exec %s: %s\n", argv[0], strerror(errno));
-        _exit(127);
+        INSFAIL(errno);
     }
+#undef INSFAIL
+    close(pipefd[1]);
     int st = 0;
     /* Positive errno out, like try_finit: errno at the caller is whatever
        the last library call left, not why this child failed. insmod prints
        its own error in the child, so a nonzero exit needs no detail. */
-    if (wait_child(pid, &st) != 0) return errno ? errno : EIO;
+    if (wait_child(pid, &st) != 0) {
+        close(pipefd[0]);
+        return errno ? errno : EIO;
+    }
+    while (got < sizeof child_error) {
+        ssize_t step = read(pipefd[0], (char *)&child_error + got,
+                            sizeof child_error - got);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            break;
+        }
+        got += (size_t)step;
+    }
+    close(pipefd[0]);
+    if (got == sizeof child_error && child_error > 0) return child_error;
     if (WIFEXITED(st)) return WEXITSTATUS(st) ? EIO : 0;
     return EIO;
 }
