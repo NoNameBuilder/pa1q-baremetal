@@ -862,6 +862,12 @@ static int cma_probes;
 
 static uint64_t ramoops_pa;
 static uint64_t ramoops_bytes;
+// The node exists but names nothing usable. Distinct from "no node": an
+// absent node keeps the tree's own pram pair (the host/QEMU trees name a
+// real region), but a present-but-unusable one means the live tree meant
+// to carry the mailbox and cannot -- falling back would leave pram
+// pointing at the generated placeholder slice in the ADSP image.
+static int ramoops_unusable;
 
 // The panic mailbox sits in the region ramoops reserves for exactly this:
 // AP-owned reserved RAM that survives a warm reboot and that nothing writes
@@ -886,6 +892,7 @@ static void resolve_ramoops(void)
 
     ramoops_pa = 0;
     ramoops_bytes = 0;
+    ramoops_unusable = 0;
     node = of_find_node_by_path("/reserved-memory/ramoops-region");
     if (!node) {
         pr_info("pa1q: ramoops none\n");
@@ -894,7 +901,8 @@ static void resolve_ramoops(void)
     rmem = of_reserved_mem_lookup(node);
     of_node_put(node);
     if (!rmem || rmem->base == 0 || rmem->size <= PA1Q_PAGE) {
-        pr_info("pa1q: ramoops none\n");
+        ramoops_unusable = 1;
+        pr_info("pa1q: ramoops node present but unusable\n");
         return;
     }
     ramoops_pa = (uint64_t)rmem->base;
@@ -1984,6 +1992,12 @@ static int __init pa1q_handoff_init(void)
     // chosen/embedded-panic-log-size still names the tree's size, and XNU
     // (pe_init.c) maps no panic base at all when reg[1] is smaller than
     // it, which would read back as a silent empty region after the jump.
+    if (ramoops_unusable) {
+        pr_err("pa1q: the live tree names a ramoops region that cannot be "
+               "used; refusing instead of leaving pram at the placeholder\n");
+        status = -EINVAL;
+        goto out;
+    }
     if (ramoops_pa) {
         uint64_t mailbox = ramoops_pa + PA1Q_PAGE;
         uint64_t bytes = pram_bytes;
@@ -2772,6 +2786,15 @@ static int __init pa1q_handoff_init(void)
     // back through sysfs, which cpu_up() refuses while this is held.
     cpu_hotplug_disable();
     hotplug_off = 1;
+    // Recheck under the lock: a cpu_up already in flight when the check
+    // above ran could complete between it and the disable taking effect.
+    // IRQs are still on and out: re-enables hotplug, so refusing is safe.
+    if (num_online_cpus() != 1) {
+        pr_err("pa1q: %d CPUs online after hotplug disable; refusing\n",
+               num_online_cpus());
+        status = -EBUSY;
+        goto out;
+    }
     local_irq_disable();
     // From here an IRQ, FIQ or SError has no CPU that can handle it: the
     // vectors live in the Linux image this jump is about to replace, and the
