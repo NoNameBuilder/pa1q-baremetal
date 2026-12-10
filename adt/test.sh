@@ -42,6 +42,8 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adtgen" --output "$out/pa1q-trust.adt" --memory 0x10000000 --trust \
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+"$out/adtgen" --output "$out/pa1q-ramdisk.adt" --memory 0x10000000 --ramdisk \
+    --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adt-check" --parse "$out/pa1q.adt" >"$out/pa1q.paths"
 grep -qx "/device-tree/pram" "$out/pa1q.paths"
 if ! reg_out=$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram); then
@@ -77,15 +79,31 @@ if data.find(bytes(range(64))) < 0:
     sys.exit(1)
 PY
 # The --trust tree must actually carry the pair, and the plain tree must
-# not: both were generated but only the plain one's bytes were ever read.
+# not. Read back through --prop as the two zero cells the builder emits:
+# a raw substring grep could not tell a pair from a stray name anywhere
+# in the file, and never saw the contents at all.
 "$out/adt-check" --parse "$out/pa1q-trust.adt" >"$out/pa1q-trust.paths"
-grep -qa "TrustCache" "$out/pa1q-trust.adt" ||
-    { echo "adt: FAIL: the --trust tree has no TrustCache pair" >&2; exit 1; }
-if grep -qa "TrustCache" "$out/pa1q.adt"; then
-    echo "adt: FAIL: the no-trust tree names a TrustCache pair" >&2
+if ! trust_pair=$("$out/adt-check" --prop "$out/pa1q-trust.adt" /device-tree/chosen/memory-map TrustCache); then
+    echo "adt: FAIL: adt-check --prop TrustCache failed on the --trust tree" >&2; exit 1
+fi
+[ "$trust_pair" = "0x0 0x0" ] ||
+    { echo "adt: FAIL: TrustCache pair is '$trust_pair', want 0x0 0x0" >&2; exit 1; }
+if "$out/adt-check" --prop "$out/pa1q.adt" /device-tree/chosen/memory-map TrustCache \
+        >"$out/notrust.out" 2>"$out/notrust.err"; then
+    echo "adt: FAIL: the no-trust tree carries a TrustCache pair" >&2
     exit 1
 fi
-echo "adt: pass: the seed bytes and the trust pair are read back from the trees"
+if ! ramdisk_pair=$("$out/adt-check" --prop "$out/pa1q-ramdisk.adt" /device-tree/chosen/memory-map RAMDisk); then
+    echo "adt: FAIL: adt-check --prop RAMDisk failed on the --ramdisk tree" >&2; exit 1
+fi
+[ "$ramdisk_pair" = "0x0 0x0" ] ||
+    { echo "adt: FAIL: RAMDisk pair is '$ramdisk_pair', want 0x0 0x0" >&2; exit 1; }
+if "$out/adt-check" --prop "$out/pa1q-ramdisk.adt" /device-tree/chosen/memory-map TrustCache \
+        >"$out/notrust2.out" 2>"$out/notrust2.err"; then
+    echo "adt: FAIL: the --ramdisk tree carries a TrustCache pair" >&2
+    exit 1
+fi
+echo "adt: pass: the seed bytes and the trust/ramdisk pairs are read back from the trees"
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 for cpu in 0 1 2 3 4 5 6 7; do
@@ -96,6 +114,35 @@ if grep -qx "/device-tree/cpus/cpu8" "$out/pa1q.paths"; then
     echo "adt: FAIL: the phone tree has a ninth CPU" >&2
     exit 1
 fi
+
+# The generated phone tree's exact node sequence: existence greps above
+# cannot see a reordered, duplicated or extra node.
+cat >"$out/pa1q.want" <<'EOF'
+/device-tree
+/device-tree/chosen
+/device-tree/chosen/memory-map
+/device-tree/chosen/manifest-properties
+/device-tree/cpus
+/device-tree/cpus/cpu0
+/device-tree/cpus/cpu1
+/device-tree/cpus/cpu2
+/device-tree/cpus/cpu3
+/device-tree/cpus/cpu4
+/device-tree/cpus/cpu5
+/device-tree/cpus/cpu6
+/device-tree/cpus/cpu7
+/device-tree/psci
+/device-tree/arm-io
+/device-tree/arm-io/intc
+/device-tree/pram
+/device-tree/defaults
+/device-tree/options
+/device-tree/product
+EOF
+cmp -s "$out/pa1q.paths" "$out/pa1q.want" ||
+    { echo "adt: FAIL: the phone tree node sequence drifted:" >&2
+      diff "$out/pa1q.want" "$out/pa1q.paths" >&2; exit 1; }
+echo "adt: pass: the phone tree carries exactly the twenty nodes, in order"
 
 # parse_size refuses a leading space, a minus sign and a leading-zero octal
 # at the parser: strtoull used to skip the space (rc 0), negate "-1" to
@@ -207,6 +254,90 @@ for name in wrap longmodel longproduct ninecpus plusmemory; do
     echo "adt: pass: $name is refused"
 done
 
+# gen.c CLI refusals, one per clause, each pinned to its rc and exact
+# line: every one of these paths used to be reachable only on paper.
+seed128=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+usage_line="usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] [--trust] [--ramdisk] [--seed HEX128] [--random] [--soc pa1q|qemu] [--model NAME] [--product NAME] [--panic-log ADDR [--panic-log-size SIZE]]"
+expect_gen_refusal() {
+    _name=$1; _want_rc=$2; _want=$3; shift 3
+    rm -f "$out/cli-$_name.adt"
+    _rc=0
+    "$out/adtgen" --output "$out/cli-$_name.adt" "$@" --seed "$seed128" \
+        2>"$out/cli-$_name.err" || _rc=$?
+    [ "$_rc" = "$_want_rc" ] ||
+        { echo "adt: FAIL: $_name gave rc $_rc, not $_want_rc" >&2; exit 1; }
+    grep -qxF "$_want" "$out/cli-$_name.err" ||
+        { echo "adt: FAIL: $_name was not refused by name (want '$_want')" >&2
+          cat "$out/cli-$_name.err" >&2; exit 1; }
+    if [ -e "$out/cli-$_name.adt" ]; then
+        echo "adt: FAIL: $_name left an output tree behind its refusal" >&2
+        exit 1
+    fi
+    echo "adt: pass: $_name is refused (rc $_want_rc)"
+}
+expect_gen_refusal cpus0 2 "adtgen: bad --cpus" --cpus 0
+expect_gen_refusal cpus65 2 "adtgen: bad --cpus" --cpus 65
+expect_gen_refusal trailgarbage 2 "adtgen: bad --memory" --memory 0x10000000g
+expect_gen_refusal overflow 2 "adtgen: bad --memory" --memory 0xfffffffffffffffff
+expect_gen_refusal socbogus 2 "adtgen: bad --soc" --soc bogus
+expect_gen_refusal unknownopt 2 "$usage_line" --bogus
+
+# Usage with no --output, and a trailing option with no value.
+rc=0
+"$out/adtgen" --memory 0x10000000 --seed "$seed128" 2>"$out/cli-nooutput.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: missing --output gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "$usage_line" "$out/cli-nooutput.err" ||
+    { echo "adt: FAIL: missing --output was not refused with the usage line" >&2; exit 1; }
+echo "adt: pass: missing --output is refused with the usage line"
+rc=0
+"$out/adtgen" --output "$out/cli-noval.adt" --memory 2>"$out/cli-noval.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: a valueless --memory gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "$usage_line" "$out/cli-noval.err" ||
+    { echo "adt: FAIL: a valueless --memory was not refused with the usage line" >&2; exit 1; }
+echo "adt: pass: a trailing option without a value is refused with the usage line"
+
+# Bad seeds: too short, and the right length with a non-hex digit.
+rc=0
+"$out/adtgen" --output "$out/cli-seedshort.adt" --seed abcd 2>"$out/cli-seedshort.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: a short --seed gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "adtgen: --seed needs 128 hex digits" "$out/cli-seedshort.err" ||
+    { echo "adt: FAIL: a short --seed was not refused by name" >&2; exit 1; }
+badseed=""
+while [ ${#badseed} -lt 128 ]; do badseed="${badseed}g"; done
+rc=0
+"$out/adtgen" --output "$out/cli-seednonhex.adt" --seed "$badseed" 2>"$out/cli-seednonhex.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: a non-hex --seed gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "adtgen: --seed needs 128 hex digits" "$out/cli-seednonhex.err" ||
+    { echo "adt: FAIL: a non-hex --seed was not refused by name" >&2; exit 1; }
+echo "adt: pass: short and non-hex seeds are refused by name"
+
+# An uppercase 128-digit seed is the same seed: bytes must come back.
+"$out/adtgen" --output "$out/upper.adt" --memory 0x10000000 \
+    --seed 000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F303132333435363738393A3B3C3D3E3F
+python3 - "$out/upper.adt" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+if data.find(bytes(range(64))) < 0:
+    print('adt: FAIL: an uppercase --seed did not decode to the same bytes', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "adt: pass: an uppercase seed decodes to the same 64 bytes"
+
+# --panic-log alone defaults its size to 0x40000 in both records.
+"$out/adtgen" --output "$out/panicalone.adt" --memory 0x10000000 \
+    --panic-log 0xa1b80000 --seed "$seed128"
+if ! alone_size=$("$out/adt-check" --prop "$out/panicalone.adt" /device-tree/chosen embedded-panic-log-size); then
+    echo "adt: FAIL: adt-check --prop embedded-panic-log-size failed on the lone --panic-log tree" >&2; exit 1
+fi
+[ "$alone_size" = "0x40000" ] ||
+    { echo "adt: FAIL: a lone --panic-log embedded size is '$alone_size', want 0x40000" >&2; exit 1; }
+if ! alone_reg=$("$out/adt-check" --reg "$out/panicalone.adt" /device-tree/pram); then
+    echo "adt: FAIL: adt-check --reg pram failed on the lone --panic-log tree" >&2; exit 1
+fi
+[ "$alone_reg" = "0xa1b80000 0x40000" ] ||
+    { echo "adt: FAIL: a lone --panic-log pram.reg is '$alone_reg', want 0xa1b80000 0x40000" >&2; exit 1; }
+echo "adt: pass: a lone --panic-log defaults its size to 0x40000 in both records"
+
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
 # marks the core it runs on as the boot CPU before the branch.
@@ -269,7 +400,7 @@ if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"
     parse_check=$out/adt-check-san
     echo "adt: sanitizer pass clean"
 else
-    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+    if grep -Eq 'cannot find -lasan|cannot find -lubsan|libclang_rt\.asan|library not found for -lasan|undefined reference to __(asan|ubsan)_' "$out/san-probe.err"; then
         echo "adt: WARNING: sanitizers unavailable (probe failed: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
     else
         echo "adt: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2

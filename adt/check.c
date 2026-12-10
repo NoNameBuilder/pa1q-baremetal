@@ -196,6 +196,40 @@ static int nvram_ok(const uint8_t *bank, uint32_t length) {
     return rd32(bank + 16) == adler32(bank + 20, length - 20);
 }
 
+// The checksum recompute above hides a wrong header name or size field: a
+// bank whose headers said anything at all would still checksum. Pin the
+// three headers' signature, size-in-16s, name and zero pad to byte 15.
+static int nvram_headers_ok(const uint8_t *bank, uint32_t length) {
+    static const char *const names[] = { "nvram", "common", "free" };
+    static const uint32_t offsets[] = { 0, 32, 2096 };
+    static const uint32_t sizes[] = { 32, 2064, 0 };
+
+    if (length < 2096 + 16) { return 0; }
+    for (uint32_t index = 0; index < 3; index++) {
+        uint32_t at = offsets[index];
+        uint32_t segment = index == 2 ? length - 2096 : sizes[index];
+        uint32_t stored = (uint32_t)bank[at + 2] | ((uint32_t)bank[at + 3] << 8);
+        size_t name_length = strlen(names[index]);
+
+        if (bank[at] != 0x70 || stored != segment / 16 ||
+            memcmp(bank + at + 4, names[index], name_length) != 0) {
+            return 0;
+        }
+        for (uint32_t pad = 4 + (uint32_t)name_length; pad < 16; pad++) {
+            if (bank[at + pad] != 0) { return 0; }
+        }
+    }
+    return 1;
+}
+
+static int zero_pair_ok(const struct prop *prop) {
+    if (prop == NULL || prop->length != 16) { return 0; }
+    for (uint32_t index = 0; index < 16; index++) {
+        if (prop->value[index] != 0) { return 0; }
+    }
+    return 1;
+}
+
 static int build(uint8_t *buffer, uint64_t size, uint64_t memory, int trust,
                  int ramdisk, uint64_t *written) {
     uint8_t seed[PA1Q_SEED_BYTES];
@@ -233,17 +267,53 @@ static void check_tree(void) {
         CHECK(find(&tree, *path) != NULL, *path);
     }
 
+    // Exact DFS order and no extra nodes: XNU walks this shape, and a
+    // reordered or duplicated node passed the existence checks above.
+    {
+        static const char *const want[] = {
+            ROOT, ROOT "/chosen", ROOT "/chosen/memory-map",
+            ROOT "/chosen/manifest-properties", ROOT "/cpus", ROOT "/cpus/cpu0",
+            ROOT "/psci", ROOT "/arm-io", ROOT "/arm-io/intc",
+            ROOT "/defaults", ROOT "/options", ROOT "/product",
+        };
+
+        CHECK(tree.count == sizeof(want) / sizeof(want[0]),
+              "the default tree carries exactly twelve nodes");
+        for (uint32_t index = 0; index < tree.count &&
+             index < sizeof(want) / sizeof(want[0]); index++) {
+            CHECK(strcmp(tree.nodes[index].path, want[index]) == 0,
+                  "node order is the emitted order");
+        }
+        // The empty nodes carry only their name property.
+        prop = property(&tree, ROOT "/chosen/manifest-properties", "name");
+        CHECK(prop != NULL && find(&tree, ROOT "/chosen/manifest-properties") != NULL &&
+              find(&tree, ROOT "/chosen/manifest-properties")->count == 1,
+              "manifest-properties is empty but for its name");
+        CHECK(find(&tree, ROOT "/options") != NULL &&
+              find(&tree, ROOT "/options")->count == 1,
+              "options is empty but for its name");
+    }
+
     // XNU copies model into a 32-byte buffer and target-type into 16 bytes, so
     // the properties are emitted at exactly those sizes for the live patch.
-    prop = property(&tree, ROOT, "model");
-    CHECK(prop != NULL && prop->length == 32 &&
-          memcmp(prop->value, "Samsung Galaxy S25 (SM-S931B)", 30) == 0 &&
-          prop->value[30] == 0, "root model");
-    // pe_init copies this for the panic log; without it the log says
-    // "Device: Not set yet".
-    prop = property(&tree, ROOT, "target-type");
-    CHECK(prop != NULL && prop->length == 16 &&
-          memcmp(prop->value, "SM-S931B", 9) == 0, "root target-type");
+    // Full-width compare including the zero tail: a partial compare let a
+    // stale byte survive past the string in either padded slot.
+    {
+        uint8_t want[32];
+
+        memset(want, 0, sizeof(want));
+        memcpy(want, "Samsung Galaxy S25 (SM-S931B)", 29);
+        prop = property(&tree, ROOT, "model");
+        CHECK(prop != NULL && prop->length == 32 &&
+              memcmp(prop->value, want, 32) == 0, "root model, zero tail included");
+        memset(want, 0, sizeof(want));
+        memcpy(want, "SM-S931B", 8);
+        // pe_init copies target-type for the panic log; without it the log
+        // says "Device: Not set yet".
+        prop = property(&tree, ROOT, "target-type");
+        CHECK(prop != NULL && prop->length == 16 &&
+              memcmp(prop->value, want, 16) == 0, "root target-type, zero tail included");
+    }
     prop = property(&tree, ROOT, "compatible");
     CHECK(prop != NULL && prop->length == 25 &&
           memcmp(prop->value, "samsung,pa1q\0qcom,sm8750", 25) == 0,
@@ -263,19 +333,40 @@ static void check_tree(void) {
           "crypto hash method");
     CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 8192,
           "nvram bank size");
+    CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-count")) == 1,
+          "nvram bank count is one");
+    CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-current-bank")) == 0,
+          "nvram current bank is zero");
     CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-base")) == 0, "dram-base placeholder");
     CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-size")) == 0, "dram-size placeholder");
     CHECK(u64_of(property(&tree, ROOT "/chosen", "darwinboot-memory-size")) == 0x10000000,
           "darwinboot-memory-size");
     prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
     CHECK(prop != NULL && nvram_ok(prop->value, prop->length), "nvram proxy checksums");
+    CHECK(prop != NULL && nvram_headers_ok(prop->value, prop->length),
+          "nvram headers name/size/pad are exact");
     CHECK(string_is(property(&tree, ROOT "/chosen", "psci-method"), "smc"),
           "chosen psci method defaults to smc");
     CHECK(string_is(property(&tree, ROOT "/psci", "method"), "smc"),
           "psci node method defaults to smc");
+    CHECK(string_is(property(&tree, ROOT "/psci", "compatible"), "arm,psci-1.0"),
+          "psci compatible");
+
+    // No panic_log in this build: neither the pram node nor the embedded
+    // size property may appear.
+    CHECK(find(&tree, ROOT "/pram") == NULL, "no pram node without a panic region");
+    CHECK(property(&tree, ROOT "/chosen", "embedded-panic-log-size") == NULL,
+          "no embedded panic size without a panic region");
+
+    // The defaults node swaps sleep-disabled for vmm-present, never both.
+    CHECK(u32_of(property(&tree, ROOT "/defaults", "sleep-disabled")) == 1,
+          "sleep-disabled by default");
+    CHECK(property(&tree, ROOT "/defaults", "vmm-present") == NULL,
+          "no vmm-present by default");
 
     prop = property(&tree, ROOT "/chosen/memory-map", "TrustCache");
     CHECK(prop != NULL && prop->length == 16, "the trust cache pair is 16 bytes");
+    CHECK(zero_pair_ok(prop), "the trust cache pair is sixteen zero bytes");
     CHECK(property(&tree, ROOT "/chosen/memory-map", "RAMDisk") == NULL,
           "no ramdisk pair without a ramdisk");
 
@@ -283,6 +374,19 @@ static void check_tree(void) {
     CHECK(string_is(property(&tree, ROOT "/cpus/cpu0", "state"), "running"), "cpu0 state");
     CHECK(u32_of(property(&tree, ROOT "/cpus/cpu0", "timebase-frequency")) == 19200000,
           "timebase");
+    CHECK(string_is(property(&tree, ROOT "/cpus/cpu0", "device_type"), "cpu"),
+          "cpu0 device_type");
+    CHECK(string_is(property(&tree, ROOT "/cpus/cpu0", "compatible"), "arm,armv8"),
+          "cpu0 compatible is the phone SoC's");
+    CHECK(property(&tree, ROOT "/cpus/cpu0", "clock-frequency") == NULL,
+          "the phone SoC carries no per-CPU clock-frequency");
+
+    CHECK(string_is(property(&tree, ROOT "/arm-io", "device_type"), "arm-io"),
+          "arm-io device_type");
+    CHECK(u32_of(property(&tree, ROOT "/arm-io", "#address-cells")) == 2,
+          "arm-io address cells");
+    CHECK(u32_of(property(&tree, ROOT "/arm-io", "#size-cells")) == 2,
+          "arm-io size cells");
 
     prop = property(&tree, ROOT "/arm-io", "ranges");
     CHECK(prop != NULL && prop->length == 24, "arm-io ranges is three cells");
@@ -355,6 +459,212 @@ static void check_tree(void) {
         prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
         CHECK(prop != NULL && prop->length == 4096 &&
               nvram_ok(prop->value, prop->length), "proxy data matches the size");
+        CHECK(prop != NULL && nvram_headers_ok(prop->value, prop->length),
+              "4 KiB nvram headers name/size/pad are exact");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-count")) == 1 &&
+              u32_of(property(&tree, ROOT "/chosen", "nvram-current-bank")) == 0,
+              "4 KiB bank count/current follow size");
+    }
+
+    // DRAM cells above 4 GiB: the u64 high half is the part every sub-4 GiB
+    // fixture left unexercised, and 8 GiB is the builder's exact ceiling.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x200000000ull;
+        params.random_seed = seed;
+        params.dram_base = 0x200001000ull;
+        params.dram_size = 0x100020000ull;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "an 8 GiB tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the 8 GiB tree parses back");
+        CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-base")) == 0x200001000ull,
+              "dram-base keeps its high half");
+        CHECK(u64_of(property(&tree, ROOT "/chosen", "dram-size")) == 0x100020000ull,
+              "dram-size keeps its high half");
+        CHECK(u64_of(property(&tree, ROOT "/chosen", "darwinboot-memory-size")) ==
+              0x200000000ull, "memory size keeps its high half");
+        params.memory_size = 0x200200000ull;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "past the 8 GiB ceiling is refused");
+    }
+
+    // nvram_empty emits the zero-byte bank on purpose (harness panic proof).
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.nvram_empty = 1;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "an empty nvram bank builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the empty-bank tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 0,
+              "empty bank size is zero");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 0, "empty proxy data is present, zero bytes");
+    }
+
+    // vmm_present swaps the defaults pair the other way.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.vmm_present = 1;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a vmm tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the vmm tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/defaults", "vmm-present")) == 1,
+              "vmm-present when asked");
+        CHECK(property(&tree, ROOT "/defaults", "sleep-disabled") == NULL,
+              "no sleep-disabled under vmm-present");
+        CHECK(property(&tree, ROOT "/chosen/memory-map", "RAMDisk") == NULL,
+              "no ramdisk pair without a ramdisk");
+    }
+
+    // A ramdisk without a trust cache: the pair is sixteen zero bytes.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.ramdisk = 1;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a ramdisk tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the ramdisk tree parses back");
+        CHECK(zero_pair_ok(property(&tree, ROOT "/chosen/memory-map", "RAMDisk")),
+              "the ramdisk pair is sixteen zero bytes");
+        CHECK(property(&tree, ROOT "/chosen/memory-map", "TrustCache") == NULL,
+              "no trust pair without a trust cache");
+    }
+
+    // Caller model/product/compatible/product_model, read back whole. The
+    // full-width memcmp includes the zero tails the partial checks skipped.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+        uint8_t want[32];
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.model = "Custom Model X";
+        params.product = "CustomProd";
+        params.product_model = "Acme Model";
+        params.compatible = "acme,board";
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a custom-identity tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the custom tree parses back");
+        memset(want, 0, sizeof(want));
+        memcpy(want, "Custom Model X", 14);
+        prop = property(&tree, ROOT, "model");
+        CHECK(prop != NULL && prop->length == 32 &&
+              memcmp(prop->value, want, 32) == 0, "custom root model, zero tail included");
+        memset(want, 0, sizeof(want));
+        memcpy(want, "CustomProd", 10);
+        prop = property(&tree, ROOT, "target-type");
+        CHECK(prop != NULL && prop->length == 16 &&
+              memcmp(prop->value, want, 16) == 0, "custom target-type, zero tail included");
+        CHECK(string_is(property(&tree, ROOT, "compatible"), "acme,board"),
+              "custom compatible, exact bytes and length");
+        CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "CustomProd"),
+              "custom product-name");
+        CHECK(string_is(property(&tree, ROOT "/product", "model"), "Acme Model"),
+              "product model is product_model, not the product name");
+    }
+
+    // Padded-string boundaries: 31/15 fit, 32/16 do not.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+        char model31[32];
+        char model32[33];
+        char product15[16];
+        char product16[17];
+
+        memset(model31, 'm', 31); model31[31] = 0;
+        memset(model32, 'm', 32); model32[32] = 0;
+        memset(product15, 'p', 15); product15[15] = 0;
+        memset(product16, 'p', 16); product16[16] = 0;
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.model = model31;
+        params.product = product15;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "31-char model and 15-char product fit");
+        params.model = model32;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "a 32-char model is refused");
+        params.model = model31;
+        params.product = product16;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "a 16-char product is refused");
+    }
+
+    // The QEMU SoC: its CPUs name themselves, carry a clock, and tick at
+    // the QEMU rate. Phone numbers were the only ones ever read back.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.cpu_count = 2;
+        params.soc = pa1q_adt_qemu_soc();
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "the qemu tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the qemu tree parses back");
+        for (uint32_t index = 0; index < 2; index++) {
+            char path[64];
+
+            snprintf(path, sizeof(path), ROOT "/cpus/cpu%u", index);
+            CHECK(string_is(property(&tree, path, "device_type"), "cpu"),
+                  "qemu cpu device_type");
+            CHECK(string_is(property(&tree, path, "compatible"), "arm,cortex-a710"),
+                  "qemu cpu compatible");
+            CHECK(u32_of(property(&tree, path, "clock-frequency")) == 1000000000u,
+                  "qemu cpu clock-frequency");
+            CHECK(u32_of(property(&tree, path, "timebase-frequency")) == 62500000,
+                  "qemu cpu timebase-frequency");
+        }
+        CHECK(string_is(property(&tree, ROOT "/arm-io", "device_type"), "arm-io"),
+              "qemu arm-io device_type");
+        CHECK(u32_of(property(&tree, ROOT "/arm-io", "#address-cells")) == 2 &&
+              u32_of(property(&tree, ROOT "/arm-io", "#size-cells")) == 2,
+              "qemu arm-io cells");
+    }
+
+    // The hvc conduit: both readers must see "hvc", never one each.
+    {
+        struct pa1q_adt_params params;
+        struct pa1q_adt_soc soc = *pa1q_adt_default_soc();
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        soc.psci_hvc = 1;
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.soc = &soc;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "an hvc tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the hvc tree parses back");
+        CHECK(string_is(property(&tree, ROOT "/chosen", "psci-method"), "hvc"),
+              "chosen psci-method is hvc");
+        CHECK(string_is(property(&tree, ROOT "/psci", "method"), "hvc"),
+              "psci node method is hvc");
+        CHECK(string_is(property(&tree, ROOT "/psci", "compatible"), "arm,psci-1.0"),
+              "hvc psci compatible");
     }
 }
 
@@ -389,6 +699,14 @@ static void check_cpus(void) {
         CHECK(string_is(property(&tree, path, "state"),
                         index == 0 ? "running" : "waiting"),
               "one running CPU, the rest waiting");
+        CHECK(string_is(property(&tree, path, "device_type"), "cpu"),
+              "every cpu device_type");
+        CHECK(string_is(property(&tree, path, "compatible"), "arm,armv8"),
+              "every cpu compatible");
+        CHECK(u32_of(property(&tree, path, "timebase-frequency")) == 19200000,
+              "every cpu timebase-frequency");
+        CHECK(property(&tree, path, "clock-frequency") == NULL,
+              "no phone cpu carries clock-frequency");
     }
     CHECK(find(&tree, ROOT "/cpus/cpu8") == NULL, "there is no ninth CPU");
 
@@ -429,11 +747,66 @@ static void check_scan(void) {
     CHECK(!adt.has_ramdisk, "no ramdisk placeholder");
     CHECK(!adt.packed, "dense by default");
     CHECK(adt.has_dram_base && adt.has_dram_size, "DRAM placeholders");
+    // Dereference every scanner offset: the window writer writes through
+    // these, so each must land exactly on its property's value bytes.
+    CHECK(rd64(buffer + adt.window_offset) == 0x10000000,
+          "window_offset lands on darwinboot-memory-size");
+    CHECK(rd64(buffer + adt.dram_base_offset) == 0 &&
+          rd64(buffer + adt.dram_size_offset) == 0,
+          "DRAM offsets land on the placeholders");
+    CHECK(rd64(buffer + adt.trust_offset) == 0 && rd64(buffer + adt.trust_offset + 8) == 0,
+          "trust_offset lands on the zero pair");
 
     CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 1, &size) == 0, "ramdisk build");
     CHECK(pa1q_scan_adt(buffer, size, &adt) == PA1Q_OK, "scan with a ramdisk");
     CHECK(adt.has_ramdisk && !adt.has_trust, "ramdisk only");
+    CHECK(rd64(buffer + adt.ramdisk_offset) == 0 &&
+          rd64(buffer + adt.ramdisk_offset + 8) == 0,
+          "ramdisk_offset lands on the zero pair");
 
+    // The pram readers/setter the handoff runs, on a panic tree built here.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+        uint64_t pa = 0;
+        uint64_t bytes = 0;
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.panic_log = 0xa1b80000ull;
+        params.panic_log_size = 0x80000;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "scan panic build");
+        CHECK(pa1q_adt_pram(buffer, size, &pa, &bytes) == PA1Q_OK &&
+              pa == 0xa1b80000ull && bytes == 0x80000,
+              "pa1q_adt_pram reads the generated pair");
+        CHECK(pa1q_adt_panic_embedded(buffer, size, &bytes) == PA1Q_OK &&
+              bytes == 0x80000, "embedded panic size reads back");
+        CHECK(pa1q_adt_set_pram(buffer, size, 0x90000000ull, 0x1000) == PA1Q_OK,
+              "pa1q_adt_set_pram rewrites in place");
+        CHECK(pa1q_adt_pram(buffer, size, &pa, &bytes) == PA1Q_OK &&
+              pa == 0x90000000ull && bytes == 0x1000,
+              "the rewritten pram pair reads back");
+    }
+
+}
+
+// 1 when a build with this SoC is refused. Each soc_valid clause gets its
+// own mutant below, so deleting any one clause turns a case green-to-red
+// here (the control pins the unmutated SoC building).
+static int soc_build_fails(struct pa1q_adt_soc *soc, uint32_t cpu_count) {
+    uint8_t buffer[65536];
+    uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+    struct pa1q_adt_params params;
+    uint64_t written = 0;
+
+    memset(&params, 0, sizeof(params));
+    params.memory_size = 0x10000000;
+    params.random_seed = seed;
+    params.cpu_count = cpu_count;
+    params.soc = soc;
+    return pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0;
 }
 
 static void check_rejections(void) {
@@ -462,6 +835,11 @@ static void check_rejections(void) {
     params.nvram_size = 4097;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "nvram bank not a whole 16-byte header unit");
+    // 8208 is 16-aligned, so only the size ceiling can refuse it (8193 was
+    // refused by alignment too, masking the ceiling clause).
+    params.nvram_size = 8208;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "nvram bank past the ceiling, alignment clean");
     params.nvram_size = 0;
     params.memory_size = 0;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "zero window");
@@ -471,6 +849,72 @@ static void check_rejections(void) {
     params.memory_size = 0x400000000ull;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "window too big");
     params.memory_size = 0x10000000;
+
+    // The panic pair, refused by the builder itself (gen.c's CLI prechecks
+    // name only the zero cases, so these clauses had no direct pin).
+    params.panic_log = 0xa1b80000ull;
+    params.panic_log_size = 0;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic address without a size");
+    params.panic_log = 0;
+    params.panic_log_size = 0x80000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic size without an address");
+    params.panic_log = 0xa1b80001ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "unaligned panic address");
+    params.panic_log = 0xa1b80000ull;
+    params.panic_log_size = 0x80001;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "unaligned panic size");
+    params.panic_log_size = 0x100000000ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic size past u32");
+    params.panic_log = 0xfffffffffffff000ull;
+    params.panic_log_size = 0x2000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic region wrapping past 2^64");
+    params.panic_log = 0xa1b80000ull;
+    params.panic_log_size = 0x80000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+          "the valid panic pair builds");
+    params.panic_log = 0;
+    params.panic_log_size = 0;
+
+    // soc_valid, one mutant per clause over a copy of the phone SoC.
+    {
+        struct pa1q_adt_soc soc;
+
+#define SOC_MUTANT(field, value, cpu_count, message) \
+        do { \
+            soc = *pa1q_adt_default_soc(); \
+            soc.field = (value); \
+            CHECK(soc_build_fails(&soc, cpu_count), message); \
+        } while (0)
+
+        soc = *pa1q_adt_default_soc();
+        CHECK(!soc_build_fails(&soc, 1), "control: the phone SoC builds");
+        CHECK(!soc_build_fails(&soc, 8), "control: eight CPUs fit the phone GICR");
+        SOC_MUTANT(cpu_compatible, 0, 1, "soc with no compatible string");
+        SOC_MUTANT(cpu_compatible, "", 1, "soc with an empty compatible");
+        SOC_MUTANT(gic_size, 0, 1, "soc with a zero distributor size");
+        SOC_MUTANT(gicr_size, 0, 1, "soc with a zero redistributor size");
+        SOC_MUTANT(arm_io_size, 0, 1, "soc with a zero arm-io span");
+        soc = *pa1q_adt_default_soc();
+        soc.gic_size = ~0ull - soc.gic_base + 1;
+        CHECK(soc_build_fails(&soc, 1), "soc whose distributor end wraps");
+        SOC_MUTANT(gicr_base, 0x16008000ull, 1,
+                   "soc whose redistributor overlaps the distributor");
+        SOC_MUTANT(arm_io_size, 0x10000ull, 1,
+                   "soc whose arm-io span is shorter than the GIC span");
+        SOC_MUTANT(arm_io_size, ~0ull - 0x1000ull, 1,
+                   "soc whose arm-io end wraps past 2^64");
+        SOC_MUTANT(gicr_stride, 0, 1, "soc with stride on but a zero stride");
+        soc = *pa1q_adt_default_soc();
+        CHECK(soc_build_fails(&soc, 9), "nine CPUs past the redistributor frames");
+
+#undef SOC_MUTANT
+    }
 
     CHECK(pa1q_adt_build(buffer, 4096, &params, &written) != 0, "buffer too small");
     CHECK(written == 0, "a rejected build reports no size");
@@ -525,6 +969,72 @@ static void check_rejections(void) {
         CHECK(parse(buffer, 47, &tree) != 0,
               "an unaligned property filling the buffer is rejected");
     }
+
+    // Exact fit: the built size accepts, one byte less refuses, and a
+    // refusal reports no size.
+    {
+        uint64_t exact = 0;
+
+        CHECK(build(buffer, sizeof(buffer), 0x10000000, 0, 0, &exact) == 0 && exact > 0,
+              "exact-fit control builds");
+        CHECK(build(buffer, exact, 0x10000000, 0, 0, &written) == 0 && written == exact,
+              "a buffer of exactly the tree size accepts");
+        written = 1;
+        CHECK(build(buffer, exact - 1, 0x10000000, 0, 0, &written) != 0 && written == 0,
+              "one byte short refuses and reports no size");
+    }
+
+    // Builder name/value boundaries.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "abcdefghijklmnopqrstuvwxyz01234") == 0,
+          "a 31-byte node name fits");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "") != 0, "an empty node name is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "", "v", 1) != 0, "an empty property name is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "x", NULL, 4) != 0,
+          "a NULL value with a length is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "x", NULL, 0) == 0, "a zero-length NULL value accepts");
+    CHECK(adt_end(&builder) == 0 && adt_size(&builder) != 0,
+          "the zero-length property closes into a sized tree");
+
+    // Depth: ADT_MAX_DEPTH nested begins fit, the next refuses.
+    adt_init(&builder, buffer, sizeof(buffer));
+    for (uint32_t depth = 0; depth < ADT_MAX_DEPTH; depth++) {
+        CHECK(adt_begin(&builder, "n") == 0, "nesting to the depth limit");
+    }
+    CHECK(adt_begin(&builder, "n") != 0, "one past the depth limit is refused");
+
+    // duplicate(): alignment and the terminator check, past the 4-byte
+    // unit the u32 duplicate case above exercised.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "a", "x", 1) == 0, "one-byte property");
+    CHECK(adt_prop(&builder, "a", "y", 1) != 0, "one-byte duplicate is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "a", "x", 1) == 0, "one-byte property");
+    CHECK(adt_prop(&builder, "b", "x", 1) == 0, "a different one-byte name accepts");
+    CHECK(adt_end(&builder) == 0 && adt_size(&builder) != 0,
+          "both one-byte properties survive");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "valu", "x", 1) == 0, "prefix property");
+    CHECK(adt_prop(&builder, "value", "x", 1) == 0,
+          "the longer name past the zero terminator accepts");
+    CHECK(adt_prop(&builder, "value", "y", 1) != 0,
+          "repeating the longer name is refused");
 }
 
 static int load_tree(const char *path, uint8_t **buffer, struct tree *tree) {
