@@ -53,11 +53,21 @@ fi
 # failing od would look like "no unresolved branch" and skip the check.
 od -An -tx4 -v "$here/stub.bin" > "$here/stub.dump" ||
     { echo "build.sh: cannot dump the stub blob" >&2; exit 1; }
-if grep -qwE '94000000|14000000' "$here/stub.dump"; then
+grep_rc=0
+grep -qwE '94000000|14000000' "$here/stub.dump" || grep_rc=$?
+case $grep_rc in
+0)
     echo "build.sh: the stub has an unresolved branch (offset 0)" >&2
     rm -f "$here/stub.dump"
     exit 1
-fi
+    ;;
+1) ;;
+*)
+    echo "build.sh: cannot check the stub blob (grep exit $grep_rc)" >&2
+    rm -f "$here/stub.dump"
+    exit 1
+    ;;
+esac
 rm -f "$here/stub.dump"
 
 "$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"

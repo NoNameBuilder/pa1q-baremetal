@@ -45,10 +45,19 @@ fi
 # failing od/tr would look like "signature absent" and skip the check.
 od -An -tx4 -v "$out/phone.bin" > "$out/phone.dump" ||
     { echo "payload: FAIL: cannot dump the payload" >&2; exit 1; }
-if grep -qwE '14000000|94000000' "$out/phone.dump"; then
+grep_rc=0
+grep -qwE '14000000|94000000' "$out/phone.dump" || grep_rc=$?
+case $grep_rc in
+0)
     echo "payload: FAIL: the payload has an unresolved branch" >&2
     exit 1
-fi
+    ;;
+1) ;;
+*)
+    echo "payload: FAIL: cannot check the payload (grep exit $grep_rc)" >&2
+    exit 1
+    ;;
+esac
 od -An -tx1 -v "$out/phone.bin" > "$out/phone.dump" ||
     { echo "payload: FAIL: cannot dump the payload" >&2; exit 1; }
 # The segment is linked at 0x100000000 and rebased to the window base, so a
@@ -56,10 +65,24 @@ od -An -tx1 -v "$out/phone.bin" > "$out/phone.dump" ||
 # PC-relative/register addressing only.
 tr -d ' \n' < "$out/phone.dump" > "$out/phone.hex" ||
     { echo "payload: FAIL: cannot flatten the payload dump" >&2; exit 1; }
-if grep -q '0000000001000000' "$out/phone.hex"; then
+# Any label in the payload lands within the first pages above the base, so
+# the literal to refuse is any 0x100000000..<addr> in little-endian bytes:
+# three arbitrary low bytes, then 00 01 00 00 00. Matching the base alone
+# ('0000000001000000') let a `.quad halt` or `ldr =halt` pool entry through,
+# holding base+0x40, which does not survive the rebase to the window base.
+grep_rc=0
+grep -qE '[0-9a-f]{6}0001000000' "$out/phone.hex" || grep_rc=$?
+case $grep_rc in
+0)
     echo "payload: FAIL: the payload holds its link address" >&2
     exit 1
-fi
+    ;;
+1) ;;
+*)
+    echo "payload: FAIL: cannot check the payload (grep exit $grep_rc)" >&2
+    exit 1
+    ;;
+esac
 rm -f "$out/phone.dump" "$out/phone.hex"
 
 # mkpayload runs on this host, so the HOST compiler builds it: with the NDK's
