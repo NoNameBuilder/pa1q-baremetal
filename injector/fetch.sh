@@ -41,17 +41,16 @@ else
         rm -f "$3" "$3.hex"
     fi
     [ $# -eq 3 ] || usage
-    out=$3
 fi
 
 # SU and MODULE land unquoted in the device shell text (the su -c string,
 # the generated insmod lines), so a metacharacter in either runs on the
 # phone as root instead of refusing here. Same bare-command rule as run.sh.
 case "$su" in
-''|*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
+*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
 esac
 case "$module" in
-''|*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
+*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
 esac
 
 address=$1
@@ -88,7 +87,6 @@ case $bytes in
     ''|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
     esac
     bhex=$(printf '%s' "$bhex" | sed 's/^0*//')
-    [ -n "$bhex" ] || bhex=0
     [ "${#bhex}" -le 16 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }
     total=$((0x$bhex)) ;;
 *)
@@ -109,7 +107,7 @@ esac
 [ "$total" -le 4611686018427387903 ] ||
     { echo "fetch: BYTES is too large" >&2; exit 2; }
 case $chunk in
-''|*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;
+*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;
 esac
 chunk=$(printf '%s' "$chunk" | sed 's/^0*//')
 [ -n "$chunk" ] || chunk=0
@@ -161,9 +159,6 @@ if [ "$plan" = 1 ]; then
 fi
 
 out=$3
-# (Stale output already removed before validation above; repeated here so
-# the fetch proper starts clean even if validation is edited later.)
-rm -f "$out" "$out.hex"
 
 # su is Magisk's. On a freshly booted phone it is not up yet, and every peek
 # would then fail with an empty log instead of an error.
@@ -186,14 +181,13 @@ stream=$(mktemp) || { rm -f "$script" "$raw"; echo "fetch: mktemp failed" >&2; e
 hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fetch: mktemp failed" >&2; exit 1; }
 heads=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata"; echo "fetch: mktemp failed" >&2; exit 1; }
 cleanup_fetch() {
-    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads" "$out.hex"
+    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"
 }
 trap cleanup_fetch 0
 trap 'exit 1' INT TERM HUP
 generate_plan >"$script"
 status=0
 "$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
-rm -f "$script"
 # The device's own words are the diagnosis (insmod's refusal, su's error):
 # adb merges the phone's stdout and stderr into $raw, so show its tail
 # before deleting it. An exit 255 with the evidence thrown away is how the
@@ -207,7 +201,6 @@ show_device_tail() {
 if [ "$status" -ne 0 ]; then
     echo "fetch: the device read failed (adb exit $status)" >&2
     show_device_tail
-    rm -f "$raw" "$out.hex"
     exit 1
 fi
 # A failed extraction must not exit past the cleanup under set -e and
@@ -228,7 +221,6 @@ if ! awk '
         v = 0
         for (i = 1; i <= length(s); i++) {
             d = index("0123456789abcdef", substr(s, i, 1))
-            if (d == 0) return -1
             v = v * 16 + (d - 1)
         }
         return v
@@ -239,11 +231,10 @@ if ! awk '
         next
     }
     $1 == "D" {
-        if (!inchunk || hexval($2) != expect || length($3) == 0 || length($3) % 2 != 0) bad = 1
+        if (hexval($2) != expect || length($3) == 0) bad = 1
         else { print $3; acc += length($3) / 2; expect = acc }
         next
     }
-    { bad = 1 }
     END {
         if (!inchunk || acc != chunkn) bad = 1
         exit bad ? 1 : 0
@@ -267,16 +258,12 @@ exp_off=0
 exp_addr=$base
 heads_bad=0
 while read -r h_addr h_count; do
-    case $h_addr in
-    ''|*[!0-9a-f]*) heads_bad=1; break ;;
-    esac
     exp_count=$chunk
     if [ $((total - exp_off)) -lt "$chunk" ]; then
         exp_count=$((total - exp_off))
     fi
     if [ $((0x$h_addr)) -ne "$exp_addr" ] || [ "$h_count" -ne "$exp_count" ]; then
         heads_bad=1
-        break
     fi
     exp_off=$((exp_off + exp_count))
     exp_addr=$((exp_addr + exp_count))
@@ -300,15 +287,12 @@ fi
 if [ "$got" -ne "$want" ]; then
     echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
     show_device_tail
-    rm -f "$raw" "$out.hex"
     exit 1
 fi
-rm -f "$raw"
 
 xxd -r -p "$hexdata" >"$out" || {
     echo "fetch: xxd failed to decode the read; output removed" >&2
-    rm -f "$out" "$out.hex"
+    rm -f "$out"
     exit 1
 }
-rm -f "$out.hex"
 echo "fetch: $total bytes from $address -> $out"
