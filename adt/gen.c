@@ -2,6 +2,8 @@
 //
 //   adtgen --output pa1q.adt [--memory 0x10000000] [--cpus 8] [--trust]
 //          [--ramdisk] [--seed HEX128] [--random] [--soc qemu]
+//          [--model NAME] [--product NAME]
+//          [--panic-log ADDR [--panic-log-size SIZE]]
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
@@ -70,7 +72,8 @@ static int parse_size(const char *text, uint64_t *value) {
 static void usage(void) {
     fprintf(stderr, "usage: adtgen --output FILE [--memory SIZE] [--cpus COUNT] "
                     "[--trust] [--ramdisk] [--seed HEX128] [--random] "
-                    "[--soc pa1q|qemu]\n");
+                    "[--soc pa1q|qemu] [--model NAME] [--product NAME] "
+                    "[--panic-log ADDR [--panic-log-size SIZE]]\n");
 }
 
 int main(int argc, char **argv) {
