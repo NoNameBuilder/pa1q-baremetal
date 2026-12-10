@@ -2731,19 +2731,30 @@ static int __init pa1q_handoff_init(void)
     } else {
         disable_wdt = 1;
     }
+    // The stub occupies the claim's last page. A blob grown past one page
+    // would spill into the advertised tail XNU owns, past the point where
+    // refusing is still clean, so refuse it here with everything still live.
+    if (stub_img_len > PA1Q_PAGE) {
+        pr_err("pa1q: the embedded stub is %u bytes, over one page; refusing\n",
+               stub_img_len);
+        status = -EINVAL;
+        goto out;
+    }
     // Forked kexec entry (kernel/kexec_core.c:1270 calls machine_shutdown()
     // then machine_kexec()). The phone kernel has CONFIG_KEXEC=n, so no
     // syscall exists; shutdown is the loader's sysfs writes above, checked
     // here. EL1 only,
-    // like the reference loader's DarwinEnter: at EL2 the TTBR0_EL1 swap in
-    // enter.S would not be the translation regime executing this code, so
-    // refuse here, while refusing is still possible.
+    // like the reference loader's DarwinEnter: above EL1 the TTBR0_EL1 swap
+    // in enter.S would not be the translation regime executing this code, so
+    // refuse here, while refusing is still possible. (el >> 2) == 2 caught
+    // EL2 only; EL3 would have walked past the same trap.
     {
         uint64_t el;
 
         asm volatile("mrs %0, CurrentEL" : "=r"(el));
-        if ((el >> 2) == 2) {
-            pr_err("pa1q: running at EL2; the kexec fork enters at EL1, refusing\n");
+        if ((el >> 2) != 1) {
+            pr_err("pa1q: running at EL%llu, not EL1; refusing\n",
+                   (unsigned long long)(el >> 2));
             status = -ENODEV;
             goto out;
         }
