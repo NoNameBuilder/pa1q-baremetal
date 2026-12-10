@@ -39,16 +39,18 @@ got=$("$tool" "$work/one.toml") || { echo "FAIL: one-line array rejected" >&2; f
 [ "$got" = "$want" ] || { echo "FAIL: one-line array: got '$got'" >&2; fail=1; }
 
 # 3. A file with no array is an error, not an empty command line: an empty
-#    string would silently boot with XNU's defaults.
+#    string would silently boot with XNU's defaults. Exit 1, per the header.
 printf 'title = "no args"\n' >"$work/none.toml"
-if "$tool" "$work/none.toml" >/dev/null 2>&1; then
-    echo "FAIL: a missing kernel_args array was accepted" >&2; fail=1
+rc=0; "$tool" "$work/none.toml" >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: a missing kernel_args array gave rc $rc, not 1" >&2; fail=1
 fi
 
 # 4. An empty array is the same failure.
 printf 'kernel_args = []\n' >"$work/empty.toml"
-if "$tool" "$work/empty.toml" >/dev/null 2>&1; then
-    echo "FAIL: an empty kernel_args array was accepted" >&2; fail=1
+rc=0; "$tool" "$work/empty.toml" >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an empty kernel_args array gave rc $rc, not 1" >&2; fail=1
 fi
 
 # 5. A comment inside the array ends the line's content: a ']' in the comment
@@ -72,8 +74,9 @@ got=$("$tool" "$work/tail.toml") || { echo "FAIL: trailing-comment array rejecte
 [ "$got" = "$want" ] || { echo "FAIL: trailing-comment array: got '$got'" >&2; fail=1; }
 
 # 7. A missing file is a usage error (2), not a silent empty line.
-if "$tool" "$work/absent.toml" >/dev/null 2>&1; then
-    echo "FAIL: a missing file was accepted" >&2; fail=1
+rc=0; "$tool" "$work/absent.toml" >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "FAIL: a missing file gave rc $rc, not 2" >&2; fail=1
 fi
 
 [ "$fail" -eq 0 ] || exit 1
