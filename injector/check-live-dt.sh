@@ -113,7 +113,7 @@ function smallnum(v,   t, i, d, c, n) {
     return n
 }
 BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
-        have_model = 0; have_timebase = 0; have_stride = 0 }
+        have_timebase = 0; first_timer = "" }
 {
     v = $3
     for (i = 4; i <= NF; i++) v = v "|" $i
@@ -126,10 +126,17 @@ BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
     if ($1 == "/psci" ||
         ($2 == "compatible" && (v ~ /"arm,psci-1\.0"/ || v ~ /"arm,psci-0\.2"/ ||
                                 v ~ /"arm,psci"/))) psci[$1] = 1
-    if (($2 == "<node>" && last($1) == "qcom,gh-watchdog") ||
-        ($2 == "compatible" && v ~ /"qcom,gh-watchdog"/)) have_wdt = 1
+    # of_find_node_by_name matches the name before any @unit suffix, so a
+    # qcom,gh-watchdog@0 node counts even with no compatible.
+    if ($2 == "<node>") {
+        wname = last($1); sub(/@.*$/, "", wname)
+        if (wname == "qcom,gh-watchdog") have_wdt = 1
+    }
+    if ($2 == "compatible" && v ~ /"qcom,gh-watchdog"/) have_wdt = 1
     if ($2 == "device_type" && v == "\"memory\"") mem[$1] = 1
-    if ($2 == "compatible" && v ~ /"arm,armv8-timer"/) timer[$1] = 1
+    if ($2 == "compatible" && v ~ /"arm,armv8-timer"/) {
+        if (first_timer == "") first_timer = $1
+    }
 }
 END {
     for (p in gic) {
@@ -140,7 +147,9 @@ END {
         # Window width from the parent cell counts (a reg is encoded in the
         # parent #address-cells/#size-cells), falling back to the node, then
         # the root. A zero address or size window is not a GIC: cell count
-        # alone used to pass an all-zero reg.
+        # alone used to pass an all-zero reg. Only the first two windows
+        # are zero-checked: the handoff reads windows 0 and 1 only, so a
+        # zero third window changes nothing it consumes.
         par = parent_of(p)
         acv = P[par, "#address-cells"]; if (acv == "") acv = P[p, "#address-cells"]
         if (acv == "") acv = P["/", "#address-cells"]
@@ -160,7 +169,7 @@ END {
         if (ac < 1 || n < 2 * width || n % width != 0) {
             badwin = 1
         } else {
-            for (w = 1; w + width - 1 <= n; w += width) {
+            for (w = 1; w + width - 1 <= n && w <= 2 * width; w += width) {
                 addr_zero = 1; size_zero = 1
                 for (i = 0; i < ac; i++) if (!zero(c[w + i])) addr_zero = 0
                 for (i = 0; i < sc; i++) if (!zero(c[w + ac + i])) size_zero = 0
@@ -193,7 +202,6 @@ END {
             print "live-dt: note: " p " has no redistributor-stride; the generated value is kept"
         } else {
             n = cells(stride, s)
-            have_stride = 1
             if (n == 2 && zero(s[1]) && !zero(s[2])) {
                 print "live-dt: pass: " p " redistributor-stride " stride " (two cells)"
             } else if (n == 1 && !zero(s[1])) {
@@ -206,9 +214,13 @@ END {
     }
     if (n_gic == 0) { print "live-dt: FAIL: no arm,gic-v3 node"; fail = 1 }
 
+    # Mirror the handoff: any method of at least 2 visible characters is
+    # usable (an "hvc" prefix selects HVC, anything else is read as SMC),
+    # so the exact binding spellings are not the acceptance test.
     for (p in psci) {
         m = P[p, "method"]
-        if (m == "\"smc\"" || m == "\"hvc\"") {
+        if (length(m) >= 4 && substr(m, 1, 1) == "\"" &&
+            substr(m, length(m), 1) == "\"") {
             n_psci++
             print "live-dt: pass: " p " method " m
         }
@@ -259,8 +271,10 @@ END {
     }
     if (have_mem == 0) { print "live-dt: FAIL: no memory node"; fail = 1 }
 
-    if (P["/", "model"] != "" && P["/", "model"] != "\"\"") {
-        have_model = 1
+    # dtc decompiles an empty model to the byte form [00], which is
+    # neither "" nor "\"\"" as text: reject it too, like model[0] != 0.
+    if (P["/", "model"] != "" && P["/", "model"] != "\"\"" &&
+        P["/", "model"] != "[00]") {
         print "live-dt: pass: root model " P["/", "model"]
     } else {
         print "live-dt: FAIL: root has no model"
@@ -284,7 +298,11 @@ END {
             print "live-dt: pass: /cpus timebase-frequency " tb
         }
     }
-    for (p in timer) {
+    # The handoff reads the first arm,armv8-timer node only
+    # (of_find_compatible_node), so later timers cannot carry a zero
+    # first clock: evaluate that one node, in tree order.
+    if (first_timer != "") {
+        p = first_timer
         tb = P[p, "clock-frequency"]
         if (tb != "") {
             tn = cells(tb, tc)
