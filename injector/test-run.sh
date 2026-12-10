@@ -76,6 +76,9 @@ case $2 in
     fi
     exit 0 ;;
 "su -c id")
+    if [ -f "$state/su_pre_fail" ]; then
+        exit 1
+    fi
     if [ -f "$state/jumped" ] && [ -f "$state/su_never" ]; then
         exit 1
     fi
@@ -245,6 +248,7 @@ run_case() {
     case $flag in
     fail_getstate) : >"$work/state/fail_getstate" ;;
     fail_chmod) : >"$work/state/fail_chmod" ;;
+    su_pre_fail) : >"$work/state/su_pre_fail" ;;
     empty_boot) : >"$work/state/empty_boot_before" ;;
     su_never) : >"$work/state/su_never" ;;
     return0) : >"$work/state/jump_return0" ;;
@@ -469,6 +473,14 @@ if [ "$(wc -c <"$work/run/panic.bin" | tr -d ' ')" != "$panic_size" ]; then
 else
     echo "run-test: pass: panic.bin has the exact requested size"
 fi
+# A headless jump carries no framebuffer: the recorded jump line must
+# never name --fb (the headless branch of the fb_args selection).
+if grep -qF -- "--fb" "$work/state/jump_line" 2>/dev/null; then
+    echo "run-test: FAIL: the headless jump line carries --fb: $(cat "$work/state/jump_line")" >&2
+    fail=1
+else
+    echo "run-test: pass: headless jump line carries no --fb"
+fi
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
 run_headless_ramoops ramoops valid ok "panic: xnu verifier" || fail=1
@@ -489,6 +501,23 @@ run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empt
 run_case sunever painted yes fail "no root shell within" no no su_never || fail=1
 run_case boot3 painted yes ok "run: done" no no boot_on3 "WAIT=9" || fail=1
 run_headless hboot3 valid ok "panic: xnu verifier" boot_on3 "WAIT=9" || fail=1
+
+# A root shell that is absent before the jump stops the run at the
+# pre-jump check, by name, and nothing is jumped.
+run_case supre painted yes fail "no root shell; boot the phone" no no su_pre_fail || fail=1
+if [ -e "$work/state/jumped" ]; then
+    echo "run-test: FAIL: the su_pre_fail case jumped anyway" >&2
+    fail=1
+else
+    echo "run-test: pass: a missing pre-jump root shell never jumps"
+fi
+# Leading-zero WAIT is decimal-stripped before the reboot-wait loop.
+run_case waitlead painted yes ok "run: done" no no "" "WAIT=03" || fail=1
+# Headless ignores geometry depth (no frame), FB_VA (no readback guard),
+# and an unnamed FB (ramoops is the channel): each exemption by name.
+run_headless hdepth valid ok "panic: xnu verifier" "" "DEPTH=16" || fail=1
+run_headless hva valid ok "panic: xnu verifier" "" "FB_VA=0x100" || fail=1
+run_headless hnofb valid ok "panic: xnu verifier" "" "FB=" || fail=1
 
 # Ramoops discovery: last slice wins, no slice refuses, a slice smaller
 # than the tree pram size refuses before the jump.
@@ -871,6 +900,102 @@ unset KLN
 expect_plan bogusarg 2 "unknown argument: --bogus" CMDLINE=-v -- --bogus
 expect_plan exclusive 2 "--headless and --screen are exclusive" CMDLINE=-v -- --headless --screen
 
+# Every number()/address() call by name: a non-digit/geometry/address
+# value for each variable refuses at its own validator, not downstream.
+expect_plan walpha 2 "W must be a decimal number" CMDLINE=-v W=abc -- --plan
+expect_plan halpha 2 "H must be a decimal number" CMDLINE=-v H=1x -- --plan
+expect_plan rowalpha 2 "FB_ROW must be a decimal number" CMDLINE=-v FB_ROW=x -- --plan
+expect_plan depthalpha 2 "DEPTH must be a decimal number" CMDLINE=-v DEPTH=x -- --plan
+expect_plan waitalpha 2 "WAIT must be a decimal number" CMDLINE=-v WAIT=x -- --plan
+expect_plan pidalpha 2 "FB_PID must be a decimal number" CMDLINE=-v FB_PID=x -- --screen --plan
+expect_plan fbalpha 2 "fb must be a hex address" CMDLINE=-v FB=zz -- --plan
+expect_plan panicalpha 2 "PANIC must be a hex address" CMDLINE=-v PANIC=zz -- --plan
+expect_plan vaalpha 2 "FB_VA must be a hex address" CMDLINE=-v FB_VA=zz -- --screen --plan
+expect_plan pszalpha 2 "PANIC_SIZE must be a hex address" CMDLINE=-v PANIC_SIZE=zz -- --plan
+expect_plan depthlead 0 "--fb-depth 32" CMDLINE=-v DEPTH=032 -- --plan
+
+# CMDLINE metacharacters: every refused character, one case each (only
+# ';' was pinned before; each other disjunct was deletable alone).
+mc_i=0
+for mc in '"' "'" '$' '`' '\' ';' '|' '&' '<' '>' '(' ')'; do
+    mc_i=$((mc_i + 1))
+    CMDLINE=$(printf -- '-v%sdebug=0' "$mc")
+    export CMDLINE
+    expect_plan "cmdmeta$mc_i" 2 "shell metacharacters" -- --plan
+done
+unset CMDLINE
+CMDLINE=$(printf -- '-v\ndebug=0')
+export CMDLINE
+expect_plan cmdnewline 2 "tabs or newlines" -- --plan
+unset CMDLINE
+# KLN: tab separator, and the pairs regex anchored at both ends.
+KLN=$(printf -- '--kln-idmap\t0x1')
+export KLN
+expect_plan klntab 2 "KLN must not contain" CMDLINE=-v -- --plan
+unset KLN
+kln_i=0
+for kval in 'junk --kln-idmap 0x1' '--kln-idmap 0x1 junk' '--kln-idmap xyz'; do
+    kln_i=$((kln_i + 1))
+    KLN=$kval
+    export KLN
+    expect_plan "klnanchor$kln_i" 2 "KLN must be '--kln-NAME ADDRESS' pairs" CMDLINE=-v -- --plan
+done
+unset KLN
+# SU/MODULE validators beyond the ';' cases above.
+expect_plan su-dollar 2 "SU must be a bare command" CMDLINE=-v 'SU=x$y' -- --plan
+SU='x y' expect_plan su-space 2 "SU must be a bare command" CMDLINE=-v -- --plan
+unset SU
+expect_plan module-dollar 2 "MODULE must be a plain path" CMDLINE=-v 'MODULE=x$y' -- --plan
+
+# Watch-mode exemptions: a sub-baseline frame and WAIT=0 are refused for
+# readback runs but legal for --screen (no baseline, no wait loop).
+expect_plan screen-subbase 0 "--go" CMDLINE=-v FB=0xa1600000 W=1 FB_ROW=4 H=1 -- --screen --plan
+expect_plan screen-wait0 0 "--go" CMDLINE=-v FB=0xa1600000 WAIT=0 -- --screen --plan
+expect_plan screenbare 2 "does not scan" CMDLINE=-v -- --screen
+# The FB_VA readback refusal fires on VA alone (before the pair check);
+# a PID alone reaches the pair check in the fb_args branch.
+expect_plan vaonlyread 2 "have no readback" CMDLINE=-v FB_VA=0x100 -- --plan
+expect_plan pidonlyplan 2 "must be set together" CMDLINE=-v FB_PID=123 -- --plan
+
+# BootProgress warning: each disjunct isolated (only width>8192 was
+# pinned, through the bpwarn case below which also trips pitch).
+expect_plan bp-h 0 "outside the BootProgress limits" CMDLINE=-v H=9000 -- --plan
+expect_plan bp-row 0 "outside the BootProgress limits" CMDLINE=-v W=1088 H=1470 FB_ROW=40000 -- --plan
+expect_plan bp-frame 0 "outside the BootProgress limits" CMDLINE=-v H=8192 FB_ROW=16384 -- --plan
+expect_plan bp-wsmall 0 "outside the BootProgress limits" CMDLINE=-v W=17 -- --plan
+expect_plan bp-hsmall 0 "outside the BootProgress limits" CMDLINE=-v H=293 -- --plan
+
+# KICK=1 on a painted plan adds --kick; 0X spellings survive untouched
+# (the loader's base-0 parser reads them), and 0X spare still refuses.
+expect_plan kickplan 0 "--kick" CMDLINE=-v KICK=1 -- --plan
+expect_plan fb0xcap 0 "--fb 0XA1500000" CMDLINE=-v FB=0XA1500000 -- --plan
+expect_plan va0xcap 0 "--fb-va 0X100" CMDLINE=-v FB_PID=123 FB_VA=0X100 -- --screen --plan
+expect_plan fb0xscreen 2 "does not scan" CMDLINE=-v FB=0XA1500000 -- --screen --plan
+expect_plan psz0xcap 0 "0xa1b80000 0x80000" CMDLINE=-v PANIC_SIZE=0X00080000 -- --headless --plan
+
+# A painted plan with PANIC unset discovers nothing: the discovery insmod
+# is headless-only, and the painted plan prints its screen fetch instead.
+expect_plan painteddiscover 0 "screen.before" CMDLINE=-v PANIC= PANIC_SIZE= ADT=$work/adt.fixture -- --plan
+if grep -qF "insmod" "$work/painteddiscover.log"; then
+    echo "run-test: FAIL: a painted plan printed the headless discovery insmod" >&2
+    fail=1
+else
+    echo "run-test: pass: painted plan prints no discovery insmod"
+fi
+
+# Missing named inputs refuse by name before any plan is printed.
+expect_plan loadmissing 1 "run: missing $work/nope-loader" CMDLINE=-v LOADER=$work/nope-loader -- --plan
+
+# An empty kernel_args array is a board package with no boot args: refuse
+# by name instead of jumping with an empty --cmdline.
+mkdir -p "$work/device-empty"
+printf '[payload]\nkernel_args = []\n' >"$work/device-empty/board.toml"
+expect_plan boardempty 1 "has no kernel_args" CMDLINE= PA1Q_DEVICE=$work/device-empty -- --plan
+# The args tool must be executable for the board branch to run at all.
+chmod -x "$here/../board/kernel-args.sh"
+expect_plan boardnoexec 1 "no board package" CMDLINE= -- --plan
+chmod +x "$here/../board/kernel-args.sh"
+
 # Geometry: each digit/maxima disjunct, the 256 MiB cap, and the
 # BootProgress warning (warn-only by design: rc0 with the warning named).
 expect_plan wdigit 2 "at most five digits" CMDLINE=-v W=100000 -- --plan
@@ -925,6 +1050,73 @@ else
     echo "run-test: pass: both headless fetch lines printed exactly once"
 fi
 
+# Plan golden lines: the push lines, the baseline fetches, the panic-log
+# decode, the stub-bar comment, the discovery insmod, the packed magick
+# line and the pitched comment each print exactly as run.sh names them.
+expect_plan plangolden 0 "" CMDLINE=-v -- --plan
+for pline in "adb push $work/loader /data/local/tmp/pa1qgo" \
+             "adb push $work/module /data/local/tmp/pa1q_handoff.ko" \
+             "adb push $work/kernel /data/local/tmp/pa1q-kernel.macho" \
+             "adb push $work/adt /data/local/tmp/pa1q.adt" \
+             "$here/fetch.sh 0xa1500000 32768 $work/run/screen.before" \
+             "# the frame must also differ from the stub's bar (56 34 12 ff)" \
+             "magick -size 1088x1470 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png"; do
+    if [ "$(grep -cF -- "$pline" "$work/plangolden.log")" != 1 ]; then
+        echo "run-test: FAIL: painted plan line missing or duplicated: $pline" >&2
+        fail=1
+    fi
+done
+echo "run-test: pass: painted plan golden lines printed exactly once each"
+if [ "$(grep -cF "$here/panic-log.sh $work/run/panic.bin" "$work/fetchlines.log")" != 1 ]; then
+    echo "run-test: FAIL: headless plan panic-log line missing or duplicated" >&2
+    fail=1
+else
+    echo "run-test: pass: headless plan panic-log line printed exactly once"
+fi
+if [ "$(grep -cF "insmod /data/local/tmp/pa1q_handoff.ko; dmesg" "$work/discovergrow.log")" != 1 ] ||
+   [ "$(grep -cF "$here/fetch.sh <ramoops-pa> 0x80000 $work/run/panic.before" "$work/discovergrow.log")" != 1 ]; then
+    echo "run-test: FAIL: discovery plan insmod/baseline lines missing or duplicated" >&2
+    fail=1
+else
+    echo "run-test: pass: discovery plan insmod and baseline fetch lines printed exactly once"
+fi
+expect_plan watchplan 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --screen --plan
+expect_plan packedplan 0 "magick -size 64x128 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png" CMDLINE=-v W=64 H=128 FB_ROW=256 -- --plan
+expect_plan pitchedplan 0 "# pitched frame (FB_ROW 4096 != width*4 256): packed bgra would skew it; decode row-wise from $work/run/screen.bin" CMDLINE=-v W=64 H=128 FB_ROW=4096 -- --plan
+
+# Build-tool failures refuse by name: CC=false makes adtgen (default ADT)
+# and adt-check (discovery) unbuildable, each with its own message.
+ccfail_rc=0
+cc_adt_file="$here/../adt/out/pa1q.adt"
+cc_backup=""
+if [ -f "$cc_adt_file" ]; then
+    cc_backup=$work/cc-adt.bak
+    cp "$cc_adt_file" "$cc_backup"
+    rm -f "$cc_adt_file"
+fi
+CC=false CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 "$here/run.sh" --plan >"$work/cc-adtgen.log" 2>&1 || ccfail_rc=$?
+if [ -n "$cc_backup" ]; then cp "$cc_backup" "$cc_adt_file"; else rm -f "$cc_adt_file"; fi
+if [ "$ccfail_rc" -ne 1 ] || ! grep -qF "run: cannot build adtgen" "$work/cc-adtgen.log"; then
+    echo "run-test: FAIL: CC=false default-ADT gave rc=$ccfail_rc (want 1 with cannot build adtgen)" >&2
+    sed -n '1,5p' "$work/cc-adtgen.log" >&2
+    fail=1
+else
+    echo "run-test: pass: unbuildable adtgen refused by name"
+fi
+ccfail_rc=0
+CC=false CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
+    MODULE="$work/module" OUT="$work/run" PANIC= PANIC_SIZE= WAIT=3 \
+    "$here/run.sh" --headless --plan >"$work/cc-adtcheck.log" 2>&1 || ccfail_rc=$?
+if [ "$ccfail_rc" -ne 1 ] || ! grep -qF "run: cannot build" "$work/cc-adtcheck.log"; then
+    echo "run-test: FAIL: CC=false discovery gave rc=$ccfail_rc (want 1 with cannot build adt-check)" >&2
+    sed -n '1,5p' "$work/cc-adtcheck.log" >&2
+    fail=1
+else
+    echo "run-test: pass: unbuildable adt-check refused by name"
+fi
+
 # A stale adt-check left in adt/out by an older build must not supply
 # pram.reg: run.sh reads the region from whatever binary happens to sit
 # there, so a checker built from pre-edit sources would silently name a
@@ -950,6 +1142,36 @@ fi
 # yesterday's handoff. Caller-named MODULE=/LOADER= bypass this, as above.
 fresh_rc=0
 module_default="$here/pa1q_handoff.ko"
+# A missing default module refuses by name (not as stale): move the real
+# one aside so the missing branch, not the -nt branch, is what fires.
+module_backup=""
+if [ -f "$module_default" ]; then
+    module_backup=$work/module.bak
+    mv "$module_default" "$module_backup"
+fi
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-missing.log" 2>&1 || fresh_rc=$?
+if [ -n "$module_backup" ]; then mv "$module_backup" "$module_default"; fi
+if [ "$fresh_rc" -ne 1 ] || ! grep -qF "missing $module_default; build it first" "$work/fresh-missing.log"; then
+    echo "run-test: FAIL: a missing default module gave rc=$fresh_rc (want 1 with the missing refusal)" >&2
+    sed -n '1,5p' "$work/fresh-missing.log" >&2
+    fail=1
+else
+    echo "run-test: pass: missing default module refused by name"
+fi
+fresh_rc=0
+# Caller-named artifacts bypass freshness entirely: a named artifact
+# older than its source still plans (the [ -z "${VAR:-}" ] guards).
+for pair in "loader:$here/go.c" "module:$here/handoff.c" \
+            "kernel:$here/../kernel/build.sh" "adt:$here/../adt/gen.c"; do
+    bypass_what=${pair%%:*}
+    bypass_src=${pair#*:}
+    touch -r "$bypass_src" "$work/ref"
+    touch -d 'next hour' "$bypass_src"
+    expect_plan "namedbypass-$bypass_what" 0 "--go" CMDLINE=-v -- --plan
+    touch -r "$work/ref" "$bypass_src"
+done
 # A dummy .ko when the real one is absent (fresh tree): the missing-file
 # refusal would otherwise satisfy this check without handoff.c being in
 # the freshness list at all.

@@ -594,10 +594,6 @@ if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
     exit 0
 fi
 
-for file in "$loader" "$module" "$kernel" "$adt"; do
-    [ -f "$file" ] || { echo "run: missing $file" >&2; exit 1; }
-done
-
 # A headless run's only record is the embedded panic log, and XNU writes it
 # only when the DT panic region path is compiled in (check_for_panic_log's
 # "embedded-panic-log-size" lookup; pa1q_defconfig sets
@@ -643,7 +639,6 @@ if [ "$headless" = 1 ] && [ "$panic_discover" = 1 ]; then
     [ -n "$found" ] ||
         { echo "run: the module named no ramoops region; refusing to peek the placeholder slice" >&2; exit 1; }
     panic=0x${found%% *}
-    address PANIC "$panic"
     ramoops_size=$((0x${found#* }))
     # A slice smaller than the tree pram size makes the module refuse the
     # jump, so refuse here instead of fetching a prefix of nothing.
@@ -662,11 +657,9 @@ if [ "$watch" = 0 ]; then
         { echo "run: cannot read the phone's boot id" >&2; exit 1; }
     # Only the headless channel uses the region, so only it needs a baseline.
     if [ "$headless" = 1 ]; then
-        rm -f "$out/panic.before"
         "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
             { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
     else
-        rm -f "$out/screen.before"
         fetch_screen_head ||
             { echo "run: cannot read the frame before the jump" >&2; exit 1; }
     fi
@@ -735,11 +728,9 @@ if [ "$headless" = 1 ]; then
     fetch_panic
 
     if cmp -s "$out/panic.before" "$out/panic.bin"; then
-        rm -f "$out/panic.before"
         echo "run: the panic region is unchanged from before the jump; no new panic" >&2
         exit 1
     fi
-    rm -f "$out/panic.before"
 
     # The panic log sits at the offset its header names, and the header is also
     # the only thing that says whether XNU panicked at all. A region with no
