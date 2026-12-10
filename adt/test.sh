@@ -49,6 +49,25 @@ if ! reg_out=$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram); then
 fi
 [ "$reg_out" = "0xa1b80000 0x80000" ] ||
     { echo "adt: FAIL: pram.reg does not name the panic region" >&2; exit 1; }
+# The seed must come back byte for byte: a nibble-swapped or zeroed --seed
+# left every path and pram.reg untouched, so nothing read it back.
+python3 - "$out/pa1q.adt" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+if data.find(bytes(range(32))) < 0:
+    print('adt: FAIL: chosen/random-seed does not hold the --seed bytes', file=sys.stderr)
+    sys.exit(1)
+PY
+# The --trust tree must actually carry the pair, and the plain tree must
+# not: both were generated but only the plain one's bytes were ever read.
+"$out/adt-check" --parse "$out/pa1q-trust.adt" >"$out/pa1q-trust.paths"
+grep -qa "TrustCache" "$out/pa1q-trust.adt" ||
+    { echo "adt: FAIL: the --trust tree has no TrustCache pair" >&2; exit 1; }
+if grep -qa "TrustCache" "$out/pa1q.adt"; then
+    echo "adt: FAIL: the no-trust tree names a TrustCache pair" >&2
+    exit 1
+fi
+echo "adt: pass: the seed bytes and the trust pair are read back from the trees"
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
 for cpu in 0 1 2 3 4 5 6 7; do
@@ -115,14 +134,18 @@ echo "adt: pass: an explicit --panic-log 0 is refused at the parser"
 # A full device refuses the write: adtgen must say so by name, not leave a
 # partial tree behind a success exit.
 if [ -w /dev/full ]; then
-    if "$out/adtgen" --output /dev/full --memory 0x10000000 --cpus 8 \
-            --panic-log 0xa1b80000 --panic-log-size 0x80000 2>"$out/full.err"; then
-        echo "adt: FAIL: adtgen accepted a write to /dev/full" >&2
+    rc=0
+    "$out/adtgen" --output /dev/full --memory 0x10000000 --cpus 8 \
+            --panic-log 0xa1b80000 --panic-log-size 0x80000 2>"$out/full.err" || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo "adt: FAIL: a write to /dev/full gave rc $rc, not 1" >&2
         exit 1
     fi
     grep -qx "adtgen: cannot write /dev/full" "$out/full.err" ||
         { echo "adt: FAIL: a write to /dev/full was not refused by name" >&2; exit 1; }
     echo "adt: pass: a write to /dev/full is refused by name"
+else
+    echo "adt: WARNING: /dev/full write case skipped (not writable); a short-write mutant would slip here" >&2
 fi
 
 # Builder refusals that used to emit a tree: a panic region wrapping past
@@ -183,6 +206,20 @@ grep -qx "/device-tree/psci" "$out/pa1q.paths" ||
     { echo "adt: FAIL: the phone tree must name the PSCI conduit" >&2; exit 1; }
 "$out/adt-check" --parse "$out/pa1q-qemu.adt" >"$out/pa1q-qemu.paths"
 grep -qx "/device-tree/psci" "$out/pa1q-qemu.paths"
+# --soc qemu must move the interrupt controller, not only add PSCI: pin
+# both trees' intc reg (arm-io-relative offsets) so a gen.c that ignores
+# --soc fails here instead of passing on the shared node shape.
+if ! qemu_reg=$("$out/adt-check" --reg "$out/pa1q-qemu.adt" /device-tree/arm-io/intc); then
+    echo "adt: FAIL: adt-check --reg qemu intc failed" >&2; exit 1
+fi
+[ "$qemu_reg" = "0x0 0x10000 0xa0000 0xf60000" ] ||
+    { echo "adt: FAIL: qemu intc reg is '$qemu_reg', want the QEMU GIC offsets" >&2; exit 1; }
+if ! phone_reg=$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/arm-io/intc); then
+    echo "adt: FAIL: adt-check --reg phone intc failed" >&2; exit 1
+fi
+[ "$phone_reg" = "0x0 0x10000 0x80000 0x200000" ] ||
+    { echo "adt: FAIL: phone intc reg is '$phone_reg', want the phone GIC offsets" >&2; exit 1; }
+echo "adt: pass: --soc qemu names the QEMU interrupt controller, the phone tree its own"
 
 # The decoder runs on a file from the phone's filesystem, in the kernel. The
 # same checks and the same real tree under ASan/UBSan, where an out-of-bounds
@@ -200,7 +237,10 @@ if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"
     parse_check=$out/adt-check-san
     echo "adt: sanitizer pass clean"
 else
-    echo "adt: sanitizers skipped (probe failed: $(sed -n '1p' "$out/san-probe.err"))"
+    # The plain build above already proved the tree logic; only the
+    # memory-safety evidence is missing, and only here. Say WARNING so a
+    # sanitizer-less host never reads as a clean sanitizer pass.
+    echo "adt: WARNING: sanitizers unavailable (probe failed: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
 fi
 
 # A truncated tree is the realistic corruption: a short read, a copy that was
@@ -211,8 +251,22 @@ fi
 for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 64 100 200 \
          400 800 1600 3200 6400 9000; do
     head -c "$n" "$out/pa1q.adt" > "$out/trunc.adt"
-    if "$parse_check" --parse "$out/trunc.adt" >/dev/null 2>&1; then
+    # Pin the clean rejection: rc 1 and no sanitizer report. Any nonzero
+    # used to pass, so a parser overread aborting under ASan (also rc 1,
+    # but with a report) or segfaulting counted as a refusal.
+    rc=0
+    "$parse_check" --parse "$out/trunc.adt" >"$out/trunc.out" 2>"$out/trunc.err" || rc=$?
+    if [ "$rc" = 0 ]; then
         echo "adt: FAIL: a $n-byte prefix parsed as a tree" >&2
+        exit 1
+    fi
+    if [ "$rc" != 1 ]; then
+        echo "adt: FAIL: a $n-byte prefix gave rc $rc, not the clean parse refusal 1" >&2
+        exit 1
+    fi
+    if grep -q "AddressSanitizer\|runtime error:" "$out/trunc.err"; then
+        echo "adt: FAIL: a $n-byte prefix crashed the parser instead of refusing:" >&2
+        sed -n '1,5p' "$out/trunc.err" >&2
         exit 1
     fi
 done
