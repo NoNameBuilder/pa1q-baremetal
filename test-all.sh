@@ -100,7 +100,8 @@ fi
 
 # The phone's Linux kernel (or the one build-kernel.sh built), running the real
 # module's dry run. It needs an image, a module built against that kernel and a
-# small tool set, so it skips cleanly when any of them is absent.
+# small tool set, so it skips cleanly when a default is absent; an explicit
+# PA1Q_LINUX_IMAGE/PA1Q_MODULE naming no file fails instead of skipping.
 linux_image=${PA1Q_LINUX_IMAGE:-$here/harness/linux/out/Image}
 if [ -n "${PA1Q_MODULE:-}" ]; then
     linux_module=$PA1Q_MODULE
@@ -145,6 +146,12 @@ if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] 
             echo "linux-boot: go gate skipped (needs a host cc and python3)"
         fi
     fi
+elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ ! -f "$linux_image" ]; then
+    echo "linux-boot: PA1Q_LINUX_IMAGE=$linux_image is not a file" >&2
+    fail=1
+elif [ -n "${PA1Q_MODULE:-}" ] && [ ! -f "$linux_module" ]; then
+    echo "linux-boot: PA1Q_MODULE=$linux_module is not a file" >&2
+    fail=1
 else
     echo "linux-boot: skipped (needs PA1Q_KERNEL, run harness/linux/build-kernel.sh"
     echo "             and build-module.sh, or set PA1Q_LINUX_IMAGE; needs"
