@@ -148,8 +148,8 @@ rm -f "$out" "$out.hex"
 script=$out.hex.script
 raw=$out.hex.raw
 generate_plan >"$script"
+status=0
 "$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
-status=${status:-0}
 rm -f "$script"
 # The device's own words are the diagnosis (insmod's refusal, su's error):
 # adb merges the phone's stdout and stderr into $raw, so show its tail

@@ -155,6 +155,16 @@ grep -q "failed to load" "$work/dying.out" ||
 [ ! -e "$work/dying.bin" ] ||
     { echo "fetch: FAIL: the dead read left an output file behind" >&2; exit 1; }
 
+# An inherited `status` must not be read as this run's adb exit code: the
+# success path never assigns it, so ${status:-0} kept the caller's value and
+# reported a good read as "adb exit 9".
+if ! status=9 ADB=$fake "$fetch" 0xa1500000 4096 "$work/status.bin" >/dev/null 2>&1; then
+    echo "fetch: FAIL: an inherited status variable poisoned a good read" >&2
+    exit 1
+fi
+[ -s "$work/status.bin" ] ||
+    { echo "fetch: FAIL: the inherited-status read wrote no output" >&2; exit 1; }
+
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying"
 echo "fetch: pass"
