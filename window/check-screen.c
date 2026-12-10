@@ -239,6 +239,37 @@ static void test_wide_font(void)
     free(f.base);
 }
 
+static void test_count_clamp(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 2560, 480) == 0, "allocate the count-clamp frame");
+    pa1q_screen_begin(&s, f.base, 2560, 480, 1, &font);
+
+    // A negative count must not index before lines[] or, cast to unsigned
+    // long in redraw, walk it past the end.
+    s.count = -3;
+    add(&s, "after negative");
+    check(s.count == 1, "a negative count was not clamped on add");
+    check(strcmp(s.lines[0], "after negative") == 0,
+          "the clamped add did not land on line 0");
+
+    s.count = PA1Q_SCREEN_LINES + 99;
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(s.count == PA1Q_SCREEN_LINES, "an over-cap count was not clamped on redraw");
+
+    s.count = -1;
+    pa1q_screen_redraw(&s);
+    check(s.count == 0, "a negative count was not clamped on redraw");
+    check(canary_intact(&f), "the count-clamp redraw ran past the frame");
+    free(f.base);
+}
+
 int main(void)
 {
     test_panel();
@@ -248,11 +279,12 @@ int main(void)
     test_unmapped();
     test_no_font();
     test_wide_font();
+    test_count_clamp();
 
     if (failures) {
         fprintf(stderr, "screen: %d failure(s)\n", failures);
         return 1;
     }
-    printf("screen: pass (panel 1080x2340, short frames, log cap, no map, wide font)\n");
+    printf("screen: pass (panel 1080x2340, short frames, log cap, no map, wide font, count clamp)\n");
     return 0;
 }

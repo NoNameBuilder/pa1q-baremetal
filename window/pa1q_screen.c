@@ -46,6 +46,12 @@ void pa1q_screen_add(struct pa1q_screen *s, const char *fmt, va_list ap)
 {
     int line;
 
+    // count is only ever advanced here from a zeroed struct, but clamp a
+    // negative value anyway: lines[count] below would index before the log
+    // buffer in kernel context if it ever went negative.
+    if (s->count < 0) {
+        s->count = 0;
+    }
     if (s->count >= PA1Q_SCREEN_LINES) {
         for (line = 0; line < PA1Q_SCREEN_LINES - 1; line++) {
             memcpy(s->lines[line], s->lines[line + 1], PA1Q_SCREEN_COLS);
@@ -82,6 +88,13 @@ void pa1q_screen_redraw(struct pa1q_screen *s)
         return;
     }
     ink = text_color(s->bar);
+    // The loop below casts count to unsigned long: a negative count would
+    // become a huge bound and walk lines[] past its end. Clamp to the log.
+    if (s->count < 0) {
+        s->count = 0;
+    } else if (s->count > PA1Q_SCREEN_LINES) {
+        s->count = PA1Q_SCREEN_LINES;
+    }
     // y is a row index, not a byte offset. A few pixels of margin, then one
     // text line per row of the log. Every write is bounded by the frame: a
     // short frame (a harness display, not the phone's 2340-row panel) must
