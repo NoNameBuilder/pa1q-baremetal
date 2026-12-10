@@ -87,7 +87,19 @@ static int map_framebuffer(struct pool *pool, int l1_page, uint64_t fb_pa,
                            uint64_t fb_bytes, int quiet) {
     uint64_t *l1 = pool->page[l1_page].entry;
     uint64_t first = fb_pa & ~(BLOCK_BYTES - 1);
-    uint64_t limit = (fb_pa + fb_bytes + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
+    uint64_t limit;
+
+    // Refuse a frame past the TTBR0 range before computing limit: near the
+    // top of the address space the rounded-up end wrapped to a small value,
+    // sailed under the limit check below, and mapped zero blocks silently.
+    if (fb_pa >= VA_LIMIT || fb_bytes > VA_LIMIT - fb_pa) {
+        if (!quiet) {
+            fprintf(stderr, "  fb: %llx is past the %u-bit TTBR0 range\n",
+                    (unsigned long long)fb_pa, 64 - T0SZ_BOOT);
+        }
+        return -1;
+    }
+    limit = (fb_pa + fb_bytes + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
 
     if (limit > VA_LIMIT) {
         if (!quiet) {

@@ -22,4 +22,19 @@ mkdir -p "$out"
 
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/window-check-bootstrap" "$here/pa1q_window.c" "$here/check-bootstrap.c"
+
+# A frame near the top of the address space used to wrap the rounded-up
+# limit under the TTBR0 check and map zero blocks, so an absurd FB_PA
+# passed the sweep instead of being refused.
+if "$out/window-check-bootstrap" "$1" "$2" 0x80000000 0xb00000000 \
+        0xfffff00000000000 0x1000 >"$out/fbtop.log" 2>&1; then
+    echo "bootstrap: FAIL: a frame past the TTBR0 range was accepted" >&2
+    exit 1
+fi
+grep -q "past the 38-bit TTBR0 range" "$out/fbtop.log" || {
+    echo "bootstrap: FAIL: the past-range frame gave the wrong refusal" >&2
+    exit 1
+}
+echo "bootstrap: pass: a frame past the TTBR0 range is refused"
+
 "$out/window-check-bootstrap" "$@"
