@@ -5,16 +5,20 @@
 #
 # window/  the Mach-O window layout, boot_args and ADT placeholders (host C),
 #          the framebuffer decision, and the stage renderer's fill and bounds
+#          (real-kernel checks skipped without PA1Q_KERNEL)
 # adt/     the pa1q Apple device tree, encoded and decoded back (host C)
 # board/   the pa1q overlay compiles and its numbers are the ones measured (dtc;
 #          skipped without it)
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees
-# payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C)
+# payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C;
+#          skipped without its clang/ld.lld/llvm-objcopy/host-cc tool set)
 # injector/test-params.sh  the module parameter string pa1qgo builds (host C)
 # injector/test-fetch.sh   the peek readback split into chunks, with a fake adb
 # injector/test-panic-log.sh  the embedded panic header and its log, host-side
 # injector/test-run.sh     the run script's readback proof, with a fake adb:
 #          a painted frame passes; unchanged, the stub bar and no reboot fail
+# injector/check-live-dt.sh  the live preflight on a real phone DTB
+#          (opt-in: only runs with PA1Q_LIVE_DTB set)
 # injector/test-live-dt.sh a phone-shaped DTB passes the live preflight; a
 #          reversed two-cell stride is refused (dtc)
 # scanout/ the DRM UAPI sizes and ioctl numbers pa1qscan sends (host C)
@@ -33,7 +37,9 @@
 #          + module; PA1Q_LINUX_IMAGE selects the phone image + shipped
 #          module; skipped otherwise, except an explicit PA1Q_LINUX_IMAGE or
 #          PA1Q_MODULE naming no file -- or naming one whose run's other
-#          prerequisites are missing -- fails by name)
+#          prerequisites are missing -- fails by name, as does a partial
+#          default setup: a built harness/linux/out kernel tree, Image or
+#          module (or a resolved PA1Q_KERNEL) with a conjunct missing)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -182,6 +188,25 @@ else
     linux_module=$here/harness/linux/out/pa1q_handoff.ko
     [ -f "$linux_module" ] || linux_module=$here/injector/pa1q_handoff.ko
 fi
+# A partial default setup is a failed run, not the documented skip: if
+# build-kernel.sh or build-module.sh left any of its outputs behind (or
+# the default kernel.macho resolved), the gate above failed only because
+# a conjunct is missing, and silently skipping would print all: pass for
+# a run that was half-configured. The injector/*.ko fallback alone does
+# not count: it is shipped for the phone image, not this harness's pair.
+partial_setup=""
+if [ -d "$here/harness/linux/out/kernel" ]; then
+    partial_setup="$partial_setup harness/linux/out/kernel"
+fi
+if [ -f "$here/harness/linux/out/Image" ]; then
+    partial_setup="$partial_setup harness/linux/out/Image"
+fi
+if [ -f "$here/harness/linux/out/pa1q_handoff.ko" ]; then
+    partial_setup="$partial_setup harness/linux/out/pa1q_handoff.ko"
+fi
+if [ "$kernel_explicit" = 0 ] && [ -n "${PA1Q_KERNEL:-}" ]; then
+    partial_setup="$partial_setup PA1Q_KERNEL=$PA1Q_KERNEL"
+fi
 if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "$cross_cc" >/dev/null 2>&1 &&
@@ -260,6 +285,9 @@ elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] || [ -n "${PA1Q_MODULE:-}" ]; then
     # a failed run by name, not the documented default skip: an explicit
     # image/module must never print all: pass without running.
     echo "linux-boot: FAIL: PA1Q_LINUX_IMAGE/PA1Q_MODULE configured but PA1Q_KERNEL, ${QEMU:-qemu-system-aarch64}, $cross_cc, $host_cc, python3, cpio, gzip, xxd or timeout is missing" >&2
+    fail=1
+elif [ -n "$partial_setup" ]; then
+    echo "linux-boot: FAIL: partial default setup:$partial_setup present, but PA1Q_KERNEL, ${QEMU:-qemu-system-aarch64}, $cross_cc, $host_cc, python3, cpio, gzip, xxd or timeout is missing" >&2
     fail=1
 else
     echo "linux-boot: skipped (needs PA1Q_KERNEL, run harness/linux/build-kernel.sh"
