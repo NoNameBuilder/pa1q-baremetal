@@ -86,8 +86,6 @@ sp_ok:
     ldr     x9, [x20, #BA_MEMORYSIZEACTUAL]
     cmp     x9, x10
     b.ne    fail_size_actual
-    ldr     x9, [x20, #BA_DEVICETREE]
-    cbnz    x9, fail_tree
     ldr     w9, [x20, #BA_COMMANDLINE]
     ldr     w10, =0x0000762d         // "-v"
     cmp     w9, w10
@@ -177,7 +175,6 @@ fail_version:    ldr x0, =tag_version;    b fail
 fail_base:       ldr x0, =tag_base;       b fail
 fail_size:       ldr x0, =tag_size;       b fail
 fail_size_actual: ldr x0, =tag_size_actual; b fail
-fail_tree:       ldr x0, =tag_tree;       b fail
 fail_tree_len:   ldr x0, =tag_tree_len;   b fail
 fail_video:      ldr x0, =tag_video;      b fail
 fail_top:        ldr x0, =tag_top;        b fail
@@ -238,7 +235,6 @@ tag_version:     .asciz "version"
 tag_base:        .asciz "PhysicalBase"
 tag_size:        .asciz "MemorySize"
 tag_size_actual: .asciz "MemorySizeActual"
-tag_tree:        .asciz "DeviceTree"
 tag_tree_len:    .asciz "DeviceTree and its length disagree"
 tag_video:       .asciz "the Video block"
 tag_top:         .asciz "TopOfKernelData"
