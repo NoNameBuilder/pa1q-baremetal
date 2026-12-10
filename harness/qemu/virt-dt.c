@@ -190,13 +190,13 @@ int main(int argc, char **argv) {
     // The region's end is compared against the DRAM top, never subtracted
     // from it: with panic_log past the top, top - panic_log wraps to a huge
     // value and any size passes. dram_size is bounded above, so the top
-    // itself cannot wrap.
-    if (panic_log != 0 &&
-        ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
-         (panic_log_size & 0xfffULL) ||
-         panic_log < QEMU_DRAM_BASE ||
-         panic_log > QEMU_DRAM_BASE + dram_size ||
-         panic_log_size > QEMU_DRAM_BASE + dram_size - panic_log)) {
+    // itself cannot wrap. panic_log is never 0 here: an explicit 0 was
+    // refused above and the unset case was just derived inside DRAM.
+    if ((panic_log & 0xfffULL) || panic_log_size < 0x10000ULL ||
+        (panic_log_size & 0xfffULL) ||
+        panic_log < QEMU_DRAM_BASE ||
+        panic_log > QEMU_DRAM_BASE + dram_size ||
+        panic_log_size > QEMU_DRAM_BASE + dram_size - panic_log) {
         fprintf(stderr, "virt-dt: --panic-log needs a page-aligned region of at "
                         "least 64 KiB inside DRAM\n");
         return 2;
