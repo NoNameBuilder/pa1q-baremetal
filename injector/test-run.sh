@@ -545,6 +545,29 @@ else
     echo "run-test: pass: stale default loader refused"
 fi
 
+# build.sh compiles pa1qgo (flags included), so a loader older than it is
+# stale even when go.c and the module are untouched. MODULE is named here,
+# so only the loader check can refuse.
+fresh_rc=0
+made_dummy=0
+if [ ! -f "$loader_default" ]; then
+    : >"$loader_default"; made_dummy=1
+fi
+touch -r "$here/build.sh" "$work/build.ref"
+touch -d 'next hour' "$here/build.sh"
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-loader-build.log" 2>&1 || fresh_rc=$?
+touch -r "$work/build.ref" "$here/build.sh"
+[ "$made_dummy" = 0 ] || rm -f "$loader_default"
+if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-loader-build.log"; then
+    echo "run-test: FAIL: a stale default loader (build.sh) gave rc=$fresh_rc (want refusal)" >&2
+    sed -n '1,10p' "$work/fresh-loader-build.log" >&2
+    fail=1
+else
+    echo "run-test: pass: stale default loader vs build.sh refused"
+fi
+
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 # A refusal before the readback (here the blind default FB) must not leave

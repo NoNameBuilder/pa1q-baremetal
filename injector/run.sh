@@ -148,7 +148,7 @@ fi
 if [ -z "${LOADER:-}" ]; then
     check_fresh "$loader" \
         "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
-        "$here"/go.c "$here"/params.h "$here"/go_img.h "$module"
+        "$here"/go.c "$here"/params.h "$here"/go_img.h "$here"/build.sh "$module"
 fi
 
 # The panic mailbox is the phone's ramoops region: AP-owned reserved RAM
