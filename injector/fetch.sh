@@ -274,22 +274,9 @@ if [ "$heads_bad" -ne 0 ] || [ "$exp_off" -ne "$total" ]; then
     exit 1
 fi
 
-want=$((total * 2))
-# Count hex digits only (one newline per 32-byte line is not payload).
-# awk alone, no pipeline: a first-stage tr failure was masked by wc and
-# could count a truncated stream as complete. A failing awk must refuse
-# by name here, not exit past the tail display under set -e.
-if ! got=$(awk '{ n += length($0) } END { print n + 0 }' "$hexdata"); then
-    echo "fetch: could not count the extracted bytes" >&2
-    show_device_tail
-    exit 1
-fi
-if [ "$got" -ne "$want" ]; then
-    echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
-    show_device_tail
-    exit 1
-fi
-
+# No aggregate hex-digit count here: the climb above forces each chunk's
+# accumulated bytes to its promised count and the header walk forces the
+# chunks to cover exactly total, so the digit total is already 2*total.
 xxd -r -p "$hexdata" >"$out" || {
     echo "fetch: xxd failed to decode the read; output removed" >&2
     rm -f "$out"

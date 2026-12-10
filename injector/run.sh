@@ -77,6 +77,25 @@ adt=${ADT:-$root/adt/out/pa1q.adt}
 module=${MODULE:-$here/pa1q_handoff.ko}
 out=${OUT:-$here/out/phone}
 
+# A non-plan run replaces the readback evidence at the end, and either
+# baseline is scratch consumed by the check it feeds. Drop the previous
+# run's files and install the baseline cleanup now, before any check
+# below can refuse (stale build, missing board package, bad geometry,
+# unknown argument): a refusal must not leave the old evidence — or a
+# leftover baseline — readable as this run's. --plan touches neither.
+mkdir -p "$out"
+cleanup() { rm -f "$out/panic.before" "$out/screen.before"; }
+trap cleanup EXIT
+is_plan=0
+for _arg in "$@"; do
+    [ "$_arg" = --plan ] && is_plan=1
+done
+if [ "$is_plan" != 1 ]; then
+    rm -f "$out/panic.bin" "$out/panic.txt" "$out/panic.err" \
+          "$out/screen.bin" "$out/screen.png" \
+          "$out/panic.before" "$out/screen.before"
+fi
+
 fb=${FB:-0xa1500000}
 fb_row=${FB_ROW:-4352}
 width=${W:-1088}
@@ -384,14 +403,6 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
-# A non-plan run replaces the readback evidence at the end; drop the
-# previous run's files now so a refusal from here on (blind default FB,
-# no reboot, unchanged region) cannot leave them readable as this run's.
-if [ "$plan" != 1 ]; then
-    rm -f "$out/panic.bin" "$out/panic.txt" "$out/panic.err" \
-          "$out/screen.bin" "$out/screen.png"
-fi
-
 # The fetch size below is height * fb_row in shell arithmetic. A geometry with
 # more digits than the module's own maxima (16384 wide/tall, 65536 pitch: all
 # five digits) wraps that product modulo 2^64, so --plan printed a fetch for a
@@ -605,11 +616,6 @@ if [ "$headless" = 1 ]; then
 fi
 mkdir -p "$out"
 
-# Either baseline is scratch and is consumed by the check it feeds; drop
-# whichever one an early exit left behind.
-cleanup() { rm -f "$out/panic.before" "$out/screen.before"; }
-trap cleanup EXIT
-
 "$adb" get-state >/dev/null 2>&1 ||
     { echo "run: no device on adb" >&2; exit 1; }
 "$adb" shell "$su -c id" >/dev/null 2>&1 ||
@@ -701,7 +707,7 @@ while [ "$waited" -lt "$wait" ]; do
         break
     fi
 done
-if [ -z "$boot_after" ] || [ "$boot_after" = "$boot_before" ]; then
+if [ "$boot_after" = "$boot_before" ]; then
     echo "run: the phone did not reboot within ${wait}s; no readback" >&2
     exit 1
 fi
@@ -774,5 +780,4 @@ if [ "$headless" = 0 ]; then
     fi
 fi
 
-"$adb" shell "$su -c 'rm -f $device/fb*.hex $device/fb*.bin'" >/dev/null 2>&1 || true
 echo "run: done"

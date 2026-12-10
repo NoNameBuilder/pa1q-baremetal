@@ -44,6 +44,11 @@ fi
 [ "$1" = push ] && {
     [ -f "$state/fail_push" ] && exit 1
     printf '%s\n' "$3" >>"$state/pushed"
+    # Pushing the loader resets its mode on the phone: a chmod done
+    # before this push does not survive it, so clear the mark.
+    case $3 in
+    */pa1qgo) rm -f "$state/chmod_done" ;;
+    esac
     exit 0
 }
 
@@ -89,6 +94,10 @@ case $2 in
     echo "uid=0(root) gid=0(root)"
     exit 0 ;;
 "cat /proc/sys/kernel/random/boot_id")
+    if [ "$which" = before ] && [ -f "$state/boot_cr" ]; then
+        printf 'boot-a\r\n'
+        exit 0
+    fi
     if [ "$which" = before ] && [ -f "$state/empty_boot_before" ]; then
         exit 0
     fi
@@ -137,8 +146,14 @@ su\ -c\ \'sh\ -s\')
             # The real peek path prints its header line before the data
             # lines (handoff.c peek block); fetch validates chunk headers
             # now, so the fake must print one or every painted run refuses.
-            printf '[    0.000001] pa1q: peek %x+%s\n' "$((at))" "$n"
-            xxd -p -s "$skip" -l "$ln" "$file" | tr -d '\n' |
+            # dup_after: dmesg -C failed, so every chunk after the first
+            # reprints the previous chunk's header and lines verbatim.
+            hdr_at=$at; eff_skip=$skip
+            if [ -f "$state/dup_after" ] && [ "$skip" -ge 32768 ]; then
+                hdr_at=$((at - 32768)); eff_skip=$((skip - 32768))
+            fi
+            printf '[    0.000001] pa1q: peek %x+%s\n' "$hdr_at" "$n"
+            xxd -p -s "$eff_skip" -l "$ln" "$file" | tr -d '\n' |
                 awk -v n="$ln" '{
                     for (off = 0; off < n; off += 32)
                         printf "[    0.000001] pa1q: %04x: %s\n", off, substr($0, off * 2 + 1, 64)
@@ -257,6 +272,8 @@ run_case() {
     trunc_after) : >"$work/state/trunc_after" ;;
     boot_on3) printf '3' >"$work/state/boot_on" ;;
     bothbar) printf '\126\064\022\377' | dd of="$work/state/frame_before" conv=notrunc 2>/dev/null ;;
+    bootcr) : >"$work/state/boot_cr" ;;
+    dup_after) : >"$work/state/dup_after" ;;
     esac
 
     rc=0
@@ -283,6 +300,17 @@ run_headless() {
     zeros "$work/state/panic_before" "$panic_size"
     case $kind in
     valid) make_panic "$work/state/panic_after" "panic: xnu verifier" ;;
+    # DBGC: Linux pstore zap overwrote magic+version; fields and text survive.
+    validdbgc) make_panic "$work/state/panic_after" "panic: xnu verifier"
+               le32 $((0x43474244)) | dd of="$work/state/panic_after" conv=notrunc 2>/dev/null ;;
+    manylines)
+        t="panic: L01"; i=2
+        while [ "$i" -le 50 ]; do
+            t="$t
+L$(printf %02d "$i")"
+            i=$((i + 1))
+        done
+        make_panic "$work/state/panic_after" "$t" ;;
     unchanged) zeros "$work/state/panic_after" "$panic_size" ;;
     bogus) zeros "$work/state/panic_after" "$panic_size"
            printf 'not a panic' | dd of="$work/state/panic_after" bs=1 seek=169 conv=notrunc 2>/dev/null ;;
@@ -459,6 +487,12 @@ if ! grep -qF "pitched stride, not packed width*4" "$work/painted.log"; then
 else
     echo "run-test: pass: pitched frame keeps raw screen.bin, no packed png"
 fi
+if ! grep -qxF "run: framebuffer run: the embedded log is empty by design; the panel is the record" "$work/painted.log"; then
+    echo "run-test: FAIL: a painted run did not say its embedded log is empty by design" >&2
+    fail=1
+else
+    echo "run-test: pass: a painted run names the empty embedded log"
+fi
 run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
 run_case no-reboot painted no fail "did not reboot" || fail=1
@@ -473,6 +507,13 @@ if [ "$(wc -c <"$work/run/panic.bin" | tr -d ' ')" != "$panic_size" ]; then
 else
     echo "run-test: pass: panic.bin has the exact requested size"
 fi
+if ! grep -qF "panic-log: version" "$work/run/panic.txt" ||
+   ! grep -qF "panic-log: log 169+" "$work/run/panic.txt"; then
+    echo "run-test: FAIL: panic.txt carries no panic-log header lines" >&2
+    fail=1
+else
+    echo "run-test: pass: panic.txt carries the panic-log header lines"
+fi
 # A headless jump carries no framebuffer: the recorded jump line must
 # never name --fb (the headless branch of the fb_args selection).
 if grep -qF -- "--fb" "$work/state/jump_line" 2>/dev/null; then
@@ -483,6 +524,32 @@ else
 fi
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
+if [ -s "$work/run/panic.txt" ]; then
+    echo "run-test: FAIL: a bogus region left a non-empty panic.txt" >&2
+    fail=1
+else
+    echo "run-test: pass: a bogus region leaves panic.txt empty"
+fi
+if ! grep -qF "no embedded panic" "$work/bogus.log"; then
+    echo "run-test: FAIL: a bogus region did not show the panic-log refusal" >&2
+    fail=1
+else
+    echo "run-test: pass: a bogus region shows why it holds no panic"
+fi
+run_headless dbgc validdbgc ok "pstore zap" || fail=1
+if ! grep -qF "panic-log: log 169+" "$work/run/panic.txt"; then
+    echo "run-test: FAIL: a DBGC-zapped region printed no log header" >&2
+    fail=1
+else
+    echo "run-test: pass: a DBGC-zapped region still decodes its log"
+fi
+run_headless manylines manylines ok "panic: L01" || fail=1
+if ! grep -qF "L38" "$work/manylines.log" || grep -qF "L39" "$work/manylines.log"; then
+    echo "run-test: FAIL: the panic head is not exactly 40 lines (L38 in, L39 out)" >&2
+    fail=1
+else
+    echo "run-test: pass: the panic head stops at 40 lines"
+fi
 run_headless_ramoops ramoops valid ok "panic: xnu verifier" || fail=1
 
 # Jump-status and watch paths: a loader that returns (0) or fails with an
@@ -551,6 +618,13 @@ if grep -qF "run: done" "$work/truncscreen.log"; then
 else
     echo "run-test: pass: truncated post-jump frame fetch never reports done"
 fi
+# A repeated chunk (dmesg -C failed) is internally in order; only the
+# chunk-header walk exposes it.
+run_case dupchunk painted yes fail "wrong chunk addresses" no no dup_after || fail=1
+# boot_id arriving with a CR (adb shell line endings): stripped on both
+# sides, so an unchanged id still reads unchanged and a changed one reads new.
+run_case bootcr painted yes ok "run: done" no no bootcr || fail=1
+run_case bootcrnoreb painted no fail "did not reboot" no no bootcr || fail=1
 
 # chmod is a staged-input gate of its own: without +x the loader cannot run.
 run_case noperm painted yes fail "cannot make /data/local/tmp/pa1qgo executable" no no fail_chmod || fail=1
@@ -567,6 +641,14 @@ else
     echo "run-test: FAIL: a packed frame printed neither the magick nor the no-magick line" >&2
     sed -n '1,10p' "$work/packed.log" >&2
     fail=1
+fi
+if command -v magick >/dev/null 2>&1; then
+    if [ -s "$work/run/screen.png" ]; then
+        echo "run-test: pass: packed frame wrote screen.png"
+    else
+        echo "run-test: FAIL: packed frame wrote no screen.png" >&2
+        fail=1
+    fi
 fi
 
 # A frame whose size is not a whole number of 32768-byte chunks fetches
@@ -1422,7 +1504,7 @@ plant_evidence() {
     mkdir -p "$work/run"
     for f in loader adt module; do : >"$work/$f"; done
     printf 'embedded-panic-log-size\0' >"$work/kernel"
-    for f in panic.bin panic.txt panic.err screen.bin screen.png; do
+    for f in panic.bin panic.txt panic.err screen.bin screen.png panic.before screen.before; do
         printf 'old %s\n' "$f" >"$work/run/$f"
     done
 }
@@ -1450,12 +1532,64 @@ env -u FB -u FB_PID -u FB_VA CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kern
     "$here/run.sh" >"$work/stale-evidence.log" 2>&1 || stale_rc=$?
 if [ "$stale_rc" -ne 2 ] || [ -e "$work/run/panic.txt" ] || [ -e "$work/run/panic.bin" ] ||
    [ -e "$work/run/panic.err" ] || [ -e "$work/run/screen.bin" ] ||
-   [ -e "$work/run/screen.png" ] || ! grep -qF "FB defaults to 0xa1500000" "$work/stale-evidence.log"; then
+   [ -e "$work/run/screen.png" ] || [ -e "$work/run/panic.before" ] ||
+   [ -e "$work/run/screen.before" ] || ! grep -qF "FB defaults to 0xa1500000" "$work/stale-evidence.log"; then
     echo "run-test: FAIL: a blind-FB refusal left stale evidence (rc=$stale_rc)" >&2
     sed -n '1,10p' "$work/stale-evidence.log" >&2
     fail=1
 else
     echo "run-test: pass: a refusal drops the previous run's evidence files"
+fi
+
+# The drop happens before every validator, not just the blind-FB one:
+# a bad number and a missing board package refuse before the jump too,
+# and neither may leave the old evidence readable as this run's.
+evidence_gone() {
+    for f in panic.bin panic.txt panic.err screen.bin screen.png panic.before screen.before; do
+        [ ! -e "$work/run/$f" ] || return 1
+    done
+    return 0
+}
+plant_evidence
+stale_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=abc WAIT=3 \
+    "$here/run.sh" >"$work/stale-w.log" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -ne 2 ] || ! evidence_gone || ! grep -qF "W must be a decimal number" "$work/stale-w.log"; then
+    echo "run-test: FAIL: a bad-geometry refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-w.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a bad-geometry refusal drops the previous evidence"
+fi
+plant_evidence
+stale_rc=0
+env -u CMDLINE PA1Q_DEVICE="$work/no-board-package" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" >"$work/stale-board.log" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "no board package" "$work/stale-board.log"; then
+    echo "run-test: FAIL: a missing-board refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-board.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a missing-board refusal drops the previous evidence"
+fi
+plant_evidence
+: >"$work/kernel.bad"
+stale_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel.bad" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --headless >"$work/stale-kernel.log" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "has no DT panic region" "$work/stale-kernel.log"; then
+    echo "run-test: FAIL: a DT-kernel refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-kernel.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a DT-kernel refusal drops the previous evidence"
 fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
