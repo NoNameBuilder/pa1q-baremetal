@@ -49,6 +49,12 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 "$cc" $flags -o "$out/load" "$here/load.c" "$root/window/pa1q_window.c" \
     "$root/window/pa1q_video.c"
 "$cc" $flags -o "$out/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
+# adt-check reads virt-dt's tree back below: every virt-dt option used to be
+# validated and then only consumed by the loader (which overwrites the
+# dram/window fields anyway), so a discarded option passed unnoticed.
+"$cc" $flags -o "$out/adt-check" \
+    "$root/adt/adt.c" "$root/adt/pa1q_adt.c" "$root/adt/check.c" \
+    "$root/window/pa1q_window.c"
 
 cpus=${PA1Q_CPUS:-1}
 mem=${PA1Q_MEM:-1024}
@@ -73,6 +79,112 @@ if [ -n "$panic_log" ]; then
 else
     "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" --cpus "$cpus"
 fi
+
+# Read the generated tree back with non-default values everywhere: the
+# defaults (memory 0x10000000, dram 0x20000000, panic size 0x100000) are
+# exactly what the main generation passes, so a generator that validated an
+# option and then wrote the default passed. The loader overwrites the
+# dram/window fields in the loaded tree, so only a pre-load readback pins
+# virt-dt's own wiring.
+seed_hex=ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100
+"$out/virt-dt" --output "$out/full.adt" --memory 0x20000000 --dram-size 0x30000000 \
+    --cpus 2 --seed "$seed_hex" --panic-log 0x50000000 --panic-log-size 0x200000 \
+    --nvram-size 4096 || {
+    echo "qemu-load: FAIL: the full-option virt-dt run was refused" >&2
+    exit 1
+}
+mem_out=$("$out/adt-check" --prop "$out/full.adt" /device-tree/chosen darwinboot-memory-size) || {
+    echo "qemu-load: FAIL: cannot read darwinboot-memory-size from the generated tree" >&2
+    exit 1
+}
+[ "$mem_out" = "0x20000000" ] || {
+    echo "qemu-load: FAIL: darwinboot-memory-size is '$mem_out', want the --memory value 0x20000000" >&2
+    exit 1
+}
+for spec in "dram-size 0x30000000" "dram-base 0x40000000" "embedded-panic-log-size 0x200000" "nvram-bank-size 0x1000"; do
+    set -- $spec
+    got=$("$out/adt-check" --prop "$out/full.adt" /device-tree/chosen "$1") || {
+        echo "qemu-load: FAIL: cannot read chosen/$1 from the generated tree" >&2
+        exit 1
+    }
+    [ "$got" = "$2" ] || {
+        echo "qemu-load: FAIL: chosen/$1 is '$got', want '$2'" >&2
+        exit 1
+    }
+done
+reg_out=$("$out/adt-check" --reg "$out/full.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read pram/reg from the generated tree" >&2
+    exit 1
+}
+[ "$reg_out" = "0x50000000 0x200000" ] || {
+    echo "qemu-load: FAIL: pram/reg is '$reg_out', want the --panic-log pair 0x50000000 0x200000" >&2
+    exit 1
+}
+# Seed bytes, the nvram proxy length and the identity strings, straight from
+# the bytes: a nibble-swapped parse_seed or a dropped identity assignment
+# (the builder's Samsung defaults then appear) leaves no other trace.
+python3 - "$out/full.adt" "$seed_hex" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+seed = bytes.fromhex(sys.argv[2])
+if data.find(seed) < 0:
+    print('qemu-load: FAIL: chosen/random-seed does not hold the --seed bytes', file=sys.stderr)
+    sys.exit(1)
+for name, want in ((b'nvram-proxy-data', 4096),):
+    at = data.find(name)
+    if at < 0:
+        print(f'qemu-load: FAIL: no {name.decode()} property', file=sys.stderr)
+        sys.exit(1)
+    got = int.from_bytes(data[at + 32:at + 36], 'little')
+    if got != want:
+        print(f'qemu-load: FAIL: {name.decode()} length {got}, want {want}', file=sys.stderr)
+        sys.exit(1)
+for text, minimum in ((b'qemu-entry-fixture', 1), (b'linux,dummy-virt', 2), (b'QEMU virt', 1)):
+    if data.count(text) < minimum:
+        print(f'qemu-load: FAIL: identity string {text!r} appears {data.count(text)} times, want >= {minimum}', file=sys.stderr)
+        sys.exit(1)
+if b'Samsung Galaxy S25' in data or b'SM-S931B' in data:
+    print('qemu-load: FAIL: builder default identity leaked into the virt tree', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "qemu-load: pass: virt-dt options read back from the generated tree"
+
+# Derived panic region: no --panic-log given, the region defaults to the
+# last 1 MiB of DRAM; an explicit lone size moves it. Both read back.
+"$out/virt-dt" --output "$out/derived.adt" --memory 0x10000000 --dram-size 0x20000000 || {
+    echo "qemu-load: FAIL: the derived-panic virt-dt run was refused" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/derived.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read derived pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x5ff00000 0x100000" ] || {
+    echo "qemu-load: FAIL: derived pram/reg is '$reg_out', want 0x5ff00000 0x100000" >&2
+    exit 1
+}
+"$out/virt-dt" --output "$out/derivedsize.adt" --memory 0x10000000 --dram-size 0x20000000 \
+    --panic-log-size 0x80000 || {
+    echo "qemu-load: FAIL: the derived-size virt-dt run was refused" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/derivedsize.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read derived-size pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x5ff80000 0x80000" ] || {
+    echo "qemu-load: FAIL: derived-size pram/reg is '$reg_out', want 0x5ff80000 0x80000" >&2
+    exit 1
+}
+emb_out=$("$out/adt-check" --prop "$out/derivedsize.adt" /device-tree/chosen embedded-panic-log-size) || {
+    echo "qemu-load: FAIL: cannot read derived embedded-panic-log-size" >&2
+    exit 1
+}
+[ "$emb_out" = "0x80000" ] || {
+    echo "qemu-load: FAIL: derived embedded-panic-log-size is '$emb_out', want 0x80000" >&2
+    exit 1
+}
+echo "qemu-load: pass: derived panic region read back (default size and explicit size)"
 
 # A panic region past the DRAM top used to pass: top - panic_log wrapped to a
 # huge value, so the size comparison always succeeded and the tree named a
@@ -141,12 +253,47 @@ grep -qxF "virt-dt: --panic-log 0 is not a panic region" "$out/zeropa.log" || {
 }
 echo "qemu-load: pass: an explicit --panic-log 0 is refused by name"
 
+# Every remaining virt-dt refusal clause, one fixture each: the shared
+# panic-region check has six subclauses under one message, and the dram /
+# memory / cpus range checks had none. Deleting any single clause passed.
+expect_virt_refusal() { # NAME, exact stderr line, virt-dt args...
+    _name=$1; _want=$2; shift 2
+    rc=0
+    "$out/virt-dt" --output "$out/$_name.adt" "$@" 2>"$out/$_name.log" || rc=$?
+    if [ "$rc" != 2 ]; then
+        echo "qemu-load: FAIL: $_name gave rc $rc, not 2" >&2
+        exit 1
+    fi
+    grep -qxF "$_want" "$out/$_name.log" || {
+        echo "qemu-load: FAIL: $_name gave the wrong refusal (want: $_want)" >&2
+        cat "$out/$_name.log" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: $_name refused by name"
+}
+PANIC_MSG="virt-dt: --panic-log needs a page-aligned region of at least 64 KiB inside DRAM"
+expect_virt_refusal panicunaligned "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000100 --panic-log-size 0x100000
+expect_virt_refusal panicsmall "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x1000
+expect_virt_refusal panicoddsize "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10100
+expect_virt_refusal panicbelow "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x30000000 --panic-log-size 0x100000
+expect_virt_refusal panictail "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x5ff00000 --panic-log-size 0x200000
+expect_virt_refusal dramzero "virt-dt: --dram-size must be in 1..8 GiB" --dram-size 0
+expect_virt_refusal drambig "virt-dt: --dram-size must be in 1..8 GiB" --dram-size 0x300000000
+expect_virt_refusal memsmall "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x8000000
+expect_virt_refusal memodd "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x10100000
+expect_virt_refusal cpuszero "virt-dt: bad --cpus" --cpus 0
+expect_virt_refusal cpusbig "virt-dt: bad --cpus" --cpus 33
+expect_virt_refusal octal "virt-dt: bad --cpus" --cpus 010
+expect_virt_refusal negnpanic "virt-dt: bad --panic-log-size" --panic-log-size -0x100000
+expect_virt_refusal badseed "virt-dt: --seed needs 128 hex digits" --seed abc
+expect_virt_refusal nvramhuge "virt-dt: bad --nvram-size" --nvram-size 0x100000000
+
 # A leading '+' slips past strtoull's sign handling and past the octal
 # guard ("+010" read as 8): --cpus must refuse it, not build 8 CPUs.
 rc=0
 "$out/virt-dt" --output "$out/plus.adt" --memory 0x10000000 --dram-size 0x20000000 \
     --cpus +010 2>"$out/plus.log" || rc=$?
-if [ "$rc" -ne 2 ] || ! grep -q "bad --cpus" "$out/plus.log"; then
+if [ "$rc" -ne 2 ] || ! grep -qxF "virt-dt: bad --cpus" "$out/plus.log"; then
     echo "qemu-load: FAIL: --cpus +010 gave rc=$rc (want refusal)" >&2
     exit 1
 fi
