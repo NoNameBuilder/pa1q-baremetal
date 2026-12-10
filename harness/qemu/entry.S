@@ -123,8 +123,14 @@ hex:
   subs x2, x2, #4
   b.ge 1b
   mov w4, #13
+1:
+  ldr w6, [x1, #0x18]
+  tbnz w6, #5, 1b
   str w4, [x1]
   mov w4, #10
+1:
+  ldr w6, [x1, #0x18]
+  tbnz w6, #5, 1b
   str w4, [x1]
   ret
 

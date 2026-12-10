@@ -280,6 +280,17 @@ if ! grep -q "ENTRY-PROBE: entering unchanged kernel" "$out/serial.log"; then
     exit 1
 fi
 
+# hex() must poll TXFF before its CR/LF too: a terminator written to a
+# full FIFO is dropped and the next probe line merges into this one.
+python3 - "$out/serial.log" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+if not re.search(rb'CurrentEL=0x[0-9a-f]{16}\r\n', data):
+    print('qemu-load: FAIL: a hex probe line lost its CR/LF terminator', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "qemu-load: pass: hex probe lines keep their CR/LF terminator"
+
 # grep rc 1 (no match) is a guest that took no traced exception; rc > 1
 # (unreadable trace) must fail here, not read as "no guest exception" below.
 # A pipeline into awk would mask grep's status behind awk's 0.
