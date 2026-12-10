@@ -9,5 +9,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-aarch64-linux-android26-clang}
 
+command -v "$cc" >/dev/null 2>&1 || { echo "scanout: missing $cc" >&2; exit 1; }
+
 "$cc" -Os -Wall -Wextra -Werror -s -o "$here/pa1qscan" "$here/scanout.c"
 echo "scanout: $here/pa1qscan"
