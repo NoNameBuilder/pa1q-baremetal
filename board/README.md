@@ -61,6 +61,7 @@ Both run in about a second and need only `dtc`.
 - **Memory and reserved regions.** These come from the bootloader at runtime (`/memory` and
   `/reserved-memory`), not from a DTS, so they are not in this file; the window XNU owns is chosen
   by the loader, not by the board.
-- **The ADT.** This DTS is the hardware description; the Apple device tree XNU reads is generated
-  from it by the same code path as the hosted board (`runtime/loader/src/machine.rs` in NoNameBuilder/OneiOS).
+- **The ADT.** This DTS is the hardware description, not the tree XNU reads. In this repo the Apple
+  device tree is built by `adt/pa1q_adt.c` (`adt/gen.c` on the host) and, on the phone, patched from
+  the live Linux tree by `injector/`; nothing here consumes this overlay at load time.
 - **The injector.** See [../README.md](../README.md).
