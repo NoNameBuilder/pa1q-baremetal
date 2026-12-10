@@ -20,16 +20,20 @@ fetch=$here/fetch.sh
 # peek address page, so swapped chunk lines produce swapped bytes.
 work=$out/fetch-test
 rm -rf "$work"
-mkdir -p "$work"
+mkdir -p "$work" "$work/tmp"
+# fetch's intermediates are mktemp files under TMPDIR: pointing it at a
+# controlled empty directory makes a leaked intermediate observable (the
+# EXIT trap is the only thing that removes stream/hexdata/heads).
+export TMPDIR=$work/tmp
 export FAKE_RING=$work/ring
 fake=$out/fake-adb
 cat >"$fake" <<'EOF'
 #!/bin/sh
-if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+if [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
 fi
-[ "$1" = shell ] && [ "$2" = "su -c 'sh -s'" ] || exit 2
+[ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c 'sh -s'" ] || exit 2
 ring=$FAKE_RING
 loaded=$FAKE_RING.loaded
 tryfile=$FAKE_RING.try
@@ -49,6 +53,10 @@ while IFS= read -r line; do
         fi
         ;;
     'insmod '*)
+        case "$line" in
+        "insmod ${FAKE_MODULE:-/data/local/tmp/pa1q_handoff.ko} "*) ;;
+        *) echo "fake-adb: wrong module path in: $line" >&2; exit 2 ;;
+        esac
         tries=$(cat "$tryfile" 2>/dev/null || echo 0)
         if [ "${FAKE_DUPCHUNK:-0}" = 1 ] && [ "$tries" -ge 1 ]; then
             echo "insmod: ERROR: failed to load pa1q_handoff"
@@ -59,15 +67,36 @@ while IFS= read -r line; do
             at=${rest%% *}
             rest=${line#*peek_bytes=}
             n=${rest%% *}
-            page=$(($at / 4096))
+            # FAKE_SKIP2: later peeks print nothing at all (a silent load
+            # failure): only the header sequence's running total exposes
+            # the missing chunk.
+            if [ "${FAKE_SKIP2:-0}" = 1 ] && [ "$tries" -ge 1 ]; then
+                echo 1 >"$tryfile"
+            else
+            # Payload byte = low byte of (absolute address + offset): the
+            # bytes are memory contents, so an unaligned peek starts at
+            # its own low byte, not its page start, and a high (>=2^63)
+            # address keeps its low byte through the signed wrap.
+            page=$(($at & 255))
+            hn=$n; ln=$n
+            case "${FAKE_SPLIT:-0}:${FAKE_MIDSHORT:-0}:$tries" in
+            1:0:0) hn=$((n - 32)); ln=$((n - 32)) ;;
+            1:0:*) hn=$((n + 32)); ln=$((n + 32)) ;;
+            0:1:0) ln=$((n - 32)) ;;
+            0:1:*) ln=$((n + 32)) ;;
+            esac
             # The real module prints the header address with %lx (no 0x);
             # printing the plan's 0x form here would pass a header check
             # the phone's lines could never satisfy.
-            printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$n" >>"$ring"
-            awk -v page="$page" -v n="$n" 'BEGIN { for (off = 0; off < n; off += 32) { s = ""; for (j = 0; j < 32 && off + j < n; j++) s = s sprintf("%02x", (page + off + j) % 256); printf "[    0.000001] pa1q: %04x: %s\n", off, s } }' >>"$ring"
+            printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$hn" >>"$ring"
+            if [ "${FAKE_EMPTY:-0}" = 1 ]; then
+                printf '[    0.000001] pa1q: 0000: \n' >>"$ring"
+            fi
+            awk -v page="$page" -v n="$ln" 'BEGIN { for (off = 0; off < n; off += 32) { s = ""; for (j = 0; j < 32 && off + j < n; j++) s = s sprintf("%02x", (page + off + j) % 256); printf "[    0.000001] pa1q: %04x: %s\n", off, s } }' >>"$ring"
             : >"$loaded"
             echo 1 >"$tryfile"
             if [ "${FAKE_DUPCHUNK:-0}" = 1 ]; then : >"$keepfile"; fi
+            fi
         fi
         ;;
     'rmmod '*)
@@ -92,9 +121,15 @@ while IFS= read -r line; do
         ;;
     esac
 done
-exit 0
+exit "${FAKE_EXIT:-0}"
 EOF
 chmod +x "$fake"
+
+# No mktemp intermediate may survive any fetch exit path.
+no_tmp_leftovers() {
+    [ -z "$(ls -A "$work/tmp" 2>/dev/null)" ] ||
+        { echo "fetch: FAIL: $1 left mktemp intermediates in TMPDIR: $(ls -A "$work/tmp" | tr '\n' ' ')" >&2; exit 1; }
+}
 
 # A --plan line check that also asserts the exit status: in a pipeline the
 # shell reports grep's status, so "... --plan ... | grep -qx line" passed a
@@ -125,12 +160,12 @@ byte_at() {
         echo "fetch: FAIL: od could not read byte $1" >&2; exit 1; }
     printf '%s' "$_raw" | tr -d ' \n'
 }
-# Payload byte at chunk offset o of a chunk at page p is (p + o) % 256, so
-# a wrong boundary, a swapped chunk, or a duplicated chunk shows up as a
-# wrong byte, not just a wrong length.
-p0=$((0xa1500000 / 4096))
-p1=$((0xa1508000 / 4096))
-p2=$((0xa1510000 / 4096))
+# Payload byte at chunk offset o is (low byte of the chunk address + o) %
+# 256 (the fake's model), so a wrong boundary, a swapped chunk, or a
+# duplicated chunk shows up as a wrong byte, not just a wrong length.
+p0=$((0xa1500000 & 255))
+p1=$((0xa1508000 & 255))
+p2=$((0xa1510000 & 255))
 exp_last=$(( (p0 + chunk - 1) % 256 ))
 exp_first1=$(( p1 % 256 ))
 exp_tail=$(( (p2 + 999) % 256 ))
@@ -151,6 +186,24 @@ fi
 [ ! -e "$work/ram.bin.hex" ] && [ ! -e "$work/ram.bin.hex.raw" ] &&
 [ ! -e "$work/ram.bin.hex.script" ] ||
     { echo "fetch: FAIL: a successful read left intermediates behind" >&2; exit 1; }
+no_tmp_leftovers "a successful read"
+
+# An unaligned peek starts at its own low byte (the fake's absolute-address
+# model), and a >=2^63 address keeps its low byte through the signed wrap:
+# a page-based fake or a page-aligning fetch both passed before.
+ADB=$fake "$fetch" 0xa1500001 4096 "$work/unaligned.bin" || {
+    echo "fetch: FAIL: an unaligned fetch was refused" >&2; exit 1; }
+u0=$(od -An -tu1 -j 0 -N1 "$work/unaligned.bin" | tr -d ' \n')
+u100=$(od -An -tu1 -j 100 -N1 "$work/unaligned.bin" | tr -d ' \n')
+[ "$u0" = 1 ] && [ "$u100" = 101 ] ||
+    { echo "fetch: FAIL: unaligned bytes are $u0/$u100, want 1/101" >&2; exit 1; }
+ADB=$fake "$fetch" 0x8000000000000101 4096 "$work/high.bin" || {
+    echo "fetch: FAIL: a >=2^63 fetch was refused" >&2; exit 1; }
+h0=$(od -An -tu1 -j 0 -N1 "$work/high.bin" | tr -d ' \n')
+h255=$(od -An -tu1 -j 255 -N1 "$work/high.bin" | tr -d ' \n')
+[ "$h0" = 1 ] && [ "$h255" = 0 ] ||
+    { echo "fetch: FAIL: high-address bytes are $h0/$h255, want 1/0" >&2; exit 1; }
+no_tmp_leftovers "the unaligned/high reads"
 
 # A chunk that overflows the 128 KiB ring must be refused, not silently
 # evicted: the host would compare a short read against the full length.
@@ -197,6 +250,21 @@ fi
 if "$fetch" --plan 0xa1b80000 0x10000000000000000 >/dev/null 2>&1; then
     echo "fetch: FAIL: a BYTES value past 64 bits was accepted" >&2
     exit 1
+fi
+# The digit-length guards themselves: a BYTES that wraps to 1 in shell
+# arithmetic (0x1 followed by 16 zeros) must refuse as too large, not pass
+# the positivity check as a 1-byte read; same for a 20-digit decimal.
+bhex_rc=0
+"$fetch" --plan 0xa1b80000 0x10000000000000001 >"$work/bighex.out" 2>"$work/bighex.err" || bhex_rc=$?
+if [ "$bhex_rc" -ne 2 ] || [ -s "$work/bighex.out" ] ||
+   ! grep -qxF "fetch: BYTES is too large" "$work/bighex.err"; then
+    echo "fetch: FAIL: a wrapping hex BYTES gave rc=$bhex_rc, want rc2 BYTES too large" >&2; exit 1
+fi
+bdec_rc=0
+"$fetch" --plan 0xa1b80000 18446744073709551617 >"$work/bigdec.out" 2>"$work/bigdec.err" || bdec_rc=$?
+if [ "$bdec_rc" -ne 2 ] || [ -s "$work/bigdec.out" ] ||
+   ! grep -qxF "fetch: BYTES is too large" "$work/bigdec.err"; then
+    echo "fetch: FAIL: a wrapping decimal BYTES gave rc=$bdec_rc, want rc2 BYTES too large" >&2; exit 1
 fi
 # ADDRESS+BYTES past 2^64 wrapped the later chunks' peek= addresses to small
 # values, silently reading a different region than the one named.
@@ -251,6 +319,19 @@ if ADB=$fake "$fetch" 0x0 4096 "$work/addr0.bin" >/dev/null 2>&1; then
 fi
 [ ! -e "$work/addr0.bin" ] ||
     { echo "fetch: FAIL: the ADDRESS=0 refusal left output behind" >&2; exit 1; }
+# The leading-zero strips are load-bearing: 0x0000 must still be the
+# sentinel (an unstripped "0000" != "0" planned a normal load), and a
+# long zero-padded ADDRESS/BYTES must strip before the digit-length
+# guards, not refuse as too large.
+addr0z_rc=0
+addr0z_out=$("$fetch" --plan 0x0000 4096 2>&1 >/dev/null) || addr0z_rc=$?
+case $addr0z_out in
+*"no-peek sentinel"*) ;;
+*) echo "fetch: FAIL: ADDRESS=0x0000 was not refused as the sentinel (rc=$addr0z_rc): $addr0z_out" >&2; exit 1 ;;
+esac
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0x00000000000000a1b80000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=256' 0xa1b80000 0x0000000000000100
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80001 peek_bytes=4096' 0xa1b80001 4096
 chunk0_rc=0
 chunk0_out=$(CHUNK=0 "$fetch" --plan 0xa1b80000 16 2>&1 >/dev/null) || chunk0_rc=$?
 { [ "$chunk0_rc" -eq 2 ] && [ -n "$chunk0_out" ]; } ||
@@ -259,6 +340,17 @@ case $chunk0_out in
 *"CHUNK must be 1..32768"*) ;;
 *) echo "fetch: FAIL: CHUNK=0 was not refused by name: $chunk0_out" >&2; exit 1 ;;
 esac
+# The cap's interior: 32769 must refuse (a cap loosened to 65535 accepted
+# it), and a valid custom chunk must size every plan chunk, not just the
+# first.
+chunk_rc=0
+chunk_out=$(CHUNK=32769 "$fetch" --plan 0xa1b80000 70000 2>"$work/chunk69.err") || chunk_rc=$?
+if [ "$chunk_rc" -ne 2 ] || [ -n "$chunk_out" ] ||
+   ! grep -qF "CHUNK must be 1..32768" "$work/chunk69.err"; then
+    echo "fetch: FAIL: CHUNK=32769 gave rc=$chunk_rc, want rc2 cap refusal" >&2; exit 1
+fi
+CHUNK=4096 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 8192
+CHUNK=4096 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1501000 peek_bytes=4096' 0xa1500000 8192
 # A validation refusal happens before the fetch: it must still remove the
 # previous run's output, or a stale file reads as this run's evidence.
 printf 'stale\n' >"$work/stale.bin"
@@ -278,6 +370,13 @@ if ADB=$fake "$fetch" 0xa1500000 4096 "$work/stale.bin" extra >/dev/null 2>&1; t
 fi
 [ ! -e "$work/stale.bin" ] ||
     { echo "fetch: FAIL: a usage refusal left stale output behind" >&2; exit 1; }
+# --plan arity is exact too: a third plan argument must refuse rc2 with no
+# plan printed, not be silently ignored.
+arity_rc=0
+arity_out=$("$fetch" --plan 0xa1500000 4096 extra 2>/dev/null) || arity_rc=$?
+if [ "$arity_rc" -ne 2 ] || [ -n "$arity_out" ]; then
+    echo "fetch: FAIL: --plan with an extra argument gave rc=$arity_rc out='$arity_out', want rc2 empty" >&2; exit 1
+fi
 # SU/MODULE land unquoted in the device shell text: a metacharacter is a
 # root command on the phone, so both refuse before any device command.
 printf 'stale\n' >"$work/stale.bin"
@@ -317,12 +416,23 @@ CHUNK=032768 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 
 short=$out/fake-adb-short
 sed 's/off < n; off += 32/off < n - 32; off += 32/' "$fake" >"$short"
 chmod +x "$short"
-if ADB=$short "$fetch" 0xa1500000 4096 "$work/short.bin" >/dev/null 2>&1; then
+short_rc=0
+short_out=$(ADB=$short "$fetch" 0xa1500000 4096 "$work/short.bin" 2>&1 >/dev/null) || short_rc=$?
+if [ "$short_rc" -eq 0 ]; then
     echo "fetch: FAIL: a short read was accepted" >&2
     exit 1
 fi
+case $short_out in
+*"out of order or incomplete"*) ;;
+*) echo "fetch: FAIL: a short read was not refused by the chunk-end check: $short_out" >&2; exit 1 ;;
+esac
+case $short_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: a short read showed no device tail" >&2; exit 1 ;;
+esac
 [ ! -e "$work/short.bin.hex" ] && [ ! -e "$work/short.bin" ] ||
     { echo "fetch: FAIL: the short read left output behind" >&2; exit 1; }
+no_tmp_leftovers "the short read"
 
 # A duplicated chunk must refuse: chunk 2's dmesg -C fails to clear and its
 # insmod fails, so its dmesg reprints chunk 1. Two equal full chunks keep
@@ -337,6 +447,11 @@ case $dup_out in
 *"wrong chunk addresses"*) ;;
 *) echo "fetch: FAIL: a duplicated chunk was not refused by name: $dup_out" >&2; exit 1 ;;
 esac
+case $dup_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: a duplicated chunk showed no device tail" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the duplicated chunk"
 
 # Two payload lines swapped inside a chunk keep the byte count and every
 # chunk total: only the per-line offset climb refuses this.
@@ -348,6 +463,57 @@ case $swap_out in
 *"out of order"*) ;;
 *) echo "fetch: FAIL: swapped peek lines were not refused by name: $swap_out" >&2; exit 1 ;;
 esac
+case $swap_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: swapped peek lines showed no device tail" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the swapped lines"
+
+# A compensating split (chunk 1 short by one line, chunk 2 long by one,
+# headers telling the truth): every chunk is internally consistent and the
+# total is exact, so only the header COUNT sequence refuses it.
+split_rc=0
+split_out=$(FAKE_SPLIT=1 ADB=$fake "$fetch" 0xa1500000 65536 "$work/split.bin" 2>&1 >/dev/null) || split_rc=$?
+{ [ "$split_rc" -eq 1 ] && [ ! -e "$work/split.bin" ]; } ||
+    { echo "fetch: FAIL: a compensating split gave rc=$split_rc or left output" >&2; exit 1; }
+case $split_out in
+*"wrong chunk addresses"*) ;;
+*) echo "fetch: FAIL: a compensating split was not refused by name: $split_out" >&2; exit 1 ;;
+esac
+
+# Chunk 1 short, chunk 2 long, headers claiming full counts: only the
+# chunk-transition accumulator refuses it (the total bytes still match).
+mid_rc=0
+mid_out=$(FAKE_MIDSHORT=1 ADB=$fake "$fetch" 0xa1500000 65536 "$work/midshort.bin" 2>&1 >/dev/null) || mid_rc=$?
+{ [ "$mid_rc" -eq 1 ] && [ ! -e "$work/midshort.bin" ]; } ||
+    { echo "fetch: FAIL: a mid-short chunk gave rc=$mid_rc or left output" >&2; exit 1; }
+case $mid_out in
+*"out of order or incomplete"*) ;;
+*) echo "fetch: FAIL: a mid-short chunk was not refused by name: $mid_out" >&2; exit 1 ;;
+esac
+
+# Chunk 2 never prints: only the header sequence's running total refuses
+# it as wrong addresses (the byte total would name a different failure).
+skip_rc=0
+skip_out=$(FAKE_SKIP2=1 ADB=$fake "$fetch" 0xa1500000 65536 "$work/skip2.bin" 2>&1 >/dev/null) || skip_rc=$?
+{ [ "$skip_rc" -eq 1 ] && [ ! -e "$work/skip2.bin" ]; } ||
+    { echo "fetch: FAIL: a missing chunk gave rc=$skip_rc or left output" >&2; exit 1; }
+case $skip_out in
+*"wrong chunk addresses"*) ;;
+*) echo "fetch: FAIL: a missing chunk was not refused by name: $skip_out" >&2; exit 1 ;;
+esac
+
+# An empty payload line at the expected offset: only the nonempty clause
+# refuses it (zero bytes advance the climb by nothing).
+empty_rc=0
+empty_out=$(FAKE_EMPTY=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/emptyline.bin" 2>&1 >/dev/null) || empty_rc=$?
+{ [ "$empty_rc" -eq 1 ] && [ ! -e "$work/emptyline.bin" ]; } ||
+    { echo "fetch: FAIL: an empty payload line gave rc=$empty_rc or left output" >&2; exit 1; }
+case $empty_out in
+*"out of order"*) ;;
+*) echo "fetch: FAIL: an empty payload line was not refused by name: $empty_out" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the split/midshort/skip/empty reads"
 
 # A dying device read (the first phone run's adb exit 255) must surface the
 # phone's own output, not just the host exit code: that text is the only
@@ -387,6 +553,24 @@ grep -q "device line 05" "$work/dying.out" &&
 [ ! -e "$work/dying.bin" ] && [ ! -e "$work/dying.bin.hex" ] &&
 [ ! -e "$work/dying.bin.hex.raw" ] && [ ! -e "$work/dying.bin.hex.script" ] ||
     { echo "fetch: FAIL: the dead read left output behind" >&2; exit 1; }
+no_tmp_leftovers "the dead read"
+
+# A nonzero adb exit after a COMPLETE valid stream: deleting the status
+# guard would accept the (perfect) stream, so only the guard's own refusal
+# can fail this -- the dying case above cannot isolate it.
+exit_rc=0
+exit_out=$(FAKE_EXIT=255 ADB=$fake "$fetch" 0xa1500000 4096 "$work/exit255.bin" 2>&1 >/dev/null) || exit_rc=$?
+{ [ "$exit_rc" -eq 1 ] && [ ! -e "$work/exit255.bin" ]; } ||
+    { echo "fetch: FAIL: a 255-exit complete stream gave rc=$exit_rc or left output" >&2; exit 1; }
+case $exit_out in
+*"the device read failed (adb exit 255)"*) ;;
+*) echo "fetch: FAIL: a 255-exit stream was not refused by name: $exit_out" >&2; exit 1 ;;
+esac
+case $exit_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: a 255-exit stream showed no device tail" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the 255-exit stream"
 
 # A phone without root (su -c id fails) must refuse at the precheck, before
 # any device script runs: the fake records whether `sh -s` was ever called.
@@ -422,19 +606,39 @@ fi
 [ -s "$work/status.bin" ] && [ ! -e "$work/status.bin.hex" ] &&
 [ ! -e "$work/status.bin.hex.raw" ] ||
     { echo "fetch: FAIL: the inherited-status read wrote no output or left intermediates" >&2; exit 1; }
+no_tmp_leftovers "the inherited-status read"
+
+# Custom SU/MODULE must reach the device commands: the fake only answers
+# the exact strings it is told to expect, so a fetch that hardcoded su or
+# the default module path fails here (the plan line pins MODULE too).
+SU=customsu FAKE_SU=customsu ADB=$fake "$fetch" 0xa1500000 4096 "$work/customsu.bin" ||
+    { echo "fetch: FAIL: a custom SU was not used" >&2; exit 1; }
+[ -s "$work/customsu.bin" ] ||
+    { echo "fetch: FAIL: the custom-SU read wrote no output" >&2; exit 1; }
+MODULE=/custom/x.ko FAKE_MODULE=/custom/x.ko ADB=$fake "$fetch" 0xa1500000 4096 "$work/custommod.bin" ||
+    { echo "fetch: FAIL: a custom MODULE was not used" >&2; exit 1; }
+MODULE=/custom/x.ko check_plan 'insmod /custom/x.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+no_tmp_leftovers "the custom SU/MODULE reads"
 
 # A failing decode (disk full) must not leave a partial output that reads
 # as this run's evidence: set -e alone exited past the cleanup below it.
 mkdir -p "$work/fakebin"
 printf '#!/bin/sh\necho partial\nexit 1\n' >"$work/fakebin/xxd"
 chmod +x "$work/fakebin/xxd"
-if PATH="$work/fakebin:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/decode.bin" >/dev/null 2>&1; then
+dec_rc=0
+dec_out=$(PATH="$work/fakebin:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/decode.bin" 2>&1 >/dev/null) || dec_rc=$?
+if [ "$dec_rc" -eq 0 ]; then
     echo "fetch: FAIL: a failed xxd decode was accepted" >&2
     exit 1
 fi
+case $dec_out in
+*"xxd failed to decode"*) ;;
+*) echo "fetch: FAIL: a failed decode was not refused by name: $dec_out" >&2; exit 1 ;;
+esac
 [ ! -e "$work/decode.bin" ] && [ ! -e "$work/decode.bin.hex" ] &&
 [ ! -e "$work/decode.bin.hex.raw" ] ||
     { echo "fetch: FAIL: the failed decode left output behind" >&2; exit 1; }
+no_tmp_leftovers "the failed decode"
 
 # A failing extraction (the sed that mines peek lines out of the device
 # output) must not exit past cleanup under set -e, leaving the partial
@@ -456,6 +660,88 @@ case $sed_out in
 *"could not extract"*) ;;
 *) echo "fetch: FAIL: the failed extraction was not refused by name: $sed_out" >&2; exit 1 ;;
 esac
+case $sed_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: the failed extraction showed no device tail" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the failed extraction"
+
+# The heads/count awk guards must refuse by name when their own awk
+# fails: a wrapper awk that fails only the heads (or only the count)
+# program distinguishes the guard at fetch.sh:261 from the one at :295.
+mkdir -p "$work/fakebin4"
+real_awk=$(command -v awk) || { echo "fetch: FAIL: cannot resolve awk" >&2; exit 1; }
+cat >"$work/fakebin4/awk" <<EOF
+#!/bin/sh
+case "\${FAKE_AWK_FAIL:-}" in
+heads) case "\$*" in *'print \$2, \$3'*) exit 1 ;; esac ;;
+count) case "\$*" in *'n += length'*) exit 1 ;; esac ;;
+esac
+exec "$real_awk" "\$@"
+EOF
+chmod +x "$work/fakebin4/awk"
+awk_rc=0
+awk_out=$(FAKE_AWK_FAIL=heads PATH="$work/fakebin4:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/heads.bin" 2>&1 >/dev/null) || awk_rc=$?
+{ [ "$awk_rc" -eq 1 ] && [ ! -e "$work/heads.bin" ]; } ||
+    { echo "fetch: FAIL: a failing heads awk gave rc=$awk_rc or left output" >&2; exit 1; }
+case $awk_out in
+*"could not read the peek chunk headers"*) ;;
+*) echo "fetch: FAIL: a failing heads awk was not refused by name: $awk_out" >&2; exit 1 ;;
+esac
+awk_rc=0
+awk_out=$(FAKE_AWK_FAIL=count PATH="$work/fakebin4:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/count.bin" 2>&1 >/dev/null) || awk_rc=$?
+{ [ "$awk_rc" -eq 1 ] && [ ! -e "$work/count.bin" ]; } ||
+    { echo "fetch: FAIL: a failing count awk gave rc=$awk_rc or left output" >&2; exit 1; }
+case $awk_out in
+*"could not count the extracted bytes"*) ;;
+*) echo "fetch: FAIL: a failing count awk was not refused by name: $awk_out" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the awk-guard failures"
+
+# A mktemp failure partway (the third call) must refuse by name and remove
+# the intermediates already created, not leak them.
+mkdir -p "$work/fakebin5"
+real_mktemp=$(command -v mktemp) || { echo "fetch: FAIL: cannot resolve mktemp" >&2; exit 1; }
+export FAKE_MKTEMP_COUNT=$work/mktemp.count
+cat >"$work/fakebin5/mktemp" <<EOF
+#!/bin/sh
+n=0
+[ -f "\$FAKE_MKTEMP_COUNT" ] && n=\$(cat "\$FAKE_MKTEMP_COUNT")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$FAKE_MKTEMP_COUNT"
+if [ "\$n" -ge 3 ]; then echo "mktemp: fake failure" >&2; exit 1; fi
+exec "$real_mktemp" "\$@"
+EOF
+chmod +x "$work/fakebin5/mktemp"
+mkt_rc=0
+mkt_out=$(PATH="$work/fakebin5:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/mkt.bin" 2>&1 >/dev/null) || mkt_rc=$?
+{ [ "$mkt_rc" -eq 1 ] && [ ! -e "$work/mkt.bin" ]; } ||
+    { echo "fetch: FAIL: a mktemp failure gave rc=$mkt_rc or left output" >&2; exit 1; }
+case $mkt_out in
+*"mktemp failed"*) ;;
+*) echo "fetch: FAIL: a mktemp failure was not refused by name: $mkt_out" >&2; exit 1 ;;
+esac
+no_tmp_leftovers "the mktemp failure"
+
+# A signal during the device read: the TERM trap must exit through the
+# EXIT cleanup, leaving no intermediates and no output.
+sigfake=$out/fake-adb-sig
+cat >"$sigfake" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+kill -TERM "$PPID"
+exit 0
+EOF
+chmod +x "$sigfake"
+sig_rc=0
+ADB=$sigfake "$fetch" 0xa1500000 4096 "$work/sig.bin" >"$work/sig.out" 2>&1 || sig_rc=$?
+{ [ "$sig_rc" -eq 1 ] && [ ! -e "$work/sig.bin" ]; } ||
+    { echo "fetch: FAIL: a SIGTERM during the read gave rc=$sig_rc or left output" >&2; exit 1; }
+no_tmp_leftovers "the SIGTERM read"
+rm -f "$sigfake"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
