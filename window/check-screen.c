@@ -39,6 +39,11 @@ static int frame_init(struct frame *f, unsigned long row_bytes,
     f->total = f->frame_bytes + CANARY_BYTES;
     f->base = malloc(f->total);
     if (!f->base) {
+        // Callers record the failure and keep going; give them an empty
+        // frame instead of sizes that would make canary/check_pixels walk
+        // a NULL base.
+        f->frame_bytes = 0;
+        f->total = 0;
         return -1;
     }
     memset(f->base, FRAME_BYTE, f->frame_bytes);
