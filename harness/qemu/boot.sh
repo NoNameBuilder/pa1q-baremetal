@@ -26,7 +26,7 @@
 # 0 makes the kernel panic on purpose, see below) and KEEP (0; 1 keeps the
 # dump and the logs).
 #
-# Needs: python3, a host C compiler, an aarch64 cross compiler,
+# Needs: python3, a host C compiler, an aarch64 cross compiler and linker,
 # qemu-system-aarch64, PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho) and
 # injector/stub.bin (from injector/build.sh).
 set -eu
