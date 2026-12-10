@@ -12,7 +12,7 @@
 # of copying it here, so the two cannot drift.
 #
 # Exit status: 0 with a non-empty line, 1 when the file has no kernel_args array,
-# the array is empty, or a value string is unterminated, 2 on a usage or file error.
+# the array is empty, or the array is malformed, 2 on a usage or file error.
 set -eu
 
 usage() {
@@ -22,13 +22,22 @@ usage() {
 
 [ $# -eq 1 ] || usage
 file=$1
+if [ -e "$file" ] && [ ! -f "$file" ]; then
+    echo "kernel-args: not a regular file: $file" >&2
+    exit 2
+fi
 [ -f "$file" ] || { echo "kernel-args: no such file: $file" >&2; exit 2; }
 # An existing but unreadable file is the same file error (2), not a malformed
 # array (1): without this the awk failure collapses to rc 1 below.
 [ -r "$file" ] || { echo "kernel-args: cannot read $file" >&2; exit 2; }
 
 # One array, `kernel_args = [ "..." , "..." ]`, possibly wrapped over lines.
-# Values are plain boot args, so a quoted string is the whole grammar.
+# Values are plain boot args, so a quoted string is the whole grammar:
+# elements are comma-separated quoted strings, the array opens with '['
+# and closes with ']', and anything else inside is refused, not dropped.
+# A value carrying whitespace, a shell metacharacter, or a backslash
+# escape other than \" and \\ can never be a plain boot arg (run.sh
+# refuses the same alphabet), so it is malformed here at the source.
 line=$(awk '
     function value(s,   inner, out, i, c, nxt) {
         inner = substr(s, RSTART + 1, RLENGTH - 2)
@@ -36,92 +45,162 @@ line=$(awk '
         # the shell quoting around this program.
         if (substr(s, RSTART, 1) == sprintf("%c", 39)) return inner
         # A basic string: \" and \\ are escapes for the char itself; any
-        # other backslash pair stays literal (boot args carry none today).
+        # other backslash pair is malformed, not literal.
         out = ""
         for (i = 1; i <= length(inner); i++) {
             c = substr(inner, i, 1)
-            if (c == "\\" && i < length(inner)) {
+            if (c == "\\") {
                 nxt = substr(inner, i + 1, 1)
                 if (nxt == "\"" || nxt == "\\") { out = out nxt; i++; continue }
+                bad = 1
             }
             out = out c
         }
         return out
     }
-    /^[[:space:]]*\[[^]]+\]/ {
-        t = $0
-        sub(/^[[:space:]]*\[/, "", t)
-        sub(/\].*/, "", t)
-        gsub(/[[:space:]"]/, "", t)
-        table = t
-        any_table = 1
-        # A table header while an array is still open means that array was
-        # never closed: malformed TOML, not a silent abandonment (an open
-        # root array followed by a closed [payload] array used to print
-        # the payload list rc 0 over the wreckage).
-        if (inside) bad = 1
-        inside = 0
-        next
+    function commas(s,   t) { t = s; return gsub(/,/, "", t) }
+    function junk(s,   t) { t = s; gsub(/[[:space:],]/, "", t); return t != "" }
+    NR == 1 { sub(/^\xef\xbb\xbf/, "") }
+    /^[[:space:]]*\[/ {
+        if (!(opening && !opened)) {
+            if ($0 !~ /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/) bad_hdr = 1
+            t = $0
+            sub(/^[[:space:]]*\[/, "", t)
+            sub(/\].*/, "", t)
+            gsub(/"/, "", t)
+            gsub(sprintf("%c", 39), "", t)
+            sub(/^[[:space:]]+/, "", t)
+            sub(/[[:space:]]+$/, "", t)
+            table = t
+            any_table = 1
+            if (t == "payload") payload_table = 1
+            if (inside) bad_arr = 1
+            next
+        }
     }
-    /^[[:space:]]*kernel_args[[:space:]]*=/ {
+    /^[[:space:]]*[^=]*=/ && index($0, "kernel_args") > 0 {
         # Only the [payload] array (or a table-less file) is the boot list:
         # an array under any other table is a different setting, and a
         # second kernel_args must not concatenate onto the first. A root
         # (pre-table) array is only tentative: a later [payload] array
-        # overrides it, so it cannot shadow the real list.
-        if (!any_table && !seen_root && !done_root) {
-            inside = 1; seen_root = 1; mode = "root"
-        } else if (table == "payload" && !seen_payload && !done_payload) {
-            inside = 1; seen_payload = 1; mode = "payload"
+        # overrides it, so it cannot shadow the real list. Quoted keys and
+        # the dotted payload.kernel_args form name the same arrays.
+        key = $0
+        sub(/=.*/, "", key)
+        gsub(/"/, "", key)
+        gsub(sprintf("%c", 39), "", key)
+        gsub(/[[:space:]]/, "", key)
+        if (!inside && key == "payload.kernel_args" && !done_payload) {
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
+        } else if (!inside && key == "kernel_args" && !any_table && !done_root) {
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "root"; entry = NR
+        } else if (!inside && key == "kernel_args" && table == "payload" && !done_payload) {
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
         }
     }
     inside {
         s = $0
+        # On the entry line only the text after '=' is array content: a
+        # quoted key ("kernel_args") is not a value.
+        if (entry == NR) s = substr(s, index(s, "=") + 1)
+        if (index(s, "\"\"\"") > 0 || index(s, sprintf("%c%c%c", 39, 39, 39)) > 0) bad = 1
         # A '#' outside a value starts a TOML comment: nothing after it on
         # the line is array content, quoted or not, ']' included. Keep the
         # pre-'#' remainder so a ']' before the comment still closes here.
-        # Single-quoted literal strings are values too.
-        # A ',' or ']' inside a quoted value is content; an escaped quote
-        # (\") does not end a basic string, so the closing quote is the
-        # first unescaped one.
+        # Single-quoted literal strings are values too. A ',' or ']' inside
+        # a quoted value is content; an escaped quote (\") does not end a
+        # basic string, so the closing quote is the first unescaped one.
+        # Between matches only whitespace and the one separating comma may
+        # appear: anything else (a bare word, a number, a second '[') is
+        # content this grammar does not drop silently.
         while (match(s, /"([^"\\]|\\.)*"|'\''[^'\'']*'\''|#/)) {
-            if (substr(s, RSTART, RLENGTH) == "#") { s = substr(s, 1, RSTART - 1); break }
+            pre = substr(s, 1, RSTART - 1)
+            if (substr(s, RSTART, RLENGTH) == "#") { s = pre; break }
             v = value(s)
+            if (!opened) {
+                bi = index(pre, "[")
+                if (bi == 0) bad = 1
+                else {
+                    opened = 1; opening = 0
+                    seg = substr(pre, bi + 1)
+                    if (junk(seg) || commas(seg) > 0) bad = 1
+                }
+            } else if (junk(pre)) {
+                bad = 1
+            } else {
+                nc = commas(pre)
+                if (after_value && nc != 1) bad = 1
+                if (!after_value && nc != 0) bad = 1
+            }
+            if (v == "") bad = 1
+            if (v ~ /[[:space:]]/ || v ~ /[[:cntrl:]]/) bad = 1
+            if (v ~ /["$\\;|&<>()`]/) bad = 1
+            if (index(v, sprintf("%c", 39)) > 0) bad = 1
             if (mode == "payload") {
                 payload_out = payload_out (payload_out == "" ? "" : " ") v
             } else {
                 root_out = root_out (root_out == "" ? "" : " ") v
             }
+            after_value = 1
             s = substr(s, RSTART + RLENGTH)
         }
-        # Whatever quoted text the matches left behind opens a string the
-        # line never closes: the value (and its ']') is not array content
-        # the way a truncated list pretends. Refuse, do not drop it. The
-        # single quote is named by code (39): a literal one would end the
-        # shell quoting around this program.
-        if (index(s, "\"") > 0 || index(s, sprintf("%c", 39)) > 0) bad = 1
-        if (index(s, "]") > 0) {
-            inside = 0
-            if (mode == "payload") done_payload = 1; else done_root = 1
+        if (!opened && index(s, "[") > 0) {
+            opened = 1; opening = 0; s = substr(s, index(s, "["))
+        }
+        if (opened) {
+            if (substr(s, 1, 1) == "[") s = substr(s, 2)
+            if (index(s, "\"") > 0 || index(s, sprintf("%c", 39)) > 0) bad = 1
+            bi = index(s, "]")
+            if (bi > 0) {
+                before = substr(s, 1, bi - 1)
+                after = substr(s, bi + 1)
+                if (junk(before)) bad = 1
+                else {
+                    nc = commas(before)
+                    if (!after_value && nc > 0) bad = 1
+                    if (after_value && nc > 1) bad = 1
+                }
+                if (after ~ /[^[:space:]]/) bad = 1
+                inside = 0; opening = 0; opened = 0; after_value = 0
+                if (mode == "payload") done_payload = 1; else done_root = 1
+            } else if (junk(s)) {
+                bad = 1
+            } else {
+                nc = commas(s)
+                if (!after_value && nc > 0) bad = 1
+                if (after_value && nc > 1) bad = 1
+                else if (after_value && nc == 1) after_value = 0
+            }
+        } else {
+            # Still expecting the opening '[': only the key line, a
+            # comment, or a blank may pass here.
+            t2 = s; sub(/^[[:space:]]*/, "", t2)
+            if (substr(t2, 1, 1) == "#") { }
+            else if (index(s, "]") > 0 || index(s, "\"") > 0 || index(s, sprintf("%c", 39)) > 0) bad = 1
+            else if (s ~ /[^[:space:]]/ && s !~ /=/) bad = 1
         }
     }
     END {
-        if (bad) {
-            print "kernel-args: malformed kernel_args array (unterminated string) in " FILENAME > "/dev/stderr"
+        if (bad_hdr) {
+            print "kernel-args: malformed kernel_args array (bad table header) in " FILENAME > "/dev/stderr"
             exit 1
         }
-        # An array still open at EOF was never closed. Without this a
-        # done root array printed rc 0 over an unclosed [payload] array:
-        # the tentative root may only be overridden by a payload array
-        # that actually closed (test 14 pins the empty-but-closed case).
-        if (inside || (seen_payload && !done_payload)) {
+        if (bad_arr) {
+            print "kernel-args: malformed kernel_args array (unterminated array) in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        if (bad) {
+            print "kernel-args: malformed kernel_args array in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        if (inside) {
             print "kernel-args: malformed kernel_args array (unterminated array) in " FILENAME > "/dev/stderr"
             exit 1
         }
         if (done_payload) print payload_out
-        else if (done_root) print root_out
+        else if (done_root && !payload_table) print root_out
     }
-' "$file") || exit 1
+' "$file")
 
 [ -n "$line" ] || {
     echo "kernel-args: $file has no kernel_args array" >&2

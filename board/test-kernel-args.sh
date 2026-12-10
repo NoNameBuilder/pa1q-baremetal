@@ -47,6 +47,9 @@ rc=0; "$tool" "$work/none.toml" >"$work/none.out" 2>"$work/none.err" || rc=$?
 if [ "$rc" != 1 ]; then
     echo "FAIL: a missing kernel_args array gave rc $rc, not 1" >&2; fail=1
 fi
+if [ -s "$work/none.out" ]; then
+    echo "FAIL: a missing kernel_args array printed a list" >&2; fail=1
+fi
 grep -q "has no kernel_args array" "$work/none.err" ||
     { echo "FAIL: a missing kernel_args array was not refused by name" >&2; fail=1; }
 
@@ -55,6 +58,9 @@ printf 'kernel_args = []\n' >"$work/empty.toml"
 rc=0; "$tool" "$work/empty.toml" >"$work/empty.out" 2>"$work/empty.err" || rc=$?
 if [ "$rc" != 1 ]; then
     echo "FAIL: an empty kernel_args array gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/empty.out" ]; then
+    echo "FAIL: an empty kernel_args array printed a list" >&2; fail=1
 fi
 grep -q "has no kernel_args array" "$work/empty.err" ||
     { echo "FAIL: an empty kernel_args array was not refused by name" >&2; fail=1; }
@@ -83,6 +89,9 @@ got=$("$tool" "$work/tail.toml") || { echo "FAIL: trailing-comment array rejecte
 rc=0; "$tool" "$work/absent.toml" >"$work/absent.out" 2>"$work/absent.err" || rc=$?
 if [ "$rc" != 2 ]; then
     echo "FAIL: a missing file gave rc $rc, not 2" >&2; fail=1
+fi
+if [ -s "$work/absent.out" ]; then
+    echo "FAIL: a missing file printed a list" >&2; fail=1
 fi
 grep -q "no such file" "$work/absent.err" ||
     { echo "FAIL: a missing file was not refused by name" >&2; fail=1; }
@@ -148,9 +157,17 @@ rc=0; "$tool" >"$work/argc0.out" 2>"$work/argc0.err" || rc=$?
 if [ "$rc" != 2 ]; then
     echo "FAIL: zero arguments gave rc $rc, not 2" >&2; fail=1
 fi
+if [ -s "$work/argc0.out" ]; then
+    echo "FAIL: zero arguments printed a list" >&2; fail=1
+fi
+grep -q "usage:" "$work/argc0.err" ||
+    { echo "FAIL: zero arguments were not refused by name" >&2; fail=1; }
 rc=0; "$tool" "$work/one.toml" "$work/board.toml" >"$work/argc2.out" 2>"$work/argc2.err" || rc=$?
 if [ "$rc" != 2 ]; then
     echo "FAIL: two arguments gave rc $rc, not 2" >&2; fail=1
+fi
+if [ -s "$work/argc2.out" ]; then
+    echo "FAIL: two arguments printed a list" >&2; fail=1
 fi
 grep -q "usage:" "$work/argc2.err" ||
     { echo "FAIL: two arguments were not refused by name" >&2; fail=1; }
@@ -242,6 +259,9 @@ if [ "$rc" != 126 ]; then
     if [ "$rc" != 2 ]; then
         echo "FAIL: an unreadable file gave rc $rc, not 2" >&2; fail=1
     fi
+    if [ -s "$work/unread.out" ]; then
+        echo "FAIL: an unreadable file printed a list" >&2; fail=1
+    fi
     grep -q "cannot read" "$work/unread.err" ||
         { echo "FAIL: an unreadable file was not refused by name" >&2; fail=1; }
 else
@@ -266,15 +286,22 @@ fi
 grep -q "unterminated array" "$work/up.err" ||
     { echo "FAIL: an unclosed payload array was not refused by name" >&2; fail=1; }
 
-# 19. An escaped quote inside a basic string does not end it: the value
-#     keeps the quote itself.
+# 19. An escaped quote decodes to a bare '"' in the value, and run.sh
+#     refuses '"' in a boot arg: malformed here at the source, rc 1,
+#     nothing on stdout.
 cat >"$work/escaped.toml" <<'EOF'
 [payload]
 kernel_args = ["a\"b", "-v"]
 EOF
-want='a"b -v'
-got=$("$tool" "$work/escaped.toml") || { echo "FAIL: escaped-quote array rejected" >&2; fail=1; }
-[ "$got" = "$want" ] || { echo "FAIL: escaped-quote array: got '$got'" >&2; fail=1; }
+rc=0; "$tool" "$work/escaped.toml" >"$work/esc.out" 2>"$work/esc.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an escaped-quote value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/esc.out" ]; then
+    echo "FAIL: an escaped-quote value printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/esc.err" ||
+    { echo "FAIL: an escaped-quote value was not refused by name" >&2; fail=1; }
 
 # 20. An unclosed root array abandoned at a new table header is malformed
 #     even when the [payload] array after it closes cleanly.
@@ -290,6 +317,8 @@ fi
 if [ -s "$work/ur.out" ]; then
     echo "FAIL: an unclosed root array printed a list" >&2; fail=1
 fi
+grep -q "unterminated array" "$work/ur.err" ||
+    { echo "FAIL: an unclosed root array was not refused by name" >&2; fail=1; }
 
 # 21. A second [payload] table must not concatenate onto the first list:
 #     only the first payload array is the boot list.
@@ -312,34 +341,53 @@ want='-v'
 got=$("$tool" "$work/duproot.toml") || { echo "FAIL: duplicate-root file rejected" >&2; fail=1; }
 [ "$got" = "$want" ] || { echo "FAIL: duplicate-root: got '$got'" >&2; fail=1; }
 
-# 23. A backslash escape in a basic string: \\ is one literal backslash.
+# 23. A backslash escape decodes to a bare '\' in the value, which
+#     run.sh refuses in a boot arg: malformed here, rc 1, empty stdout.
 cat >"$work/backslash.toml" <<'EOF'
 [payload]
 kernel_args = ["a\\b", "-v"]
 EOF
-want='a\b -v'
-got=$("$tool" "$work/backslash.toml") || { echo "FAIL: backslash array rejected" >&2; fail=1; }
-[ "$got" = "$want" ] || { echo "FAIL: backslash: got '$got'" >&2; fail=1; }
+rc=0; "$tool" "$work/backslash.toml" >"$work/bs.out" 2>"$work/bs.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: a backslash value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/bs.out" ]; then
+    echo "FAIL: a backslash value printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/bs.err" ||
+    { echo "FAIL: a backslash value was not refused by name" >&2; fail=1; }
 
-# 24. Any other backslash pair stays literal: \n is backslash-n, not an
-#     escape that drops the backslash.
+# 24. Any other backslash pair is not a plain boot arg: \n is malformed,
+#     not passed through literally.
 cat >"$work/literaln.toml" <<'EOF'
 [payload]
 kernel_args = ["a\nb", "-v"]
 EOF
-want='a\nb -v'
-got=$("$tool" "$work/literaln.toml") || { echo "FAIL: literal-backslash array rejected" >&2; fail=1; }
-[ "$got" = "$want" ] || { echo "FAIL: literal-backslash: got '$got'" >&2; fail=1; }
+rc=0; "$tool" "$work/literaln.toml" >"$work/ln.out" 2>"$work/ln.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: a backslash-n value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/ln.out" ]; then
+    echo "FAIL: a backslash-n value printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/ln.err" ||
+    { echo "FAIL: a backslash-n value was not refused by name" >&2; fail=1; }
 
-# 25. A single-quoted literal string is taken as-is, escapes included:
-#     'a\"b' keeps both the backslash and the quote.
+# 25. A single-quoted literal keeps its backslash and quote, so 'a\"b'
+#     is a value run.sh refuses: malformed here, rc 1, empty stdout.
 cat >"$work/literalquote.toml" <<'EOF'
 [payload]
 kernel_args = ['a\"b', "-v"]
 EOF
-want='a\"b -v'
-got=$("$tool" "$work/literalquote.toml") || { echo "FAIL: literal-quote array rejected" >&2; fail=1; }
-[ "$got" = "$want" ] || { echo "FAIL: literal-quote: got '$got'" >&2; fail=1; }
+rc=0; "$tool" "$work/literalquote.toml" >"$work/lq.out" 2>"$work/lq.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: a literal backslash-quote value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/lq.out" ]; then
+    echo "FAIL: a literal backslash-quote value printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/lq.err" ||
+    { echo "FAIL: a literal backslash-quote value was not refused by name" >&2; fail=1; }
 
 # 26. A spaced table header [ payload ] names the payload table: header
 #     whitespace is stripped, so the array under it overrides a root array.
@@ -351,6 +399,236 @@ EOF
 want='-v serial=0'
 got=$("$tool" "$work/spacedpayload.toml") || { echo "FAIL: spaced-payload file rejected" >&2; fail=1; }
 [ "$got" = "$want" ] || { echo "FAIL: spaced-payload: got '$got'" >&2; fail=1; }
+
+# 27+. Audit pins: shapes the parser accepts or refuses deliberately.
+# expect_ok NAME WANT LABEL reads the file body from stdin.
+expect_ok() {
+    _n=$1; _want=$2; _label=$3
+    cat >"$work/$_n.toml"
+    _got=$("$tool" "$work/$_n.toml" 2>"$work/$_n.err") || { echo "FAIL: $_label rejected" >&2; fail=1; return; }
+    [ "$_got" = "$_want" ] || { echo "FAIL: $_label: got '$_got'" >&2; fail=1; }
+}
+# expect_rc NAME RC LABEL PATTERN reads the file body from stdin.
+expect_rc() {
+    _n=$1; _want=$2; _label=$3; _pat=$4
+    cat >"$work/$_n.toml"
+    _rc=0; "$tool" "$work/$_n.toml" >"$work/$_n.out" 2>"$work/$_n.err" || _rc=$?
+    [ "$_rc" = "$_want" ] || { echo "FAIL: $_label gave rc $_rc, not $_want" >&2; fail=1; }
+    if [ -s "$work/$_n.out" ]; then
+        echo "FAIL: $_label printed a list" >&2; fail=1
+    fi
+    grep -q "$_pat" "$work/$_n.err" ||
+        { echo "FAIL: $_label was not refused by name" >&2; fail=1; }
+}
+
+expect_ok indented '-v' 'indented header and key' <<'EOF'
+  [payload]
+  kernel_args = ["-v"]
+EOF
+
+printf '[payload]\nkernel_args\t=\t["-v"]\n' >"$work/tabkey.toml"
+want='-v'
+got=$("$tool" "$work/tabkey.toml") || { echo "FAIL: tabbed key rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: tabbed key: got '$got'" >&2; fail=1; }
+
+expect_ok nospace 'x' 'no-space key' <<'EOF'
+[payload]
+kernel_args=["x"]
+EOF
+
+printf '[\tpayload\t]\nkernel_args=["-v"]\n' >"$work/tabhdr.toml"
+got=$("$tool" "$work/tabhdr.toml") || { echo "FAIL: tabbed header rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: tabbed header: got '$got'" >&2; fail=1; }
+
+expect_ok hdrquote '-v' 'quoted header' <<'EOF'
+[ "payload" ]
+kernel_args=["-v"]
+EOF
+
+expect_ok hdrcomment '-v' 'header trailing comment' <<'EOF'
+[payload] # hi
+kernel_args=["-v"]
+EOF
+
+expect_rc rootunclosed 1 'root unclosed at EOF' 'unterminated array' <<'EOF'
+kernel_args=["-v"
+EOF
+
+expect_rc rootunterm 1 'root unterminated string' 'malformed kernel_args array' <<'EOF'
+kernel_args=["x]
+EOF
+
+expect_ok samedup '-v' 'same-section duplicate' <<'EOF'
+[payload]
+kernel_args=["-v"]
+kernel_args=["wrong"]
+EOF
+
+expect_ok ignoredunterm '-v' 'ignored-section unterminated after valid payload' <<'EOF'
+[payload]
+kernel_args=["-v"]
+[other]
+kernel_args=["x]
+EOF
+
+printf '[payload]\r\nkernel_args=["-v"]\r\n' >"$work/crlf.toml"
+got=$("$tool" "$work/crlf.toml") || { echo "FAIL: CRLF file rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: CRLF file: got '$got'" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=["-v"]' >"$work/nonl.toml"
+got=$("$tool" "$work/nonl.toml") || { echo "FAIL: no-final-newline file rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: no-final-newline file: got '$got'" >&2; fail=1; }
+
+expect_ok contlines '-v y' 'comment and blank continuation' <<'EOF'
+[payload]
+kernel_args=["-v",
+# note ] "x"
+
+"y"]
+EOF
+
+expect_ok sqhash 'a#b x]y -v' 'single-quoted hash and bracket values' <<'EOF'
+[payload]
+kernel_args=['a#b','x]y','-v']
+EOF
+
+expect_rc payspace 1 'spaced payload name' 'has no kernel_args array' <<'EOF'
+[pay load]
+kernel_args=["-v"]
+EOF
+
+expect_ok sqhdr '-v' 'single-quoted payload header' <<'EOF'
+kernel_args=["root"]
+['payload']
+kernel_args=["-v"]
+EOF
+
+printf '\357\273\277kernel_args=["root"]\n[payload]\nkernel_args=["-v"]\n' >"$work/bom.toml"
+got=$("$tool" "$work/bom.toml") || { echo "FAIL: BOM file rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: BOM file: got '$got'" >&2; fail=1; }
+
+expect_rc hdrnoend 1 'header without close' 'bad table header' <<'EOF'
+[payload
+kernel_args=["-v"]
+EOF
+
+expect_rc hdrempty 1 'empty header' 'bad table header' <<'EOF'
+[]
+kernel_args=["-v"]
+EOF
+
+expect_rc hdrjunk 1 'header junk after close' 'bad table header' <<'EOF'
+[payload] junk
+kernel_args=["-v"]
+EOF
+
+expect_rc hdrdouble 1 'header double close' 'bad table header' <<'EOF'
+[payload]]
+kernel_args=["-v"]
+EOF
+
+expect_ok wrapeq '-v x' 'array opening on the next line' <<'EOF'
+[payload]
+kernel_args=
+["-v","x"]
+EOF
+
+expect_ok wrapeqcomment '-v' 'array opening after a comment' <<'EOF'
+[payload]
+kernel_args = # c
+["-v"]
+EOF
+
+expect_ok quotedkey '-v' 'quoted key' <<'EOF'
+"kernel_args"=["-v"]
+EOF
+
+expect_ok dottedkey '-v' 'dotted payload key' <<'EOF'
+payload.kernel_args=["-v"]
+EOF
+
+expect_rc triple 1 'triple-quoted value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["""-v"""]
+EOF
+
+rc=0; "$tool" "$work" >"$work/dir.out" 2>"$work/dir.err" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "FAIL: a directory argument gave rc $rc, not 2" >&2; fail=1
+fi
+if [ -s "$work/dir.out" ]; then
+    echo "FAIL: a directory argument printed a list" >&2; fail=1
+fi
+grep -q "not a regular file" "$work/dir.err" ||
+    { echo "FAIL: a directory argument was not refused by name" >&2; fail=1; }
+
+expect_rc spaceval 1 'space inside a value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a b","-v"]
+EOF
+
+printf '[payload]\nkernel_args=["a\tb"]\n' >"$work/tabval.toml"
+rc=0; "$tool" "$work/tabval.toml" >"$work/tabval.out" 2>"$work/tabval.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: a tab inside a value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/tabval.out" ]; then
+    echo "FAIL: a tab inside a value printed a list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/tabval.err" ||
+    { echo "FAIL: a tab inside a value was not refused by name" >&2; fail=1; }
+
+expect_rc metaval 1 'semicolon inside a value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v;id"]
+EOF
+
+expect_rc quoteval 1 'single quote inside a value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a'b"]
+EOF
+
+expect_rc emptyel 1 'empty-string element' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a","","b"]
+EOF
+
+expect_rc nummixed 1 'number element' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",42]
+EOF
+
+expect_rc misscomma 1 'missing comma' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v" "x"]
+EOF
+
+expect_rc afterclose 1 'junk after the closing bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v"] "bogus"]
+EOF
+
+expect_rc dupinside 1 'duplicate key inside an open array' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",
+kernel_args=["wrong"]
+EOF
+
+expect_rc noopen 1 'missing opening bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args="-v"]
+EOF
+
+expect_rc rootbare 1 'root array with a bare payload header' 'has no kernel_args array' <<'EOF'
+kernel_args=["root"]
+[payload]
+title="x"
+EOF
+
+expect_ok trailcomma '-v' 'trailing comma' <<'EOF'
+[payload]
+kernel_args=["-v",]
+EOF
 
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
