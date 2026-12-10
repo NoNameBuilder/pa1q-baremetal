@@ -58,6 +58,12 @@ if OUT="$work" "$here/check-live-dt.sh" "$work/bad.dtb" >"$work/bad.log" 2>&1; t
     echo "live-dt-test: FAIL: a reversed stride was accepted" >&2
     fail=1
 fi
+# Refused for the stride, not for some incidental earlier check: the tree is
+# otherwise the good one, so the refusal must name the stride value.
+grep -qF "redistributor-stride <0x40000 0x00> is not a usable value" "$work/bad.log" ||
+    { echo "live-dt-test: FAIL: the bad tree was not refused on its stride" >&2; fail=1; }
+grep -qF "redistributor-stride <0x00 0x40000> (two cells)" "$work/good.log" ||
+    { echo "live-dt-test: FAIL: the good tree's stride was not accepted as two cells" >&2; fail=1; }
 [ "$fail" = 0 ] || { echo "live-dt-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "live-dt-test: pass"
