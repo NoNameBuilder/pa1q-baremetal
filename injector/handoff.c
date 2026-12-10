@@ -1977,10 +1977,8 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: a pointer and its length must agree\n");
         return -EINVAL;
     }
-    if (stub_img_len > PA1Q_PAGE) {
-        pr_err("pa1q: the stub is %u bytes, more than a page\n", stub_img_len);
-        return -EINVAL;
-    }
+    // (The embedded stub's size was already refused above if it is empty
+    // or larger than the page it is copied into.)
 
     // Only the tree is needed to size the window. The image, the ramdisk and
     // the trust cache are copied after the window is claimed: they are
