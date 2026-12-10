@@ -62,6 +62,9 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | --- | --- |
 | `PA1Q_CMDLINE` | boot-args handed to `load` (default `-v serial=0 debug=0x14e`) |
 | `PA1Q_CPUS` | CPU count in the generated ADT and `-smp` (default 1) |
+| `PA1Q_MEM` | guest RAM for `test.sh`'s QEMU `-m`, in MiB (default 1024) |
+| `PA1Q_DRAM` | DRAM span handed to `virt-dt --dram-size` (test.sh, default 0x20000000) |
+| `PA1Q_WAIT` | seconds `test.sh` waits before dumping guest RAM (default 12) |
 | `PA1Q_ADT` | use an existing ADT instead of the generated virt one |
 | `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |
 | `PA1Q_PANIC_LOG` | physical address for the embedded panic log (test.sh) |
