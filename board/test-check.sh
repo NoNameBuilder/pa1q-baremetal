@@ -33,6 +33,22 @@ if grep -qF "board: pass" "$work/typo.log"; then
     fail=1
 fi
 
+# A missing dtc is a failure (rc 1), never a skipped pass: check.sh needs
+# dtc to compile or decompile anything, so silently skipping here would
+# let a host with no dtc report the overlay checked when it never ran.
+rc=0
+OUT="$work/nodtc-out" DTC=dtc-missing-pa1q "$here/check.sh" >"$work/nodtc.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "board-check-test: FAIL: a missing dtc gave rc $rc, not 1" >&2
+    fail=1
+fi
+grep -qF "board: missing dtc-missing-pa1q" "$work/nodtc.log" ||
+    { echo "board-check-test: FAIL: a missing dtc was not refused by name" >&2; fail=1; }
+if grep -qF "board: pass" "$work/nodtc.log"; then
+    echo "board-check-test: FAIL: a missing dtc still printed the pass" >&2
+    fail=1
+fi
+
 # A partition-shaped file: junk, a bogus FDT whose claimed 59-byte span
 # fits the file (so it is actually extracted and fails to parse), then the
 # genuine panel DTB. The walk must skip the parse failure and select the
@@ -78,20 +94,58 @@ grep -q "carries the same panel" "$work/firmware.log" ||
 # error: the overlay-only pass must never mask either (check.sh argc case).
 # check.sh resolves its overlay next to itself, so drive a scratch copy whose
 # one supply-max-voltage was changed: that need must fail and exit 1.
-mkdir -p "$work/badsoc"
-cp "$here/check.sh" "$work/badsoc/check.sh"
-cp "$here/pa1q-overlay.dts" "$work/badsoc/pa1q-overlay.dts"
-grep -qF 'qcom,supply-max-voltage = <0x10c8e0>' "$work/badsoc/pa1q-overlay.dts" ||
-    { echo "board-check-test: FAIL: overlay fixture lacks the expected rail line" >&2; exit 1; }
-sed -i 's/qcom,supply-max-voltage = <0x10c8e0>/qcom,supply-max-voltage = <0x10c8e1>/' "$work/badsoc/pa1q-overlay.dts"
-rc=0
-OUT="$work/bad-out" "$work/badsoc/check.sh" >"$work/bad.log" 2>&1 || rc=$?
-if [ "$rc" = 0 ] || grep -qF "board: pass" "$work/bad.log"; then
-    echo "board-check-test: FAIL: a wrong overlay printed the overlay-only pass (rc $rc)" >&2
-    fail=1
-fi
-grep -q "FAIL:" "$work/bad.log" ||
-    { echo "board-check-test: FAIL: a wrong overlay reported no FAIL line" >&2; fail=1; }
+# Every need() in check.sh is load-bearing: mutate its one distinctive
+# overlay line in a scratch copy and require the refusal to name that very
+# need. Mutating only one rail previously let deleting any other need pass.
+badn=0
+while IFS='|' read -r old new what; do
+    badn=$((badn + 1))
+    rm -rf "$work/badone"
+    mkdir -p "$work/badone"
+    cp "$here/check.sh" "$work/badone/check.sh"
+    cp "$here/pa1q-overlay.dts" "$work/badone/pa1q-overlay.dts"
+    grep -qF -- "$old" "$work/badone/pa1q-overlay.dts" ||
+        { echo "board-check-test: FAIL: overlay fixture lacks the $what line: $old" >&2; exit 1; }
+    sed -i "s#$old#$new#g" "$work/badone/pa1q-overlay.dts"
+    rc=0
+    OUT="$work/badone-out" "$work/badone/check.sh" >"$work/bad-$badn.log" 2>&1 || rc=$?
+    if [ "$rc" = 0 ] || grep -qF "board: pass" "$work/bad-$badn.log"; then
+        echo "board-check-test: FAIL: a wrong $what overlay printed the overlay-only pass (rc $rc)" >&2
+        fail=1
+    fi
+    grep -qF "FAIL: $what:" "$work/bad-$badn.log" ||
+        { echo "board-check-test: FAIL: the $what need was not refused by name" >&2; fail=1; }
+done <<'EOF'
+qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";|qcom,mdss-dsi-panel-name = "PA1_WRONG";|panel name
+qcom,mdss-dsi-panel-width = <0x438>;|qcom,mdss-dsi-panel-width = <0x439>;|panel width 1080
+qcom,mdss-dsi-panel-height = <0x924>;|qcom,mdss-dsi-panel-height = <0x925>;|panel height 2340
+qcom,mdss-dsi-panel-framerate = <0x78>;|qcom,mdss-dsi-panel-framerate = <0x79>;|refresh 0x78 Hz
+qcom,mdss-dsi-panel-framerate = <0x50>;|qcom,mdss-dsi-panel-framerate = <0x51>;|refresh 0x50 Hz
+qcom,mdss-dsi-panel-framerate = <0x3c>;|qcom,mdss-dsi-panel-framerate = <0x3d>;|refresh 0x3c Hz
+qcom,mdss-dsi-panel-framerate = <0x30>;|qcom,mdss-dsi-panel-framerate = <0x31>;|refresh 0x30 Hz
+qcom,mdss-dsi-panel-framerate = <0x1e>;|qcom,mdss-dsi-panel-framerate = <0x1f>;|refresh 0x1e Hz
+qcom,mdss-dsi-panel-framerate = <0x18>;|qcom,mdss-dsi-panel-framerate = <0x19>;|refresh 0x18 Hz
+qcom,mdss-dsi-panel-framerate = <0x0a>;|qcom,mdss-dsi-panel-framerate = <0x0b>;|refresh 0x0a Hz
+qcom,mdss-dsc-slice-width = <0x21c>;|qcom,mdss-dsc-slice-width = <0x21d>;|DSC slice width 540
+qcom,mdss-dsc-slice-height = <0x3c>;|qcom,mdss-dsc-slice-height = <0x3d>;|DSC slice height 60
+qcom,lm-split = <0x21c 0x21c>;|qcom,lm-split = <0x21c 0x21d>;|DSC split 540/540
+qcom,mdss-dsi-panel-type = "dsi_cmd_mode";|qcom,mdss-dsi-panel-type = "dsi_vid_mode";|command mode
+qcom,platform-reset-gpio = <0x07 0x62 0x00>;|qcom,platform-reset-gpio = <0x07 0x63 0x00>;|panel reset gpio 98
+qcom,mdss-dsi-bl-max-level = <0xfff>;|qcom,mdss-dsi-bl-max-level = <0xffe>;|backlight max 0xfff
+qcom,mdss-brightness-default-level = <0x9f6>;|qcom,mdss-brightness-default-level = <0x9f7>;|backlight default 0x9f6
+compatible = "stm_spi";|compatible = "stm_spi_x";|touch compatible stm_spi
+gpio_spi_cs = <0x07 0x33 0x00>;|gpio_spi_cs = <0x07 0x34 0x00>;|touch CS gpio 51
+gpio_irq = <0x07 0xa2 0x2001>;|gpio_irq = <0x07 0xa3 0x2001>;|touch irq gpio 162
+max_coords = <0x1000 0x1000>;|max_coords = <0x1001 0x1000>;|touch 4096x4096
+qcom,supply-name = "vddio";|qcom,supply-name = "vddiox";|vddio rail
+qcom,supply-name = "vdd";|qcom,supply-name = "vddx";|vdd rail
+qcom,supply-name = "vci";|qcom,supply-name = "vcix";|vci rail
+qcom,supply-name = "tvdd";|qcom,supply-name = "tvddx";|tvdd rail
+qcom,supply-min-voltage = <0x1b7740>;|qcom,supply-min-voltage = <0x1b7741>;|1.8 V rails
+qcom,supply-min-voltage = <0xf4240>;|qcom,supply-min-voltage = <0xf4241>;|vdd 1.0 V min
+qcom,supply-max-voltage = <0x10c8e0>;|qcom,supply-max-voltage = <0x10c8e1>;|vdd 1.1 V max
+qcom,supply-min-voltage = <0x2dc6c0>;|qcom,supply-min-voltage = <0x2dc6c1>;|vci 3.0 V
+EOF
 
 # One or three arguments are usage errors, never an implicit mode.
 for argc in 1 3; do
@@ -106,7 +160,20 @@ for argc in 1 3; do
         echo "board-check-test: FAIL: $argc-arg call gave rc $rc, not 2" >&2
         fail=1
     fi
+    grep -qF "board: usage: check.sh [--firmware FILE]" "$work/argc.log" ||
+        { echo "board-check-test: FAIL: $argc-arg call was not refused by name" >&2; fail=1; }
 done
+
+# A --firmware file that does not exist is refused by name (rc 1), never
+# reported as a firmware pass.
+rc=0
+OUT="$work/absent-out" "$here/check.sh" --firmware "$work/absent.bin" >"$work/absent.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "board-check-test: FAIL: a missing --firmware file gave rc $rc, not 1" >&2
+    fail=1
+fi
+grep -qF "board: --firmware needs a file" "$work/absent.log" ||
+    { echo "board-check-test: FAIL: a missing --firmware file was not refused by name" >&2; fail=1; }
 
 # A firmware FDT carrying the panel name but wrong geometry must be refused:
 # the width/height/framerate greps in the firmware branch are load-bearing.
@@ -143,14 +210,6 @@ grep -qF 'qcom,mdss-dsi-panel-height = <0x925>' "$work/panel-badheight.dts" ||
     echo "board-check-test: FAIL: cannot build the bad-height DTB fixture" >&2
     exit 1
 }
-sed 's/qcom,mdss-dsi-panel-framerate = <0x0a>/qcom,mdss-dsi-panel-framerate = <0x0b>/' \
-    "$work/panel.dts" >"$work/panel-badhz.dts"
-grep -qF 'qcom,mdss-dsi-panel-framerate = <0x0b>' "$work/panel-badhz.dts" ||
-    { echo "board-check-test: FAIL: bad-framerate fixture not built" >&2; exit 1; }
-"$dtc" -I dts -O dtb -o "$work/panel-badhz.dtb" "$work/panel-badhz.dts" 2>/dev/null || {
-    echo "board-check-test: FAIL: cannot build the bad-framerate DTB fixture" >&2
-    exit 1
-}
 refuse_case() { # NAME, DTB, refusal text
     {
         printf 'junk-junk-junk'
@@ -166,7 +225,33 @@ refuse_case() { # NAME, DTB, refusal text
         { echo "board-check-test: FAIL: the $1 firmware DTB was not refused on: $3" >&2; fail=1; }
 }
 refuse_case badheight panel-badheight.dtb "FAIL: firmware panel is not 2340 high"
-refuse_case badhz panel-badhz.dtb "FAIL: firmware panel has no 0x0a Hz mode"
+
+# Every refresh rate is load-bearing: a firmware DTB missing any one mode
+# (here: its rate replaced by 0x7f) must be refused naming that rate.
+for hz in 0x78 0x50 0x3c 0x30 0x1e 0x18 0x0a; do
+    sed "s/qcom,mdss-dsi-panel-framerate = <$hz>/qcom,mdss-dsi-panel-framerate = <0x7f>/" \
+        "$work/panel.dts" >"$work/panel-badhz$hz.dts"
+    grep -qF 'qcom,mdss-dsi-panel-framerate = <0x7f>' "$work/panel-badhz$hz.dts" ||
+        { echo "board-check-test: FAIL: bad-framerate ($hz) fixture not built" >&2; exit 1; }
+    "$dtc" -I dts -O dtb -o "$work/panel-badhz$hz.dtb" "$work/panel-badhz$hz.dts" 2>/dev/null || {
+        echo "board-check-test: FAIL: cannot build the bad-framerate ($hz) DTB fixture" >&2
+        exit 1
+    }
+    refuse_case "badhz$hz" "panel-badhz$hz.dtb" "FAIL: firmware panel has no $hz Hz mode"
+done
+
+# The panel-name gate is load-bearing: an FDT with correct geometry and
+# rates but a wrong panel name alone must refuse (no FDT carries the PA1
+# node), not be accepted on geometry.
+sed 's/PA1_S6E3FAE_AMB616FL03/PA1_WRONGNAME/' \
+    "$work/panel.dts" >"$work/panel-wrongname.dts"
+grep -qF 'PA1_WRONGNAME' "$work/panel-wrongname.dts" ||
+    { echo "board-check-test: FAIL: wrong-name fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-wrongname.dtb" "$work/panel-wrongname.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the wrong-name DTB fixture" >&2
+    exit 1
+}
+refuse_case wrongname panel-wrongname.dtb "FAIL: no FDT carries the PA1 panel node"
 
 # An earlier FDT with the panel name but wrong width must not mask the
 # genuine tree behind it: acceptance is a full panel match, not the name.
@@ -183,6 +268,40 @@ if ! OUT="$work/badfirst-out" "$here/check.sh" --firmware "$work/badfirst.bin" \
 fi
 grep -q "carries the same panel" "$work/badfirst.log" ||
     { echo "board-check-test: FAIL: the genuine FDT behind a bad-width FDT was not selected" >&2; fail=1; }
+
+# The need() empty-count guard is load-bearing: a wrapper dtc that makes
+# the decompiled overlay unreadable (chmod 000 on the *.check.dts output)
+# must turn every need into a "cannot count" FAIL, never a pass. Root can
+# read a 000 file regardless, so this pin runs non-root only.
+if [ "$(id -u)" != 0 ]; then
+    real_dtc=$(command -v "$dtc") || { echo "board-check-test: FAIL: cannot resolve $dtc" >&2; exit 1; }
+    cat >"$work/dtc-wrapper.sh" <<EOF
+#!/bin/sh
+"$real_dtc" "\$@"
+rc=\$?
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *.check.dts) chmod 000 "\$a" ;; esac
+    fi
+    prev=\$a
+done
+exit \$rc
+EOF
+    chmod +x "$work/dtc-wrapper.sh"
+    rc=0
+    OUT="$work/nocount-out" DTC="$work/dtc-wrapper.sh" "$here/check.sh" >"$work/nocount.log" 2>&1 || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo "board-check-test: FAIL: an unreadable decompiled overlay gave rc $rc, not 1" >&2
+        fail=1
+    fi
+    grep -qF "cannot count" "$work/nocount.log" ||
+        { echo "board-check-test: FAIL: an unreadable decompiled overlay was not refused by name" >&2; fail=1; }
+    if grep -qF "board: pass" "$work/nocount.log"; then
+        echo "board-check-test: FAIL: an unreadable decompiled overlay still printed the pass" >&2
+        fail=1
+    fi
+fi
 
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"
