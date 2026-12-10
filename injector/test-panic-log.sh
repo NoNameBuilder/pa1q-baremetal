@@ -88,8 +88,12 @@ truncate -s $((header + 10)) "$work/cut.bin"
 "$here"/panic-log.sh "$work/cut.bin" >/dev/null 2>&1 &&
     { echo "panic-log: FAIL: a truncated log was accepted" >&2; exit 1; }
 
-# An offset inside the header points at header bytes, not the log.
+# An offset inside the header points at header bytes, not the log. The
+# length is patched to reach the panic text appended after the header, so
+# the text and fit gates pass and only the log_offset < header gate refuses.
 make_region "$work/inside.bin" 20 'panic('
+le32 $((header - 20 + 6)) |
+    dd of="$work/inside.bin" bs=1 seek=24 conv=notrunc 2>/dev/null
 "$here"/panic-log.sh "$work/inside.bin" >/dev/null 2>&1 &&
     { echo "panic-log: FAIL: a log inside the header was accepted" >&2; exit 1; }
 

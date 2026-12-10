@@ -24,12 +24,12 @@ objcopy=${OBJCOPY:-llvm-objcopy}
 hostcc=${HOSTCC:-cc}
 vmaddr=0x100000000
 
-for tool in "$cc" "$ld" "$objcopy" "$hostcc"; do
+for tool in "$cc" "$ld" "$objcopy" "$hostcc" od tr grep; do
     command -v "$tool" >/dev/null 2>&1 || { echo "payload: missing $tool" >&2; exit 1; }
 done
 mkdir -p "$out"
 
-"$cc" --target=aarch64-linux-gnu -c -nostdlib -ffreestanding -fno-pic \
+"$cc" --target=aarch64-linux-gnu -Wall -Wextra -Werror -c -nostdlib -ffreestanding -fno-pic \
       -fno-stack-protector -mgeneral-regs-only -o "$out/phone.o" "$here/phone.S"
 "$ld" -Ttext="$vmaddr" -e _start -o "$out/phone.elf" "$out/phone.o"
 "$objcopy" -O binary "$out/phone.elf" "$out/phone.bin"
@@ -41,17 +41,26 @@ fi
 # An unresolved `b`/`bl` is `b .+0`/`bl .+0`: it branches to itself. The stub's
 # build refuses the same signature; here it would be a payload that never
 # reaches its own halt.
-if od -An -tx4 -v "$out/phone.bin" | grep -qwE '14000000|94000000'; then
+# Dump to files first: a pipeline's status is its last command's, so a
+# failing od/tr would look like "signature absent" and skip the check.
+od -An -tx4 -v "$out/phone.bin" > "$out/phone.dump" ||
+    { echo "payload: FAIL: cannot dump the payload" >&2; exit 1; }
+if grep -qwE '14000000|94000000' "$out/phone.dump"; then
     echo "payload: FAIL: the payload has an unresolved branch" >&2
     exit 1
 fi
-# The segment is linked at 0x100000000 and the layout rebases it to the window
-# base, so a literal of the link address would point at the wrong place. The
-# payload is written with PC-relative and register addressing only.
-if od -An -tx1 -v "$out/phone.bin" | tr -d ' \n' | grep -q '0000000001000000'; then
+od -An -tx1 -v "$out/phone.bin" > "$out/phone.dump" ||
+    { echo "payload: FAIL: cannot dump the payload" >&2; exit 1; }
+# The segment is linked at 0x100000000 and rebased to the window base, so a
+# literal of the link address would point at the wrong place; the payload is
+# PC-relative/register addressing only.
+tr -d ' \n' < "$out/phone.dump" > "$out/phone.hex" ||
+    { echo "payload: FAIL: cannot flatten the payload dump" >&2; exit 1; }
+if grep -q '0000000001000000' "$out/phone.hex"; then
     echo "payload: FAIL: the payload holds its link address" >&2
     exit 1
 fi
+rm -f "$out/phone.dump" "$out/phone.hex"
 
 # mkpayload runs on this host, so the HOST compiler builds it: with the NDK's
 # aarch64 clang as CC that produced an aarch64 binary the host cannot exec.

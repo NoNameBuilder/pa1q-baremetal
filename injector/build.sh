@@ -28,7 +28,7 @@ objcopy=${OBJCOPY:-llvm-objcopy}
 xxd=${XXD:-xxd}
 strip=${STRIP:-llvm-strip}
 
-for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip"; do
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
 
@@ -38,7 +38,7 @@ done
 # relocatable object would leave them as branch-to-self, an endless loop that looks
 # like a hung phone. stub/blob.ld keeps the section name and puts it at 0, so
 # the displacements stay valid wherever the module copies the blob.
-"$cc" -c -nostdlib -ffreestanding -DPA1Q_BAR_COLOR=0xFF123456 -o "$here/stub.o" "$here/../stub/entry.S"
+"$cc" -Wall -Wextra -Werror -c -nostdlib -ffreestanding -DPA1Q_BAR_COLOR=0xFF123456 -o "$here/stub.o" "$here/../stub/entry.S"
 "$ld" -T "$here/../stub/blob.ld" -e pa1q_handoff -o "$here/stub.elf" "$here/stub.o"
 "$objcopy" -O binary --only-section=.stub "$here/stub.elf" "$here/stub.bin"
 
@@ -49,10 +49,16 @@ if [ ! -s "$here/stub.bin" ]; then
     echo "build.sh: the stub blob is empty" >&2
     exit 1
 fi
-if od -An -tx4 -v "$here/stub.bin" | grep -qwE '94000000|14000000'; then
+# Dump to a file first: in a pipeline the status is grep's alone, so a
+# failing od would look like "no unresolved branch" and skip the check.
+od -An -tx4 -v "$here/stub.bin" > "$here/stub.dump" ||
+    { echo "build.sh: cannot dump the stub blob" >&2; exit 1; }
+if grep -qwE '94000000|14000000' "$here/stub.dump"; then
     echo "build.sh: the stub has an unresolved branch (offset 0)" >&2
+    rm -f "$here/stub.dump"
     exit 1
 fi
+rm -f "$here/stub.dump"
 
 "$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"
 

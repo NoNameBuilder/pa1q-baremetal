@@ -15,6 +15,13 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=${PA1Q_KERNEL_SRC:-}
 out=${OUT:-"$here/out"}
+# Absolutize OUT: git -C "$src" resolves a relative worktree path under $src,
+# while the shell resolves it under the caller's cwd -- the tree would be
+# created in one place and copied from another.
+case $out in
+/*) ;;
+*) out=$PWD/$out ;;
+esac
 jobs=${JOBS:-10}
 ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
 build=$out/kernel
@@ -25,7 +32,12 @@ build=$out/kernel
 for tool in make git; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
 done
-[ -x "$ndk/clang" ] || { echo "build-kernel: missing $ndk/clang" >&2; exit 1; }
+# LLVM=1 makes kbuild use the whole NDK LLVM suite, not clang alone: a
+# clang-only NDK_BIN used to pass this guard, delete the old build tree,
+# then fail inside make.
+for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do
+    [ -x "$ndk/$tool" ] || { echo "build-kernel: missing $ndk/$tool" >&2; exit 1; }
+done
 
 git -C "$src" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "build-kernel: $src is not a git tree" >&2; exit 1; }

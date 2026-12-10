@@ -261,8 +261,7 @@ static int build_tables(struct build *build, const struct pa1q_kernel *kernel,
 
 static int check_kernel(const struct build *build, const struct pa1q_kernel *kernel,
                         uint64_t window_base) {
-    uint64_t offset = kernel->base & (BLOCK_BYTES - 1);
-
+    (void)window_base;  // segments below prove the mapping; see the note there
     for (uint32_t index = 0; index < kernel->count; index++) {
         const struct pa1q_segment *segment = &kernel->segments[index];
         uint64_t within = segment->address - kernel->base;
@@ -285,10 +284,9 @@ static int check_kernel(const struct build *build, const struct pa1q_kernel *ker
             return -1;
         }
     }
-    // The padding below the kernel and the first page above it are mapped too.
-    if (window_base + offset != build->phys_base) {
-        return -1;
-    }
+    // The segment translates above prove the mapping. The old padding check
+    // compared window_base + offset against phys_base, which build_tables
+    // defines as exactly that expression, so it could never fail.
     return 0;
 }
 
@@ -440,11 +438,25 @@ int main(int argc, char **argv) {
     // 3. The harness must reject a window whose 2 MiB blocks land on the
     //    screen's blocks: 0xf0000000 shares L1 slot 3 with the splash at
     //    0xfc800000 and maps past L2 index 484. If this builds, the collision
-    //    check above is dead code.
-    if (build_tables(&build, &kernel, 0xf0000000ull, window_size, fb_pa, fb_bytes,
-                     1) == 0) {
-        fprintf(stderr, "probe: a window over the screen did not collide\n");
-        return 1;
+    //    check above is dead code. Only when a frame was actually named and
+    //    its blocks overlap the probe window's: with FB_PA=0 (no frame) or a
+    //    frame elsewhere the build rightly succeeds, and expecting a
+    //    collision there failed a correct harness.
+    if (fb_pa != 0 && fb_bytes > 0) {
+        uint64_t probe = 0xf0000000ull;
+        uint64_t probe_first = probe & ~(BLOCK_BYTES - 1);
+        uint64_t probe_limit = (probe + window_size + BLOCK_BYTES - 1) &
+                                 ~(BLOCK_BYTES - 1);
+        uint64_t fb_first = fb_pa & ~(BLOCK_BYTES - 1);
+        uint64_t fb_limit = (fb_pa + fb_bytes + BLOCK_BYTES - 1) &
+                              ~(BLOCK_BYTES - 1);
+
+        if (fb_first < probe_limit && probe_first < fb_limit &&
+            build_tables(&build, &kernel, probe, window_size, fb_pa, fb_bytes,
+                         1) == 0) {
+            fprintf(stderr, "probe: a window over the screen did not collide\n");
+            return 1;
+        }
     }
 
     // 4. Sweep every 2 MiB window in the Sun map. A window that does not cover

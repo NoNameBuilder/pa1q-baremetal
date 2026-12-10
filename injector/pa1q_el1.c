@@ -20,14 +20,14 @@ typedef unsigned long (*kln_t)(const char *name);
 
 static kln_t kln;
 
-static void show_symbol(const char *name)
+static int show_symbol(const char *name)
 {
 	unsigned long addr = kln(name);
 	u32 word = 0;
 
 	if (!addr) {
 		pr_info("pa1q: %s: not found\n", name);
-		return;
+		return -1;
 	}
 	if (!strcmp(name, "linux_banner")) {
 		char b[64];
@@ -35,10 +35,11 @@ static void show_symbol(const char *name)
 		memcpy(b, (const void *)addr, sizeof(b) - 1);
 		b[sizeof(b) - 1] = 0;
 		pr_info("pa1q: %s: %s\n", name, b);
-		return;
+		return 0;
 	}
 	memcpy(&word, (const void *)addr, sizeof(word));
 	pr_info("pa1q: %s=%px first=%08x\n", name, (void *)addr, word);
+	return 0;
 }
 
 static int __init pa1q_el1_init(void)
@@ -62,9 +63,12 @@ static int __init pa1q_el1_init(void)
 		offsetof(struct module, name), offsetof(struct module, init),
 		offsetof(struct module, exit));
 
-	show_symbol("linux_banner");
-	show_symbol("init_uts_ns");
-	show_symbol("do_init_module");
+	if (show_symbol("linux_banner") != 0 ||
+	    show_symbol("init_uts_ns") != 0 ||
+	    show_symbol("do_init_module") != 0) {
+		/* finit success alone is not proof the probe's claims hold. */
+		return -ENOENT;
+	}
 
 	scratch = kmalloc(256, GFP_KERNEL);
 	if (!scratch) {
@@ -80,7 +84,7 @@ static int __init pa1q_el1_init(void)
 		scratch);
 	kfree(scratch);
 
-	return 0;
+	return ok ? 0 : -EIO;
 }
 
 static void __exit pa1q_el1_exit(void)

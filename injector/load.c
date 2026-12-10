@@ -161,6 +161,13 @@ static int try_exec_insmod(void) {
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
         execve(argv[0], argv, envp);
+        if (errno == ENOENT) {
+            /* Some builds ship insmod only under /system/bin. */
+            char *argv2[] = { "/system/bin/insmod", KO_PATH, NULL };
+
+            execve(argv2[0], argv2, envp);
+            argv[0] = argv2[0];
+        }
         say("    exec %s: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
@@ -280,7 +287,7 @@ int main(void) {
     }
 
     if (rc) {
-        say("[4] exec /vendor/bin/insmod with exec transition\n");
+        say("[4] exec insmod with exec transition\n");
         int e = try_exec_insmod();
         if (e == 0 && module_loaded()) {
             rc = 0;
@@ -324,5 +331,6 @@ int main(void) {
             "so a refusal is environmental: exec context, file label/DEFEX, or\n"
             "missing CAP_SYS_MODULE.\n",
             errname(first_err ? first_err : EPERM));
-    return 0;
+    /* A caller checking $? must see the verdict, not unconditional success. */
+    return (!rc && (loaded || how)) ? 0 : 1;
 }

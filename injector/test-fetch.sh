@@ -47,6 +47,17 @@ work=$out/fetch-test
 rm -rf "$work"
 mkdir -p "$work"
 
+# A --plan line check that also asserts the exit status: in a pipeline the
+# shell reports grep's status, so "... --plan ... | grep -qx line" passed a
+# fetch that printed the line and then exited nonzero.
+check_plan() {
+    _exp=$1; shift
+    _out=$("$fetch" --plan "$@" 2>/dev/null) || {
+        echo "fetch: FAIL: --plan $* exited nonzero" >&2; exit 1; }
+    printf '%s\n' "$_out" | grep -qx "$_exp" ||
+        { echo "fetch: FAIL: --plan $*: plan line '$_exp' missing" >&2; exit 1; }
+}
+
 # Two chunks and a tail at the default chunk: 32768 + 32768 + 1000 bytes.
 chunk=32768
 want=$((chunk * 2 + 1000))
@@ -75,20 +86,15 @@ fi
 
 # The plan names the addresses the host computed, never a device-side sum.
 # The default chunk is 32 KiB so one peek's 32-byte lines fit the 128 KiB ring.
-ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=32768" ||
-    { echo "fetch: FAIL: the plan's first chunk is wrong" >&2; exit 1; }
-ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b88000 peek_bytes=32768" ||
-    { echo "fetch: FAIL: the plan's middle chunk is wrong" >&2; exit 1; }
-ADB=$fake "$fetch" --plan 0xa1b80000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4464" ||
-    { echo "fetch: FAIL: the plan's tail chunk is wrong" >&2; exit 1; }
+ADB=$fake check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=32768' 0xa1b80000 70000
+ADB=$fake check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b88000 peek_bytes=32768' 0xa1b80000 70000
+ADB=$fake check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4464' 0xa1b80000 70000
 
 # BYTES is decimal: a leading zero must not turn 0100 into octal 64 (or make
 # 08 a shell arithmetic error), and 17+ significant digits must be refused
 # instead of wrapping in shell arithmetic to a small size.
-"$fetch" --plan 0xa1b80000 0100 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=100" ||
-    { echo "fetch: FAIL: BYTES=0100 was not read as decimal 100" >&2; exit 1; }
-"$fetch" --plan 0xa1b80000 08 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=8" ||
-    { echo "fetch: FAIL: BYTES=08 was not read as decimal 8" >&2; exit 1; }
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=100' 0xa1b80000 0100
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=8' 0xa1b80000 08
 if "$fetch" --plan 0x10000000000000000 4096 >/dev/null 2>&1; then
     echo "fetch: FAIL: a 65-bit ADDRESS was accepted" >&2
     exit 1
@@ -103,8 +109,7 @@ if "$fetch" --plan 0xfffffffffffffff0 70000 >/dev/null 2>&1; then
     echo "fetch: FAIL: an ADDRESS+BYTES range past 2^64 was accepted" >&2
     exit 1
 fi
-"$fetch" --plan 0x8000000000000000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0x8000000000008000 peek_bytes=32768" ||
-    { echo "fetch: FAIL: a range above 2^63 with a valid end was refused or wrapped" >&2; exit 1; }
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0x8000000000008000 peek_bytes=32768' 0x8000000000000000 70000
 # BYTES past 2^62-1 wraps the doubled hex-digit count the length check uses.
 if "$fetch" --plan 0xa1b80000 0x4000000000000000 >/dev/null 2>&1; then
     echo "fetch: FAIL: a BYTES value past 2^62-1 was accepted" >&2
@@ -120,8 +125,7 @@ if "$fetch" --plan 0xa1b80000 0x0X1000 >/dev/null 2>&1; then
     echo "fetch: FAIL: a double-prefixed BYTES was accepted" >&2
     exit 1
 fi
-"$fetch" --plan 0XA1B80000 4096 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096" ||
-    { echo "fetch: FAIL: an uppercase 0X ADDRESS was refused or misread" >&2; exit 1; }
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0XA1B80000 4096
 # A validation refusal happens before the fetch: it must still remove the
 # previous run's output, or a stale file reads as this run's evidence.
 printf 'stale\n' >"$work/stale.bin"
@@ -142,8 +146,7 @@ if [ "$chunk_rc" -ne 2 ] || [ -n "$chunk_out" ]; then
     echo "fetch: FAIL: a CHUNK past 64 bits gave rc=$chunk_rc out='$chunk_out'" >&2
     exit 1
 fi
-CHUNK=032768 "$fetch" --plan 0xa1500000 16 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=16" ||
-    { echo "fetch: FAIL: a CHUNK with leading zeros was refused or misread" >&2; exit 1; }
+CHUNK=032768 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=16' 0xa1500000 16
 
 # A short read must fail loudly instead of writing a short file.
 short=$out/fake-adb-short
@@ -153,8 +156,8 @@ if ADB=$short "$fetch" 0xa1500000 4096 "$work/short.bin" >/dev/null 2>&1; then
     echo "fetch: FAIL: a short read was accepted" >&2
     exit 1
 fi
-[ ! -e "$work/short.bin.hex" ] ||
-    { echo "fetch: FAIL: the short read left its hex dump behind" >&2; exit 1; }
+[ ! -e "$work/short.bin.hex" ] && [ ! -e "$work/short.bin" ] ||
+    { echo "fetch: FAIL: the short read left output behind" >&2; exit 1; }
 
 # A dying device read (the first phone run's adb exit 255) must surface the
 # phone's own output, not just the host exit code: that text is the only
@@ -166,7 +169,11 @@ if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
 fi
-echo "insmod: failed to load /data/local/tmp/pa1q_handoff.ko: No such file or directory" >&2
+# The device error goes to stdout, as real adb merges the phone's stderr
+# into its stdout: fetch captures that into $raw and shows the tail. Writing
+# it to the fake's own stderr would reach this test's log directly and pass
+# even with show_device_tail removed.
+echo "insmod: failed to load /data/local/tmp/pa1q_handoff.ko: No such file or directory"
 exit 255
 EOF
 chmod +x "$dying"

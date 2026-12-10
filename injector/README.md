@@ -70,7 +70,8 @@ the phone was 14,328 bytes, sha256
    `reusable` is Linux's promise, not a second OS's) and aligned inward to
    whole 2 MiB blocks, and the largest hole is tried first. A bank smaller than
    the tree's 256 MiB is therefore usable: on the current boot the 280 MiB bank
-   yields a 241 MiB hole at `e5000000..f3600000`, and the 192 MiB bank that
+   yields one 264 MiB hole at `e2e00000..f3600000` (the reported window steps
+   to `e5000000`, past the first CMA pageblocks), and the 192 MiB bank that
    holds the VM and the splash still yields 76 MiB. The tree's
    `darwinboot-memory-size` is a ceiling, never a floor: the copy in the window
    is patched down to the actual size, `dram-size` with it.
@@ -186,7 +187,7 @@ owns the panel by then and may have taken the region back. `fb=ADDR` (the live
 scanout buffer, found in `/sys/class/graphics/fb0/smem_start`) is painted
 through a mapping whose cache attribute depends on the path: `--bar` always
 uses `MEMREMAP_WB`, and the go path uses `MEMREMAP_WB` when the whole range is
-System RAM (`pfn_valid()` on both end pages) and `MEMREMAP_WC` only otherwise;
+System RAM (`pfn_valid()` on every page of the range) and `MEMREMAP_WC` only otherwise;
 the WB path cleans the frame to the point of coherency before the DPU reads
 it. The geometry defaults to the panel
 (1080x2340, 32 bpp) and the region has to hold one frame. With
@@ -281,7 +282,8 @@ error, not a default:
   those kernels export `kallsyms_lookup_name` anyway.
 - The ADT's random seed is replaced with `get_random_bytes` bytes. With no
   source the jump is refused; pass `--kln-random` on a replay.
-- A named framebuffer must be 32 bpp, page aligned and normal RAM. If it lies
+- A named framebuffer must be 32 bpp and page aligned. `--bar` additionally
+  requires normal RAM (the go path maps a non-RAM `fb=` `MEMREMAP_WC`). If it lies
   inside a reserved region, one frame must fit that region. Defaulting the
   geometry (no `fb_row`/`fb_width`/`fb_height`) is reported loudly, because
   the panel's pitch is not the renderer's default.

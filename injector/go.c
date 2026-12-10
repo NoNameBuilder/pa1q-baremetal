@@ -658,6 +658,10 @@ int main(int argc, char **argv)
             cmdline = value;
         } else if (!strcmp(arg, "--wdt")) {
             wdt = number_dec(value);
+            if (wdt > 1) {
+                fprintf(stderr, "pa1qgo: --wdt takes 0 or 1, not %lu\n", wdt);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--kln-idmap")) {
             kln_idmap = number(value);
         } else if (!strcmp(arg, "--kln-clean")) {

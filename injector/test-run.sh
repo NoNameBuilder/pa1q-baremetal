@@ -477,69 +477,72 @@ fi
 # yesterday's handoff. Caller-named MODULE=/LOADER= bypass this, as above.
 fresh_rc=0
 module_default="$here/pa1q_handoff.ko"
-if [ -f "$module_default" ]; then
-    touch -d 'next hour' "$here/handoff.c"
+# A dummy .ko when the real one is absent (fresh tree): the missing-file
+# refusal would otherwise satisfy this check without handoff.c being in
+# the freshness list at all.
+made_dummy=0
+if [ ! -f "$module_default" ]; then
+    : >"$module_default"; made_dummy=1
 fi
+touch -r "$here/handoff.c" "$work/handoff.ref"
+touch -d 'next hour' "$here/handoff.c"
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
     "$here/run.sh" --plan >"$work/fresh-module.log" 2>&1 || fresh_rc=$?
-if [ -f "$module_default" ]; then
-    touch -r "$module_default" "$here/handoff.c"
-    fresh_want="pa1q_handoff.ko is older than"
-else
-    fresh_want="missing $module_default; build it first"
-fi
+touch -r "$work/handoff.ref" "$here/handoff.c"
+[ "$made_dummy" = 0 ] || rm -f "$module_default"
+fresh_want="pa1q_handoff.ko is older than"
 if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-module.log"; then
-    echo "run-test: FAIL: a missing/stale default module gave rc=$fresh_rc (want refusal)" >&2
+    echo "run-test: FAIL: a stale default module gave rc=$fresh_rc (want refusal)" >&2
     sed -n '1,10p' "$work/fresh-module.log" >&2
     fail=1
 else
-    echo "run-test: pass: missing/stale default module refused"
+    echo "run-test: pass: stale default module refused"
 fi
 
 # The header half of the same check: dpu_kick.h is included by handoff.c
 # and dpu_kick.c, so a .ko older than it is stale even with sources untouched.
 fresh_rc=0
-if [ -f "$module_default" ]; then
-    touch -d 'next hour' "$here/dpu_kick.h"
+made_dummy=0
+if [ ! -f "$module_default" ]; then
+    : >"$module_default"; made_dummy=1
 fi
+touch -r "$here/dpu_kick.h" "$work/dpu_kick.ref"
+touch -d 'next hour' "$here/dpu_kick.h"
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
     "$here/run.sh" --plan >"$work/fresh-header.log" 2>&1 || fresh_rc=$?
-if [ -f "$module_default" ]; then
-    touch -r "$module_default" "$here/dpu_kick.h"
-    fresh_want="pa1q_handoff.ko is older than"
-else
-    fresh_want="missing $module_default; build it first"
-fi
-if [ -f "$module_default" ] && { [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-header.log"; }; then
+touch -r "$work/dpu_kick.ref" "$here/dpu_kick.h"
+[ "$made_dummy" = 0 ] || rm -f "$module_default"
+fresh_want="pa1q_handoff.ko is older than"
+if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-header.log"; then
     echo "run-test: FAIL: a module older than dpu_kick.h was accepted (rc=$fresh_rc)" >&2
     sed -n '1,10p' "$work/fresh-header.log" >&2
     fail=1
-elif [ -f "$module_default" ]; then
+else
     echo "run-test: pass: module older than dpu_kick.h refused"
 fi
 
 fresh_rc=0
 loader_default="$here/pa1qgo-static"
-if [ -f "$loader_default" ]; then
-    touch -d 'next hour' "$here/go.c"
+made_dummy=0
+if [ ! -f "$loader_default" ]; then
+    : >"$loader_default"; made_dummy=1
 fi
+touch -r "$here/go.c" "$work/go.ref"
+touch -d 'next hour' "$here/go.c"
 CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
     "$here/run.sh" --plan >"$work/fresh-loader.log" 2>&1 || fresh_rc=$?
-if [ -f "$loader_default" ]; then
-    touch -r "$loader_default" "$here/go.c"
-    fresh_want="pa1qgo-static is older than"
-else
-    fresh_want="missing $loader_default; build it first"
-fi
+touch -r "$work/go.ref" "$here/go.c"
+[ "$made_dummy" = 0 ] || rm -f "$loader_default"
+fresh_want="pa1qgo-static is older than"
 if [ "$fresh_rc" -eq 0 ] || ! grep -qF -- "$fresh_want" "$work/fresh-loader.log"; then
-    echo "run-test: FAIL: a missing/stale default loader gave rc=$fresh_rc (want refusal)" >&2
+    echo "run-test: FAIL: a stale default loader gave rc=$fresh_rc (want refusal)" >&2
     sed -n '1,10p' "$work/fresh-loader.log" >&2
     fail=1
 else
-    echo "run-test: pass: missing/stale default loader refused"
+    echo "run-test: pass: stale default loader refused"
 fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }

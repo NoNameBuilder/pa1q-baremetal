@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host test of injector/check-live-dt.sh: a tree shaped like the phone passes,
-# and the two-cell stride written the wrong way is refused. Skips without dtc.
+# and the two-cell stride written the wrong way is refused. Skips without dtc
+# (DTC overrides the name).
 #
 #   ./test-live-dt.sh
 #
@@ -8,8 +9,9 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
-command -v dtc >/dev/null 2>&1 ||
-    { echo "live-dt-test: skipped (no dtc)"; exit 0; }
+dtc=${DTC:-dtc}
+command -v "$dtc" >/dev/null 2>&1 ||
+    { echo "live-dt-test: skipped (no $dtc)"; exit 0; }
 work=$out/live-dt-test
 rm -rf "$work"
 mkdir -p "$work"
@@ -44,21 +46,21 @@ cat >"$work/tree.dts" <<'EOF'
     };
 };
 EOF
-dtc -I dts -O dtb -o "$work/good.dtb" "$work/tree.dts" 2>/dev/null
+"$dtc" -I dts -O dtb -o "$work/good.dtb" "$work/tree.dts" 2>/dev/null
 
 sed 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x40000 0x00>/' \
     "$work/tree.dts" >"$work/bad.dts"
-dtc -I dts -O dtb -o "$work/bad.dtb" "$work/bad.dts" 2>/dev/null
+"$dtc" -I dts -O dtb -o "$work/bad.dtb" "$work/bad.dts" 2>/dev/null
 
 # An all-zero GIC reg has the right cell count and no usable window.
 sed 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x0 0x0 0x0>/' \
     "$work/tree.dts" >"$work/zerogic.dts"
-dtc -I dts -O dtb -o "$work/zerogic.dtb" "$work/zerogic.dts" 2>/dev/null
+"$dtc" -I dts -O dtb -o "$work/zerogic.dtb" "$work/zerogic.dts" 2>/dev/null
 
 # A zero timebase is present but divides by zero in the module.
 sed 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0>/' \
     "$work/tree.dts" >"$work/zerotb.dts"
-dtc -I dts -O dtb -o "$work/zerotb.dtb" "$work/zerotb.dts" 2>/dev/null
+"$dtc" -I dts -O dtb -o "$work/zerotb.dtb" "$work/zerotb.dts" 2>/dev/null
 
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then

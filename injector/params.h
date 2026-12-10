@@ -104,6 +104,12 @@ static int handoff_params_format(char *out, size_t size, const struct handoff_pa
     if (handoff_cmdline_token(cmdline, sizeof cmdline, p->cmdline) != 0) {
         return -1;
     }
+    /* wdt/go/bar/kick are kernel `uint` flags; the loader documents wdt as
+     * 0/1 only. A value past UINT_MAX fails the kernel parse outright and
+     * 2..UINT_MAX would silently read as 1, so refuse past 1 here. */
+    if (p->wdt > 1 || p->go > 1 || p->bar > 1 || p->kick > 1) {
+        return -1;
+    }
 
     n = snprintf(out, size,
                      "image=0x%lx image_len=%lu adt=0x%lx adt_len=%lu "

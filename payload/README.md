@@ -46,7 +46,7 @@ panel shows nothing — which reads exactly like a load that never happened.
 ```sh
 adb push payload/out/pa1q-test.macho /data/local/tmp/payload.macho
 adb shell su -c '/data/local/tmp/pa1qgo --image /data/local/tmp/payload.macho \
-    --adt /data/local/tmp/pa1q.adt --go'
+    --adt /data/local/tmp/pa1q.adt --fb-pid <pid> --fb-va <va> --go'
 ```
 
 The payload never returns: hold Power to bring the phone back, as with any

@@ -86,9 +86,12 @@ static uint32_t load32(const uint8_t *p) {
 // file-range checks, which flip exactly at a segment's file end. So sweeping
 // every length below the commands' end, and +/-1 around each segment end,
 // covers every prefix whose result can differ; the tail samples below cover
-// the rest. Under ASan/UBSan an over-read at any swept length is a hard
-// failure; on the phone the same read would be an oops before the window is
-// even claimed.
+// the rest. A prefix at or past a segment's command end must not parse, and
+// the boundary-minus-one lengths assert that directly. ASan/UBSan catch
+// reads past the allocation (the full image) here, not past the prefix
+// length n: bytes in image[n..size) are inside the one allocation, so a
+// parser that ignored its size bound yet stayed inside the file would pass
+// the sweep -- the non-OK and boundary assertions are what catch it.
 static int truncation_pass(const char *path) {
     uint8_t *image;
     uint64_t size = 0;
@@ -118,12 +121,14 @@ static int truncation_pass(const char *path) {
         }
         if (pa1q_parse_kernel(image, size, &kernel) == PA1Q_OK) {
             uint64_t file_ends[PA1Q_MAX_SEGMENTS];
+            uint64_t file_sizes[PA1Q_MAX_SEGMENTS];
             uint32_t segments = kernel.count;
 
             // Copy the ends out first: each boundary parse overwrites kernel.
             for (uint32_t segment = 0; segment < segments; segment++) {
                 file_ends[segment] = kernel.segments[segment].file_offset +
                                      kernel.segments[segment].file_size;
+                file_sizes[segment] = kernel.segments[segment].file_size;
             }
             for (uint32_t segment = 0; segment < segments; segment++) {
                 uint64_t file_end = file_ends[segment];
@@ -135,7 +140,19 @@ static int truncation_pass(const char *path) {
                     n = step < 0 ? file_end - (uint64_t)-step
                                  : file_end + (uint64_t)step;
                     if (n > size) { continue; }
-                    (void)pa1q_parse_kernel(image, n, &kernel);
+                    status = pa1q_parse_kernel(image, n, &kernel);
+                    // One byte short of a non-empty segment's file end, the
+                    // file-range check must refuse. Discarding this result
+                    // (as before) let a parser that dropped the range check
+                    // pass every boundary.
+                    if (step < 0 && file_sizes[segment] > 0 &&
+                        status == PA1Q_OK) {
+                        fprintf(stderr,
+                                "truncate: %llu bytes (segment %u file end - 1) parsed\n",
+                                (unsigned long long)n, segment);
+                        free(image);
+                        return 1;
+                    }
                 }
             }
         }

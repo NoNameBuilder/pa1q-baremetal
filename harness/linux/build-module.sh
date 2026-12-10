@@ -40,7 +40,10 @@ find "$scratch/injector" -maxdepth 1 -name '.*.cmd' -exec rm -f {} +
 # build.sh copies SYMVERS over $KERNEL_DIR/Module.symvers; passing the tree's
 # own file would be a same-file copy, so stage a copy under out/ first.
 symvers=$out/Module.symvers
-cp "$build/Module.symvers" "$symvers"
+# KERNEL_BUILD may be OUT itself; a same-file copy fails outright.
+if [ ! "$build/Module.symvers" -ef "$symvers" ]; then
+    cp "$build/Module.symvers" "$symvers"
+fi
 
 PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
     "$scratch/injector/build.sh"

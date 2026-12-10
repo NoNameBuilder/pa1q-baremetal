@@ -155,6 +155,16 @@ int main(void)
     check(handoff_params_format(small, sizeof small, &p) < 0,
           "a buffer too small is accepted", NULL);
 
+    // wdt/go/bar/kick are flags: a value past 1 used to reach the kernel's
+    // uint parse (ERANGE past UINT_MAX, silently 1 below it).
+    p.wdt = 2;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "wdt=2 is accepted", NULL);
+    p.wdt = ~0UL;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "wdt=ULONG_MAX is accepted", NULL);
+    p.wdt = 1;
+
     if (failures) {
         return 1;
     }

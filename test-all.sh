@@ -45,8 +45,22 @@ if [ -z "${PA1Q_KERNEL:-}" ] && [ -f "$here/out/kernel/pa1q-kernel.macho" ]; the
 fi
 fail=0
 
-"$here/window/test.sh" || fail=1
-"$here/adt/test.sh" || fail=1
+# One CC cannot be host cc, payload assembler and stub cross-compiler at
+# once: a global CC=aarch64-... used to poison the host gates (and CC=clang
+# the stub gate). Scope each role at its invocation instead: HOSTCC
+# (default cc) is the host compiler, CROSS_CC/CROSS_LD the stub/boot cross
+# tools, and the payload assembler is PAYLOAD_CC (default clang).
+host_cc=${HOSTCC:-cc}
+cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
+cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
+
+# adt/test.sh writes under ${OUT:-adt/out}; follow it to the pa1q.adt the
+# real-kernel checks read, instead of a hardcoded adt/out path that a fresh
+# OUT= build never creates (or a stale tree satisfies).
+adt_path=${PA1Q_ADT:-${OUT:-$here/adt/out}/pa1q.adt}
+
+CC="$host_cc" "$here/window/test.sh" || fail=1
+CC="$host_cc" "$here/adt/test.sh" || fail=1
 if command -v "${DTC:-dtc}" >/dev/null 2>&1; then
     "$here/board/check.sh" || fail=1
 else
@@ -54,26 +68,27 @@ else
 fi
 "$here/board/test-kernel-args.sh" || fail=1
 "$here/board/test-check.sh" || fail=1
-"$here/injector/test-params.sh" || fail=1
+CC="$host_cc" "$here/injector/test-params.sh" || fail=1
 "$here/injector/test-fetch.sh" || fail=1
 "$here/injector/test-panic-log.sh" || fail=1
-"$here/injector/test-run.sh" || fail=1
+CC="$host_cc" "$here/injector/test-run.sh" || fail=1
 "$here/injector/test-live-dt.sh" || fail=1
 if [ -n "${PA1Q_LIVE_DTB:-}" ]; then
     "$here/injector/check-live-dt.sh" "$PA1Q_LIVE_DTB" || fail=1
 else
     echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"
 fi
-"$here/scanout/test.sh" || fail=1
-"$here/safety/check.sh" || fail=1
+CC="$host_cc" "$here/scanout/test.sh" || fail=1
+CC="$host_cc" "$here/safety/check.sh" || fail=1
 "$here/kernel/test.sh" || fail=1
 
-if command -v "${CC:-clang}" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&
+payload_cc=${PAYLOAD_CC:-clang}
+if command -v "$payload_cc" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&
    command -v "${OBJCOPY:-llvm-objcopy}" >/dev/null 2>&1 &&
-   command -v "${HOSTCC:-cc}" >/dev/null 2>&1; then
-    "$here/payload/test.sh" || fail=1
+   command -v "$host_cc" >/dev/null 2>&1; then
+    CC="$payload_cc" HOSTCC="$host_cc" "$here/payload/test.sh" || fail=1
 else
-    echo "payload: skipped (needs clang, ld.lld, llvm-objcopy and a host cc)"
+    echo "payload: skipped (needs $payload_cc, ld.lld, llvm-objcopy and a host cc)"
 fi
 
 if [ -n "${PA1Q_DEVICE:-}" ]; then
@@ -83,21 +98,21 @@ else
 fi
 
 if [ -n "${PA1Q_KERNEL:-}" ]; then
-    "$here/window/check-real.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
-    "$here/window/check-bootstrap.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
-    "$here/window/check-args.sh" "$PA1Q_KERNEL" "${PA1Q_ADT:-$here/adt/out/pa1q.adt}" || fail=1
+    CC="$host_cc" "$here/window/check-real.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
+    CC="$host_cc" "$here/window/check-bootstrap.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
+    CC="$host_cc" "$here/window/check-args.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
 else
     echo "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)"
 fi
 
 if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
-   command -v "${CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
-   command -v "${LD:-aarch64-linux-gnu-ld}" >/dev/null 2>&1 &&
+   command -v "$cross_cc" >/dev/null 2>&1 &&
+   command -v "$cross_ld" >/dev/null 2>&1 &&
    command -v "${OBJCOPY:-aarch64-linux-gnu-objcopy}" >/dev/null 2>&1 &&
    command -v timeout >/dev/null 2>&1; then
-    "$here/test.sh" || fail=1
+    CC="$cross_cc" LD="$cross_ld" OBJCOPY="${OBJCOPY:-aarch64-linux-gnu-objcopy}" "$here/test.sh" || fail=1
 else
-    echo "stub: skipped (needs ${QEMU:-qemu-system-aarch64}, ${CC:-aarch64-linux-gnu-gcc}, ${LD:-aarch64-linux-gnu-ld}, ${OBJCOPY:-aarch64-linux-gnu-objcopy} and timeout)"
+    echo "stub: skipped (needs ${QEMU:-qemu-system-aarch64}, $cross_cc, $cross_ld, ${OBJCOPY:-aarch64-linux-gnu-objcopy} and timeout)"
 fi
 
 # The real kernel, laid out by the injector's own code and booted on QEMU virt.
@@ -106,13 +121,13 @@ fi
 # is the same switch the real-layout checks above use.
 if [ -n "${PA1Q_KERNEL:-}" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
-   command -v "${CC:-cc}" >/dev/null 2>&1 &&
-   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
-   command -v "${CROSS_LD:-aarch64-linux-gnu-ld}" >/dev/null 2>&1 &&
+   command -v "$host_cc" >/dev/null 2>&1 &&
+   command -v "$cross_cc" >/dev/null 2>&1 &&
+   command -v "$cross_ld" >/dev/null 2>&1 &&
    command -v python3 >/dev/null 2>&1; then
-    "$here/harness/qemu/test.sh" || fail=1
+    CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/test.sh" || fail=1
     if [ -f "$here/injector/stub.bin" ]; then
-        "$here/harness/qemu/boot.sh" || fail=1
+        CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/boot.sh" || fail=1
     else
         echo "qemu-boot: skipped (needs injector/stub.bin, built by injector/build.sh)"
     fi
@@ -136,36 +151,36 @@ else
 fi
 if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
-   command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
-   command -v "${CC:-cc}" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 &&
+   command -v "$cross_cc" >/dev/null 2>&1 &&
+   command -v "$host_cc" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 &&
    command -v cpio >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 &&
    command -v xxd >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-    "$here/harness/linux/run.sh" || fail=1
+    CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
     # The phone image is paired with the shipped module, which has the
     # no-jump bar path. The built-image module may predate it, so these gates
     # only run against the phone image: paint an address, and refuse to paint
     # when none is named.
     if [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
-        PA1Q_BAR=1 "$here/harness/linux/run.sh" || fail=1
-        PA1Q_BAR=2 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=1 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=2 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
         # Geometry arrives as module parameters, so it can be any 64-bit value.
         # These two are the shapes that would wrap the frame size or skew the
         # bar; the module must refuse them before it maps anything.
-        PA1Q_BAR=3 "$here/harness/linux/run.sh" || fail=1
-        PA1Q_BAR=4 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=3 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=4 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
         # fb_pid/fb_va on a normal anonymous mapping: the module must take the
         # get_user_pages_remote() path, not follow_pfn(), and still dry-run.
-        PA1Q_BAR=5 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=5 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
         # fb_pid/fb_va on a dma-buf PFNMAP mapping: the phone's VMA shape, so
         # the module must take follow_pfn() and still dry-run.
-        PA1Q_BAR=6 "$here/harness/linux/run.sh" || fail=1
+        PA1Q_BAR=6 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
         # The armed path itself, in the phone's own kernel: the module maps the
         # panel buffer, parks the CPUs and enters the stub. No guest process
         # survives that, so the harness reads XNU's early log and text console
         # straight out of guest RAM. This is the only gate that runs --go; it
         # never touches the phone.
-        if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-            PA1Q_GO=1 "$here/harness/linux/run.sh" || fail=1
+        if command -v "$host_cc" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+            PA1Q_GO=1 CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
         else
             echo "linux-boot: go gate skipped (needs a host cc and python3)"
         fi

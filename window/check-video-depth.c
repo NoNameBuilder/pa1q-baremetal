@@ -39,6 +39,9 @@ int main(void)
     // default, not a depth.
     base_request(&request);
     request.depth = 24;
+    // Poison first: an uninitialised frame could read as already-empty on a
+    // fresh stack even if the refused setup never cleared it.
+    memset(&video, 0xa5, sizeof(video));
     CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
           "a 24-bit depth is refused");
     CHECK(video.base == 0 && video.bytes == 0 && video.depth == 0,

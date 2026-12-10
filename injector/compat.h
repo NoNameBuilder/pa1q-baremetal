@@ -45,6 +45,7 @@ static inline unsigned long pageblock_align(unsigned long pfn)
 
 #define pageblock_end_pfn(pfn) ((pfn) + pageblock_nr_pages)
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
 // of_node_name_eq() arrived in 5.0; the node's own name is what the caller
 // compares against on 4.14.
 static inline bool of_node_name_eq(const struct device_node *node,
@@ -52,6 +53,7 @@ static inline bool of_node_name_eq(const struct device_node *node,
 {
     return node && node->name && strcmp(node->name, name) == 0;
 }
+#endif
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)

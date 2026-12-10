@@ -63,8 +63,8 @@ adb shell su -c '/data/local/tmp/pa1qscan --paint 0000ff --heap qcom,display \
 
 Nothing is inferred: the CRTC, the connector and the timing are the values the
 display was already using. `--crtc N` remains as an explicit override for the
-case where no plan was recorded; a wrong id is rejected by the DRM core's
-connector-mask check and does not touch the panel.
+case where no plan was recorded; a wrong id fails the CRTC lookup in
+`pick_panel` and refuses before any modeset, so the panel is untouched.
 
 The physical address is a separate question. On this phone `/proc/self/pagemap`
 hides PFNs even from KernelSU's root (the kernel's capability check is against
@@ -196,9 +196,9 @@ exits; it is the no-jump test that the DPU really scans our buffer.
 * The fake reproduces the kernel's property contract: a caller that reuses a
   `GETCONNECTOR` reply without clearing `count_props` gets `EFAULT`. That is the
   failure the phone showed as `Bad address`, and it is asserted absent.
-* The same paths run again under ASan/UBSan, including a truncated plan file,
-  so an out-of-bounds read in the parser is a host failure, not a crash on the
-  phone.
+* The query, plan, paint, truncated-plan and oversized-resources paths run
+  again under ASan/UBSan, so an out-of-bounds read in those parsers is a host
+  failure, not a crash on the phone.
 
 The fake kernel is selected with `FAKE_DRM_MODE`, `FAKE_DRM_PAGES`,
 `FAKE_DRM_PA`, `FAKE_DRM_REFRESH` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the

@@ -159,8 +159,8 @@ them and still reached the display and touch bring-up, so they are deliberately 
 
 `adt/test.sh` decodes the bytes back with a strict reader and checks every node and property, proves the
 same inputs produce the same bytes (with different fill patterns, so uninitialised padding cannot hide),
-feeds the tree to the window's `pa1q_scan_adt`, and runs the rejections: bad window sizes, a missing seed,
-a packed ramdisk without a ramdisk, a 32-byte property name, a duplicate property, a property after a
+feeds the tree to the window's `pa1q_scan_adt` (which refuses a packed ramdisk), and runs the rejections: bad window sizes, a missing seed,
+a 32-byte property name, a duplicate property, a property after a
 child, and a buffer that is too small. Sabotaging the GIC address or the padding zeroing makes it fail,
 which is how we know the tests have teeth.
 

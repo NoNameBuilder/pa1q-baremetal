@@ -13,8 +13,10 @@ dtb=${1:-${PA1Q_LIVE_DTB:-}}
 [ -n "$dtb" ] || { echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"; exit 0; }
 [ -f "$dtb" ] || { echo "live-dt: no such file: $dtb" >&2; exit 2; }
 dtc=${DTC:-dtc}
+# A named tree with no dtc is a failed preflight, not a skip: test-all sets
+# PA1Q_LIVE_DTB only when the operator asked for exactly this check.
 command -v "$dtc" >/dev/null 2>&1 ||
-    { echo "live-dt: skipped (no $dtc)"; exit 0; }
+    { echo "live-dt: missing $dtc (set DTC to a dtc path)" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
