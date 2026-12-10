@@ -77,11 +77,14 @@ class MachO:
             raise SystemExit(f'{path}: a kernelcache member, not a bare MH_EXECUTE; '
                              'seal it with scripts/seal-source-crypto-kernel.py')
         self.ncmds = ncmds
-        self.sections = {}       # (segment, section) -> (addr, size, file offset)
+        self.sections = {}       # (segment, section) -> (addr, size, file offset,
+                                 #                    section type, segment vmaddr,
+                                 #                    segment file offset)
         self.symtab = None
         self.symbols = {}
         offset = 32
         cmds_end = 32 + sizeofcmds
+        self.cmds_end = cmds_end
         for _ in range(ncmds):
             if offset + 8 > len(data):
                 raise SystemExit(f'{path}: truncated or malformed Mach-O '
@@ -122,12 +125,14 @@ class MachO:
                                  fileoff + size > seg_fileoff + seg_filesize)):
                             raise SystemExit(f'{path}: truncated or malformed Mach-O '
                                              f'(section {segment},{name} lies outside its segment)')
+                    secttype = struct.unpack_from('<I', data, base + 64)[0] & 0xff
                     # A repeated (segment, name) key would silently keep the
                     # last section's extent; text() etc. must not guess.
                     if (segment, name) in self.sections:
                         raise SystemExit(f'{path}: truncated or malformed Mach-O '
                                          f'(duplicate section {segment},{name})')
-                    self.sections[(segment, name)] = (addr, size, fileoff)
+                    self.sections[(segment, name)] = (addr, size, fileoff, secttype,
+                                                     seg_vmaddr, seg_fileoff)
             elif cmd == LC_SYMTAB:
                 if length < 24:
                     raise SystemExit(f'{path}: truncated or malformed Mach-O '
@@ -154,17 +159,37 @@ class MachO:
                 name = cstr(data, stroff + strx, strsize - strx)
                 self.symbols.setdefault(name, set()).add((value, kind))
 
-    def section(self, segment, name):
-        try:
-            addr, size, fileoff = self.sections[(segment, name)]
-        except KeyError:
-            raise SystemExit(f'{self.path}: no {segment},{name} section')
+    def _check_acted(self, segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff):
         # A crafted fileoff past EOF would slice short in fix_seal and, worse,
         # bytearray slice assignment there would extend the file instead of
         # overwriting. Name it malformed here, where offsets are claimed.
         if fileoff + size > len(self.data):
             raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
                              f'({segment},{name} runs past the file)')
+        if not size:
+            return
+        # The header and load commands are acted-on bytes only in the sense
+        # that overwriting them destroys the image being edited.
+        if fileoff < self.cmds_end:
+            raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
+                             f'({segment},{name} overlaps the Mach-O header)')
+        # The loaders map segments: file byte X is seen at
+        # seg_vmaddr + (X - seg_fileoff). A section whose addr and fileoff
+        # disagree about that offset names different bytes at its VA than
+        # the ones this tool hashes or edits -- refuse all acted-on types,
+        # zerofill included (a zerofill field's digest would land at the
+        # wrong VA).
+        if addr - seg_vmaddr != fileoff - seg_fileoff:
+            raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
+                             f'({segment},{name} is incongruent with its segment: '
+                             f'addr/file offsets disagree)')
+
+    def section(self, segment, name):
+        try:
+            addr, size, fileoff, _, seg_vmaddr, seg_fileoff = self.sections[(segment, name)]
+        except KeyError:
+            raise SystemExit(f'{self.path}: no {segment},{name} section')
+        self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff)
         return addr, size, fileoff
 
     def has_symbol(self, name):
@@ -172,11 +197,9 @@ class MachO:
 
     def text(self):
         """The first __text in __TEXT or __TEXT_EXEC, as fipspost_get_hmac picks it."""
-        for (segment, name), (addr, size, fileoff) in self.sections.items():
+        for (segment, name), (addr, size, fileoff, _, seg_vmaddr, seg_fileoff) in self.sections.items():
             if name == '__text' and segment in ('__TEXT', '__TEXT_EXEC'):
-                if fileoff + size > len(self.data):
-                    raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
-                                     f'({segment},{name} runs past the file)')
+                self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff)
                 return addr, size, fileoff
         raise SystemExit(f'{self.path}: no __TEXT,__text')
 
@@ -189,8 +212,13 @@ def cstr(data, offset, limit):
 
 
 def view_count(macho, addr, size):
-    return sum(1 for values in macho.symbols.values() for value, kind in values
-               if kind & 0x0e and addr <= value < addr + size)
+    # Distinct addresses, not symbol entries: aliases naming one view twice
+    # would inflate the count and halve the inferred stride onto mid-view
+    # offsets. (The real kernel carries ~2 symbols per view at distinct
+    # addresses, which the >= base-stride guard already absorbs.)
+    values = {value for vals in macho.symbols.values() for value, kind in vals
+              if kind & 0x0e and addr <= value < addr + size}
+    return len(values)
 
 
 def fix_kalloc(macho, data, check):
@@ -199,10 +227,12 @@ def fix_kalloc(macho, data, check):
     ranges = []
     for segment, name, stride, flag_off in KALLOC_SECTIONS:
         addr, size, fileoff = macho.section(segment, name)
-        for other_name, other_lo, other_hi in ranges:
+        for other_name, other_lo, other_hi, other_vlo, other_vhi in ranges:
             if fileoff < other_hi and other_lo < fileoff + size:
                 raise SystemExit(f'{name} overlaps {other_name}')
-        ranges.append((name, fileoff, fileoff + size))
+            if addr < other_vhi and other_vlo < addr + size:
+                raise SystemExit(f'{name} overlaps {other_name} by address')
+        ranges.append((name, fileoff, fileoff + size, addr, addr + size))
         # The view count comes from the symbols the compiler emitted next to
         # the views, so a struct change is noticed instead of mis-strided.
         count = view_count(macho, addr, size)
@@ -263,15 +293,21 @@ def fix_seal(macho, data, check):
     # computed over the pre-write text.
     if hmac_off < fileoff + size and fileoff < hmac_off + 32:
         raise SystemExit('__fips_hmacs overlaps the hashed text')
+    if hmac_addr < addr + size and addr < hmac_addr + 32:
+        raise SystemExit('__fips_hmacs overlaps the hashed text by address')
     # A view flag word inside the text or on the seal field would be cleared
     # and then overwritten (or hashed after clearing), so the bytes the
     # runtime checks would not be the bytes this tool edited.
     for seg_name, sect_name, _, _ in KALLOC_SECTIONS:
-        _, k_size, k_off = macho.section(seg_name, sect_name)
+        k_addr, k_size, k_off = macho.section(seg_name, sect_name)
         if k_off < fileoff + size and fileoff < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps the hashed text')
         if k_off < hmac_off + 32 and hmac_off < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs')
+        if k_addr < addr + size and addr < k_addr + k_size:
+            raise SystemExit(f'{sect_name} overlaps the hashed text by address')
+        if k_addr < hmac_addr + 32 and hmac_addr < k_addr + k_size:
+            raise SystemExit(f'{sect_name} overlaps __fips_hmacs by address')
     digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
     stored = bytes(data[hmac_off:hmac_off + 32])
     if not check and stored != digest:

@@ -75,7 +75,7 @@ def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False):
         symbols.append((1, '_static_if_tests_setup', TEXT_VA + 4))
 
     text_cmds = [
-        segment('__TEXT', TEXT_VA, 0x4000, 0, data_off, [
+        segment('__TEXT', TEXT_VA - 0x400, 0x4400, 0, data_off, [
             section('__text', '__TEXT', TEXT_VA, TEXT_SIZE, text_off, SECT_ATTR),
             section('__fips_hmacs', '__TEXT', HMAC_VA, 32, hmac_off),
         ], maxprot=5, initprot=5),
@@ -398,8 +398,10 @@ def main():
         expect_unchanged(nosym_path, nosym, result, 'stripped image')
 
         # __fips_hmacs starting 16 bytes before __text overlaps the hashed
-        # range even though its start is outside it.
+        # range even though its start is outside it. Addr moves with the
+        # fileoff so the refusal is the overlap, not congruence.
         overlap = bytearray(image)
+        struct.pack_into('<Q', overlap, 216, TEXT_VA - 16)
         struct.pack_into('<I', overlap, 232, 0x400 - 16)
         overlap_path = os.path.join(tmp, 'overlap.macho')
         open(overlap_path, 'wb').write(overlap)
@@ -420,10 +422,13 @@ def main():
                'prepare must refuse a section outside its segment', result)
 
         # __kalloc_var claiming the __kalloc_type bytes: clearing/checking
-        # the same flag words twice must not pass as two sections.
+        # the same flag words twice must not pass as two sections. The var
+        # addr moves with its fileoff so the refusal is the range overlap,
+        # not the congruence check in section().
         data_off = (0x400 + TEXT_SIZE + 32 + 0xf) & ~0xf
         koverlap = bytearray(image)
         struct.pack_into('<I', koverlap, 464, data_off)
+        struct.pack_into('<Q', koverlap, 448, DATA_VA)
         koverlap_path = os.path.join(tmp, 'koverlap.macho')
         open(koverlap_path, 'wb').write(koverlap)
         result = run(koverlap_path)
@@ -515,18 +520,26 @@ def main():
         # first) accepts the section and the refusal comes from fix_seal.
         viewflags = KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY
         kov_text = bytearray(image)
+        struct.pack_into('<Q', kov_text, 288, DATA_VA)
+        struct.pack_into('<Q', kov_text, 296, 0x3000)
         struct.pack_into('<Q', kov_text, 304, 0)
         struct.pack_into('<Q', kov_text, 312, 0x3000)
         struct.pack_into('<I', kov_text, 384, 0x1000)
+        struct.pack_into('<Q', kov_text, 368, DATA_VA + 0x1000)
+        struct.pack_into('<Q', kov_text, 448, DATA_VA + (data_off + 0x80))
         struct.pack_into('<I', kov_text, 0x1000 + 40, viewflags)
         struct.pack_into('<I', kov_text, 0x1000 + 64 + 40, viewflags)
         expect_refusal(tmp, 'kov-text.macho', kov_text,
                        '__kalloc_type overlaps the hashed text')
 
         kov_hmac = bytearray(image)
+        struct.pack_into('<Q', kov_hmac, 288, DATA_VA)
+        struct.pack_into('<Q', kov_hmac, 296, 0x3000)
         struct.pack_into('<Q', kov_hmac, 304, 0)
         struct.pack_into('<Q', kov_hmac, 312, 0x3000)
         struct.pack_into('<I', kov_hmac, 384, 0x400 + TEXT_SIZE)
+        struct.pack_into('<Q', kov_hmac, 368, DATA_VA + 0x400 + TEXT_SIZE)
+        struct.pack_into('<Q', kov_hmac, 448, DATA_VA + (data_off + 0x80))
         struct.pack_into('<I', kov_hmac, 0x400 + TEXT_SIZE + 40, viewflags)
         struct.pack_into('<I', kov_hmac, 0x400 + TEXT_SIZE + 64 + 40, viewflags)
         expect_refusal(tmp, 'kov-hmac.macho', kov_hmac,
@@ -541,17 +554,49 @@ def main():
         struct.pack_into('<Q', boundary, symoff + 2 * 16 + 8, DATA_VA + 0x80)
         expect_refusal(tmp, 'boundary.macho', boundary, 'symbol coverage is incomplete')
 
-        # A zerofill __fips_hmacs (S_ZEROFILL type 0x1) outside the segment
-        # file range is exempt from containment; the seal still lands at
-        # its fileoff. Deleting the exemption must refuse this image.
+        # A zerofill-typed __fips_hmacs (S_ZEROFILL type 0x1) at its normal
+        # congruent fileoff is accepted: the loaders map segment file
+        # bytes, so the digest lands at the field VA regardless of type.
+        # The old fixture moved the fileoff outside the segment and was
+        # accepted; that digest landed at the wrong VA. Congruence, not
+        # type, is now the gate (next fixture).
         zerofill = bytearray(image)
         struct.pack_into('<I', zerofill, 248, 0x1)
-        struct.pack_into('<I', zerofill, 232, 0x2500)
         zf_path = os.path.join(tmp, 'zerofill.macho')
         open(zf_path, 'wb').write(zerofill)
         result = run(zf_path)
         expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
-               'a zerofill seal field must be accepted', result)
+               'a zerofill-typed seal field at its congruent offset must be accepted', result)
+
+        # The same zerofill field with its fileoff moved past the segment:
+        # incongruent, so the digest would land at the wrong VA. Refuse.
+        zinconc = bytearray(image)
+        struct.pack_into('<I', zinconc, 248, 0x1)
+        struct.pack_into('<I', zinconc, 232, 0x2500)
+        expect_refusal(tmp, 'z-incongruent.macho', zinconc, 'incongruent')
+
+        # A regular seal field inside its segment but off its VA offset:
+        # incongruent (fileoff 0x2410 vs addr offset 0x2400).
+        incongruent = bytearray(image)
+        struct.pack_into('<I', incongruent, 232, 0x2410)
+        expect_refusal(tmp, 'incongruent.macho', incongruent, 'incongruent')
+
+        # A congruent seal field relocated onto the Mach-O header: the
+        # digest would overwrite the magic and load commands.
+        headerov = bytearray(image)
+        struct.pack_into('<Q', headerov, 216, TEXT_VA - 0x400)
+        struct.pack_into('<I', headerov, 232, 0)
+        expect_refusal(tmp, 'headerov.macho', headerov, 'overlaps the Mach-O header')
+
+        # Kalloc sections congruent but VA-aliased onto the hashed text
+        # (segment vmaddr moved with them; file ranges stay disjoint):
+        # only the by-address overlap check in fix_seal can refuse this.
+        vaalias = bytearray(image)
+        struct.pack_into('<Q', vaalias, 288, TEXT_VA + 0x400)
+        struct.pack_into('<Q', vaalias, 368, TEXT_VA + 0x400)
+        struct.pack_into('<Q', vaalias, 448, TEXT_VA + 0x480)
+        expect_refusal(tmp, 'vaalias.macho', vaalias,
+                       '__kalloc_type overlaps the hashed text by address')
 
         # Populated symtab without the bootstrap symbol: no seal is needed
         # and none is written (the placeholder field stays zero).
@@ -664,6 +709,34 @@ def main():
             raised = str(exc)
         expect('not a whole number of 64-byte views' in raised,
                'a non-multiple section size must be refused', result)
+
+        # Alias symbols naming each view twice (same value, two names) must
+        # count once: with 128-byte views the doubled count would infer a
+        # 64-byte stride and visit mid-view words; the deduped count infers
+        # the true 128 and clears only the real flag words.
+        class FakeMachO4:
+            symbols = {'_a': {(0x1000, 2)}, '_a2': {(0x1000, 2)},
+                       '_b': {(0x1080, 2)}, '_b2': {(0x1080, 2)},
+                       '_v0': {(0x2000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 256, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake4 = bytearray(2000)
+        struct.pack_into('<I', fake4, 40, viewflags)
+        struct.pack_into('<I', fake4, 128 + 40, viewflags)
+        struct.pack_into('<I', fake4, 1000 + 72, viewflags)
+        views, changed = prepare.fix_kalloc(FakeMachO4(), fake4, False)
+        expect(views == 3 and changed == 3,
+               'aliased view symbols must not halve the inferred stride', result)
+        for off in (40, 128 + 40, 1000 + 72):
+            got_flags = struct.unpack_from('<I', fake4, off)[0]
+            expect(got_flags == KT_CHANGED | KT_CHANGED2,
+                   f'cleared word at {off} must be exactly the CHANGED bits', result)
 
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
