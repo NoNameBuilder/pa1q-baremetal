@@ -162,19 +162,29 @@ static int is_loaded(void)
 static int read_text(const char *path, char *buf, size_t n)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    ssize_t r;
+    ssize_t done = 0;
 
     if (fd < 0) {
         return -1;
     }
-    r = read(fd, buf, n - 1);
-    close(fd);
-    if (r < 0) {
-        return -1;
+    // Loop like load.c's read_file: one read() can short-read a proc file
+    // or die on EINTR, which dropped the rest of meminfo or read back as
+    // a missing SELinux context in the refusal diagnostics.
+    while ((size_t)done + 1 < n) {
+        ssize_t step = read(fd, buf + done, n - 1 - (size_t)done);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            break;
+        }
+        done += step;
     }
-    buf[r] = 0;
-    while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r')) {
-        buf[--r] = 0;
+    close(fd);
+    buf[done] = 0;
+    while (done > 0 && (buf[done - 1] == '\n' || buf[done - 1] == '\r')) {
+        buf[--done] = 0;
     }
     return 0;
 }
@@ -270,19 +280,14 @@ static int load_as_vendor(const char *params)
     }
     if (pid == 0) {
         int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        int attr;
-        ssize_t w;
 
         if (fd < 0) {
             _exit(200);
         }
-        attr = open("/proc/self/attr/current", O_WRONLY | O_CLOEXEC);
-        if (attr < 0) {
-            _exit(201);
-        }
-        w = write(attr, CTX_VENDOR, sizeof(CTX_VENDOR) - 1);
-        close(attr);
-        if (w != (ssize_t)(sizeof(CTX_VENDOR) - 1)) {
+        // write_text loops EINTR/short writes; the single write() here made
+        // an interrupted last-resort load report its own setup failure.
+        if (write_text("/proc/self/attr/current", CTX_VENDOR) != 0) {
+            close(fd);
             _exit(202);
         }
         if (syscall(SYS_finit_module, fd, params, 0) != 0) {
