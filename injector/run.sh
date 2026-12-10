@@ -305,6 +305,12 @@ case "$cmdline" in
 *"	"*|*"
 "*) echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2 ;;
 esac
+# \v, \f and \r are whitespace to the shell and to the kernel's parameter
+# parser but not to XNU, whose isargsep() separates on space/tab only: they
+# would ride through quoting into one boot-args token no consumer matches.
+if printf '%s' "$cmdline" | grep -aq "$(printf '[\v\f\r]')"; then
+    echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2
+fi
 if [ -n "${KLN:-}" ]; then
     # grep checks one line at a time: a KLN whose first line matches but
     # which carries a second line would pass and put a newline -- a command
@@ -507,9 +513,9 @@ push "$adt" "$device/pa1q.adt"
 
 # Learn the mailbox address from the module itself: a bare load resolves
 # ramoops and prints it before refusing the missing image/adt, so this
-# costs one failed insmod and no peek. The fetched size is the smaller of
-# the tree's pram size and the region -- the same slice the module points
-# pram at before the jump. No ramoops line means no discovery: refuse
+# costs one failed insmod and no peek. The fetched size is the tree's pram
+# size -- the slice the module points pram at before the jump -- and a
+# ramoops slice smaller than that is refused below. No ramoops line means no discovery: refuse
 # here rather than fall back to peeking the placeholder ADSP slice.
 if [ "$headless" = 1 ] && [ "$panic_discover" = 1 ]; then
     found=$("$adb" shell "$su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'" 2>/dev/null |

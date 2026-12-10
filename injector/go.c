@@ -656,8 +656,8 @@ int main(int argc, char **argv)
     // The kernel's parameter parser splits the string on spaces only, so the
     // boot-args token is quoted when it holds any (params.h). A quote inside
     // cannot be escaped through that parser; a tab or newline would split too.
-    if (strpbrk(cmdline, "\"'\t\n")) {
-        fprintf(stderr, "pa1qgo: --cmdline must not contain quotes, tabs or newlines\n");
+    if (strpbrk(cmdline, "\"'\t\n\v\f\r")) {
+        fprintf(stderr, "pa1qgo: --cmdline must not contain quotes or whitespace other than space\n");
         return 2;
     }
     if (!!fb_pid != !!fb_va) {

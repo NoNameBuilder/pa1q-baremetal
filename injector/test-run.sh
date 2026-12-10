@@ -422,6 +422,25 @@ else
     echo "run-test: pass: KLN with a newline refused"
 fi
 
+# \v, \f and \r are not tabs or newlines, but XNU separates boot args on
+# space/tab only (isargsep), so any of them in CMDLINE would ride through the
+# module-parameter quoting into a token no consumer matches.
+for ws in '\v' '\f' '\r'; do
+    cmd_rc=0
+    # shellcheck disable=SC2059
+    CMDLINE=$(printf -- "-v${ws}debug=0") LOADER="$work/loader" \
+        KERNEL="$work/kernel" ADT="$work/adt" MODULE="$work/module" \
+        OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+        "$here/run.sh" --plan >"$work/cmdline.log" 2>&1 || cmd_rc=$?
+    if [ "$cmd_rc" -ne 2 ] || ! grep -qF "CMDLINE must not contain" "$work/cmdline.log"; then
+        echo "run-test: FAIL: a CMDLINE with $ws gave rc=$cmd_rc (want 2 with the whitespace refusal)" >&2
+        sed -n '1,10p' "$work/cmdline.log" >&2
+        fail=1
+    else
+        echo "run-test: pass: CMDLINE with $ws refused"
+    fi
+done
+
 # A stale adt-check left in adt/out by an older build must not supply
 # pram.reg: run.sh reads the region from whatever binary happens to sit
 # there, so a checker built from pre-edit sources would silently name a
