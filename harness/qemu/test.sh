@@ -87,6 +87,19 @@ grep -q "too small for the default panic region" "$out/bigpanic.log" || {
 }
 echo "qemu-load: pass: a lone oversized --panic-log-size is refused, not shrunk"
 
+# An explicit lone --panic-log-size 0 is not "unset": it used to take the
+# 1 MiB default in place of the asked-for region, like adtgen's twin.
+if "$out/virt-dt" --output "$out/zero.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log-size 0 2>"$out/zero.log"; then
+    echo "qemu-load: FAIL: a lone --panic-log-size 0 was accepted" >&2
+    exit 1
+fi
+grep -q -- "--panic-log-size 0 is not a panic region" "$out/zero.log" || {
+    echo "qemu-load: FAIL: a lone --panic-log-size 0 gave the wrong refusal" >&2
+    exit 1
+}
+echo "qemu-load: pass: a lone --panic-log-size 0 is refused by name"
+
 # parse_size refuses a leading space, and --cpus goes through it too: a
 # space-prefixed size used to parse because strtoull skips the space, so a
 # typoed harness argument silently named the same machine by luck instead of

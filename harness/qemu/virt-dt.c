@@ -81,6 +81,7 @@ int main(int argc, char **argv) {
     uint64_t dram_size = 0x20000000ull;
     uint64_t panic_log = 0;
     uint64_t panic_log_size = 0;
+    int panic_log_size_given = 0;
     uint32_t cpu_count = 1;
     // Deliberate fault: a zero bank size makes IODTNVRAM::initImageFormat panic
     // after boot_progress_start. With a framebuffer the panic screen is painted
@@ -137,6 +138,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "virt-dt: bad --panic-log-size\n");
                 return 2;
             }
+            panic_log_size_given = 1;
         } else {
             usage();
             return 2;
@@ -155,7 +157,13 @@ int main(int argc, char **argv) {
     if (panic_log == 0) {
         // Default the size only when the caller gave none: a lone
         // --panic-log-size used to be overwritten with 1 MiB, silently
-        // placing the region somewhere the caller did not ask for.
+        // placing the region somewhere the caller did not ask for. An
+        // explicit zero is not "unset" either (adtgen refuses it the same
+        // way): it named half a region and got the default in place of it.
+        if (panic_log_size_given && panic_log_size == 0) {
+            fprintf(stderr, "virt-dt: --panic-log-size 0 is not a panic region\n");
+            return 2;
+        }
         if (panic_log_size == 0) {
             panic_log_size = 0x100000;
         }
