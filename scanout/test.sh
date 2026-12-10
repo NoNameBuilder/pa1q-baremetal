@@ -13,8 +13,9 @@
 #                  scattered, a heap buffer that is one run, hidden PFNs, a
 #                  busy master and a rejected modeset.
 #
-# Nothing here touches a device. The tool is the same source the phone build
-# compiles; only the kernel behind it is fake.
+# CC names the host compiler (defaults to cc); work files live under
+# ${TMPDIR:-/dev/shm}. Nothing here touches a device. The tool is the same
+# source the phone build compiles; only the kernel behind it is fake.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
