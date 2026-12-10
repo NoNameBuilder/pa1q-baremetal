@@ -252,7 +252,7 @@ static void check_gaps(void) {
           "the whole bank is the gap");
 
     // The phone's 192 MiB bank: trust_ui_vm at its base, the splash carveout in
-    // the middle, llcc_lpi past the top. The 80 MiB run between the VM and the
+    // the middle, llcc_lpi past the top. The 76 MiB run between the VM and the
     // splash is the one the 256 MiB rule could never see.
     exclude[0].start = 0xf3800000ull; // trust_ui_vm
     exclude[0].end = 0xf7c00000ull;
@@ -263,7 +263,7 @@ static void check_gaps(void) {
     count = pa1q_gaps(0xf3800000ull, 0xff800000ull, exclude, 3, gaps, 8);
     CHECK(count == 2, "the phone's bank leaves two holes");
     CHECK(gaps[0].start == 0xf7c00000ull && gaps[0].end == 0xfc800000ull,
-          "the 80 MiB hole sits between the VM and the splash");
+          "the 76 MiB hole sits between the VM and the splash");
     CHECK(gaps[0].end - gaps[0].start == 0x4c00000ull, "the hole is 76 MiB");
     CHECK(gaps[1].start == 0xff400000ull && gaps[1].end == 0xff800000ull,
           "the 4 MiB tail after the splash is a hole too");
