@@ -135,14 +135,20 @@ static void test_panel(void)
 
     check(canary_intact(&f), "the panel redraw ran past the frame");
     check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
-    check(ink_count > 0, "the panel redraw drew no text");
+    // Exact: 24 lines, each with 32 solid 'A' glyphs (the only inked glyph),
+    // each glyph 8x16 bits at 2x2 pixels per bit.
+    check(ink_count == (unsigned long)PA1Q_SCREEN_LINES * 32 * font.width *
+                           font.height * PA1Q_SCREEN_SCALE * PA1Q_SCREEN_SCALE,
+          "the panel redraw ink count is not exactly 24 lines x 32 A glyphs");
     check(bar_count > ink_count, "the panel redraw is mostly text");
 
     // A bright stage must switch the ink to black, or the log is invisible.
     s.bar = PA1Q_STAGE_STOP; // yellow
     pa1q_screen_redraw(&s);
     check_pixels(&f, PA1Q_STAGE_STOP, 0xff000000u, &bar_count, &ink_count);
-    check(ink_count > 0, "the bright stage drew no black text");
+    check(ink_count == (unsigned long)PA1Q_SCREEN_LINES * 32 * font.width *
+                           font.height * PA1Q_SCREEN_SCALE * PA1Q_SCREEN_SCALE,
+          "the bright stage ink count changed");
 
     // No font: the colour only, no text, still inside the frame.
     font.present = 0;
@@ -213,6 +219,9 @@ static void test_no_font(void)
 
     memset(&s, 0, sizeof s);
     check(frame_init(&f, 4352, 2340) == 0, "allocate the fontless frame");
+    // Poison the font first: begin(NULL) must clear stale fields, not keep
+    // a previous font that would draw text where colour alone is expected.
+    make_font(&s.font);
     pa1q_screen_begin(&s, f.base, 4352, 2340, 1, NULL);
     check(!s.font.present && !s.font.width && !s.font.height && !s.font.data,
           "a missing font was not cleared");
@@ -220,6 +229,12 @@ static void test_no_font(void)
     s.bar = PA1Q_STAGE_CLEAN;
     pa1q_screen_redraw(&s);
     check(canary_intact(&f), "the fontless redraw ran past the frame");
+    {
+        unsigned long bar_count = 0, ink_count = 0;
+
+        check_pixels(&f, PA1Q_STAGE_CLEAN, 0xff000000u, &bar_count, &ink_count);
+        check(ink_count == 0, "a missing font drew text from stale state");
+    }
     free(f.base);
 }
 
@@ -271,7 +286,212 @@ static void test_count_clamp(void)
     s.count = -1;
     pa1q_screen_redraw(&s);
     check(s.count == 0, "a negative count was not clamped on redraw");
+
+    // An over-cap count on add (not only == cap) must shift, not write
+    // lines[count] past the end of the log.
+    s.count = PA1Q_SCREEN_LINES + 99;
+    add(&s, "over-cap add");
+    check(s.count == PA1Q_SCREEN_LINES, "an over-cap add was not clamped");
+    check(strcmp(s.lines[PA1Q_SCREEN_LINES - 1], "over-cap add") == 0,
+          "the over-cap add did not land on the last line");
     check(canary_intact(&f), "the count-clamp redraw ran past the frame");
+    free(f.base);
+}
+
+// Pixel-exact glyph placement: 'B' has only its top-left bit in row 0 and
+// its bottom-right bit in row 1, so a bit-reversed or row-reversed read
+// lands ink in the checked-empty pixels. The second line is byte 0xc3,
+// which is negative as a signed char: it must still select glyph 0xc3.
+static void test_glyph_position(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    unsigned int row;
+    const uint32_t *px;
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    glyphs['B' * 16 + 0] = 0x80;
+    glyphs['B' * 16 + 1] = 0x01;
+    for (row = 0; row < 16; row++) {
+        glyphs[0xc3 * 16 + row] = 0xf0;
+    }
+    check(frame_init(&f, 256, 128) == 0, "allocate the glyph-position frame");
+    pa1q_screen_begin(&s, f.base, 256, 128, 1, &font);
+    add(&s, "B");
+    add(&s, "%c", 0xc3);
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+#define PX(x, y) px[(y) * (256 / 4) + (x)]
+    check(PX(8, 8) == 0xffffffffu && PX(9, 9) == 0xffffffffu,
+          "glyph row 0 bit 0 did not land at the top-left");
+    check(PX(10, 8) == PA1Q_STAGE_FB, "glyph row 0 ink spread past bit 0");
+    check(PX(22, 8) == PA1Q_STAGE_FB, "glyph row 0 has bit-reversed ink");
+    check(PX(22, 10) == 0xffffffffu && PX(23, 11) == 0xffffffffu,
+          "glyph row 1 bit 7 did not land at the right");
+    check(PX(8, 10) == PA1Q_STAGE_FB, "glyph row 1 is row-reversed");
+    // Second text line starts at y = 8 + 16*2 + 4 = 44. Byte 0xc3 as a
+    // signed char must select glyph 195 (bits 0..3 set), not a negative row.
+    check(PX(8, 44) == 0xffffffffu && PX(15, 44) == 0xffffffffu,
+          "the 0xc3 glyph did not draw at line 2");
+    check(PX(16, 44) == PA1Q_STAGE_FB, "the 0xc3 glyph drew bit 4");
+#undef PX
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    // B: 2 bits x 4 px. 0xc3: 4 bits x 16 rows x 4 px.
+    check(ink_count == 8 + 256, "the glyph-position ink count is not exact");
+    check(canary_intact(&f), "the glyph-position redraw ran past the frame");
+    free(f.base);
+}
+
+// A font that is not 8x16: glyph offset and advance follow its own height
+// and width, not constants.
+static void test_small_font(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    unsigned int row;
+    const uint32_t *px;
+
+    memset(&s, 0, sizeof s);
+    memset(glyphs, 0, sizeof glyphs);
+    for (row = 0; row < 8; row++) {
+        glyphs['A' * 8 + row] = 0xff;
+    }
+    font.present = 1;
+    font.width = 4;
+    font.height = 8;
+    font.data = glyphs;
+    check(frame_init(&f, 256, 64) == 0, "allocate the small-font frame");
+    pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+    add(&s, "AA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 64 + 15] == 0xffffffffu, "the 4-wide glyph ended early");
+    check(px[8 * 64 + 16] == 0xffffffffu, "the second 4-wide glyph is misplaced");
+    check(px[23 * 64 + 8] == 0xffffffffu, "the 8-high glyph ran past row 7");
+    check(px[24 * 64 + 8] == PA1Q_STAGE_FB, "the 8-high glyph drew a 9th row");
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 2 * 4 * 8 * 4, "the small-font ink count is not exact");
+    check(canary_intact(&f), "the small-font redraw ran past the frame");
+    free(f.base);
+}
+
+// Every font guard (not only width 32) draws colour only.
+static void test_font_guards(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    int variant;
+
+    for (variant = 0; variant < 5; variant++) {
+        memset(&s, 0, sizeof s);
+        make_font(&font);
+        switch (variant) {
+        case 0: font.width = 9; break;
+        case 1: font.width = 31; break;
+        case 2: font.width = 0; break;
+        case 3: font.height = 0; break;
+        default: font.data = 0; break;   // present = 1, no data
+        }
+        check(frame_init(&f, 256, 64) == 0, "allocate a font-guard frame");
+        pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+        add(&s, "AAAA");
+        s.bar = PA1Q_STAGE_FB;
+        pa1q_screen_redraw(&s);
+        check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+        check(ink_count == 0, "a refused font guard drew text");
+        check(canary_intact(&f), "a font-guard redraw ran past the frame");
+        free(f.base);
+    }
+}
+
+// Clip edges: a glyph that ends exactly at the row width draws, and a
+// glyph cut by the frame bottom keeps the rows that fit.
+static void test_clip_edges(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    // Two glyphs: x = 8 and 24, each 16 px wide; a 160-byte pitch is
+    // exactly 40 words, so the second glyph ends flush with the row.
+    check(frame_init(&f, 160, 64) == 0, "allocate the exact-fit frame");
+    pa1q_screen_begin(&s, f.base, 160, 64, 1, &font);
+    add(&s, "AA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 2 * 8 * 16 * 4, "an exact-fit glyph was dropped");
+    check(canary_intact(&f), "the exact-fit redraw ran past the frame");
+    free(f.base);
+
+    // Height 20: the first line starts at y = 8 and each glyph row is 2 px,
+    // so 6 of 16 glyph rows fit. Dropping the whole line gives 0, not 192.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 20) == 0, "allocate the partial-line frame");
+    pa1q_screen_begin(&s, f.base, 256, 20, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 6 * 8 * 4, "a bottom-clipped glyph lost its fitting rows");
+    check(canary_intact(&f), "the partial-line redraw ran past the frame");
+    free(f.base);
+}
+
+// A line longer than the column buffer truncates at COLS-1 with a NUL.
+static void test_long_line(void)
+{
+    struct pa1q_screen s;
+    char big[201];
+
+    memset(&s, 0, sizeof s);
+    memset(big, 'A', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    add(&s, "%s", big);
+    check(s.count == 1, "a long line was not stored as one line");
+    check(strlen(s.lines[0]) == PA1Q_SCREEN_COLS - 1,
+          "a long line was not truncated to the column count");
+    check(s.lines[0][PA1Q_SCREEN_COLS - 1] == 0,
+          "a long line is not NUL-terminated inside its buffer");
+}
+
+// A pitch that is not a multiple of 4 cannot be drawn as uint32 rows:
+// the redraw is a no-op, the frame bytes untouched.
+static void test_unaligned_pitch(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    size_t index;
+    int untouched = 1;
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 4351, 64) == 0, "allocate the unaligned-pitch frame");
+    pa1q_screen_begin(&s, f.base, 4351, 64, 1, &font);
+    add(&s, "must not draw");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    for (index = 0; index < f.frame_bytes; index++) {
+        if (f.base[index] != FRAME_BYTE) {
+            untouched = 0;
+        }
+    }
+    check(untouched, "an unaligned pitch was drawn into");
+    check(canary_intact(&f), "the unaligned-pitch redraw ran past the frame");
     free(f.base);
 }
 
@@ -285,11 +505,17 @@ int main(void)
     test_no_font();
     test_wide_font();
     test_count_clamp();
+    test_glyph_position();
+    test_small_font();
+    test_font_guards();
+    test_clip_edges();
+    test_long_line();
+    test_unaligned_pitch();
 
     if (failures) {
         fprintf(stderr, "screen: %d failure(s)\n", failures);
         return 1;
     }
-    printf("screen: pass (panel 1080x2340, short frames, log cap, no map, wide font, count clamp)\n");
+    printf("screen: pass (panel exact ink, short frames, log cap, no map, wide font, count clamp, glyph pos, small font, guards, clip, long line, unaligned pitch)\n");
     return 0;
 }

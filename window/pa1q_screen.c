@@ -69,7 +69,10 @@ void pa1q_screen_redraw(struct pa1q_screen *s)
     uint32_t *pixels;
     uint32_t ink;
 
-    if (!s->fb || !s->row_bytes || !s->height) {
+    // Rows are cast to uint32_t *: a pitch that is not a whole number of
+    // words would misalign every row after the first (UB here, a fault on
+    // ARM), so an unaligned pitch draws nothing at all.
+    if (!s->fb || !s->row_bytes || !s->height || (s->row_bytes & 3ul) != 0) {
         return;
     }
     // Fill the whole frame, not just a strip: a full-screen colour change is

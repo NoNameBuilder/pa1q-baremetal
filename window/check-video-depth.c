@@ -28,24 +28,36 @@ static void base_request(struct pa1q_video_request *request)
     request->height = PA1Q_PANEL_HEIGHT;
 }
 
+// Every field, not only base/bytes: a refusal that leaves width, height,
+// row_bytes or depth stale would hand XNU a frame the check never cleared.
+#define FRAME_EMPTY(v)                                                        \
+    ((v).base == 0 && (v).bytes == 0 && (v).row_bytes == 0 &&                 \
+     (v).width == 0 && (v).height == 0 && (v).depth == 0)
+
 int main(void)
 {
     struct pa1q_video_request request;
     struct pa1q_video video;
     uint64_t frame_bytes = (uint64_t)PA1Q_PANEL_WIDTH * PA1Q_PANEL_HEIGHT * 4;
+    // 288 is 32 with XNU's packed rotate byte set (1 << 8): Video[5] is
+    // packed by XNU, so a masked low-byte check would store 288 and read
+    // back a rotated/scaled mode. 131104 is 32 with the scale byte set.
+    static const uint64_t bad_depths[] = {16, 24, 33, 255, 288, 131104};
+    uint32_t index;
 
     // The renderer writes 32-bit pixels and the frame size is width * 4, so
     // any other depth is a geometry the fill does not write. Zero is the
     // default, not a depth.
-    base_request(&request);
-    request.depth = 24;
-    // Poison first: an uninitialised frame could read as already-empty on a
-    // fresh stack even if the refused setup never cleared it.
-    memset(&video, 0xa5, sizeof(video));
-    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
-          "a 24-bit depth is refused");
-    CHECK(video.base == 0 && video.bytes == 0 && video.depth == 0,
-          "a refused depth leaves the frame empty");
+    for (index = 0; index < sizeof(bad_depths) / sizeof(bad_depths[0]); index++) {
+        base_request(&request);
+        request.depth = bad_depths[index];
+        // Poison first: an uninitialised frame could read as already-empty
+        // on a fresh stack even if the refused setup never cleared it.
+        memset(&video, 0xa5, sizeof(video));
+        CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+              "a non-32 depth is refused");
+        CHECK(FRAME_EMPTY(video), "a refused depth leaves the frame fully empty");
+    }
 
     request.depth = 0;
     CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
@@ -65,10 +77,10 @@ int main(void)
     CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
           "a frame ending at the top of the address space is accepted");
     request.address++;
+    memset(&video, 0xa5, sizeof(video));
     CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
           "a frame wrapping the address space is refused");
-    CHECK(video.base == 0 && video.bytes == 0,
-          "a wrapping frame is left empty");
+    CHECK(FRAME_EMPTY(video), "a wrapping frame is left fully empty");
 
     if (failures) {
         printf("video-depth: %d failure(s)\n", failures);
