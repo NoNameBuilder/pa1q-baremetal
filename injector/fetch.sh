@@ -188,11 +188,20 @@ if [ "$status" -ne 0 ]; then
     rm -f "$raw" "$out.hex"
     exit 1
 fi
-sed -n "$extract" <"$raw" >"$out.hex"
+# A failed extraction must not exit past the cleanup under set -e and
+# leave the partial hex and raw device output readable as evidence.
+if ! sed -n "$extract" <"$raw" >"$out.hex"; then
+    echo "fetch: could not extract the peek lines from the device output" >&2
+    show_device_tail
+    rm -f "$raw" "$out.hex"
+    exit 1
+fi
 
 want=$((total * 2))
-# count hex digits only: one newline per 32-byte line is not payload
-got=$(tr -d '\n' <"$out.hex" | wc -c | tr -d ' ')
+# Count hex digits only (one newline per 32-byte line is not payload).
+# awk alone, no pipeline: a first-stage tr failure was masked by wc and
+# could count a truncated stream as complete.
+got=$(awk '{ n += length($0) } END { print n + 0 }' "$out.hex")
 if [ "$got" -ne "$want" ]; then
     echo "fetch: read $((got / 2)) of $total bytes; the region is not fully mapped" >&2
     show_device_tail

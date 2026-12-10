@@ -38,7 +38,14 @@ u32() {
     od -An -tu4 -j "$1" -N4 "$file" | tr -d ' \n'
 }
 
-magic=$(printf '%08x' "$(u32 0)")
+# od failing here leaves an empty field and printf would render '' as
+# 00000000, misreporting a read failure as a wrong magic: validate the raw
+# read first, same as the header fields below.
+magic_raw=$(u32 0)
+case "$magic_raw" in
+''|*[!0-9]*) echo "panic-log: cannot read header fields of $file" >&2; exit 2 ;;
+esac
+magic=$(printf '%08x' "$magic_raw")
 # 43474244 is "DBGC": Linux pstore init overwrites the first 12 bytes of the
 # ramoops pmsg zone with its persistent_ram_buffer header (sig/start/size)
 # when it zaps the zone on reboot, which replaces this magic and the version
