@@ -35,15 +35,15 @@ strip=${STRIP:-llvm-strip}
 "$ld" -T "$here/../stub/blob.ld" -e pa1q_handoff -o "$here/stub.elf" "$here/stub.o"
 "$objcopy" -O binary --only-section=.stub "$here/stub.elf" "$here/stub.bin"
 
-# A `bl` with offset 0 is the signature of an unresolved relocation: it
-# branches to itself. An empty blob would pass every later check, so it is a
-# failure too.
+# A `bl` or `b` with offset 0 is the signature of an unresolved relocation:
+# it branches to itself (the stub's clean calls are `b`). An empty blob would
+# pass every later check, so it is a failure too.
 if [ ! -s "$here/stub.bin" ]; then
     echo "build.sh: the stub blob is empty" >&2
     exit 1
 fi
-if od -An -tx4 -v "$here/stub.bin" | grep -qw 94000000; then
-    echo "build.sh: the stub has an unresolved bl (offset 0)" >&2
+if od -An -tx4 -v "$here/stub.bin" | grep -qwE '94000000|14000000'; then
+    echo "build.sh: the stub has an unresolved branch (offset 0)" >&2
     exit 1
 fi
 
