@@ -31,6 +31,12 @@ src=${1:?usage: patch-image.sh IMAGE OUT}
 dst=${2:?usage: patch-image.sh IMAGE OUT}
 
 [ -f "$src" ] || { echo "patch-image: missing $src" >&2; exit 1; }
+# cp onto itself truncates the source first: the phone image must never be
+# the output, whatever the paths resolve to.
+if [ "$dst" -ef "$src" ]; then
+    echo "patch-image: $dst is the input image; refusing to patch it in place" >&2
+    exit 1
+fi
 cp "$src" "$dst"
 
 bytes_at()
