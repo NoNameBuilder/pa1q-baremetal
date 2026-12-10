@@ -1410,7 +1410,8 @@ static void release_reservations(void)
 static int reserve_window(uint64_t candidate, uint64_t need)
 {
     // One claim, one pageblock-aligned range. The stub page is the last page of
-    // the claim, and the stack comes from alloc_pages() later. A second range
+    // the claim, and the stack is allocated before the search and excluded
+    // from it. A second range
     // below the window used to force the whole pageblock below it to be clean,
     // which rejected a bank that starts exactly at the window base.
     return reserve_range(candidate, candidate + need);
@@ -1749,8 +1750,11 @@ static int __init pa1q_handoff_init(void)
     int disable_wdt = 0;
     long wdt_rc = 0;
     // MPIDR marked running in the ADT; rechecked at the one-CPU point below
-    // (see the recheck there for why that closes the migration hole).
+    // (see the recheck there for why that closes the migration hole). The
+    // flag is separate because MPIDR 0 is a real boot core (cpu0): using
+    // boot_mpidr == 0 as "unset" would skip the recheck exactly there.
     uint64_t boot_mpidr = 0;
+    int boot_mpidr_set = 0;
     int hotplug_off = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
@@ -2185,6 +2189,7 @@ static int __init pa1q_handoff_init(void)
         __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
         boot_cpu = pa1q_adt_set_boot_cpu(adt, adt_len, mpidr);
         boot_mpidr = mpidr;
+        boot_mpidr_set = 1;
         if (boot_cpu < 0) {
             pr_err("pa1q: the device tree names no cpu\n");
             status = -EINVAL;
@@ -2503,6 +2508,23 @@ static int __init pa1q_handoff_init(void)
         // harness it is plain RAM: keep XNU's window off it either way.
         (void)exclude_range(pram_start, pram_bytes, "pram");
         (void)exclude_range(fb_pa, fb_bytes, "framebuffer");
+        // Allocate the stub's stack before the search and exclude it too:
+        // only [base, base + need) is reserved from Linux, the advertised
+        // tail stays allocatable, and a stack allocated after the search
+        // could land there and be overwritten by XNU's first stack use
+        // (refusing then made dry runs flaky on placement luck alone).
+        // The guard after the layout stays as the backstop for a full
+        // exclusion list.
+        stack_order = get_order(PA1Q_STACK_BYTES);
+        stack_page = alloc_pages(GFP_KERNEL, stack_order);
+        if (!stack_page) {
+            pr_err("pa1q: cannot allocate the stub's stack\n");
+            status = -ENOMEM;
+            goto out;
+        }
+        stack_pa = page_to_phys(stack_page);
+        stack_top = stack_pa + PA1Q_STACK_BYTES;
+        (void)exclude_range(stack_pa, PA1Q_STACK_BYTES, "stub stack");
         status = place_window(used, size, start, end, &base, &size);
         if (status) {
             pr_err("pa1q: no %llu-byte claim for a %llu-byte window in %llx..%llx (%d)\n",
@@ -2525,21 +2547,11 @@ static int __init pa1q_handoff_init(void)
                    (unsigned long long)size);
     }
 
-    // The stub's stack is ordinary RAM. The stub never touches SP and XNU
-    // installs its own early stack, so alloc_pages() is enough, and the window
-    // claim stays one pageblock-aligned range.
-    stack_order = get_order(PA1Q_STACK_BYTES);
-    stack_page = alloc_pages(GFP_KERNEL, stack_order);
-    if (!stack_page) {
-        pr_err("pa1q: cannot allocate the stub's stack\n");
-        status = -ENOMEM;
-        goto out;
-    }
-    stack_pa = page_to_phys(stack_page);
-    stack_top = stack_pa + PA1Q_STACK_BYTES;
-    // Only [base, base + need) is reserved from Linux; the rest of the window
-    // is advertised to XNU but stays allocatable. A stack page there would be
-    // handed to XNU as free memory and overwritten by its first stack use.
+    // The stub's stack was allocated before the window search above and
+    // excluded from it. The stub never touches SP and XNU installs its own
+    // early stack, so alloc_pages() is enough, and the window claim stays
+    // one pageblock-aligned range. This guard is the backstop for a full
+    // exclusion list: refuse rather than hand XNU a window over its stack.
     if (stack_pa < base + size && base < stack_pa + PA1Q_STACK_BYTES) {
         pr_err("pa1q: the stub's stack %llx landed in the window %llx+%llu\n",
                (unsigned long long)stack_pa, (unsigned long long)base,
@@ -2851,7 +2863,7 @@ static int __init pa1q_handoff_init(void)
         uint64_t now;
 
         __asm__ volatile("mrs %0, mpidr_el1" : "=r"(now));
-        if (boot_mpidr && now != boot_mpidr) {
+        if (boot_mpidr_set && now != boot_mpidr) {
             pr_err("pa1q: boot cpu moved since the ADT was marked (marked %llx, running %llx); refusing\n",
                    (unsigned long long)boot_mpidr, (unsigned long long)now);
             status = -EBUSY;
