@@ -11,6 +11,9 @@
 # The tree is copied into KERNEL_DIR/Module.symvers because that is where
 # modpost reads it; nothing else in the kernel tree is written.
 #
+# CC/LD/OBJCOPY/XXD/STRIP default to aarch64-linux-android26-clang, ld.lld,
+# llvm-objcopy, xxd and llvm-strip.
+#
 # Outputs: pa1q_el1.ko (the EL1 probe), pa1q_handoff.ko (the late load),
 # pa1qload (the probe's loader) and pa1qgo (the handoff's loader).
 set -eu
