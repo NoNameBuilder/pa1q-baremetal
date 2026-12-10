@@ -54,13 +54,13 @@ static int __init pa1q_el1_init(void)
 	kln = (kln_t)kp.addr;
 	unregister_kprobe(&kp);
 
+	if (!kln)
+		return -EINVAL;
 	pr_info("pa1q: EL1 alive, kallsyms_lookup_name=%px\n", kln);
 	pr_info("pa1q: sizeof(struct module)=%zu state=%zu name=%zu init=%zu exit=%zu\n",
 		sizeof(struct module), offsetof(struct module, state),
 		offsetof(struct module, name), offsetof(struct module, init),
 		offsetof(struct module, exit));
-	if (!kln)
-		return -EINVAL;
 
 	show_symbol("linux_banner");
 	show_symbol("init_uts_ns");
