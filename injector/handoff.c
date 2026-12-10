@@ -15,6 +15,9 @@
  * default) does every check -- including the allocation of the memory it would
  * overwrite -- and then gives the memory back: it proves the inputs, the
  * addresses and the availability of the range without touching live RAM.
+ * Dry probes keep pageblock migratetypes intact (CMA probes only over
+ * all-CMA ranges, MOVABLE probes only over all-MOVABLE ones; see
+ * reserve_range).
  *
  * The loader passes its buffers as user pointers. init_module runs in the
  * loader's context, so copy_from_user is the reader; the buffers must stay
@@ -900,7 +903,8 @@ static void resolve_ramoops(void)
     }
     rmem = of_reserved_mem_lookup(node);
     of_node_put(node);
-    if (!rmem || rmem->base == 0 || rmem->size <= PA1Q_PAGE) {
+    if (!rmem || rmem->base == 0 || rmem->size <= PA1Q_PAGE ||
+        rmem->base > ~0ull - PA1Q_PAGE) {
         ramoops_unusable = 1;
         pr_info("pa1q: ramoops node present but unusable\n");
         return;
@@ -1204,6 +1208,19 @@ static int range_all_cma(uint64_t start, uint64_t end)
     return 1;
 }
 
+static int range_all_movable(uint64_t start, uint64_t end)
+{
+    unsigned long pfn = start >> PAGE_SHIFT;
+    unsigned long last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+    for (; pfn < last; pfn = pageblock_end_pfn(pfn)) {
+        if (!pfn_valid(pfn) || get_pageblock_migratetype(pfn_to_page(pfn)) != MIGRATE_MOVABLE) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // Why would has_unmovable_pages() stop in this range? The first page that is
 // neither free nor movable is the one alloc_contig_range() cannot migrate, and
 // its reason says which kind of pinning is in the way.
@@ -1327,12 +1344,23 @@ static int reserve_range(uint64_t start, uint64_t end)
     }
     if (range_all_cma(start, end)) {
         // Every pageblock in the range is CMA, so asking for CMA is safe even
-        // in a dry run: undo_isolate_page_range() puts them back as CMA, which
-        // is where they were. CMA is also the pool built for large contiguous
-        // allocations, and on a fragmented boot it is usually the only one with
-        // a free ~20 MB run left.
+        // in a dry run: alloc_contig_range() stamps the requested type on
+        // the blocks (undo_isolate_page_range on failure, free_contig_range
+        // leaving it on success), and CMA is what they already are. CMA is
+        // also the pool built for large contiguous allocations, and on a
+        // fragmented boot it is usually the only one with a free ~20 MB run
+        // left.
         cma_probes++;
         status = alloc_contig_range(first, last, MIGRATE_CMA, GFP_KERNEL);
+    } else if (!go && !range_all_movable(start, end)) {
+        // alloc_contig_range() stamps its migratetype on the pageblocks it
+        // touches and nothing stamps it back: free_contig_range() is a
+        // plain per-page free in this tree. A dry run that probed a mixed
+        // range as MOVABLE would permanently convert its CMA/UNMOVABLE
+        // blocks, breaking later CMA users on a phone that keeps running.
+        // Probe only all-MOVABLE ranges dry; a wet run keeps the MOVABLE
+        // attempt below because Linux is about to be replaced.
+        return -EBUSY;
     } else {
         status = alloc_contig_range(first, last, MIGRATE_MOVABLE, GFP_KERNEL);
         if (status && go && range_overlaps_cma(start, end)) {
@@ -1420,6 +1448,15 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
         for (index = 0; index < reserved_count; index++) {
             uint64_t at = reserved_ranges[index].start;
 
+            // A reserved range containing the base is not capped by the
+            // start test below (its start is at or below the base): refuse
+            // the forced window outright. Reusable regions count here --
+            // their pages are allocator-owned, so alloc_contig_range()
+            // would succeed over them while another owner may still hold
+            // the bytes.
+            if (window_force >= at && window_force < reserved_ranges[index].end) {
+                return -ENOMEM;
+            }
             if (at > window_force && at - window_force < forced) {
                 forced = align_down_block(at - window_force);
             }
@@ -1739,11 +1776,15 @@ static int __init pa1q_handoff_init(void)
         // the page that holds the address and index into it.
         // One peek prints its bytes as hex lines; 64 KiB keeps a screen dump
         // to a few dozen module loads without flooding the kernel log.
-        // Compare before adding: skip + n overflows for a huge peek_bytes
-        // and wraps under the cap, so the memremap() below read far past
-        // the one mapped region. skip < PAGE_SIZE, so 65536 - skip is safe.
+        // A larger request is refused, never silently clamped: fetch.sh
+        // chunks to 32 KiB and expects every byte it asked for, so a short
+        // success would read as a short-but-good region. Compare before
+        // adding: skip + n overflows for a huge peek_bytes; skip <
+        // PAGE_SIZE, so 65536 - skip is safe.
         if (n > 65536 - skip) {
-            n = 65536 - skip;
+            pr_err("pa1q: peek of %lu bytes at %lx exceeds the %lu-byte dump limit\n",
+                   n, peek, 65536 - skip);
+            return -EINVAL;
         }
         // The comment above is an invariant, not a hope: every other
         // caller-named range here passes range_is_ram() before it is
