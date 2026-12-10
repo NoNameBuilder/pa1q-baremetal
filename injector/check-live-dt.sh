@@ -6,8 +6,8 @@
 #   ./check-live-dt.sh PHONE.dtb
 #   PA1Q_LIVE_DTB=PHONE.dtb ./check-live-dt.sh
 #
-# Needs dtc. Skips (exit 0) when no tree is named, so it can sit in test-all.sh
-# without one.
+# Needs dtc (DTC overrides it). Skips (exit 0) when no tree is named, so it
+# can sit in test-all.sh without one.
 set -eu
 dtb=${1:-${PA1Q_LIVE_DTB:-}}
 [ -n "$dtb" ] || { echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"; exit 0; }

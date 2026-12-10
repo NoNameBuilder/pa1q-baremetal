@@ -19,7 +19,8 @@
 #   ./test.sh            build, run both, assert the payload's PASS line
 #
 # Needs aarch64-linux-gnu-gcc, aarch64-linux-gnu-ld, aarch64-linux-gnu-objcopy,
-# qemu-system-aarch64 and timeout. Nothing here touches a phone.
+# qemu-system-aarch64 and timeout. CC/LD/OBJCOPY/QEMU override the tool names;
+# OUT names the build directory. Nothing here touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

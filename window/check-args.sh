@@ -8,6 +8,8 @@
 # screen defaults to the bootloader's splash carveout (0xfc800000, 45088768
 # bytes). It asserts every field XNU reads against the structure's offsets and
 # the values the layout promised.
+#
+# CC (defaults to cc) builds the checker; OUT names the build directory.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

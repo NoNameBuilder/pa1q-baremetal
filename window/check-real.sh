@@ -8,6 +8,8 @@
 # last host check before the window is handed to EL1: it proves the image
 # parses, its segments fit, the chosen window misses the firmware's reserved
 # regions, and it prints the addresses the module needs.
+#
+# CC (defaults to cc) builds the checker; OUT names the build directory.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

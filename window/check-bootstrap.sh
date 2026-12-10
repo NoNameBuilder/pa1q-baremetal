@@ -8,6 +8,8 @@
 # screen to the bootloader's splash carveout (0xfc800000, 45088768 bytes). The
 # harness refuses a window the patched kernel would reset on before a console
 # exists, and sweeps every clear 2 MiB window in the map.
+#
+# CC (defaults to cc) builds the checker; OUT names the build directory.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

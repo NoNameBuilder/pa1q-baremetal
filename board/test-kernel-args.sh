@@ -3,6 +3,8 @@
 # board package's own list, not a copy that can drift.
 #
 #   ./test-kernel-args.sh
+#
+# OUT names the work directory (default out/).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
