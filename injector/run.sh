@@ -379,8 +379,11 @@ fi
 # and fatal under set -u), so compare the stripped digits numerically: after
 # leading zeros go, only an eight-digit value can equal that base, and
 # eight digits cannot overflow the arithmetic.
-fb_hex=${fb#0x}
-fb_hex=${fb_hex#0X}
+fb_hex=$fb
+case $fb_hex in
+0x*) fb_hex=${fb#0x} ;;
+0X*) fb_hex=${fb#0X} ;;
+esac
 while [ "${#fb_hex}" -gt 1 ]; do
     case $fb_hex in 0*) fb_hex=${fb_hex#0} ;; *) break ;; esac
 done
@@ -565,9 +568,18 @@ fi
 # The jump powers every other CPU off (loader sysfs writes) and branches into XNU. In the default run the
 # Gunyah watchdog resets the phone about 25 s later, which is what makes the
 # readback possible. If the loader returns instead, the module loaded and did
-# not branch, which is a failed run, not a quiet success.
-if "$adb" shell "$su -c '$jump'"; then
+# not branch, which is a failed run, not a quiet success. adb exits 255 when
+# the jump takes the device off the bus; any other nonzero is the loader (or
+# su) failing while the phone is still alive -- a refusal before the branch.
+# --screen used to exit 0 on those, claiming a jump that never happened.
+jump_status=0
+"$adb" shell "$su -c '$jump'" || jump_status=$?
+if [ "$jump_status" -eq 0 ]; then
     echo "run: the loader returned; the module did not jump" >&2
+    exit 1
+fi
+if [ "$jump_status" -ne 255 ]; then
+    echo "run: the loader failed before the branch (adb exit $jump_status); no jump" >&2
     exit 1
 fi
 

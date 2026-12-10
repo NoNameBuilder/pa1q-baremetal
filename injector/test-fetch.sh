@@ -110,6 +110,28 @@ if "$fetch" --plan 0xa1b80000 0x4000000000000000 >/dev/null 2>&1; then
     echo "fetch: FAIL: a BYTES value past 2^62-1 was accepted" >&2
     exit 1
 fi
+# One prefix only: stripping 0x then 0X accepted 0x0X1000 as 0x1000, reading
+# a different address than the one named.
+if "$fetch" --plan 0x0X1000 4096 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a double-prefixed ADDRESS was accepted" >&2
+    exit 1
+fi
+if "$fetch" --plan 0xa1b80000 0x0X1000 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a double-prefixed BYTES was accepted" >&2
+    exit 1
+fi
+"$fetch" --plan 0XA1B80000 4096 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096" ||
+    { echo "fetch: FAIL: an uppercase 0X ADDRESS was refused or misread" >&2; exit 1; }
+# A validation refusal happens before the fetch: it must still remove the
+# previous run's output, or a stale file reads as this run's evidence.
+printf 'stale\n' >"$work/stale.bin"
+printf 'stale\n' >"$work/stale.bin.hex"
+if ADB=$fake "$fetch" nothex 4096 "$work/stale.bin" >/dev/null 2>&1; then
+    echo "fetch: FAIL: a non-hex ADDRESS was accepted" >&2
+    exit 1
+fi
+[ ! -e "$work/stale.bin" ] && [ ! -e "$work/stale.bin.hex" ] ||
+    { echo "fetch: FAIL: a refused fetch left stale output behind" >&2; exit 1; }
 # A CHUNK past int64 made `[` error (status 2, false here), bypassing the
 # 1..32768 cap and printing a wrapped peek_bytes into the device script. The
 # refusal must be clean: exit 2 and no plan line at all (the old code exited 1

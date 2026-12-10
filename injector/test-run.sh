@@ -90,10 +90,15 @@ su\ -c\ \'sh\ -s\')
     done
     exit 0 ;;
 *--go*)
+    if [ -f "$state/fail_jump" ]; then
+        # A loader refusal before the branch: the phone is still alive and
+        # su propagates the loader's exit code (1), never adb's 255.
+        exit 1
+    fi
     : >"$state/jumped"
-    # The loader does not return on a real jump; a zero exit is the failure the
-    # script must not read as success.
-    exit 1 ;;
+    # adb exits 255 when the jump takes the device off the bus; a zero exit
+    # is the loader returning, which run.sh must not read as success.
+    exit 255 ;;
 esac
 exit 0
 EOF
@@ -160,7 +165,7 @@ make_frame() {
 }
 
 run_case() {
-    name=$1 mode=$2 reboot=$3 expect=$4 want=$5 failpush=${6:-no}
+    name=$1 mode=$2 reboot=$3 expect=$4 want=$5 failpush=${6:-no} failjump=${7:-no}
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
     printf 'boot-a\n' >"$work/state/boot_id"
@@ -169,6 +174,7 @@ run_case() {
     zeros "$work/state/frame_before" "$frame"
     make_frame "$work/state/frame_after" "$mode"
     [ "$failpush" = no ] || : >"$work/state/fail_push"
+    [ "$failjump" = no ] || : >"$work/state/fail_jump"
 
     rc=0
     PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
@@ -267,6 +273,9 @@ run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
 run_case no-reboot painted no fail "did not reboot" || fail=1
 run_case push-fail painted yes fail "cannot push" yes || fail=1
+# A loader refusal before the branch exits 1 through su, not adb's 255: it
+# must fail by name at the jump, never read as a takeover (--screen exited 0).
+run_case jump-fail painted yes fail "before the branch" no yes || fail=1
 run_headless panic valid ok "panic: xnu verifier" || fail=1
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1

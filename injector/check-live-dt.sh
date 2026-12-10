@@ -68,8 +68,27 @@ function cells(v, a,   s) {
     sub(/>$/, "", s)
     return split(trim(s), a, /[ \t]+/)
 }
-function zero(v) { return v == "0" || v == "0x0" || v == "0x00" || v == "0x00000000" }
+function zero(v) { return v ~ /^0[xX]0*$/ || v ~ /^0+$/ }
 function last(path,   a, n) { n = split(path, a, "/"); return a[n] }
+function parent_of(path,   s) { s = path; sub(/\/[^\/]*$/, "", s); return s == "" ? "/" : s }
+function smallnum(v,   t, i, d, c, n) {
+    t = v; n = 0
+    if (t ~ /^0[xX]/) {
+        sub(/^0[xX]/, "", t)
+        for (i = 1; i <= length(t); i++) {
+            d = index("0123456789abcdef", tolower(substr(t, i, 1))) - 1
+            if (d < 0) return -1
+            n = n * 16 + d
+        }
+    } else {
+        for (i = 1; i <= length(t); i++) {
+            d = index("0123456789", substr(t, i, 1)) - 1
+            if (d < 0) return -1
+            n = n * 10 + d
+        }
+    }
+    return n
+}
 BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
         have_model = 0; have_timebase = 0; have_stride = 0 }
 {
@@ -89,8 +108,34 @@ END {
         reg = P[p, "reg"]
         if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
         n = cells(reg, c)
-        if (n < 4 || n % 2 != 0) {
-            print "live-dt: FAIL: " p " reg has " n " cells; want two windows"
+        # Window width from the parent cell counts (a reg is encoded in the
+        # parent #address-cells/#size-cells), falling back to the node, then
+        # the root. A zero address or size window is not a GIC: cell count
+        # alone used to pass an all-zero reg.
+        par = parent_of(p)
+        acv = P[par, "#address-cells"]; if (acv == "") acv = P[p, "#address-cells"]
+        if (acv == "") acv = P["/", "#address-cells"]
+        scv = P[par, "#size-cells"]; if (scv == "") scv = P[p, "#size-cells"]
+        if (scv == "") scv = P["/", "#size-cells"]
+        ac = sc = -1
+        if (acv != "" && cells(acv, av) >= 1) ac = smallnum(av[1])
+        if (scv != "" && cells(scv, sv) >= 1) sc = smallnum(sv[1])
+        if (ac < 1) ac = 2
+        if (sc < 0) sc = 1
+        width = ac + sc
+        badwin = 0
+        if (n < 2 * width || n % width != 0) {
+            badwin = 1
+        } else {
+            for (w = 1; w + width - 1 <= n; w += width) {
+                addr_zero = 1; size_zero = 1
+                for (i = 0; i < ac; i++) if (!zero(c[w + i])) addr_zero = 0
+                for (i = 0; i < sc; i++) if (!zero(c[w + ac + i])) size_zero = 0
+                if (addr_zero || size_zero) badwin = 1
+            }
+        }
+        if (badwin) {
+            print "live-dt: FAIL: " p " reg " reg " has no usable address/size windows"
             fail = 1
         } else {
             print "live-dt: pass: " p " reg " reg
@@ -151,14 +196,31 @@ END {
         fail = 1
     }
 
-    if (P["/cpus", "timebase-frequency"] != "") {
-        have_timebase = 1
-        print "live-dt: pass: /cpus timebase-frequency " P["/cpus", "timebase-frequency"]
+    # Presence is not enough: a zero timebase divides by zero in the module.
+    tb = P["/cpus", "timebase-frequency"]
+    if (tb != "") {
+        tn = cells(tb, tc); tbzero = 1
+        for (i = 1; i <= tn; i++) if (!zero(tc[i])) tbzero = 0
+        if (tn == 0 || tbzero) {
+            print "live-dt: FAIL: /cpus timebase-frequency " tb " is zero"
+            fail = 1
+        } else {
+            have_timebase = 1
+            print "live-dt: pass: /cpus timebase-frequency " tb
+        }
     }
     for (p in timer) {
-        if (P[p, "clock-frequency"] != "") {
-            have_timebase = 1
-            print "live-dt: pass: " p " clock-frequency " P[p, "clock-frequency"]
+        tb = P[p, "clock-frequency"]
+        if (tb != "") {
+            tn = cells(tb, tc); tbzero = 1
+            for (i = 1; i <= tn; i++) if (!zero(tc[i])) tbzero = 0
+            if (tn == 0 || tbzero) {
+                print "live-dt: FAIL: " p " clock-frequency " tb " is zero"
+                fail = 1
+            } else {
+                have_timebase = 1
+                print "live-dt: pass: " p " clock-frequency " tb
+            }
         }
     }
     if (!have_timebase) { print "live-dt: FAIL: no timebase source"; fail = 1 }

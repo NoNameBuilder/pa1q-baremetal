@@ -35,6 +35,10 @@ if [ "$plan" = 1 ]; then
     [ $# -eq 2 ] || usage
 else
     [ $# -eq 3 ] || usage
+    # Remove stale output before every validation below: a refusal must
+    # leave no old file readable as this run's evidence.
+    out=$3
+    rm -f "$out" "$out.hex"
 fi
 
 address=$1
@@ -42,7 +46,8 @@ bytes=$2
 # Strip one optional 0x, then demand digits only: "0x" and "1x2" passed the
 # old character class and died later as a shell arithmetic error instead.
 case $address in
-0x*|0X*) hex=${address#0x}; hex=${hex#0X} ;;
+0x*) hex=${address#0x} ;;
+0X*) hex=${address#0X} ;;
 *) hex=$address ;;
 esac
 case $hex in
@@ -58,7 +63,10 @@ address=0x$hex
 # plain decimals like 70000); ADDRESS above is always hex.
 case $bytes in
 0x*|0X*)
-    bhex=${bytes#0x}; bhex=${bhex#0X}
+    bhex=${bytes#0x}
+    case $bytes in
+    0X*) bhex=${bytes#0X} ;;
+    esac
     case $bhex in
     ''|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
     esac
@@ -132,8 +140,8 @@ if [ "$plan" = 1 ]; then
 fi
 
 out=$3
-# A stale output would be decoded as this run's evidence if the fetch below
-# fails, so remove both the result and the intermediate files first.
+# (Stale output already removed before validation above; repeated here so
+# the fetch proper starts clean even if validation is edited later.)
 rm -f "$out" "$out.hex"
 
 # su is Magisk's. On a freshly booted phone it is not up yet, and every peek
