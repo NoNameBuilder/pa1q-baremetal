@@ -74,6 +74,19 @@ if "$out/virt-dt" --output "$out/beyond.adt" --memory 0x10000000 --dram-size 0x2
 fi
 echo "qemu-load: pass: a panic region past the DRAM top is refused"
 
+# A lone --panic-log-size used to be overwritten with the 1 MiB default, so
+# a size larger than DRAM was silently shrunk instead of refused.
+if "$out/virt-dt" --output "$out/bigpanic.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log-size 0x40000000 2>"$out/bigpanic.log"; then
+    echo "qemu-load: FAIL: a lone oversized --panic-log-size was accepted" >&2
+    exit 1
+fi
+grep -q "too small for the default panic region" "$out/bigpanic.log" || {
+    echo "qemu-load: FAIL: the oversized --panic-log-size gave the wrong refusal" >&2
+    exit 1
+}
+echo "qemu-load: pass: a lone oversized --panic-log-size is refused, not shrunk"
+
 # parse_size refuses a leading space, and --cpus goes through it too: a
 # space-prefixed size used to parse because strtoull skips the space, so a
 # typoed harness argument silently named the same machine by luck instead of

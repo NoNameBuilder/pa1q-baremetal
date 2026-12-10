@@ -153,7 +153,12 @@ int main(int argc, char **argv) {
     // a tree whose pram.reg XNU could not panic into. QEMU's DRAM top is free;
     // keep the last MiB for it.
     if (panic_log == 0) {
-        panic_log_size = 0x100000;
+        // Default the size only when the caller gave none: a lone
+        // --panic-log-size used to be overwritten with 1 MiB, silently
+        // placing the region somewhere the caller did not ask for.
+        if (panic_log_size == 0) {
+            panic_log_size = 0x100000;
+        }
         if (dram_size < panic_log_size) {
             fprintf(stderr, "virt-dt: --dram-size is too small for the default panic region\n");
             return 2;
