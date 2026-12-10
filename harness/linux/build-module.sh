@@ -49,6 +49,9 @@ esac
 
 rm -rf "$scratch"
 mkdir -p "$scratch"
+# Invalidate the previous modules up front: a failed build must not leave
+# a stale pair the gate can still pass on.
+rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
 cp -a "$root/injector" "$root/window" "$root/stub" "$scratch/"
 rm -f "$scratch/injector/"*.o "$scratch/injector/"*.ko "$scratch/injector/"*.mod \
       "$scratch/injector/"*.mod.c "$scratch/injector/"*.cmd \

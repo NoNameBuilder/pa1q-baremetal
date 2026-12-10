@@ -51,8 +51,29 @@ done
 
 git -C "$src" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "build-kernel: $src is not a git tree" >&2; exit 1; }
+# The worktree below is built from HEAD, so uncommitted edits to tracked
+# files would be silently excluded while .config (untracked) is copied in:
+# success would be reported for a kernel that never saw the edits. Refuse
+# dirty tracked files; untracked .config/artifacts stay allowed.
+dirty=$(git -C "$src" status --porcelain --untracked-files=no) ||
+    { echo "build-kernel: cannot read the status of $src" >&2; exit 1; }
+if [ -n "$dirty" ]; then
+    echo "build-kernel: $src has dirty tracked edits; commit or stash them first (the worktree build would exclude them)" >&2
+    printf '%s\n' "$dirty" >&2
+    exit 1
+fi
+
+# arm64 Image magic ("ARM\x64") at offset 56 (0x38), checked before and
+# after the copy: -s alone passed a 1-byte or truncated Image.
+check_image() {
+    magic=$(dd if="$1" bs=1 skip=56 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [ "$magic" = "41524d64" ]
+}
 
 mkdir -p "$out"
+# Invalidate the previous Image up front: a failed build must not leave a
+# stale artifact the gate can still pass on.
+rm -f "$out/Image"
 # The build tree is deleted and recreated below, so it must be provably ours
 # before anything removes it: a build path inside the source tree (OUT=$src)
 # would rm -rf a tracked subdirectory of the phone tree, and an unrelated
@@ -110,7 +131,14 @@ make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
 [ -s "$build/arch/arm64/boot/Image" ] ||
     { echo "build-kernel: make left no Image at $build/arch/arm64/boot/Image" >&2; exit 1; }
+check_image "$build/arch/arm64/boot/Image" ||
+    { echo "build-kernel: $build/arch/arm64/boot/Image is not an arm64 Image (bad magic at offset 56)" >&2; exit 1; }
+src_bytes=$(wc -c < "$build/arch/arm64/boot/Image")
+[ "$src_bytes" -ge 1048576 ] ||
+    { echo "build-kernel: $build/arch/arm64/boot/Image is only $src_bytes bytes; refusing a truncated Image" >&2; exit 1; }
 cp "$build/arch/arm64/boot/Image" "$out/Image"
+[ -s "$out/Image" ] && check_image "$out/Image" ||
+    { echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2; exit 1; }
 
 bytes=$(wc -c < "$out/Image")
 echo "build-kernel: $out/Image ($bytes bytes)"
