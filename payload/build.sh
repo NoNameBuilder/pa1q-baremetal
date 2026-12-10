@@ -19,9 +19,10 @@ out=${OUT:-"$here/out"}
 cc=${CC:-clang}
 ld=${LD:-ld.lld}
 objcopy=${OBJCOPY:-llvm-objcopy}
+hostcc=${HOSTCC:-cc}
 vmaddr=0x100000000
 
-for tool in "$cc" "$ld" "$objcopy"; do
+for tool in "$cc" "$ld" "$objcopy" "$hostcc"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "payload: missing $tool" >&2; exit 1; }
 done
 mkdir -p "$out"
@@ -52,6 +53,6 @@ fi
 
 # mkpayload runs on this host, so the HOST compiler builds it: with the NDK's
 # aarch64 clang as CC that produced an aarch64 binary the host cannot exec.
-"${HOSTCC:-cc}" -O2 -Wall -Wextra -Werror -o "$out/mkpayload" "$here/macho.c"
+"$hostcc" -O2 -Wall -Wextra -Werror -o "$out/mkpayload" "$here/macho.c"
 "$out/mkpayload" "$out/phone.bin" "$out/pa1q-test.macho"
 echo "payload: $(wc -c < "$out/phone.bin") bytes of code, $(wc -c < "$out/pa1q-test.macho") bytes Mach-O"
