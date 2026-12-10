@@ -24,6 +24,20 @@ scratch=$out/module
     { echo "build-module: $build is not prepared; run build-kernel.sh first" >&2; exit 1; }
 [ -x "$ndk/clang" ] || { echo "build-module: missing $ndk/clang" >&2; exit 1; }
 
+# The scratch tree is wiped below, so the prepared kernel tree must not be
+# it (or inside it): KERNEL_BUILD=$OUT/module would delete the tree --
+# Module.symvers included -- before line 45 copies from it.
+if [ "$build" -ef "$scratch" ]; then
+    echo "build-module: KERNEL_BUILD $build is the scratch tree $scratch; refusing to delete the kernel tree" >&2
+    exit 1
+fi
+case $build/ in
+"$scratch"/*)
+    echo "build-module: KERNEL_BUILD $build is inside the scratch tree $scratch; refusing to delete the kernel tree" >&2
+    exit 1
+    ;;
+esac
+
 rm -rf "$scratch"
 mkdir -p "$scratch"
 cp -a "$root/injector" "$root/window" "$root/stub" "$scratch/"

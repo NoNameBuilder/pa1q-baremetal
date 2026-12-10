@@ -43,14 +43,34 @@ git -C "$src" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "build-kernel: $src is not a git tree" >&2; exit 1; }
 
 mkdir -p "$out"
+# The build tree is deleted and recreated below, so it must be provably ours
+# before anything removes it: a build path inside the source tree (OUT=$src)
+# would rm -rf a tracked subdirectory of the phone tree, and an unrelated
+# checkout sitting at the build path must never be deleted for being in the
+# way. OUT is absolutized above; canonicalize both sides before comparing.
+src_abs=$(cd "$src" && pwd)
+out_abs=$(cd "$out" && pwd)
+build_abs=$out_abs/kernel
+case $build_abs/ in
+"$src_abs"/*)
+    echo "build-kernel: build tree $build_abs is inside the source tree $src_abs; refusing to delete it" >&2
+    exit 1
+    ;;
+esac
 if [ -e "$build/.git" ]; then
-    git -C "$src" worktree remove --force "$build" 2>/dev/null || rm -rf "$build"
+    # Only a worktree registered to $src may be removed, and by git itself:
+    # no prune (it would clear unrelated stale registrations) and no rm -rf
+    # fallback (it would delete somebody else's checkout).
+    if git -C "$src" worktree list --porcelain | grep -qx "worktree $build_abs"; then
+        git -C "$src" worktree remove --force "$build" ||
+            { echo "build-kernel: cannot remove the old worktree at $build" >&2; exit 1; }
+    else
+        echo "build-kernel: $build is a checkout that is not a worktree of $src; refusing to delete it" >&2
+        exit 1
+    fi
+elif [ -e "$build" ]; then
+    rm -rf "$build"
 fi
-rm -rf "$build"
-# If the remove above failed and the rm -rf fallback ran instead, the tree is
-# still registered as a worktree of $src; re-adding the same path then fails
-# with "already registered". Prune clears exactly that stale registration.
-git -C "$src" worktree prune
 git -C "$src" worktree add --detach "$build" HEAD
 cp "$src/.config" "$build/.config"
 
