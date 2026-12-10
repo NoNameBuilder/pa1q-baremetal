@@ -51,7 +51,8 @@ if od -An -tx4 -v "$out/stub.bin" | grep -qwE '94000000|14000000'; then
     echo "baremetal: FAIL: the stub blob has an unresolved branch" >&2
     exit 1
 fi
-echo "baremetal: stub blob $(wc -c < "$out/stub.bin") bytes, linked"
+stub_bytes=$(wc -c < "$out/stub.bin")
+echo "baremetal: stub blob $stub_bytes bytes, linked"
 
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.

@@ -66,4 +66,6 @@ rm -f "$out/phone.dump" "$out/phone.hex"
 # aarch64 clang as CC that produced an aarch64 binary the host cannot exec.
 "$hostcc" -O2 -Wall -Wextra -Werror -o "$out/mkpayload" "$here/macho.c"
 "$out/mkpayload" "$out/phone.bin" "$out/pa1q-test.macho"
-echo "payload: $(wc -c < "$out/phone.bin") bytes of code, $(wc -c < "$out/pa1q-test.macho") bytes Mach-O"
+code_bytes=$(wc -c < "$out/phone.bin")
+macho_bytes=$(wc -c < "$out/pa1q-test.macho")
+echo "payload: $code_bytes bytes of code, $macho_bytes bytes Mach-O"

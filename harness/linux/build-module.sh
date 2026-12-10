@@ -50,4 +50,5 @@ PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
 
 cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko"
 cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko"
-echo "build-module: $out/pa1q_handoff.ko ($(wc -c < "$out/pa1q_handoff.ko") bytes)"
+bytes=$(wc -c < "$out/pa1q_handoff.ko")
+echo "build-module: $out/pa1q_handoff.ko ($bytes bytes)"

@@ -84,5 +84,6 @@ done
 "$cc" -static -Os -Wall -Wextra -Werror -s -o "$here/pa1qgo-static" "$here/go.c"
 
 echo "injector: $here/pa1q_el1.ko"
-echo "injector: $here/pa1q_handoff.ko ($(wc -c < "$here/stub.bin") bytes of stub)"
+stub_bytes=$(wc -c < "$here/stub.bin")
+echo "injector: $here/pa1q_handoff.ko ($stub_bytes bytes of stub)"
 echo "injector: $here/pa1qgo"

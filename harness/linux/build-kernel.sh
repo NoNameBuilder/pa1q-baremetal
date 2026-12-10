@@ -71,5 +71,6 @@ make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
 cp "$build/arch/arm64/boot/Image" "$out/Image"
 
-echo "build-kernel: $out/Image ($(wc -c < "$out/Image") bytes)"
+bytes=$(wc -c < "$out/Image")
+echo "build-kernel: $out/Image ($bytes bytes)"
 echo "build-kernel: module tree $build"
