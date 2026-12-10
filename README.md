@@ -183,8 +183,10 @@ reservation so they cannot land inside it.
 `pa1qgo` is the loader. Without `--go` the module does everything except write: it parses, chooses, takes
 the range, prints the addresses, gives the range back, and unloads. That is the rehearsal; the same run
 with `--go` is the jump, and only a reboot comes back. The rehearsal passed on the phone on 2026-11-25
-(window `0xae0c00000` + 256 MiB, entry `0xae1039488`, splash `0xfc800000`, `trust 0+0`, `go=0`); the
-jump itself has not been attempted.
+(window `0xae0c00000` + 256 MiB, entry `0xae1039488`, splash `0xfc800000`, `trust 0+0`, `go=0`). The jump
+has since been attempted on the phone and XNU panics; the panic text has not been captured yet because
+the baseline readback (`injector/fetch.sh`, the module's peek diagnostic) dies on the device before the
+jump, so there is no before/after frame comparison. See `injector/README.md` for the readback path.
 
 The module is built against the phone's own kernel: the `android15-6.6` tree with the phone's `.config`,
 and a `Module.symvers` extracted from the running firmware's `Image.elf`, so every `__versions` CRC is the
@@ -193,12 +195,13 @@ loader compares only `SMP preempt mod_unload modversions aarch64`, which is what
 
 ## Still to come
 
-- **The first real jump.** The kernel is linked (`kernel.macho`, 18,960,768 bytes), the range reservation
+- **The first real jump.** The kernel is linked, the range reservation
   and the layout are proven on the host, the stub is proven under QEMU, and the loader's dry run passes on
-  the phone. The module has not yet entered the payload on the phone.
+  the phone. Phone jumps have been attempted and XNU panics on them; capturing that panic text through
+  the ramoops mailbox (see `injector/README.md`) is the open step.
 - **The display and touch drivers** on the kernel side, which is the first boot's bar (both, not one).
-- **The framebuffer address.** Android owns the panel's scanout. The bar uses the bootloader's
-  continuous-splash region, and the module reads it from the live tree
-  (`/reserved-memory/splash_region`, whose `label` is `cont_splash_region`) because the bootloader adds
-  that node itself; the static firmware only carries the sibling `disp_rdump_region@FC800000` in
-  `xbl_config_a`. `--fb` still forces an address.
+- **The framebuffer address.** Android owns the panel's scanout. Do not paint the bootloader's
+  continuous-splash region (`0xfc800000`): painting it froze the phone on 2026-11-26, and a painted run
+  without an explicitly named framebuffer is now refused. The live route is the scanout buffer itself,
+  named by `scanout/pa1qscan` (`--fb-pid`/`--fb-va`) or forced with `--fb`; `--kick` issues the DPU
+  commit that makes a command-mode panel re-fetch it.
