@@ -46,7 +46,7 @@ those tools exist, and skips it cleanly otherwise.
 A pass looks like:
 
 ```
-qemu-load: pass: reached virtual 0xfffffff0072a1c60 (FAR none), vector 0xfffffff007439000, entry 0x6043d488, used 0x1310000
+qemu-load: pass: virtual 0xfffffff0072b1c60, vector 0xfffffff007449000, entry 0x6044d488, used 0x1360000
 ```
 
 The fault is expected: the fixture has no storage, display or platform I/O, so
@@ -80,7 +80,7 @@ instead: one boot CPU and seven waiting, `arm,armv8` CPUs, no
 tree shape is not what stops the phone.
 
 `WINDOW_BASE`, `WINDOW_SIZE` and `QEMU_MEM` move the window and the guest RAM
-under it. The phone's window is at `0xae0c4000` with a 256 MiB claim, so the
+under it. The phone's window base is at `0xae0c00000` with a 256 MiB claim, so the
 two inputs a boot_args audit names as phone-only can be reproduced directly:
 `WINDOW_BASE=0xae000000 WINDOW_SIZE=0x10000000 QEMU_MEM=4096` reaches BSD.
 
