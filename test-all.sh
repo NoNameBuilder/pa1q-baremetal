@@ -45,7 +45,11 @@ fail=0
 
 "$here/window/test.sh" || fail=1
 "$here/adt/test.sh" || fail=1
-"$here/board/check.sh" || fail=1
+if command -v "${DTC:-dtc}" >/dev/null 2>&1; then
+    "$here/board/check.sh" || fail=1
+else
+    echo "board: skipped (no ${DTC:-dtc})"
+fi
 "$here/board/test-kernel-args.sh" || fail=1
 "$here/injector/test-params.sh" || fail=1
 "$here/injector/test-fetch.sh" || fail=1
