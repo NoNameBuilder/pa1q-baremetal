@@ -205,3 +205,7 @@ loader compares only `SMP preempt mod_unload modversions aarch64`, which is what
   without an explicitly named framebuffer is now refused. The live route is the scanout buffer itself,
   named by `scanout/pa1qscan` (`--fb-pid`/`--fb-va`) or forced with `--fb`; `--kick` issues the DPU
   commit that makes a command-mode panel re-fetch it.
+
+## License
+
+BSD-2-Clause-Patent. See [LICENSE](LICENSE).
