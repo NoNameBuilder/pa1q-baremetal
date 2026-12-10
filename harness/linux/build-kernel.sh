@@ -71,9 +71,6 @@ check_image() {
 }
 
 mkdir -p "$out"
-# Invalidate the previous Image up front: a failed build must not leave a
-# stale artifact the gate can still pass on.
-rm -f "$out/Image"
 # The build tree is deleted and recreated below, so it must be provably ours
 # before anything removes it: a build path inside the source tree (OUT=$src)
 # would rm -rf a tracked subdirectory of the phone tree, and an unrelated
@@ -108,9 +105,23 @@ if [ -e "$build/.git" ]; then
         echo "build-kernel: $build is a checkout that is not a worktree of $src; refusing to delete it" >&2
         exit 1
     fi
+elif [ -L "$build" ]; then
+    # A symlink is removed as a link only; its target is never entered.
+    rm -f "$build"
 elif [ -e "$build" ]; then
-    rm -rf "$build"
+    # A plain directory is provably ours only when empty (a finished
+    # worktree carries .git, handled above). Anything in it predates us:
+    # refuse by name instead of rm -rf'ing somebody else's files.
+    if [ ! -d "$build" ] || [ -n "$(find "$build" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+        echo "build-kernel: $build exists and is neither an empty directory nor a worktree of $src; refusing to delete it" >&2
+        exit 1
+    fi
+    rmdir "$build"
 fi
+# Invalidate the previous Image only after every refusal above: a failed
+# build must not leave a stale artifact the gate can still pass on, but
+# a refused run must not delete the previous Image either.
+rm -f "$out/Image"
 git -C "$src" worktree add --detach "$build" HEAD
 cp "$src/.config" "$build/.config"
 
@@ -137,9 +148,19 @@ src_bytes=$(wc -c < "$build/arch/arm64/boot/Image")
 [ "$src_bytes" -ge 1048576 ] ||
     { echo "build-kernel: $build/arch/arm64/boot/Image is only $src_bytes bytes; refusing a truncated Image" >&2; exit 1; }
 cp "$build/arch/arm64/boot/Image" "$out/Image"
-[ -s "$out/Image" ] && check_image "$out/Image" ||
-    { echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2; exit 1; }
+if ! [ -s "$out/Image" ] || ! check_image "$out/Image"; then
+    echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2
+    rm -f "$out/Image"
+    exit 1
+fi
 
 bytes=$(wc -c < "$out/Image")
+# -s and magic both pass a copy truncated after the magic: the copied
+# size must equal the pre-copy size exactly.
+if [ "$bytes" -ne "$src_bytes" ]; then
+    echo "build-kernel: copied $out/Image is $bytes bytes, expected $src_bytes; refusing a truncated copy" >&2
+    rm -f "$out/Image"
+    exit 1
+fi
 echo "build-kernel: $out/Image ($bytes bytes)"
 echo "build-kernel: module tree $build"

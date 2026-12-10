@@ -25,11 +25,19 @@ case $ndk in
 esac
 scratch=$out/module
 
-[ -f "$build/Module.symvers" ] ||
-    { echo "build-module: $build has no Module.symvers; run build-kernel.sh first" >&2; exit 1; }
-[ -f "$build/include/generated/autoconf.h" ] ||
-    { echo "build-module: $build is not prepared; run build-kernel.sh first" >&2; exit 1; }
-[ -x "$ndk/clang" ] || { echo "build-module: missing $ndk/clang" >&2; exit 1; }
+# -s, not -f: an empty Module.symvers/autoconf.h passed existence and was
+# refused only later, after the scratch wipe below had already run.
+[ -s "$build/Module.symvers" ] ||
+    { echo "build-module: $build has no Module.symvers (missing or empty); run build-kernel.sh first" >&2; exit 1; }
+[ -s "$build/include/generated/autoconf.h" ] ||
+    { echo "build-module: $build is not prepared (autoconf.h missing or empty); run build-kernel.sh first" >&2; exit 1; }
+# Guard the tools the build actually resolves: injector/build.sh takes
+# aarch64-linux-android26-clang/ld.lld/llvm-objcopy/llvm-strip from PATH
+# (this script prepends $ndk) and make LLVM=1 takes the clang suite.
+# Guarding only $ndk/clang let system-PATH substitutes pass silently.
+for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip aarch64-linux-android26-clang; do
+    [ -x "$ndk/$tool" ] || { echo "build-module: missing $ndk/$tool" >&2; exit 1; }
+done
 
 # The scratch tree is wiped below, so the prepared kernel tree must not be
 # it (or inside it): KERNEL_BUILD=$OUT/module would delete the tree --
@@ -47,8 +55,20 @@ case $build_abs/ in
     ;;
 esac
 
+# The scratch wipe is allowed only over a tree this script made (marker
+# written at creation below) or an empty directory: an unrelated tree at
+# the scratch path must never be deleted for being in the way.
+if [ -L "$scratch" ]; then
+    rm -f "$scratch"
+elif [ -e "$scratch" ] && [ ! -f "$scratch/.pa1q-scratch-marker" ]; then
+    if [ ! -d "$scratch" ] || [ -n "$(find "$scratch" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+        echo "build-module: scratch $scratch was not created by this script (no marker) and is not empty; refusing to delete it" >&2
+        exit 1
+    fi
+fi
 rm -rf "$scratch"
 mkdir -p "$scratch"
+printf 'pa1q build-module scratch tree\n' > "$scratch/.pa1q-scratch-marker"
 # Invalidate the previous modules up front: a failed build must not leave
 # a stale pair the gate can still pass on.
 rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
@@ -78,7 +98,25 @@ PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
     { echo "build-module: build left no pa1q_handoff.ko" >&2; exit 1; }
 [ -s "$scratch/injector/pa1q_handoff.full.ko" ] ||
     { echo "build-module: build left no pa1q_handoff.full.ko" >&2; exit 1; }
+handoff_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.ko")
+full_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.full.ko")
 cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko"
 cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko"
+if ! [ -s "$out/pa1q_handoff.ko" ] || ! [ -s "$out/pa1q_handoff.full.ko" ]; then
+    echo "build-module: a copied .ko is missing or empty in $out" >&2
+    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
 bytes=$(wc -c < "$out/pa1q_handoff.ko")
+if [ "$bytes" -ne "$handoff_bytes" ]; then
+    echo "build-module: copied $out/pa1q_handoff.ko is $bytes bytes, expected $handoff_bytes; refusing a truncated copy" >&2
+    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+full_out_bytes=$(wc -c < "$out/pa1q_handoff.full.ko")
+if [ "$full_out_bytes" -ne "$full_bytes" ]; then
+    echo "build-module: copied $out/pa1q_handoff.full.ko is $full_out_bytes bytes, expected $full_bytes; refusing a truncated copy" >&2
+    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
 echo "build-module: $out/pa1q_handoff.ko ($bytes bytes)"
