@@ -40,6 +40,15 @@ fail=0
 # need PATTERN COUNT WHAT
 need() {
     n=$(grep -c -F -- "$1" "$out/pa1q-overlay.check.dts" || true)
+    # A grep error (missing decompiled DTS) yields an empty count, and
+    # `[ "" -ne N ]` errors false in the if below -- every need would pass.
+    case $n in
+    ''|*[!0-9]*)
+        echo "FAIL: $3: cannot count '$1' in the decompiled overlay"
+        fail=1
+        return
+        ;;
+    esac
     if [ "$n" -ne "$2" ]; then
         echo "FAIL: $3: want $2 of '$1', found $n"
         fail=1

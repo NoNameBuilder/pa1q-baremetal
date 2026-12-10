@@ -73,5 +73,64 @@ fi
 grep -q "carries the same panel" "$work/firmware.log" ||
     { echo "board-check-test: FAIL: firmware mode did not confirm the panel" >&2; fail=1; }
 
+# A wrong overlay must FAIL the needs, and a 1-arg or 3-arg call is a usage
+# error: the overlay-only pass must never mask either (check.sh argc case).
+# check.sh resolves its overlay next to itself, so drive a scratch copy whose
+# one supply-max-voltage was changed: that need must fail and exit 1.
+mkdir -p "$work/badsoc"
+cp "$here/check.sh" "$work/badsoc/check.sh"
+cp "$here/pa1q-overlay.dts" "$work/badsoc/pa1q-overlay.dts"
+grep -qF 'qcom,supply-max-voltage = <0x10c8e0>' "$work/badsoc/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: overlay fixture lacks the expected rail line" >&2; exit 1; }
+sed -i 's/qcom,supply-max-voltage = <0x10c8e0>/qcom,supply-max-voltage = <0x10c8e1>/' "$work/badsoc/pa1q-overlay.dts"
+rc=0
+OUT="$work/bad-out" "$work/badsoc/check.sh" >"$work/bad.log" 2>&1 || rc=$?
+if [ "$rc" = 0 ] || grep -qF "board: pass" "$work/bad.log"; then
+    echo "board-check-test: FAIL: a wrong overlay printed the overlay-only pass (rc $rc)" >&2
+    fail=1
+fi
+grep -q "FAIL:" "$work/bad.log" ||
+    { echo "board-check-test: FAIL: a wrong overlay reported no FAIL line" >&2; fail=1; }
+
+# One or three arguments are usage errors, never an implicit mode.
+for argc in 1 3; do
+    if [ "$argc" = 1 ]; then
+        set -- "$work/x"
+    else
+        set -- --firmware "$work/x" extra
+    fi
+    rc=0
+    OUT="$work/argc-out" "$here/check.sh" "$@" >"$work/argc.log" 2>&1 || rc=$?
+    if [ "$rc" != 2 ]; then
+        echo "board-check-test: FAIL: $argc-arg call gave rc $rc, not 2" >&2
+        fail=1
+    fi
+done
+
+# A firmware FDT carrying the panel name but wrong geometry must be refused:
+# the width/height/framerate greps in the firmware branch are load-bearing.
+# Build the bad DTB from a DTS with width 0x439 (not 0x438) so the value the
+# branch greps for is genuinely absent, unlike a strings-block byte flip.
+sed 's/qcom,mdss-dsi-panel-width = <0x438>/qcom,mdss-dsi-panel-width = <0x439>/' \
+    "$work/panel.dts" >"$work/panel-bad.dts"
+grep -qF 'qcom,mdss-dsi-panel-width = <0x439>' "$work/panel-bad.dts" ||
+    { echo "board-check-test: FAIL: bad-geometry fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-bad.dtb" "$work/panel-bad.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the bad-geometry DTB fixture" >&2
+    exit 1
+}
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-bad.dtb"
+} >"$work/badgeom.bin"
+rc=0
+OUT="$work/geom-out" "$here/check.sh" --firmware "$work/badgeom.bin" >"$work/geom.log" 2>&1 || rc=$?
+if [ "$rc" = 0 ]; then
+    echo "board-check-test: FAIL: a wrong panel geometry passed the firmware check" >&2
+    fail=1
+fi
+grep -q "FAIL:" "$work/geom.log" ||
+    { echo "board-check-test: FAIL: wrong panel geometry reported no FAIL line" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"

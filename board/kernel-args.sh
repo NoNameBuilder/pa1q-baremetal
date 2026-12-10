@@ -23,6 +23,9 @@ usage() {
 [ $# -eq 1 ] || usage
 file=$1
 [ -f "$file" ] || { echo "kernel-args: no such file: $file" >&2; exit 2; }
+# An existing but unreadable file is the same file error (2), not a malformed
+# array (1): without this the awk failure collapses to rc 1 below.
+[ -r "$file" ] || { echo "kernel-args: cannot read $file" >&2; exit 2; }
 
 # One array, `kernel_args = [ "..." , "..." ]`, possibly wrapped over lines.
 # Values are plain boot args, so a quoted string is the whole grammar.

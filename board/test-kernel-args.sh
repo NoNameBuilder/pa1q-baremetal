@@ -134,5 +134,88 @@ fi
 grep -q "malformed kernel_args array" "$work/unterm.err" ||
     { echo "FAIL: an unterminated value was not refused by name" >&2; fail=1; }
 
+# 12. Argument count is exact: zero or two arguments are usage errors (2),
+#     never a partial read of the first file.
+rc=0; "$tool" >"$work/argc0.out" 2>"$work/argc0.err" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "FAIL: zero arguments gave rc $rc, not 2" >&2; fail=1
+fi
+rc=0; "$tool" "$work/one.toml" "$work/board.toml" >"$work/argc2.out" 2>"$work/argc2.err" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "FAIL: two arguments gave rc $rc, not 2" >&2; fail=1
+fi
+grep -q "usage:" "$work/argc2.err" ||
+    { echo "FAIL: two arguments were not refused by name" >&2; fail=1; }
+
+# 13. An array the file never closes is no array: exit 1, nothing printed,
+#     not the values collected before EOF.
+cat >"$work/unclosed.toml" <<'EOF'
+[payload]
+kernel_args = ["-v", "serial=0"
+EOF
+rc=0; "$tool" "$work/unclosed.toml" >"$work/unclosed.out" 2>"$work/unclosed.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an unclosed array gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/unclosed.out" ]; then
+    echo "FAIL: an unclosed array printed a partial list" >&2; fail=1
+fi
+
+# 14. A present-but-empty [payload] array overrides a valid root array: the
+#     empty list is the refusal, never a fallback to the root values.
+cat >"$work/rootemptypayload.toml" <<'EOF'
+kernel_args = ["wrong"]
+[payload]
+kernel_args = []
+EOF
+rc=0; "$tool" "$work/rootemptypayload.toml" >"$work/rep.out" 2>"$work/rep.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an empty payload array over a root array gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/rep.out" ]; then
+    echo "FAIL: an empty payload array fell back to the root list" >&2; fail=1
+fi
+
+# 15. A kernel_args under a table after [payload] is not concatenated onto
+#     the payload list.
+cat >"$work/payloadother.toml" <<'EOF'
+[payload]
+kernel_args = ["-v"]
+[other]
+kernel_args = ["wrong"]
+EOF
+want='-v'
+got=$("$tool" "$work/payloadother.toml") || { echo "FAIL: payload-then-other file rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: payload-then-other: got '$got'" >&2; fail=1; }
+
+# 16. An unterminated single-quoted literal is malformed like a double-quoted
+#     one: exit 1, nothing on stdout.
+cat >"$work/unterm-literal.toml" <<'EOF'
+[payload]
+kernel_args = ['x]
+EOF
+rc=0; "$tool" "$work/unterm-literal.toml" >"$work/unlit.out" 2>"$work/unlit.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an unterminated literal gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/unlit.out" ]; then
+    echo "FAIL: an unterminated literal printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/unlit.err" ||
+    { echo "FAIL: an unterminated literal was not refused by name" >&2; fail=1; }
+
+# 17. An existing but unreadable file is a file error (2), not rc 1.
+cp "$work/one.toml" "$work/unreadable.toml"
+chmod 000 "$work/unreadable.toml"
+if [ "$(id -u)" != 0 ]; then
+    rc=0; "$tool" "$work/unreadable.toml" >"$work/unread.out" 2>"$work/unread.err" || rc=$?
+    if [ "$rc" != 2 ]; then
+        echo "FAIL: an unreadable file gave rc $rc, not 2" >&2; fail=1
+    fi
+    grep -q "cannot read" "$work/unread.err" ||
+        { echo "FAIL: an unreadable file was not refused by name" >&2; fail=1; }
+fi
+chmod 644 "$work/unreadable.toml"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
