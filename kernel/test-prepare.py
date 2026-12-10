@@ -575,6 +575,16 @@ def main():
         struct.pack_into('<I', zinconc, 232, 0x2500)
         expect_refusal(tmp, 'z-incongruent.macho', zinconc, 'incongruent')
 
+        # A congruent zerofill seal field in the segment's zero-fill tail
+        # (segment filesize shrunk to the field's fileoff): the loader
+        # maps zeros at that VA, but the tool would hash/edit the file
+        # bytes there. File range, not congruence, refuses this one.
+        ztail = bytearray(image)
+        struct.pack_into('<I', ztail, 248, 0x1)
+        struct.pack_into('<Q', ztail, 80, hmac_off)
+        expect_refusal(tmp, 'z-tail.macho', ztail,
+                       'outside its segment file range')
+
         # A regular seal field inside its segment but off its VA offset:
         # incongruent (fileoff 0x2410 vs addr offset 0x2400).
         incongruent = bytearray(image)
@@ -612,6 +622,25 @@ def main():
                'a populated symtab without bootstrap must skip the seal', result)
         expect(open(noboot_path, 'rb').read()[hmac_off:hmac_off + 32] == bytes(32),
                'no seal may be written without the bootstrap symbol', result)
+
+        # No-bootstrap does not skip the kalloc overlap checks: fix_kalloc
+        # has already cleared flag words, so a __kalloc_type aliasing the
+        # hashed text must refuse here too, not exit 0 edited. Same
+        # congruent alias as kov-text, bootstrap name mutated away.
+        nobootkov = bytearray(image)
+        struct.pack_into('<Q', nobootkov, 288, DATA_VA)
+        struct.pack_into('<Q', nobootkov, 296, 0x3000)
+        struct.pack_into('<Q', nobootkov, 304, 0)
+        struct.pack_into('<Q', nobootkov, 312, 0x3000)
+        struct.pack_into('<I', nobootkov, 384, 0x1000)
+        struct.pack_into('<Q', nobootkov, 368, DATA_VA + 0x1000)
+        struct.pack_into('<Q', nobootkov, 448, DATA_VA + (data_off + 0x80))
+        struct.pack_into('<I', nobootkov, 0x1000 + 40, viewflags)
+        struct.pack_into('<I', nobootkov, 0x1000 + 64 + 40, viewflags)
+        at = nobootkov.find(b'_source_corecrypto14_bootstrap')
+        nobootkov[at + len(b'_source_corecrypto14_bootstrap') - 1] = ord('x')
+        expect_refusal(tmp, 'noboot-kov.macho', nobootkov,
+                       '__kalloc_type overlaps the hashed text')
 
         # An undefined bootstrap symbol does not count: has_symbol
         # requires N_SECT, so an N_UNDF entry (kind 0x01) is not evidence

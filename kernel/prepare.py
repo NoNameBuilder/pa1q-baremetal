@@ -132,7 +132,7 @@ class MachO:
                         raise SystemExit(f'{path}: truncated or malformed Mach-O '
                                          f'(duplicate section {segment},{name})')
                     self.sections[(segment, name)] = (addr, size, fileoff, secttype,
-                                                     seg_vmaddr, seg_fileoff)
+                                                     seg_vmaddr, seg_fileoff, seg_filesize)
             elif cmd == LC_SYMTAB:
                 if length < 24:
                     raise SystemExit(f'{path}: truncated or malformed Mach-O '
@@ -159,7 +159,8 @@ class MachO:
                 name = cstr(data, stroff + strx, strsize - strx)
                 self.symbols.setdefault(name, set()).add((value, kind))
 
-    def _check_acted(self, segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff):
+    def _check_acted(self, segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff,
+                     seg_filesize):
         # A crafted fileoff past EOF would slice short in fix_seal and, worse,
         # bytearray slice assignment there would extend the file instead of
         # overwriting. Name it malformed here, where offsets are claimed.
@@ -183,13 +184,22 @@ class MachO:
             raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
                              f'({segment},{name} is incongruent with its segment: '
                              f'addr/file offsets disagree)')
+        # Congruence alone is not enough: a zerofill-typed section in the
+        # segment's zero-fill tail (addr offset >= seg_filesize) is
+        # congruent and inside the file, but the loader maps zeros there,
+        # not the following file bytes this tool would hash or edit.
+        # Acted-on bytes must be segment file bytes, whatever their type.
+        if fileoff < seg_fileoff or fileoff + size > seg_fileoff + seg_filesize:
+            raise SystemExit(f'{self.path}: truncated or malformed Mach-O '
+                             f'({segment},{name} lies outside its segment file range)')
 
     def section(self, segment, name):
         try:
-            addr, size, fileoff, _, seg_vmaddr, seg_fileoff = self.sections[(segment, name)]
+            addr, size, fileoff, _, seg_vmaddr, seg_fileoff, seg_filesize = self.sections[(segment, name)]
         except KeyError:
             raise SystemExit(f'{self.path}: no {segment},{name} section')
-        self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff)
+        self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff,
+                          seg_filesize)
         return addr, size, fileoff
 
     def has_symbol(self, name):
@@ -197,9 +207,10 @@ class MachO:
 
     def text(self):
         """The first __text in __TEXT or __TEXT_EXEC, as fipspost_get_hmac picks it."""
-        for (segment, name), (addr, size, fileoff, _, seg_vmaddr, seg_fileoff) in self.sections.items():
+        for (segment, name), (addr, size, fileoff, _, seg_vmaddr, seg_fileoff, seg_filesize) in self.sections.items():
             if name == '__text' and segment in ('__TEXT', '__TEXT_EXEC'):
-                self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff)
+                self._check_acted(segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff,
+                                  seg_filesize)
                 return addr, size, fileoff
         raise SystemExit(f'{self.path}: no __TEXT,__text')
 
@@ -269,35 +280,16 @@ def fix_kalloc(macho, data, check):
     return total, changed
 
 
-def fix_seal(macho, data, check):
-    """Fill __TEXT,__fips_hmacs with HMAC-SHA256(key=00, __TEXT,__text)."""
-    if not macho.has_symbol('_source_corecrypto14_bootstrap'):
-        # A present-but-empty/absent symtab cannot distinguish "not a source
-        # corecrypto kernel" from "stripped": guessing leaves the placeholder
-        # HMAC in place on an image that needed the seal. A populated symtab
-        # without the symbol is a kernel that genuinely has no bootstrap.
-        if not macho.symtab or macho.symtab[1] == 0:
-            raise SystemExit(f'{macho.path}: no symbol table; cannot tell whether the POST '
-                             'seal is needed (stripped image?)')
-        return None
-    if macho.has_symbol('_static_if_tests_setup'):
-        raise SystemExit(f'{macho.path}: the static_if test initializer is present; its boot-time '
-                         'text patches change the sealed bytes. Use scripts/seal-source-crypto-kernel.py, '
-                         'which models those sites, instead of this tool')
+def check_kalloc_overlaps(macho):
+    """Refuse kalloc sections aliasing the hashed text or the seal field.
+
+    Runs in fix_seal on both paths: fix_kalloc has already cleared flag
+    words by the time fix_seal is called, so a no-bootstrap kernel whose
+    __kalloc_type file interval aliases __text must refuse here rather
+    than exit 0 with the text bytes edited.
+    """
     addr, size, fileoff = macho.text()
     hmac_addr, hmac_size, hmac_off = macho.section('__TEXT', '__fips_hmacs')
-    if hmac_size != 32:
-        raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
-    # Interval overlap, not just the field start: a field beginning 16 bytes
-    # before the text still overwrites the first 16 hashed bytes with digest
-    # computed over the pre-write text.
-    if hmac_off < fileoff + size and fileoff < hmac_off + 32:
-        raise SystemExit('__fips_hmacs overlaps the hashed text')
-    if hmac_addr < addr + size and addr < hmac_addr + 32:
-        raise SystemExit('__fips_hmacs overlaps the hashed text by address')
-    # A view flag word inside the text or on the seal field would be cleared
-    # and then overwritten (or hashed after clearing), so the bytes the
-    # runtime checks would not be the bytes this tool edited.
     for seg_name, sect_name, _, _ in KALLOC_SECTIONS:
         k_addr, k_size, k_off = macho.section(seg_name, sect_name)
         if k_off < fileoff + size and fileoff < k_off + k_size:
@@ -308,6 +300,34 @@ def fix_seal(macho, data, check):
             raise SystemExit(f'{sect_name} overlaps the hashed text by address')
         if k_addr < hmac_addr + 32 and hmac_addr < k_addr + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs by address')
+    return addr, size, fileoff, hmac_addr, hmac_size, hmac_off
+
+def fix_seal(macho, data, check):
+    """Fill __TEXT,__fips_hmacs with HMAC-SHA256(key=00, __TEXT,__text)."""
+    if not macho.has_symbol('_source_corecrypto14_bootstrap'):
+        # A present-but-empty/absent symtab cannot distinguish "not a source
+        # corecrypto kernel" from "stripped": guessing leaves the placeholder
+        # HMAC in place on an image that needed the seal. A populated symtab
+        # without the symbol is a kernel that genuinely has no bootstrap.
+        if not macho.symtab or macho.symtab[1] == 0:
+            raise SystemExit(f'{macho.path}: no symbol table; cannot tell whether the POST '
+                             'seal is needed (stripped image?)')
+        check_kalloc_overlaps(macho)
+        return None
+    if macho.has_symbol('_static_if_tests_setup'):
+        raise SystemExit(f'{macho.path}: the static_if test initializer is present; its boot-time '
+                         'text patches change the sealed bytes. Use scripts/seal-source-crypto-kernel.py, '
+                         'which models those sites, instead of this tool')
+    addr, size, fileoff, hmac_addr, hmac_size, hmac_off = check_kalloc_overlaps(macho)
+    if hmac_size != 32:
+        raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
+    # Interval overlap, not just the field start: a field beginning 16 bytes
+    # before the text still overwrites the first 16 hashed bytes with digest
+    # computed over the pre-write text.
+    if hmac_off < fileoff + size and fileoff < hmac_off + 32:
+        raise SystemExit('__fips_hmacs overlaps the hashed text')
+    if hmac_addr < addr + size and addr < hmac_addr + 32:
+        raise SystemExit('__fips_hmacs overlaps the hashed text by address')
     digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
     stored = bytes(data[hmac_off:hmac_off + 32])
     if not check and stored != digest:
