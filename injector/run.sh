@@ -364,11 +364,12 @@ if [ "$plan" != 1 ] && [ "$headless" != 1 ] && [ "$watch" != 1 ] && [ -z "${FB_P
     exit 2
 fi
 
-# FB is the bootloader splash, which the DPU does not scan; painting it is
-# invisible. Say so rather than let a screen run look like a failed port.
+# The default FB slice (0xa1500000) is not the buffer the panel scans;
+# painting it is invisible. Say so rather than let a screen run look like a
+# failed port.
 # address() accepts bare hex, and $((fb)) on that reads a variable (unset,
 # and fatal under set -u), so compare the stripped digits numerically: after
-# leading zeros go, only an eight-digit value can equal the splash base, and
+# leading zeros go, only an eight-digit value can equal that base, and
 # eight digits cannot overflow the arithmetic.
 fb_hex=${fb#0x}
 fb_hex=${fb_hex#0X}
