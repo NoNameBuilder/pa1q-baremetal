@@ -172,6 +172,29 @@ got = int.from_bytes(data[at + 32:at + 36], 'little')
 if got != 4096:
     print(f'qemu-load: FAIL: nvram-proxy-data length {got}, want 4096', file=sys.stderr)
     sys.exit(1)
+# Content, not just length: rebuild the expected CHRP bank byte for byte
+# (three headers, adler over the tail) so a bank of zeros or garbage at
+# the right length fails here.
+bank = bytearray(4096)
+def hdr(off, size, name):
+    bank[off] = 0x70
+    bank[off + 2:off + 4] = (size // 16).to_bytes(2, 'little')
+    bank[off + 4:off + 4 + len(name)] = name
+    c = sum(bank[off:off + 16])
+    while c > 255:
+        c = (c & 255) + (c >> 8)
+    bank[off + 1] = c
+hdr(0, 32, b'nvram')
+hdr(32, 2064, b'common')
+hdr(2096, 4096 - 2096, b'free')
+a, b = 1, 0
+for byte in bank[20:]:
+    a = (a + byte) % 65521
+    b = (b + a) % 65521
+bank[16:20] = ((b << 16) | a).to_bytes(4, 'little')
+if data[at + 36:at + 36 + 4096] != bytes(bank):
+    print('qemu-load: FAIL: nvram-proxy-data does not hold the CHRP bank headers/adler', file=sys.stderr)
+    sys.exit(1)
 # Exact counts with the NUL terminator: a suffixed identity string
 # ("qemu-entry-fixtureX") still contains the bare text, so only the
 # terminated form pins the exact value.
@@ -654,9 +677,143 @@ if [ "$rc" != 2 ] || ! grep -qxF "load: bad PA1Q_VIDEO" "$out/video-unaligned.lo
 fi
 echo "qemu-load: pass: an unaligned framebuffer base is refused at the parser"
 
+# load.c's own parser and entry guards, one fixture each. parse_size is
+# shared by the window args, PA1Q_VIDEO and BOOT_MPIDR, so each spelling
+# class (leading space/+/-, octal trap, trailing junk, empty, overflow)
+# is refused by name at every consumer; deleting any subclause of the
+# parser used to pass because only the unaligned-video case was pinned.
+probe_dir=$out/loadprobe
+_mpidr_set=
+_video_set=
+expect_load() { # NAME WANT_RC WANT_ERR BASE SIZE
+    _name=$1; _want_rc=$2; _want_err=$3; _base=$4; _size=$5
+    rm -rf "$probe_dir"
+    mkdir -p "$probe_dir"
+    if [ -n "$_mpidr_set" ]; then export BOOT_MPIDR="$_mpidr_val"; else unset BOOT_MPIDR; fi
+    if [ -n "$_video_set" ]; then export PA1Q_VIDEO="$_video_val"; else unset PA1Q_VIDEO; fi
+    _rc=0
+    "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" "$_base" "$_size" \
+        >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+    unset PA1Q_VIDEO BOOT_MPIDR
+    _video_set=
+    _mpidr_set=
+    if [ "$_rc" != "$_want_rc" ]; then
+        echo "qemu-load: FAIL: $_name gave rc=$_rc, want $_want_rc" >&2
+        cat "$out/probe.err" >&2
+        exit 1
+    fi
+    if [ -n "$_want_err" ] && ! grep -qxF -- "$_want_err" "$out/probe.err"; then
+        echo "qemu-load: FAIL: $_name gave the wrong refusal (want: $_want_err)" >&2
+        cat "$out/probe.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: $_name"
+}
+BADWIN="load: bad window base or size"
+for bad_base in " 0x60000000" "-1" "+0x60000000" "010" "0x60000000junk" "" "18446744073709551616"; do
+    expect_load "bad window base [$bad_base]" 2 "$BADWIN" "$bad_base" 0x4000000
+done
+expect_load "bad window size junk" 2 "$BADWIN" 0x60000000 "0x4000000junk"
+expect_load "window size leading space" 2 "$BADWIN" 0x60000000 " 67108864"
+expect_load "0X window base accepted" 0 "" 0X60000000 0x4000000
+BADVID="load: bad PA1Q_VIDEO"
+for bad_video in "0" "0x0" " 0x50000000" "-8" "+8" "010" "0x50000000junk"; do
+    _video_set=1; _video_val=$bad_video
+    expect_load "bad PA1Q_VIDEO [$bad_video]" 2 "$BADVID" 0x60000000 0x4000000
+done
+_video_set=1; _video_val=""
+expect_load "empty PA1Q_VIDEO means unset" 0 "" 0x60000000 0x4000000
+_video_set=1; _video_val="0xfffffffffffff000"
+expect_load "top-of-memory PA1Q_VIDEO refused by setup" 1 "load: the video request is invalid" 0x60000000 0x4000000
+BADMPIDR="load: bad BOOT_MPIDR"
+for bad_mpidr in "junk" " 8" "+8" "010"; do
+    _mpidr_set=1; _mpidr_val=$bad_mpidr
+    expect_load "bad BOOT_MPIDR [$bad_mpidr]" 2 "$BADMPIDR" 0x60000000 0x4000000
+done
+_mpidr_set=1; _mpidr_val=""
+expect_load "empty BOOT_MPIDR means unset" 0 "" 0x60000000 0x4000000
+_mpidr_set=1; _mpidr_val="0x9999"
+expect_load "an unnamed MPIDR falls back to cpu 0" 0 "" 0x60000000 0x4000000
+grep -qxF "load: boot cpu 0 for MPIDR 0x9999" "$out/probe.out" || {
+    echo "qemu-load: FAIL: the fallback MPIDR run did not name cpu 0 for 0x9999" >&2
+    cat "$out/probe.out" >&2
+    exit 1
+}
+
+# Ordering failures: a rejected layout writes nothing, a bad Mach-O is
+# refused by the layout check, and an unwritable output directory fails
+# at the window write by name.
+expect_load "a too-small window is rejected by the layout" 1 "load: the layout rejects the inputs (-7)" 0x60000000 0x1000
+[ ! -e "$probe_dir/window.bin" ] && [ ! -e "$probe_dir/layout.env" ] || {
+    echo "qemu-load: FAIL: a layout-rejected load left outputs behind" >&2
+    exit 1
+}
+_rc=0
+"$out/load" "$out/virt.adt" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: the layout rejects the inputs (-2)" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a non-Mach-O kernel gave rc=$_rc (want 1, layout refusal)" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a non-Mach-O kernel is refused by the layout check"
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir/no-such" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "$probe_dir/no-such/window.bin: No such file or directory" "$out/probe.err"; then
+    echo "qemu-load: FAIL: an unwritable output directory gave rc=$_rc without the perror line" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an unwritable output directory fails at the window write"
+_rc=0
+"$out/load" "$probe_dir/nope" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "$probe_dir/nope: No such file or directory" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a missing kernel gave rc=$_rc without the perror line" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a missing kernel fails by name"
+# argc is refused with the usage line, never a dereference of argv[5].
+for argc_probe in "" "a b c d" "a b c d e f g"; do
+    _rc=0
+    # shellcheck disable=SC2086
+    "$out/load" $argc_probe >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+    if [ "$_rc" != 2 ] || ! grep -qxF "usage: $out/load KERNEL ADT OUTDIR WINDOW_BASE WINDOW_SIZE [CMDLINE]" "$out/probe.err"; then
+        echo "qemu-load: FAIL: load with args [$argc_probe] gave rc=$_rc (want 2, usage)" >&2
+        cat "$out/probe.err" >&2
+        exit 1
+    fi
+done
+echo "qemu-load: pass: load argc is refused with the usage line"
+
 set -a
 . "$out/layout.env"
 set +a
+
+# layout.env arithmetic, exact: the vector must end one page past the
+# symbol, both image ends must span the same byte count, and the two
+# fields no consumer reads must stay deleted.
+case "${VECTOR_SYMBOL:-0}" in
+    0|0x0)
+        echo "qemu-load: FAIL: layout.env has no _ExceptionVectorsBase" >&2
+        exit 1
+        ;;
+esac
+[ $((VECTOR_END - VECTOR_SYMBOL)) -eq 4096 ] || {
+    echo "qemu-load: FAIL: VECTOR_END-VECTOR_SYMBOL is $((VECTOR_END - VECTOR_SYMBOL)), want 4096" >&2
+    exit 1
+}
+[ $((PHYS_END - PHYS_BASE)) -gt 0 ] && [ $((PHYS_END - PHYS_BASE)) -eq $((LINK_END - LINK_BASE)) ] || {
+    echo "qemu-load: FAIL: PHYS_END/LINK_END spans disagree" >&2
+    exit 1
+}
+if grep -q '^TREE_PA=' "$out/layout.env" || grep -q '^DEVICE_TREE=' "$out/layout.env"; then
+    echo "qemu-load: FAIL: layout.env carries the deleted dead fields TREE_PA/DEVICE_TREE" >&2
+    exit 1
+fi
+echo "qemu-load: pass: layout.env vector/image arithmetic is exact, dead fields gone"
 
 # The entry fixture branches to the physical entry the layout produced, with
 # x0 = the physical boot_args pointer, exactly like the injector's stub.
@@ -691,7 +848,14 @@ import os, socket, sys, time
 work, seconds, need, window_base = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4], 0)
 time.sleep(seconds)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect(os.path.join(work, 'mon'))
+for _ in range(100):
+    try:
+        sock.connect(os.path.join(work, 'mon'))
+        break
+    except FileNotFoundError:
+        time.sleep(0.1)
+else:
+    raise
 sock.settimeout(30)
 def command(line):
     sock.sendall((line + '\n').encode())
@@ -861,4 +1025,273 @@ print('qemu-load: %d boot log lines' % len(lines))
 PY
 
 echo "qemu-load: pass: $reach, vector ${vector:-none}, entry $ENTRY_PA, used $USED"
+
+# check-boot.py clauses, driven with synthetic dumps: every needle,
+# forbidden line, region panic, FUNK warning, deliberate-panic channel
+# and video threshold refuses (or passes at its boundary) by name.
+# Before extraction these lived only inside boot.sh's heredoc, reachable
+# solely through a full QEMU boot, so deleting any one passed.
+python3 - "$here/check-boot.py" "$out/checkprobe" <<'PY'
+import array, os, subprocess, sys
+
+checker, root = sys.argv[1], sys.argv[2]
+LINES = [
+    '[    0.000000]: Darwin Kernel Version 23.0.0',
+    "[    0.100000]: didn't extract panic log",
+    '[    0.200000]: corecrypto_kext_start completed successfully',
+    '[    0.300000]: all tests PASSED',
+    '[    0.400000]: FIPSPOST_KEXT benign mention only',
+    '[    0.500000]: bsd_autoconf: calling kminit',
+]
+
+def dump(lines):
+    return ('\n'.join(lines) + '\n').encode('latin1') + b'\0' * 128
+
+def video(bands=0, white=0, total=131072):
+    words = array.array('I', bytes(total))
+    for i in range(bands):
+        words[i] = 0xffff4040
+    for i in range(white):
+        words[i] = 0xffffffff
+    return words.tobytes()
+
+def case(name, want_rc, needle, dump_bytes=None, panic=b'\0' * 4096,
+         video_bytes=None, video_pa='0', nvram=''):
+    work = os.path.join(root, name)
+    os.makedirs(work, exist_ok=True)
+    open(work + '/dump.bin', 'wb').write(dump(LINES) if dump_bytes is None else dump_bytes)
+    open(work + '/panic.bin', 'wb').write(panic)
+    if video_bytes is not None:
+        open(work + '/video.bin', 'wb').write(video_bytes)
+    run = subprocess.run([sys.executable, checker, work, video_pa, nvram],
+                         capture_output=True, text=True)
+    if run.returncode != want_rc or needle not in (run.stdout + run.stderr):
+        print(f'qemu-load: FAIL: check-boot case {name} gave rc={run.returncode} '
+              f'(want {want_rc}) without {needle!r}', file=sys.stderr)
+        print(run.stdout + run.stderr, file=sys.stderr)
+        sys.exit(1)
+    print(f'qemu-load: pass: check-boot case {name}')
+
+case('ok-normal', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached')
+case('no-log', 1, 'no kernel early log in the dump', dump_bytes=b'no timestamps here')
+case('missing-fips', 1, "missing 'all tests PASSED'",
+     dump_bytes=dump([l for l in LINES if 'all tests PASSED' not in l]))
+case('forbidden-panic-line', 1, 'panic(cpu 0): synthetic',
+     dump_bytes=dump(LINES + ['[    0.600000]: panic(cpu 0): synthetic']))
+case('forbidden-assert-line', 1, 'Assertion failed: synthetic',
+     dump_bytes=dump(LINES + ['[    0.600000]: Assertion failed: synthetic']))
+case('forbidden-fipspost', 1, 'FIPSPOST_KEXT FAILED',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT FAILED']))
+case('region-panic', 1, 'a panic is present in the embedded region',
+     panic=b'xx panic(fake_symbol) yy\0')
+case('funk-missing', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l for l in LINES if "didn't extract" not in l]))
+case('deliberate-headless-ok', 0, 'deliberate panic text in the embedded log',
+     panic=b'log NVRAM size is 0 bytes, possibly due to bad config\0',
+     nvram='0')
+case('deliberate-headless-missing', 1, 'did not reach the embedded log', nvram='0')
+case('deliberate-video-11999', 1, 'did not paint the screen (11999 band words)',
+     video_bytes=video(bands=11999), video_pa='0x50000000', nvram='0')
+case('deliberate-video-12000', 0, 'deliberate panic painted the screen (12000 band words)',
+     video_bytes=video(bands=12000), video_pa='0x50000000', nvram='0')
+case('normal-video-low', 1, 'the text console stopped painting',
+     video_bytes=video(white=10), video_pa='0x50000000')
+PY
+
+# boot.sh guards that must fire before the kernel is prepared, so a fake
+# kernel suffices: the one-page stub gate (empty and oversized) and the
+# two ADT_FILE combinations.
+printf '' > "$out/stub0.bin"
+head -c 4097 /dev/zero > "$out/stubbig.bin"
+printf 'fake kernel\n' > "$out/fake.macho"
+expect_boot_refusal() { # NAME WANT_RC WANT_ERR, env assignments already exported
+    _name=$1; _want_rc=$2; _want_err=$3
+    _rc=0
+    OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+    if [ "$_rc" != "$_want_rc" ] || ! grep -qxF -- "$_want_err" "$out/bootprobe.err"; then
+        echo "qemu-load: FAIL: $_name gave rc=$_rc (want $_want_rc: $_want_err)" >&2
+        cat "$out/bootprobe.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: $_name"
+}
+STUB_BIN="$out/stub0.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "empty stub refused" 1 "qemu-boot: FAIL: $out/stub0.bin is 0 bytes, not 1..4096 (one page)"
+STUB_BIN="$out/stubbig.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "oversized stub refused" 1 "qemu-boot: FAIL: $out/stubbig.bin is 4097 bytes, not 1..4096 (one page)"
+ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "NVRAM_SIZE with ADT_FILE refused" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
+ADT_FILE="$out/virt.adt" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "ADT_FILE without PANIC_PA refused" 2 "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE"
+unset STUB_BIN ADT_FILE NVRAM_SIZE PANIC_PA
+
+# The inline ADT cpu-count check: a fixed tree naming a different cpu
+# count than ADT_CPUS fails by name after preparation, before any boot.
+_rc=0
+ADT_FILE="$out/virt.adt" PANIC_PA=0x51000000 ADT_CPUS=8 BOOT_SECONDS=0 \
+    OUT="$out/bootprobe" PA1Q_KERNEL="$kernel" "$here/boot.sh" \
+    >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -q 'qemu-boot: FAIL: the ADT has' "$out/bootprobe.err" \
+        || ! grep -q 'waiting CPUs, want 1 and 7' "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: a cpu-count mismatched ADT_FILE gave rc=$_rc without the count refusal" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a cpu-count mismatched ADT_FILE is refused by name"
+
+# boot.sh end to end under a fake QEMU: the monitor socket serves the
+# dumps the checker expects, so argv, the VIDEO_PA=0 unset of an
+# inherited PA1Q_VIDEO, the deliberate-panic channels and a nonzero
+# QEMU exit are pinned without a guest. Skipped on the self-invoked
+# panic-log run below, which would otherwise recurse through here.
+if [ -z "${PA1Q_QEMU_PROBE_DONE:-}" ]; then
+    cat > "$out/fake-qemu" <<'FAKEEOF'
+#!/usr/bin/env python3
+import array, os, re, socket, sys
+
+argv = sys.argv[1:]
+if os.environ.get('FAKE_QEMU_ARGV'):
+    open(os.environ['FAKE_QEMU_ARGV'], 'w').write('\n'.join(argv) + '\n')
+mon = None
+for i, a in enumerate(argv):
+    if a == '-monitor' and argv[i + 1].startswith('unix:'):
+        mon = argv[i + 1][5:].split(',')[0]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(mon)
+srv.listen(1)
+conn, _ = srv.accept()
+conn.sendall(b'(qemu) ')
+LOG = [
+    '[    0.000000]: Darwin Kernel Version 23.0.0',
+    "[    0.100000]: didn't extract panic log",
+    '[    0.200000]: corecrypto_kext_start completed successfully',
+    '[    0.300000]: all tests PASSED',
+    '[    0.500000]: bsd_autoconf: calling kminit',
+]
+commands = []
+buf = b''
+while True:
+    # Line-buffered: the client can run ahead of us and coalesce several
+    # commands into one recv; treating that blob as one line would match
+    # only the first pmemsave and silently drop the rest.
+    while b'\n' not in buf:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    if b'\n' not in buf:
+        break
+    raw_line, buf = buf.split(b'\n', 1)
+    line = raw_line.decode('latin1').strip()
+    commands.append(line)
+    m = re.match(r'pmemsave\s+\S+\s+(\S+)\s+"([^"]+)"', line)
+    if m:
+        size = int(m.group(1), 0)
+        path = m.group(2)
+        name = os.path.basename(path)
+        if name == 'dump.bin':
+            out = ('\n'.join(LOG) + '\n').encode('latin1')
+            out = out + b'\0' * max(0, size - len(out))
+        elif name == 'video.bin':
+            words = array.array('I', bytes(size))
+            if os.environ.get('FAKE_VIDEO_MODE') == 'bands':
+                for i in range(12000):
+                    words[i] = 0xffff4040
+            else:
+                for i in range(len(words)):
+                    words[i] = 0xff000000
+                for i in range(432000, 434000):
+                    words[i] = 0xffffffff
+            out = words.tobytes()
+        elif name == 'panic.bin':
+            out = bytearray(size)
+            if os.environ.get('FAKE_PANIC_MODE') == 'deliberate':
+                text = b'panic log NVRAM size is 0 bytes, possibly due to bad config\n'
+                out[:len(text)] = text
+            out = bytes(out)
+        else:
+            out = bytes(size)
+        open(path, 'wb').write(out)
+    try:
+        conn.sendall(b'(qemu) ')
+    except BrokenPipeError:
+        pass
+    if line == 'quit':
+        break
+if os.environ.get('FAKE_QEMU_CMDS'):
+    open(os.environ['FAKE_QEMU_CMDS'], 'w').write('\n'.join(commands) + '\n')
+sys.exit(int(os.environ.get('FAKE_QEMU_EXIT', '0')))
+FAKEEOF
+    chmod +x "$out/fake-qemu"
+    expect_fake_boot() { # NAME WANT_RC WANT_NEEDLE(combined stdout+stderr)
+        _name=$1; _want_rc=$2; _needle=$3
+        rm -rf "$out/fakeboot"
+        _rc=0
+        BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+            PA1Q_KERNEL="$kernel" "$here/boot.sh" \
+            >"$out/fakeboot.out" 2>"$out/fakeboot.err" || _rc=$?
+        cat "$out/fakeboot.out" "$out/fakeboot.err" > "$out/fakeboot.all"
+        if [ "$_rc" != "$_want_rc" ] || ! grep -qF -- "$_needle" "$out/fakeboot.all"; then
+            echo "qemu-load: FAIL: fake boot $_name gave rc=$_rc (want $_want_rc: $_needle)" >&2
+            cat "$out/fakeboot.all" >&2
+            exit 1
+        fi
+        echo "qemu-load: pass: fake boot $_name"
+    }
+    export FAKE_QEMU_ARGV="$out/fake-argv.txt" FAKE_QEMU_CMDS="$out/fake-cmds.txt"
+    expect_fake_boot "happy framebuffer boot" 0 "pass: text console painted"
+    for want in "-kernel" "loader,file=$out/fakeboot/boot/window-prefix.bin,addr=0x60000000,force-raw=on" \
+                "loader,file=$out/fakeboot/boot/funk.bin,addr=0x51000000,force-raw=on" \
+                "-m" "1024" "-smp" "8" "-cpu" "cortex-a710"
+    do
+        grep -qxF -- "$want" "$out/fake-argv.txt" || {
+            echo "qemu-load: FAIL: fake QEMU argv lacks exact entry: $want" >&2
+            exit 1
+        }
+    done
+    stub_addr=$(sed -n 's/.*stub\.bin,addr=\([0-9]*\).*/\1/p' "$out/fake-argv.txt")
+    need_val=$(sed -n 's/^NEED=0x\([0-9a-f]*\)$/\1/p' "$out/fakeboot/boot/layout.env")
+    if [ -z "$stub_addr" ] || [ -z "$need_val" ] \
+            || [ "$stub_addr" != $((0x60000000 + 0x$need_val - 0x1000)) ]; then
+        echo "qemu-load: FAIL: fake QEMU stub loader addr '$stub_addr' is not WINDOW_BASE+NEED-0x1000" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: fake QEMU argv pins (kernel, loaders, cpu, mem, smp)"
+    VIDEO_PA=0 PA1Q_VIDEO=0x50000000 expect_fake_boot "VIDEO_PA=0 unsets inherited PA1Q_VIDEO" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    grep -q 'video.bin' "$out/fake-cmds.txt" && {
+        echo "qemu-load: FAIL: a headless fake boot still dumped a video region" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: headless fake boot dumps no video region"
+    VIDEO_PA=0 NVRAM_SIZE=0 FAKE_PANIC_MODE=deliberate \
+        expect_fake_boot "deliberate headless panic" 0 "deliberate panic text in the embedded log"
+    NVRAM_SIZE=0 FAKE_VIDEO_MODE=bands \
+        expect_fake_boot "deliberate painted panic" 0 "deliberate panic painted the screen (12000 band words)"
+    FAKE_QEMU_EXIT=3 expect_fake_boot "qemu failure propagates" 1 "qemu-boot: FAIL: qemu exited 3"
+    unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO
+
+    # The PA1Q_ADT/PA1Q_PANIC_LOG combination is refused by name (rc 2)
+    # before anything boots, and a PA1Q_PANIC_LOG run boots with the
+    # FUNK region the generated tree names.
+    _rc=0
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_ADT="$out/virt.adt" PA1Q_PANIC_LOG=0x51000000 \
+        "$here/test.sh" >"$out/probe-adt.out" 2>"$out/probe-adt.err" || _rc=$?
+    if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_ADT and PA1Q_PANIC_LOG both set; the override tree's pram PA is not PA1Q_PANIC_LOG by construction -- drop one" "$out/probe-adt.err"; then
+        echo "qemu-load: FAIL: PA1Q_ADT+PA1Q_PANIC_LOG gave rc=$_rc without the refusal line" >&2
+        cat "$out/probe-adt.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: PA1Q_ADT+PA1Q_PANIC_LOG refused by name"
+    _rc=0
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_PANIC_LOG=0x51000000 PA1Q_WAIT=${PA1Q_WAIT:-12} \
+        "$here/test.sh" >"$out/probe-panic.out" 2>"$out/probe-panic.err" || _rc=$?
+    if [ "$_rc" != 0 ]; then
+        echo "qemu-load: FAIL: the PA1Q_PANIC_LOG run gave rc=$_rc" >&2
+        tail -20 "$out/probe-panic.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a PA1Q_PANIC_LOG run boots and reads the FUNK warning"
+fi
+
 rm -f "$out/window.bin" "$out/dump.bin" "$out/mon"
+rm -rf "$out/loadprobe" "$out/fakeboot" "$out/bootprobe" "$out/checkprobe"

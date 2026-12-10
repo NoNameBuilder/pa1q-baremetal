@@ -335,7 +335,6 @@ int main(int argc, char **argv) {
     fprintf(file, "NEED=0x%llx\n", (unsigned long long)need);
     fprintf(file, "PHYS_BASE=0x%llx\n", (unsigned long long)layout.phys_base);
     fprintf(file, "ARGS_PA=0x%llx\n", (unsigned long long)layout.args);
-    fprintf(file, "TREE_PA=0x%llx\n", (unsigned long long)layout.tree);
     fprintf(file, "ENTRY_PA=0x%llx\n", (unsigned long long)layout.entry);
     fprintf(file, "LINK_BASE=0x%llx\n", (unsigned long long)layout.link_base);
     fprintf(file, "PHYS_END=0x%llx\n", (unsigned long long)(layout.phys_base + image_bytes));
@@ -344,7 +343,6 @@ int main(int argc, char **argv) {
             (unsigned long long)vector_symbol);
     fprintf(file, "VECTOR_END=0x%llx\n",
             (unsigned long long)(vector_symbol ? vector_symbol + 0x1000 : 0));
-    fprintf(file, "DEVICE_TREE=0x%llx\n", (unsigned long long)layout.device_tree);
     // Always close, even after a failed write: || would skip fclose.
     {
         int written = !ferror(file);

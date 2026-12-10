@@ -107,4 +107,5 @@ Neither the address class nor the 256 MiB size is what stops the phone.
 Above 4 GiB the payload does not start: the stub runs, then the kernel faults
 before it sets VBAR_EL1, so the trace is an undefined-instruction loop at
 `0x200` and the dump has no log. That build cannot start there; the phone's
-window is below 4 GiB, so it stays a harness limit, not a target.
+window base (`0xae0c00000`) is above 4 GiB anyway, so this stays a harness
+limit (the default window sits below 4 GiB), not a target property.
