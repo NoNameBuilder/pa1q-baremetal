@@ -73,9 +73,9 @@ Environment overrides, used to mirror a phone failure without touching the phone
 Qualcomm MMIO has no model on QEMU virt, so the kernel faults before its
 console. The virt tree is what makes the payload boot to BSD.
 
-`adtgen --soc qemu` builds the phone's own node shape with QEMU's addresses
-instead: one boot CPU and seven waiting, `arm,armv8` CPUs, no
-`clock-frequency`, AIC-free GICv3 with `redistributor-stride`, PSCI over SMC.
+`adtgen --soc qemu --cpus 8` builds the phone's own node shape with QEMU's addresses
+instead: one boot CPU and seven waiting, `arm,cortex-a710` CPUs, a per-CPU
+`clock-frequency`, AIC-free GICv3 without `redistributor-stride`, PSCI over SMC.
 `ADT_FILE` boots that tree through `boot.sh`. It reaches BSD, so the phone's
 tree shape is not what stops the phone.
 
