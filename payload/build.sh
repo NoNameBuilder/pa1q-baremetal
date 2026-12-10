@@ -30,8 +30,8 @@ done
 mkdir -p "$out"
 
 "$cc" --target=aarch64-linux-gnu -Wall -Wextra -Werror -c -nostdlib -ffreestanding -fno-pic \
-      -fno-stack-protector -mgeneral-regs-only -o "$out/phone.o" "$here/phone.S"
-"$ld" -Ttext="$vmaddr" -e _start -o "$out/phone.elf" "$out/phone.o"
+      -o "$out/phone.o" "$here/phone.S"
+"$ld" -Ttext="$vmaddr" -o "$out/phone.elf" "$out/phone.o"
 "$objcopy" -O binary "$out/phone.elf" "$out/phone.bin"
 
 if [ ! -s "$out/phone.bin" ]; then
@@ -46,7 +46,7 @@ fi
 od -An -tx4 -v "$out/phone.bin" > "$out/phone.dump" ||
     { echo "payload: FAIL: cannot dump the payload" >&2; exit 1; }
 grep_rc=0
-grep -qwE '14000000|94000000' "$out/phone.dump" || grep_rc=$?
+grep -qE '14000000|94000000' "$out/phone.dump" || grep_rc=$?
 case $grep_rc in
 0)
     echo "payload: FAIL: the payload has an unresolved branch" >&2

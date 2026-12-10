@@ -253,19 +253,20 @@ def fix_kalloc(macho, data, check):
         if size % stride:
             raise SystemExit(f'{name}: {size:#x} bytes is not a whole number of {stride}-byte views')
         views = size // stride
-        if stride != base_stride:
-            # Symbols on only every other view double the inferred stride,
-            # and the per-view flag check below still passes at the even
-            # views it visits -- the odd ones keep KT_DATA_ONLY unseen.
-            # A view-shaped flag word between visited views means the
-            # inference landed on every other real view; refuse instead.
-            for pos in range(base_stride, size, base_stride):
-                if pos % stride == 0 or pos + flag_off + 4 > size:
-                    continue
-                flags = struct.unpack_from('<I', data, fileoff + pos + flag_off)[0]
-                if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2):
-                    raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
-                                     f'a view at +{pos:#x}; symbol coverage is incomplete')
+        # Symbols on only every other view double the inferred stride,
+        # and the per-view flag check below still passes at the even
+        # views it visits -- the odd ones keep KT_DATA_ONLY unseen.
+        # A view-shaped flag word between visited views means the
+        # inference landed on every other real view; refuse instead.
+        # (No stride guard needed: at the base stride every scanned pos
+        # is a visited view and the scan continues past all of them.)
+        for pos in range(base_stride, size, base_stride):
+            if pos % stride == 0 or pos + flag_off + 4 > size:
+                continue
+            flags = struct.unpack_from('<I', data, fileoff + pos + flag_off)[0]
+            if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2):
+                raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
+                                 f'a view at +{pos:#x}; symbol coverage is incomplete')
         for index in range(views):
             off = fileoff + index * stride + flag_off
             flags = struct.unpack_from('<I', data, off)[0]
@@ -330,7 +331,7 @@ def fix_seal(macho, data, check):
         raise SystemExit('__fips_hmacs overlaps the hashed text by address')
     digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
     stored = bytes(data[hmac_off:hmac_off + 32])
-    if not check and stored != digest:
+    if not check:
         data[hmac_off:hmac_off + 32] = digest
     return {
         'code_file_offset': hex(fileoff),
@@ -374,11 +375,9 @@ def main():
         path = args.output or args.kernel
         try:
             with open(path, 'wb') as stream:
-                if stream.write(raw) != len(raw):
-                    raise SystemExit(f'{path}: short write, kernel image is incomplete')
+                stream.write(raw)
         except OSError as exc:
             raise SystemExit(f'{path}: cannot write kernel image ({exc})')
-        report['kernel_sha256'] = hashlib.sha256(raw).hexdigest()
         try:
             with open(path + '.prepare.json', 'w') as stream:
                 json.dump(report, stream, indent=2)

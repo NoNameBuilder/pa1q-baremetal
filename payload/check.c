@@ -128,6 +128,24 @@ int main(int argc, char **argv)
     /* Exactly read+execute (5): initprot is the field the parser reads, and
      * an executable-only or read/write-execute segment must not pass. */
     CHECK(kernel.segments[0].protection == 5, "the segment is read+execute exactly");
+    /* The Mach-O words the layout parser ignores are mkpayload's contract
+     * with every other reader: header flags, segment name (zero padded),
+     * maxprot mirroring initprot, segment flags, and zero padding from the
+     * end of the load commands to the file offset. */
+    CHECK(rd32(image + 0x18) == 0, "the header flags word is zero");
+    CHECK(memcmp(image + 32 + 8, "__TEXT\0\0\0\0\0\0\0\0\0\0", 16) == 0,
+          "the segment name is __TEXT zero padded");
+    CHECK(rd32(image + 32 + 56) == 5, "the segment maxprot is read+execute");
+    CHECK(rd32(image + 32 + 68) == 0, "the segment flags word is zero");
+    {
+        size_t i;
+        int padding_zero = 1;
+
+        for (i = 392; i < 0x4000 && i < image_size; i++) {
+            if (image[i] != 0) { padding_zero = 0; break; }
+        }
+        CHECK(padding_zero, "the header padding to the file offset is zero");
+    }
 
     memset(&params, 0, sizeof(params));
     params.memory_size = PA1Q_DEFAULT_WINDOW;

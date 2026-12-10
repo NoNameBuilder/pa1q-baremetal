@@ -930,6 +930,111 @@ def main():
         expect(struct.unpack_from('<I', fake5, 40)[0] == KT_CHANGED | KT_CHANGED2,
                'real views must still be cleared under the base stride', result)
 
+        # view_count counts only symbol kinds with a section index
+        # (kind & 0xe): kind 0 carries no section and must not inflate the
+        # count, which would halve the inferred stride.
+        class FakeKind:
+            symbols = {'_a': {(0x1000, 2)}, '_b': {(0x1040, 0)},
+                       '_c': {(0x1080, 0x0e)}}
+
+        expect(prepare.view_count(FakeKind(), 0x1000, 0x100) == 2,
+               'kind-0 symbols must not count as views', result)
+
+        # The stride inference only adopts size//count when count divides
+        # size: 191 bytes with 2 symbols must keep the 64-byte base stride
+        # (and refuse by size, naming 64), not adopt a 95-byte stride.
+        class FakeOdd:
+            symbols = {'_a': {(0x1000, 2)}, '_b': {(0x1040, 2)},
+                       '_v0': {(0x2000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 191, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeOdd(), bytearray(2000), False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect('not a whole number of 64-byte views' in raised,
+               'a non-dividing symbol count must keep the base stride', result)
+
+        # A thread-local zerofill section (type 0x12) may sit outside its
+        # segment's file range at parse time, but the acted-on check still
+        # refuses it by that name when the tool goes to edit it. Deleting
+        # 0x12 from the parse exemption refuses earlier, under the parse
+        # message instead. Field offsets: __fips_hmacs addr 216, flags 248.
+        zf = bytearray(image)
+        struct.pack_into('<I', zf, 248, 0x12)
+        struct.pack_into('<Q', zf, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', zf, 232, 0x2500)
+        expect_refusal(tmp, 'zerofill12.macho', zf,
+                       'lies outside its segment file range')
+
+        # An 8-byte unknown load command is the smallest legal length:
+        # length < 8 refuses undersized, and == 8 must still walk.
+        len8 = bytearray(image)
+        struct.pack_into('<I', len8, 16, 4)                 # ncmds
+        struct.pack_into('<I', len8, 20, 488 + 8)           # sizeofcmds
+        struct.pack_into('<II', len8, 520, 0x99, 8)         # unknown cmd
+        p8 = os.path.join(tmp, 'len8.macho')
+        open(p8, 'wb').write(len8)
+        result = run(p8)
+        expect(result.returncode == 0, 'an 8-byte unknown command must be accepted', result)
+
+        # A zero-size section occupies nothing: fileoff 0 and an addr in
+        # its segment must not trip either containment check. __kalloc_var
+        # size at 456, fileoff at 464.
+        zero = bytearray(image)
+        struct.pack_into('<Q', zero, 456, 0)
+        struct.pack_into('<I', zero, 464, 0)
+        zp = os.path.join(tmp, 'zerosize.macho')
+        open(zp, 'wb').write(zero)
+        result = run(zp)
+        expect(result.returncode == 0
+               and '2 kalloc views' in result.stdout,
+               'a zero-size section must be accepted and contribute no views', result)
+
+        # An acted-on field starting exactly at cmds_end (520) is past the
+        # header, not overlapping it: shrink __text to 16 bytes there.
+        # __text addr 136, size 144, fileoff 152.
+        edge = bytearray(image)
+        struct.pack_into('<Q', edge, 136, TEXT_VA - 0x400 + 520)
+        struct.pack_into('<Q', edge, 144, 16)
+        struct.pack_into('<I', edge, 152, 520)
+        ep = os.path.join(tmp, 'edge.macho')
+        open(ep, 'wb').write(edge)
+        result = run(ep)
+        expect(result.returncode == 0,
+               'a field at exactly cmds_end must not refuse as header overlap', result)
+
+        # Symbol name offset exactly at the string-table end refuses:
+        # strx >= strsize, not >. LC_SYMTAB fields at 504..516.
+        symoff, _nsyms, _stroff, strsize = struct.unpack_from('<4I', image, 504)
+        badx = bytearray(image)
+        struct.pack_into('<I', badx, symoff, strsize)
+        expect_refusal(tmp, 'strxend.macho', badx, 'is past the')
+
+        # Symbol table ending exactly at EOF is accepted (bound is >),
+        # pinned on its own truncated-to-fit copy.
+        exact = image[:symoff + _nsyms * 16 + strsize]
+        xp = os.path.join(tmp, 'exact.macho')
+        open(xp, 'wb').write(exact)
+        result = run(xp)
+        expect(result.returncode == 0,
+               'a symbol table ending exactly at EOF must be accepted', result)
+
+        # An in-place run prints no `wrote` line: that line names only a
+        # separate --output path.
+        ip = os.path.join(tmp, 'inplace.macho')
+        open(ip, 'wb').write(image)
+        result = run(ip)
+        expect(result.returncode == 0 and 'wrote' not in result.stdout,
+               'an in-place run must not print a wrote line', result)
+
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
 
