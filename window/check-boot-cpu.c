@@ -184,6 +184,20 @@ int main(void) {
     CHECK(pa1q_adt_cpu_count(tree, size) == 8);
     CHECK(pa1q_adt_cpu_count(tree, size - 4) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_cpu_count(0, size) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 8) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 0) == PA1Q_OK);
+
+    // More cpu nodes than the slot table holds must refuse, not silently
+    // cap: a capped walk let set_boot_cpu overwrite slot 0's reg when the
+    // boot core was node 65. The QEMU SoC's stride admits 65 frames.
+    params.soc = pa1q_adt_qemu_soc();
+    params.cpu_count = 65;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 64) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
+    params.soc = NULL;
+    params.cpu_count = 8;
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);
     for (uint32_t index = 0; index < 8; index++) { CHECK(got[index] == real[index]); }

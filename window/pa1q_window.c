@@ -94,7 +94,17 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
             struct pa1q_segment *segment;
 
             if (length < 72 || rd32(image + offset + 64) > (length - 72) / 80) { return PA1Q_ERR_SEGMENT; }
-            if (rd64(image + offset + 32) == 0) { offset += length; continue; } // __PAGEZERO
+            if (rd64(image + offset + 32) == 0 && rd64(image + offset + 48) != 0) {
+                // File bytes past a zero vmsize: malformed, not __PAGEZERO.
+                // Skipping it would zero-fill a range the header promised.
+                return PA1Q_ERR_SEGMENT;
+            }
+            if (rd64(image + offset + 32) == 0) {
+                // No bytes at all (__PAGEZERO, or a zero-size segment):
+                // nothing to map or copy, so it is not stored.
+                offset += length;
+                continue;
+            }
             if (kernel->count == PA1Q_MAX_SEGMENTS) { return PA1Q_ERR_SEGMENT; }
 
             segment = &kernel->segments[kernel->count++];
@@ -357,8 +367,11 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         if (*offset > size) { return -1; }
     }
     if (type != 0 && type_length >= 4 && type[0] == 'c' && type[1] == 'p' &&
-        type[2] == 'u' && type[3] == 0 && reg != 0 && state != 0 &&
-        *count < PA1Q_ADT_MAX_CPUS) {
+        type[2] == 'u' && type[3] == 0 && reg != 0 && state != 0) {
+        // Past the slot table the walk must refuse, not silently drop the
+        // node: a capped count made set_boot_cpu overwrite slot 0's reg
+        // when the boot core was node 65, duplicating its MPIDR.
+        if (*count >= PA1Q_ADT_MAX_CPUS) { return -1; }
         slots[*count].reg = reg;
         slots[*count].state = state;
         (*count)++;
@@ -418,6 +431,7 @@ int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
     uint32_t nodes = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
+    if (count != 0 && regs == 0) { return PA1Q_ERR_ADT; }
     if (cpu_walk(adt, size, &offset, slots, &nodes, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
@@ -861,6 +875,7 @@ uint32_t pa1q_gaps(uint64_t low, uint64_t high,
     uint64_t cursor;
 
     if (gaps == 0 || max == 0 || low >= high) { return 0; }
+    if (count != 0 && exclude == 0) { return 0; }
     if (count > PA1Q_MAX_EXCLUDE) { return 0; }
     for (index = 0; index < count; index++) {
         uint64_t start = exclude[index].start;

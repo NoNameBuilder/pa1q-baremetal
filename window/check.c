@@ -278,6 +278,11 @@ static void check_gaps(void) {
     struct pa1q_gap gaps[8];
     uint32_t count;
 
+    // A count without the array is a caller bug, refused as zero gaps
+    // instead of dereferencing exclude[0].
+    CHECK(pa1q_gaps(0x80000000ull, 0x380000000ull, 0, 1, gaps, 8) == 0,
+          "a null exclude array with a nonzero count yields no gaps");
+
     // No exclusions: the whole bank is one hole, aligned inward.
     count = pa1q_gaps(0x80000000ull, 0x380000000ull, 0, 0, gaps, 8);
     CHECK(count == 1, "a bank with no exclusions is one gap");
@@ -759,14 +764,24 @@ int main(void) {
     put64(image + 104 + 0x28, IMAGE_SIZE + 0x1000ull);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past the image are rejected");
 
-    // __PAGEZERO (vmsize 0) is skipped, not counted: with __TEXT zeroed and
-    // __DATA made executable, the base is __DATA and the count is two.
+    // __PAGEZERO (no address, no bytes) is skipped, not counted: with
+    // __TEXT zeroed and __DATA made executable, the base is __DATA and
+    // the count is two.
     build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    put64(image + 32 + 0x18, 0);
     put64(image + 32 + 0x20, 0);
+    put64(image + 32 + 0x30, 0);
     put32(image + 104 + 0x3c, 5);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
           kernel.count == 2 && kernel.base == DATA_VMADDR,
           "__PAGEZERO is skipped and the base is the lowest real segment");
+
+    // A zero vmsize carrying file bytes is malformed (filesize past
+    // vmsize), not a PAGEZERO: skipping it would zero-fill promised bytes.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x20, 0);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a zero-vmsize segment with file bytes is rejected");
 
     // Segments out of order: base is the minimum address, not segments[0].
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
