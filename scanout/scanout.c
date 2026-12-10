@@ -614,6 +614,7 @@ static int list_planes(int fd)
                named ? "" : ", a property name was unreadable");
 
         memset(&plane, 0, sizeof plane);
+        memset(formats, 0, sizeof formats);
         plane.plane_id = planes[index];
         plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
         plane.count_format_types = 64;
