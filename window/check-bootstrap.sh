@@ -37,4 +37,19 @@ grep -q "past the 38-bit TTBR0 range" "$out/fbtop.log" || {
 }
 echo "bootstrap: pass: a frame past the TTBR0 range is refused"
 
+# A RAM top at 2^64-1 used to wrap the sweep bounds (base + window_size) and
+# the V=P limit sum back under VA_LIMIT, so the sweep never ended. The run
+# must refuse quickly, not hang (timeout rc 124) or pass.
+if command -v timeout >/dev/null 2>&1; then
+    rc=0
+    timeout 10 "$out/window-check-bootstrap" "$1" "$2" \
+        0xffffffff00000000 0xffffffffffffffff 0xfc800000 45088768 \
+        >"$out/ramtop.log" 2>&1 || rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
+        echo "bootstrap: FAIL: a RAM top at 2^64-1 was accepted or hung (rc $rc)" >&2
+        exit 1
+    fi
+    echo "bootstrap: pass: a RAM top at 2^64-1 is refused"
+fi
+
 "$out/window-check-bootstrap" "$@"

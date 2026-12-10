@@ -234,7 +234,10 @@ static int build_tables(struct build *build, const struct pa1q_kernel *kernel,
     build->pool.next = 1; // page 0 is the V=P L1, page 1 the KVA L1
     build->pool.used = 2;
 
-    if (build->phys_base + build->mem_size > VA_LIMIT) {
+    // Compare without the addition: phys_base + mem_size wraps back under
+    // VA_LIMIT for a base near 2^64, and the wrapped sum would pass.
+    if (build->phys_base > VA_LIMIT ||
+        build->mem_size > VA_LIMIT - build->phys_base) {
         if (!quiet) {
             fprintf(stderr, "  V=P %llx is past the %u-bit TTBR0 range\n",
                     (unsigned long long)(build->phys_base + build->mem_size),
@@ -442,19 +445,35 @@ int main(int argc, char **argv) {
     // 4. Sweep every 2 MiB window in the Sun map. A window that does not cover
     //    the screen must build: the V=P and KVA walks each fit one L2 page per
     //    1 GiB, and the screen's block must not land on a kernel block.
-    for (uint64_t base = ram_start; base + window_size <= ram_end; base += BLOCK_BYTES) {
-        if (overlaps(base, base + window_size, excludes, exclude_count)) {
-            continue;
-        }
-        checked++;
-        if (build_tables(&build, &kernel, base, window_size, fb_pa, fb_bytes, 1) != 0 ||
-            check_kernel(&build, &kernel, base) != 0) {
-            if (failures < 8) {
-                fprintf(stderr, "window %llx: the bootstrap map fails\n",
-                        (unsigned long long)base);
-                build_tables(&build, &kernel, base, window_size, fb_pa, fb_bytes, 0);
+    // Compare against ram_end - window_size, never base + window_size: near
+    // 2^64 the sum wraps to a small value that stays <= ram_end, and the
+    // increment wraps past the top back to 0, sweeping forever.
+    {
+        uint64_t last_base = ram_end >= window_size ? ram_end - window_size : 0;
+
+        for (uint64_t base = ram_start;
+             ram_end >= window_size && base <= last_base;) {
+            if (overlaps(base, base + window_size, excludes, exclude_count)) {
+                if (last_base - base < BLOCK_BYTES) {
+                    break;
+                }
+                base += BLOCK_BYTES;
+                continue;
             }
-            failures++;
+            checked++;
+            if (build_tables(&build, &kernel, base, window_size, fb_pa, fb_bytes, 1) != 0 ||
+                check_kernel(&build, &kernel, base) != 0) {
+                if (failures < 8) {
+                    fprintf(stderr, "window %llx: the bootstrap map fails\n",
+                            (unsigned long long)base);
+                    build_tables(&build, &kernel, base, window_size, fb_pa, fb_bytes, 0);
+                }
+                failures++;
+            }
+            if (last_base - base < BLOCK_BYTES) {
+                break;
+            }
+            base += BLOCK_BYTES;
         }
     }
     printf("sweep: %d clear windows, %d failures\n", checked, failures);
