@@ -47,7 +47,10 @@ rm -f "$out/window.bin" "$out/layout.env" "$out/entry.elf" "$out/entry.o" \
       "$out/serial.log" "$out/trace.log" "$out/dump.bin" "$out/early.log" "$out/mon" \
       "$out/virt.adt" "$out/full.adt" "$out/derived.adt" "$out/derivedsize.adt" \
       "$out/funk.bin" "$out/defaults.adt" "$out/nv0.adt" "$out/capx.adt" \
-      "$out/cpus32.adt" "$out/dram8.adt" "$out/eq.adt" "$out/upseed.adt" "$out/nvhalf.adt"
+      "$out/cpus32.adt" "$out/dram8.adt" "$out/eq.adt" "$out/upseed.adt" "$out/nvhalf.adt" \
+      "$out/mem8.adt" "$out/panicmin.adt" "$out/cpus2.adt" "$out/nvmax.adt" \
+      "$out/mallocfail.adt" "$out/closefail.adt" "$out/missingval.adt" \
+      "$out/fault.c" "$out/fault.so"
 
 # A generation that exits 0 without writing must not be masked by the
 # previous run's output: purge above, then prove the file after each run.
@@ -459,6 +462,36 @@ expect_virt_refusal seedlong "virt-dt: --seed needs 128 hex digits" --seed "${se
 # Range upper bounds: memory past 8 GiB, dram past exactly 8 GiB.
 expect_virt_refusal membig "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x300000000
 expect_virt_refusal drambndbig "virt-dt: --dram-size must be in 1..8 GiB" --dram-size 0x200200000
+# Boundaries the coarse fixtures above cannot see: dram one byte past
+# 8 GiB (the 3 GiB fixture passes a bound widened by any amount under
+# 1 GiB; an explicit valid panic-log keeps a widened bound from hiding
+# behind the panic-region refusal), the memory alignment mask's low
+# bit (0x10000001 is in range and page-aligned but not 2 MiB), the
+# panic alignment masks' low bit on both fields, and a --cpus value
+# parse_size rejects wholesale (8junk: a dropped parse-failure
+# disjunct reads the uninitialized value instead).
+expect_virt_refusal drambndplus "virt-dt: --dram-size must be in 1..8 GiB" --dram-size 0x200000001 --panic-log 0x50000000 --panic-log-size 0x100000
+expect_virt_refusal memlowbit "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x10000001
+expect_virt_refusal panicalignlsb "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000001 --panic-log-size 0x100000
+expect_virt_refusal panicsizealignlsb "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10001
+expect_virt_refusal cpusjunk "virt-dt: bad --cpus" --cpus 8junk
+# parse_size's isspace guard covers every whitespace byte, not just
+# space: a tab-prefixed memory must refuse the same way.
+tabmem=$(printf '\t0x10000000')
+expect_virt_refusal memtab "virt-dt: bad --memory" --memory "$tabmem"
+# Seed alphabet boundaries, one bad digit per seed (a seed holding
+# several bad digits refuses on the first under any single-char
+# widening): each char adjacent to a hex range (: / @ G `) and each
+# nibble position of parse_seed separately (an all-g seed refuses
+# when either per-nibble check is deleted, via the other nibble).
+zeros127=$(printf '0%.0s' $(seq 1 127))
+zeros126=$(printf '0%.0s' $(seq 1 126))
+for oct in 072 057 100 107 140; do
+    badchar=$(printf "\\$oct")
+    expect_virt_refusal "seedbad$oct" "virt-dt: --seed needs 128 hex digits" --seed "${badchar}${zeros127}"
+done
+expect_virt_refusal seedhighbad "virt-dt: --seed needs 128 hex digits" --seed "g0${zeros126}"
+expect_virt_refusal seedlowbad "virt-dt: --seed needs 128 hex digits" --seed "0g${zeros126}"
 
 # A leading '+' slips past strtoull's sign handling and past the octal
 # guard ("+010" read as 8): --cpus must refuse it, not build 8 CPUs.
@@ -547,6 +580,63 @@ reg_out=$("$out/adt-check" --reg "$out/eq.adt" /device-tree/pram) || {
     echo "qemu-load: FAIL: equality pram/reg is '$reg_out', want 0x40000000 0x100000" >&2
     exit 1
 }
+# Exactly-8-GiB memory is the bound's acceptance side (a >= mutant
+# refuses it), and a panic region of exactly the 64 KiB minimum is the
+# min-size check's acceptance side (a <= mutant refuses it).
+"$out/virt-dt" --output "$out/mem8.adt" --memory 0x200000000 >/dev/null || {
+    echo "qemu-load: FAIL: an exactly-8-GiB --memory was refused" >&2
+    exit 1
+}
+need_file "$out/mem8.adt"
+got=$("$out/adt-check" --prop "$out/mem8.adt" /device-tree/chosen darwinboot-memory-size) || {
+    echo "qemu-load: FAIL: cannot read mem8 darwinboot-memory-size" >&2
+    exit 1
+}
+[ "$got" = "0x200000000" ] || {
+    echo "qemu-load: FAIL: mem8 darwinboot-memory-size is '$got', want 0x200000000" >&2
+    exit 1
+}
+"$out/virt-dt" --output "$out/panicmin.adt" --dram-size 0x20000000 \
+        --panic-log 0x50000000 --panic-log-size 0x10000 >/dev/null || {
+    echo "qemu-load: FAIL: a minimum-size --panic-log was refused" >&2
+    exit 1
+}
+need_file "$out/panicmin.adt"
+reg_out=$("$out/adt-check" --reg "$out/panicmin.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read panicmin pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x50000000 0x10000" ] || {
+    echo "qemu-load: FAIL: panicmin pram/reg is '$reg_out', want 0x50000000 0x10000" >&2
+    exit 1
+}
+got=$("$out/adt-check" --prop "$out/panicmin.adt" /device-tree/chosen embedded-panic-log-size) || {
+    echo "qemu-load: FAIL: cannot read panicmin embedded-panic-log-size" >&2
+    exit 1
+}
+[ "$got" = "0x10000" ] || {
+    echo "qemu-load: FAIL: panicmin embedded-panic-log-size is '$got', want 0x10000" >&2
+    exit 1
+}
+# The stdout summary, plural form and byte count: the default run
+# above pins the singular form with a wildcard byte count, so an
+# always-empty plural or an off-by-one size print passed.
+cpus2_stdout=$("$out/virt-dt" --output "$out/cpus2.adt" --cpus 2) || {
+    echo "qemu-load: FAIL: the --cpus 2 virt-dt run was refused" >&2
+    exit 1
+}
+need_file "$out/cpus2.adt"
+printf '%s\n' "$cpus2_stdout" | grep -Eq '^virt-dt: [0-9]+ bytes, 256 MiB ceiling, 2 cpus, GIC 8000000, timebase 62500000$' || {
+    echo "qemu-load: FAIL: --cpus 2 stdout is '$cpus2_stdout', want the plural form" >&2
+    exit 1
+}
+printed=$(printf '%s' "$cpus2_stdout" | sed -n 's/^virt-dt: \([0-9][0-9]*\) bytes.*/\1/p')
+actual=$(wc -c < "$out/cpus2.adt" | tr -d ' ')
+[ "$printed" = "$actual" ] || {
+    echo "qemu-load: FAIL: virt-dt printed $printed bytes but wrote $actual" >&2
+    exit 1
+}
+echo "qemu-load: pass: virt-dt stdout plural and byte count are exact"
 "$out/virt-dt" --output "$out/nv0.adt" --nvram-size 0 >/dev/null || {
     echo "qemu-load: FAIL: --nvram-size 0 was refused" >&2
     exit 1
@@ -594,6 +684,17 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/nvhalf.log")" != "virt-dt: the tree was reje
 fi
 echo "qemu-load: pass: a builder-refused nvram size fails rc 1 by name"
 
+# The nvram bound's acceptance side is the builder's refusal, not bad
+# --nvram-size: exactly 0xffffffff parses under the u32 bound and is
+# rejected by the builder at rc 1 (a >= mutant refuses it at rc 2).
+rc=0
+"$out/virt-dt" --output "$out/nvmax.adt" --nvram-size 0xffffffff 2>"$out/nvmax.log" || rc=$?
+if [ "$rc" != 1 ] || [ "$(cat "$out/nvmax.log")" != "virt-dt: the tree was rejected" ]; then
+    echo "qemu-load: FAIL: --nvram-size 0xffffffff gave rc=$rc (want 1, tree rejected)" >&2
+    exit 1
+fi
+echo "qemu-load: pass: the maximum nvram size reaches the builder and fails rc 1"
+
 # Usage refusals: no --output, an unknown switch, and a switch missing
 # its value all print the one usage line and exit 2.
 usage_line='usage: virt-dt --output FILE [--memory SIZE] [--dram-size SIZE] [--cpus COUNT] [--seed HEX128] [--panic-log ADDR] [--panic-log-size SIZE] [--nvram-size SIZE]'
@@ -611,6 +712,12 @@ expect_usage() { # NAME, virt-dt args...
 expect_usage nooutput
 expect_usage unknownarg --bogus x
 expect_usage missingval --output
+# Every value-taking switch missing its value also prints usage: a
+# dropped index+1 guard segfaults (parse_size on NULL) or, for --seed,
+# silently builds with the default seed.
+for opt in --memory --dram-size --cpus --nvram-size --seed --panic-log --panic-log-size; do
+    expect_usage "miss${opt##--}" --output "$out/missingval.adt" "$opt"
+done
 
 # An unwritable output path fails at fopen: perror names the path, rc 1.
 rc=0
@@ -644,6 +751,55 @@ else
     echo "qemu-load: FAIL: /dev/full is not writable; the short-write case cannot run in this environment" >&2
     exit 1
 fi
+
+# Allocation and close faults: /dev/full fails fwrite while fclose
+# succeeds, so a dropped closed clause passed there. Each fault must
+# refuse rc 1 by name (the malloc perror, and cannot-write for fclose).
+cat > "$out/fault.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+void *malloc(size_t n)
+{
+    const char *at = getenv("PA1Q_VIRT_FAIL_MALLOC");
+    static void *(*real_malloc)(size_t);
+    if (at != NULL && at[0] == '1') { errno = ENOMEM; return NULL; }
+    if (real_malloc == NULL) real_malloc = dlsym(RTLD_NEXT, "malloc");
+    return real_malloc(n);
+}
+int fclose(FILE *f)
+{
+    const char *at = getenv("PA1Q_VIRT_FAIL_FCLOSE");
+    static int (*real_close)(FILE *);
+    if (real_close == NULL) real_close = dlsym(RTLD_NEXT, "fclose");
+    if (at != NULL && at[0] == '1') return EOF;
+    return real_close(f);
+}
+EOF
+"$cc" -shared -fPIC -o "$out/fault.so" "$out/fault.c" -ldl || {
+    echo "qemu-load: FAIL: cannot build the fault-injection stub" >&2
+    exit 1
+}
+rc=0
+env PA1Q_VIRT_FAIL_MALLOC=1 LD_PRELOAD="$out/fault.so" "$out/virt-dt" \
+        --output "$out/mallocfail.adt" 2>"$out/mallocfail.log" || rc=$?
+if [ "$rc" != 1 ] || [ "$(cat "$out/mallocfail.log")" != "virt-dt: malloc: Cannot allocate memory" ]; then
+    echo "qemu-load: FAIL: a failed buffer malloc gave rc=$rc (want 1, perror line)" >&2
+    cat "$out/mallocfail.log" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a failed buffer malloc is refused by name"
+rc=0
+env PA1Q_VIRT_FAIL_FCLOSE=1 LD_PRELOAD="$out/fault.so" "$out/virt-dt" \
+        --output "$out/closefail.adt" 2>"$out/closefail.log" || rc=$?
+if [ "$rc" != 1 ] || [ "$(cat "$out/closefail.log")" != "virt-dt: cannot write $out/closefail.adt" ]; then
+    echo "qemu-load: FAIL: a failed fclose gave rc=$rc (want 1, cannot write)" >&2
+    cat "$out/closefail.log" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a failed fclose after a full write is refused by name"
 
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
