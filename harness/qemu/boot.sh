@@ -18,7 +18,7 @@
 # synthetic ADT names eight CPUs, the phone's count, but the kernel brings a
 # secondary up only with sheng-smp=1, so the default run still executes on one.
 #
-# Environment: BOOT_SECONDS (30), SMP (8), ADT_CPUS (SMP), CMDLINE
+# Environment: BOOT_SECONDS (45), SMP (8), ADT_CPUS (SMP), CMDLINE
 # ("-v serial=0 debug=0x14e"), ADT_FILE (boot a fixed tree instead of the
 # generated one), VIDEO_PA (0x50000000; 0 disables the framebuffer
 # test), PANIC_PA (0x51000000, the embedded panic log) and KEEP (0; 1 keeps the
