@@ -435,6 +435,18 @@ int main(void) {
         CHECK(pa1q_adt_cpu_count(tree, size) == 7);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // device_type at length 3: the value bytes still spell "cpu\0"
+        // and the 4-byte alignment advance is unchanged, so only the
+        // length>=4 clause can drop this node. A weakened >0 clause
+        // reads the same four bytes and keeps the count at 8.
+        uint64_t at = find_prop(tree, size, "device_type", 4);
+
+        CHECK(at != size);
+        wr32(tree + at + 32, 3);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
     // Walk guards no generated tree reaches: nesting past the depth limit
     // and a property length past the buffer refuse at every entry point.

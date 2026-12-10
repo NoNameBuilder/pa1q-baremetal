@@ -63,6 +63,18 @@ static uint64_t rd64(const uint8_t *at) {
 
 static uint64_t align4(uint64_t value) { return (value + 3u) & ~(uint64_t)3u; }
 
+static void wr32(uint8_t *at, uint32_t value) {
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
+    at[2] = (uint8_t)(value >> 16);
+    at[3] = (uint8_t)(value >> 24);
+}
+
+static void wr64(uint8_t *at, uint64_t value) {
+    wr32(at, (uint32_t)value);
+    wr32(at + 4, (uint32_t)(value >> 32));
+}
+
 static struct node *find(struct tree *tree, const char *path) {
     for (uint32_t index = 0; index < tree->count; index++) {
         if (strcmp(tree->nodes[index].path, path) == 0) {
@@ -735,6 +747,186 @@ static void check_determinism(void) {
           "the same inputs produce the same bytes");
 }
 
+// A tiny hand builder for scan fixtures the generator never emits (wrong
+// property lengths kept structurally consistent, misplaced properties,
+// duplicate nodes/properties): append-only, node headers patched at tend().
+static uint8_t tb[16384];
+static uint64_t tlen2;
+
+static void tw32(uint32_t value) {
+    wr32(tb + tlen2, value);
+    tlen2 += 4;
+}
+
+static uint64_t tbegin(void) {
+    uint64_t at = tlen2;
+
+    tw32(0);
+    tw32(0);
+    return at;
+}
+
+static void tend(uint64_t at, uint32_t props, uint32_t children) {
+    wr32(tb + at, props);
+    wr32(tb + at + 4, children);
+}
+
+static void tprop(const char *name, const void *value, uint32_t length) {
+    memset(tb + tlen2, 0, 32);
+    memcpy(tb + tlen2, name, strlen(name));
+    tlen2 += 32;
+    tw32(length);
+    if (length != 0) {
+        memcpy(tb + tlen2, value, length);
+        tlen2 += length;
+    }
+    while ((tlen2 & 3) != 0) { tb[tlen2++] = 0; }
+}
+
+static void tname(const char *value) {
+    tprop("name", value, (uint32_t)strlen(value) + 1);
+}
+
+static void tu64prop(const char *name, uint64_t value) {
+    uint8_t bytes[8];
+
+    wr64(bytes, value);
+    tprop(name, bytes, 8);
+}
+
+static void tpairprop(const char *name, uint64_t first, uint64_t second) {
+    uint8_t bytes[16];
+
+    wr64(bytes, first);
+    wr64(bytes + 8, second);
+    tprop(name, bytes, 16);
+}
+
+// Variants over one skeleton: root -> chosen -> memory-map (x1 or x2).
+// 0 valid        1 no darwinboot-memory-size   2 duplicate root name
+// 3 RAMDisk len8 4 TrustCache len8             5 memory length 4
+// 6 dram-base len4                            7 dram-size len4
+// 8 PackedRAMDisk len8 in memory-map           9 two RAMDisk memory-maps
+// 10 two TrustCache memory-maps               11 RAMDisk on chosen
+// 12 TrustCache on chosen                     13 memory on root
+// 14 dram-base on memory-map                  15 dram-size on root
+// 16 PackedRAMDisk on root and chosen         17 node named chosenX
+// 18 darwinboot-memory-sizeX property         19 PackedRAMDisk in memory-map
+static uint64_t build_scan_tree(int variant) {
+    uint64_t root;
+    uint64_t chosen;
+    uint64_t memmap;
+    uint32_t root_props = 0;
+    uint32_t chosen_props = 0;
+    uint32_t memmap_props = 0;
+    uint32_t chosen_children = 1;
+
+    tlen2 = 0;
+    root = tbegin();
+    tname("/device-tree");
+    root_props++;
+    if (variant == 2) { tname("other"); root_props++; }
+    if (variant == 13) { tu64prop("darwinboot-memory-size", 0x10000000); root_props++; }
+    if (variant == 15) { tu64prop("dram-size", 0x20000000); root_props++; }
+    if (variant == 16) { tpairprop("PackedRAMDisk", 0, 0); root_props++; }
+
+    chosen = tbegin();
+    tname(variant == 17 ? "chosenX" : "chosen");
+    chosen_props++;
+    if (variant == 5) {
+        uint8_t bytes[4];
+
+        wr32(bytes, 0x10000000u);
+        tprop("darwinboot-memory-size", bytes, 4);
+        chosen_props++;
+    } else if (variant != 1 && variant != 13 && variant != 18) {
+        tu64prop("darwinboot-memory-size", 0x10000000);
+        chosen_props++;
+    }
+    if (variant == 18) {
+        tu64prop("darwinboot-memory-sizeX", 0x10000000);
+        chosen_props++;
+    }
+    if (variant == 6) {
+        uint8_t bytes[4];
+
+        wr32(bytes, 0x80000000u);
+        tprop("dram-base", bytes, 4);
+        chosen_props++;
+    } else if (variant != 14) {
+        tu64prop("dram-base", 0x80000000);
+        chosen_props++;
+    }
+    if (variant == 7) {
+        uint8_t bytes[4];
+
+        wr32(bytes, 0x20000000u);
+        tprop("dram-size", bytes, 4);
+        chosen_props++;
+    } else if (variant != 15) {
+        tu64prop("dram-size", 0x20000000);
+        chosen_props++;
+    }
+    if (variant == 11) { tpairprop("RAMDisk", 0, 0); chosen_props++; }
+    if (variant == 12) { tpairprop("TrustCache", 0, 0); chosen_props++; }
+    if (variant == 16) { tpairprop("PackedRAMDisk", 0, 0); chosen_props++; }
+
+    memmap = tbegin();
+    tname("memory-map");
+    memmap_props++;
+    if (variant == 3 || variant == 8) {
+        uint8_t bytes[8] = { 0 };
+
+        tprop(variant == 3 ? "RAMDisk" : "PackedRAMDisk", bytes, 8);
+        memmap_props++;
+    } else if (variant == 4) {
+        uint8_t bytes[8] = { 0 };
+
+        tprop("TrustCache", bytes, 8);
+        memmap_props++;
+    } else if (variant == 19) {
+        tpairprop("PackedRAMDisk", 0, 0);
+        memmap_props++;
+    } else if (variant == 11) {
+        tpairprop("TrustCache", 0, 0);
+        memmap_props++;
+    } else if (variant == 12 || variant == 16) {
+        tpairprop("RAMDisk", 0, 0);
+        memmap_props++;
+    } else if (variant == 10) {
+        tpairprop("TrustCache", 0, 0);
+        memmap_props++;
+    } else if (variant != 9) {
+        tpairprop("RAMDisk", 0, 0);
+        memmap_props++;
+        tpairprop("TrustCache", 0, 0);
+        memmap_props++;
+    } else {
+        tpairprop("RAMDisk", 0, 0);
+        memmap_props++;
+    }
+    if (variant == 14) {
+        tu64prop("dram-base", 0x80000000);
+        memmap_props++;
+    }
+    tend(memmap, memmap_props, 0);
+
+    if (variant == 9 || variant == 10) {
+        uint64_t second = tbegin();
+        uint32_t second_props = 0;
+
+        tname("memory-map");
+        second_props++;
+        tpairprop(variant == 9 ? "RAMDisk" : "TrustCache", 0, 0);
+        second_props++;
+        tend(second, second_props, 0);
+        chosen_children = 2;
+    }
+    tend(chosen, chosen_props, chosen_children);
+    tend(root, root_props, 1);
+    return tlen2;
+}
+
 static void check_scan(void) {
     uint8_t buffer[65536];
     uint64_t size = 0;
@@ -788,6 +980,79 @@ static void check_scan(void) {
         CHECK(pa1q_adt_pram(buffer, size, &pa, &bytes) == PA1Q_OK &&
               pa == 0x90000000ull && bytes == 0x1000,
               "the rewritten pram pair reads back");
+    }
+
+    // Scanner guards no generated tree reaches: NULL arguments, nesting
+    // past the depth limit, and each hand-built clause below. Every
+    // variant is structurally consistent, so only the clause it names
+    // can refuse (or fail to record) it.
+    {
+        uint64_t variant_size = build_scan_tree(0);
+        struct pa1q_adt hand;
+
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              hand.has_window_size && hand.window_size == 0x10000000 &&
+              hand.has_ramdisk && hand.has_trust &&
+              hand.has_dram_base && hand.has_dram_size && !hand.packed,
+              "the hand-built base tree scans with every placeholder");
+        CHECK(pa1q_scan_adt(NULL, variant_size, &hand) == PA1Q_ERR_ADT,
+              "scan refuses a NULL tree");
+        CHECK(pa1q_scan_adt(tb, variant_size, NULL) == PA1Q_ERR_ADT,
+              "scan refuses a NULL out");
+
+        variant_size = build_scan_tree(1);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              !hand.has_window_size && hand.window_size == 0 &&
+              hand.window_offset == 0 && hand.has_dram_base,
+              "a tree with no memory size scans as windowless");
+
+        variant_size = build_scan_tree(18);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              !hand.has_window_size && hand.window_size == 0,
+              "an extended property name is not darwinboot-memory-size");
+
+        variant_size = build_scan_tree(19);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              hand.packed && hand.has_ramdisk,
+              "a packed ramdisk scans as packed");
+
+        variant_size = build_scan_tree(11);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              !hand.has_ramdisk && hand.has_trust,
+              "a RAMDisk outside memory-map is not recorded");
+
+        variant_size = build_scan_tree(12);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              !hand.has_trust && hand.has_ramdisk,
+              "a TrustCache outside memory-map is not recorded");
+
+        // Each of these is refused by exactly one clause: a duplicate root
+        // name, one wrong property length at a time (RAMDisk, TrustCache,
+        // memory, dram-base, dram-size, packed), a second memory-map
+        // recording the same placeholder, a memory property outside
+        // chosen, a second packed marker, or a chosenX node name.
+        static const int refused[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17 };
+
+        for (uint32_t index = 0; index < sizeof(refused) / sizeof(refused[0]); index++) {
+            variant_size = build_scan_tree(refused[index]);
+            CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_ERR_ADT,
+                  "a hand-built tree breaking one scanner clause is refused");
+        }
+
+        // Nesting past the depth limit: 70 single-child nodes, no props.
+        {
+            uint8_t deep[8 * 72];
+            uint64_t deep_size = 0;
+
+            memset(deep, 0, sizeof(deep));
+            for (uint32_t index = 0; index < 70; index++) {
+                wr32(deep + deep_size + 4, 1);
+                deep_size += 8;
+            }
+            deep_size += 8;
+            CHECK(pa1q_scan_adt(deep, deep_size, &hand) == PA1Q_ERR_ADT,
+                  "scan refuses nesting past the depth limit");
+        }
     }
 
 }
@@ -1212,8 +1477,23 @@ static int scan_truncate_file(const char *path) {
         free(buffer);
         return 1;
     }
+    // Each prefix gets an exact-size copy: scanning the full buffer with a
+    // short length would let a missing bounds check read the real bytes
+    // past n and pass; an exact allocation turns that read into a
+    // sanitizer fault (and a wild one into a crash) instead.
     for (uint64_t n = 0; n < (uint64_t)length; n++) {
-        if (pa1q_scan_adt(buffer, n, &declarations) == PA1Q_OK) {
+        uint8_t *prefix = malloc(n != 0 ? (size_t)n : 1);
+        int rc;
+
+        if (prefix == NULL) {
+            perror(path);
+            free(buffer);
+            return 1;
+        }
+        if (n != 0) { memcpy(prefix, buffer, (size_t)n); }
+        rc = pa1q_scan_adt(prefix, n, &declarations);
+        free(prefix);
+        if (rc == PA1Q_OK) {
             fprintf(stderr, "adt: FAIL: a %llu-byte prefix scans as a tree\n",
                     (unsigned long long)n);
             free(buffer);
