@@ -413,6 +413,12 @@ static void read_kallsyms(struct handoff_params *p)
             }
         }
     }
+    // A read error is not EOF: discard the partial table and let the module
+    // fall back to its kprobe rather than replay a half-filled set.
+    if (ferror(file)) {
+        fclose(file);
+        return;
+    }
     fclose(file);
     // The seed source is independent of the replay pair: keep it
     // even when kallsyms hides those, so a replay never has to fall back to
