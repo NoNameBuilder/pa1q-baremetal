@@ -6,7 +6,8 @@
 # window/  the Mach-O window layout, boot_args and ADT placeholders (host C),
 #          the framebuffer decision, and the stage renderer's fill and bounds
 # adt/     the pa1q Apple device tree, encoded and decoded back (host C)
-# board/   the pa1q overlay compiles and its numbers are the ones measured (dtc)
+# board/   the pa1q overlay compiles and its numbers are the ones measured (dtc;
+#          skipped without it)
 #          with PA1Q_DEVICE set, also that the kernel's board header agrees
 # payload/ the first-jump Mach-O payload and the window it lays out (aarch64 asm, host C)
 # injector/test-params.sh  the module parameter string pa1qgo builds (host C)
