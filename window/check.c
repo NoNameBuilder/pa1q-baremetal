@@ -602,7 +602,6 @@ int main(void) {
                          PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a segment span wider than the window is rejected");
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
-    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
 
     // The late load may shrink the window to a hole in the live memory map. The
     // layout accepts anything from the image's floor up to the tree's size, and
