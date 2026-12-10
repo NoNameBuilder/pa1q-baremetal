@@ -62,11 +62,24 @@ patch32() {
 text='panic(cpu 0 caller 0xfffffff007a94a78): Assertion failed: foo.c:12'
 
 make_region "$work/plain.bin" "$header" "$text"
-got=$("$here"/panic-log.sh "$work/plain.bin")
-echo "$got" | grep -qF "$text" ||
-    { echo "panic-log: FAIL: the log did not print" >&2; exit 1; }
-echo "$got" | grep -qF "version 5, flags 0x00000000" ||
-    { echo "panic-log: FAIL: the header fields did not print" >&2; exit 1; }
+# Stdout is compared exactly: a mutant printing the text before the header
+# lines, duplicating a line, or dropping the trailing newline survives any
+# substring grep.
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$header" "${#text}" "$text" >"$work/plain.expected"
+"$here"/panic-log.sh "$work/plain.bin" >"$work/plain.out" ||
+    { echo "panic-log: FAIL: a plain dump was refused" >&2; exit 1; }
+cmp -s "$work/plain.expected" "$work/plain.out" ||
+    { echo "panic-log: FAIL: plain stdout is not the exact 3-line output:" >&2; cat "$work/plain.out" >&2; exit 1; }
+
+# Bytes after the log slice are not part of the log: a dd without count
+# would print the sentinel (and every substring check would still pass).
+printf 'SENTINELTAIL' >>"$work/plain.bin"
+"$here"/panic-log.sh "$work/plain.bin" >"$work/plain2.out" ||
+    { echo "panic-log: FAIL: a dump with trailing bytes was refused" >&2; exit 1; }
+cmp -s "$work/plain.expected" "$work/plain2.out" ||
+    { echo "panic-log: FAIL: trailing bytes leaked into the printed log:" >&2; cat "$work/plain2.out" >&2; exit 1; }
+make_region "$work/plain.bin" "$header" "$text"
 
 # The log after the header, where a real one sits: debug_log_init() starts it at
 # gPanicBase + sizeof(header), which is the same 169.
@@ -81,25 +94,36 @@ echo "$got" | grep -qF "$text" ||
 make_region "$work/zapped.bin" "$header" "$text"
 printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
     dd of="$work/zapped.bin" bs=1 conv=notrunc 2>/dev/null
+# The zap's size field at offset 8 is usually nonzero (the zone size), and
+# flags keep their value: neither the size nor a flags change may refuse.
+patch32 "$work/zapped.bin" 8 $((0x80000))
+patch32 "$work/zapped.bin" 12 $((0xabc))
 got=$("$here"/panic-log.sh "$work/zapped.bin")
 echo "$got" | grep -qF "$text" ||
     { echo "panic-log: FAIL: a pstore-zapped log did not print" >&2; exit 1; }
 echo "$got" | grep -qF "version field overwritten by the pstore zap" ||
     { echo "panic-log: FAIL: DBGC offset 8 (the pstore size) was mislabelled a version: $got" >&2; exit 1; }
+echo "$got" | grep -qF "flags 0x00000abc" ||
+    { echo "panic-log: FAIL: DBGC flags did not print: $got" >&2; exit 1; }
+echo "$got" | grep -qF "panic-log: version 0" &&
+    { echo "panic-log: FAIL: DBGC offset 8 printed as a version: $got" >&2; exit 1; }
 
 # Nonzero flags and stackshot/other ranges print at their own offsets:
 # swapped or hardcoded fields would still pass the zero fixtures above.
 make_region "$work/fields.bin" "$header" "$text"
 patch32 "$work/fields.bin" 12 74565
+# The flags high half (offset 16) must not leak into the printed low half.
+patch32 "$work/fields.bin" 16 $((0xdead))
 patch32 "$work/fields.bin" 28 1111
 patch32 "$work/fields.bin" 32 2222
 patch32 "$work/fields.bin" 36 3333
 patch32 "$work/fields.bin" 40 4444
-got=$("$here"/panic-log.sh "$work/fields.bin")
-echo "$got" | grep -qF "version 5, flags 0x00012345" ||
-    { echo "panic-log: FAIL: nonzero flags did not print: $got" >&2; exit 1; }
-echo "$got" | grep -qF "log $header+${#text}, stackshot 1111+2222, other 3333+4444" ||
-    { echo "panic-log: FAIL: stackshot/other fields did not print: $got" >&2; exit 1; }
+printf 'panic-log: version 5, flags 0x00012345\npanic-log: log %s+%s, stackshot 1111+2222, other 3333+4444\n%s\n' \
+    "$header" "${#text}" "$text" >"$work/fields.expected"
+"$here"/panic-log.sh "$work/fields.bin" >"$work/fields.out" ||
+    { echo "panic-log: FAIL: a fields dump was refused" >&2; exit 1; }
+cmp -s "$work/fields.expected" "$work/fields.out" ||
+    { echo "panic-log: FAIL: fields stdout is not exact:" >&2; cat "$work/fields.out" >&2; exit 1; }
 
 # The panic-text gate accepts the three cases XNU prints in.
 for variant in 'Panic: something broke' 'PANIC: something broke'; do
@@ -108,6 +132,18 @@ for variant in 'Panic: something broke' 'PANIC: something broke'; do
     echo "$got" | grep -qF "$variant" ||
         { echo "panic-log: FAIL: text '$variant' was not accepted" >&2; exit 1; }
 done
+
+# The panic word need not be at the slice start: boot noise precedes it in
+# a real log. An anchored pattern would refuse this dump.
+make_region "$work/noise.bin" "$header" "$(printf 'boot noise\npanic: after noise')"
+got=$("$here"/panic-log.sh "$work/noise.bin")
+echo "$got" | grep -qF "panic: after noise" ||
+    { echo "panic-log: FAIL: text with the panic word after noise was refused" >&2; exit 1; }
+
+# The mirror: a panic word only AFTER the slice must not satisfy the text
+# gate (a dd without count/skip limits reads the whole dump).
+make_region "$work/afterslice.bin" "$header" 'all good here'
+printf 'panic: after the slice' >>"$work/afterslice.bin"
 
 # A refusal must carry the documented exit code AND leave stdout empty:
 # callers redirect stdout to the evidence file, so header lines printed
@@ -126,23 +162,39 @@ expect_refusal() {
         echo "panic-log: FAIL: $3 printed to stdout on refusal" >&2
         exit 1
     fi
+    # The refusal must be by its own name: a replaced or swapped message
+    # (or a different gate firing) passes rc+empty-stdout alone.
+    if [ -n "${4:-}" ] && ! grep -qF -- "$4" "$work/refuse.err"; then
+        echo "panic-log: FAIL: $3 was not refused by name (want: $4)" >&2
+        sed -n '1,5p' "$work/refuse.err" >&2
+        exit 1
+    fi
     echo "panic-log: pass: $3 refused rc=$2 with empty stdout"
 }
 
 # A zeroed region is what a jump that never panicked leaves behind.
 head -c 4096 /dev/zero >"$work/empty.bin"
-expect_refusal "$work/empty.bin" 1 "a zeroed region"
+expect_refusal "$work/empty.bin" 1 "a zeroed region" \
+    "panic-log: no embedded panic (magic 0x00000000, want 0x46554e4b)"
 
 # Valid header and fitting panic text but a wrong magic: only the magic
 # gate can refuse this (a zeroed region also fails the length gate).
 make_region "$work/badmagic.bin" "$header" "$text"
 patch32 "$work/badmagic.bin" 0 $((0xdeadbeef))
-expect_refusal "$work/badmagic.bin" 1 "a wrong-magic region"
+expect_refusal "$work/badmagic.bin" 1 "a wrong-magic region" \
+    "panic-log: no embedded panic (magic 0xdeadbeef, want 0x46554e4b)"
 
 # A header whose log runs past the dump is a short read, not text.
 make_region "$work/cut.bin" "$header" "$text"
 truncate -s $((header + 10)) "$work/cut.bin"
-expect_refusal "$work/cut.bin" 1 "a truncated log"
+expect_refusal "$work/cut.bin" 1 "a truncated log" \
+    "panic-log: the log $header+${#text} does not fit the dump"
+
+# Overshoot by a single byte: loosening the fit bound by any slack accepts.
+make_region "$work/cut1.bin" "$header" "$text"
+truncate -s $((header + ${#text} - 1)) "$work/cut1.bin"
+expect_refusal "$work/cut1.bin" 1 "a log one byte past the dump" \
+    "panic-log: the log $header+${#text} does not fit the dump"
 
 # An offset inside the header points at header bytes, not the log. The
 # length is patched to reach the panic text appended after the header, so
@@ -150,33 +202,163 @@ expect_refusal "$work/cut.bin" 1 "a truncated log"
 make_region "$work/inside.bin" 20 'panic('
 le32 $((header - 20 + 6)) |
     dd of="$work/inside.bin" bs=1 seek=24 conv=notrunc 2>/dev/null
-expect_refusal "$work/inside.bin" 1 "a log inside the header"
+expect_refusal "$work/inside.bin" 1 "a log inside the header" \
+    "panic-log: the log 20+$((header - 20 + 6)) does not fit the dump"
+
+# Offset 168: one byte inside the header, fit and text both pass.
+make_region "$work/off168.bin" 168 "$text"
+le32 $((header - 168 + ${#text})) |
+    dd of="$work/off168.bin" bs=1 seek=24 conv=notrunc 2>/dev/null
+expect_refusal "$work/off168.bin" 1 "a log at offset 168" \
+    "panic-log: the log 168+$((header - 168 + ${#text})) does not fit the dump"
 
 # A valid header whose text is not a panic is not proof of a takeover.
 make_region "$work/quiet.bin" "$header" 'all good here'
-expect_refusal "$work/quiet.bin" 1 "non-panic text"
+expect_refusal "$work/quiet.bin" 1 "non-panic text" \
+    "panic-log: the header's text does not look like a panic"
 
-# Too small to hold a header at all.
+# A panic word only after the slice does not satisfy the text gate.
+expect_refusal "$work/afterslice.bin" 1 "a panic word after the slice" \
+    "panic-log: the header's text does not look like a panic"
+
+# A valid header with a zero log length has no panic text to print.
+make_region "$work/len0.bin" "$header" ''
+expect_refusal "$work/len0.bin" 1 "a zero-length log" \
+    "panic-log: the header has no panic text"
+
+# Too small to hold a header at all, and one byte under the boundary.
 head -c 40 /dev/zero >"$work/tiny.bin"
-expect_refusal "$work/tiny.bin" 2 "a sub-header dump"
+expect_refusal "$work/tiny.bin" 2 "a sub-header dump" \
+    "panic-log: $work/tiny.bin is 40 bytes, shorter than the header"
+head -c 168 /dev/zero >"$work/under.bin"
+expect_refusal "$work/under.bin" 2 "a 168-byte dump" \
+    "panic-log: $work/under.bin is 168 bytes, shorter than the header"
 
-# Unreadable input is a read failure by name, not a bogus size report.
-# (Root reads mode-000 files anyway, so only a non-root run can prove it;
-# say so when the fixture is skipped instead of passing silently.)
+# Missing file and usage are rc2 by name, with empty stdout.
+expect_refusal "$work/nope.bin" 2 "a missing dump" \
+    "panic-log: no such file: $work/nope.bin"
+for usage_args in none two; do
+    _rc=0
+    if [ "$usage_args" = none ]; then
+        "$here"/panic-log.sh >"$work/usage.out" 2>"$work/usage.err" || _rc=$?
+    else
+        "$here"/panic-log.sh a b >"$work/usage.out" 2>"$work/usage.err" || _rc=$?
+    fi
+    if [ "$_rc" != 2 ] || [ -s "$work/usage.out" ] || ! grep -qF "usage:" "$work/usage.err"; then
+        echo "panic-log: FAIL: $usage_args-argument invocation gave rc=$_rc (want 2 with usage)" >&2
+        exit 1
+    fi
+    echo "panic-log: pass: $usage_args-argument invocation refused rc=2 with usage"
+done
+
+# od/wc read failures refuse by name at rc2, never as a bogus field value:
+# an always-failing od hits the magic guard, a fail-after-first od hits
+# the header-field loop, a failing wc hits the size guard.
+mkdir -p "$work/fakebin"
+real_od=$(command -v od) || { echo "panic-log: FAIL: cannot resolve od" >&2; exit 1; }
+real_wc=$(command -v wc) || { echo "panic-log: FAIL: cannot resolve wc" >&2; exit 1; }
+cat >"$work/fakebin/od" <<EOF
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$work/fakebin/od"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: cannot read header fields of $work/plain.bin" "$work/od.err"; then
+    echo "panic-log: FAIL: a failing od gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a failing od is refused by name rc=2"
+cat >"$work/fakebin/od" <<EOF
+#!/bin/sh
+cfile=$work/od.count
+n=0
+[ -f "\$cfile" ] && n=\$(cat "\$cfile")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$cfile"
+[ "\$n" -le 1 ] || exit 1
+exec "$real_od" "\$@"
+EOF
+chmod +x "$work/fakebin/od"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: cannot read header fields of $work/plain.bin" "$work/od.err"; then
+    echo "panic-log: FAIL: a mid-header od failure gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a mid-header od failure is refused by name rc=2"
+cat >"$work/fakebin/wc" <<EOF
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$work/fakebin/wc"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/wc.out" 2>"$work/wc.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/wc.out" ] ||
+   ! grep -qxF "panic-log: cannot read $work/plain.bin" "$work/wc.err"; then
+    echo "panic-log: FAIL: a failing wc gave rc=$_rc (want 2 cannot-read)" >&2
+    sed -n '1,5p' "$work/wc.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a failing wc is refused by name rc=2"
+
+# Unreadable input is a read failure by name, not a bogus size report:
+# stderr is exactly the single cannot-read line (a deleted -r gate falls
+# through to wc and prints the same words plus a shell error line).
+# Root reads mode-000 files anyway, so under root the case runs as nobody
+# from a world-traversable staging dir.
+check_unreadable() { # ERRFILE, DUMPFILE
+    [ "$(wc -l <"$1" | tr -d ' ')" = 1 ] &&
+        grep -qxF "panic-log: cannot read $2" "$1"
+}
 if [ "$(id -u)" != 0 ]; then
     head -c 4096 /dev/zero >"$work/unread.bin"
     chmod 000 "$work/unread.bin"
     _rc=0
     "$here"/panic-log.sh "$work/unread.bin" >"$work/unread.out" 2>"$work/unread.err" || _rc=$?
     chmod 644 "$work/unread.bin"
-    if [ "$_rc" != 2 ] || [ -s "$work/unread.out" ] || ! grep -qF "cannot read" "$work/unread.err"; then
+    if [ "$_rc" != 2 ] || [ -s "$work/unread.out" ] || ! check_unreadable "$work/unread.err" "$work/unread.bin"; then
         echo "panic-log: FAIL: an unreadable dump gave rc=$_rc" >&2
         sed -n '1,5p' "$work/unread.err" >&2
         exit 1
     fi
-    echo "panic-log: pass: an unreadable dump is refused by name rc=2"
+    echo "panic-log: pass: an unreadable dump is refused by name rc=2 (exact single line)"
 else
-    echo "panic-log: WARNING: unreadable-dump case skipped under root (mode 000 is still readable); the -r gate is unproven here" >&2
+    stage=$(mktemp -d /dev/shm/pa1q-unread.XXXXXX) || { echo "panic-log: FAIL: cannot stage the unreadable case" >&2; exit 1; }
+    chmod 755 "$stage"
+    cp "$here/panic-log.sh" "$stage/panic-log.sh"
+    chmod 755 "$stage/panic-log.sh"
+    head -c 4096 /dev/zero >"$stage/unread.bin"
+    chmod 000 "$stage/unread.bin"
+    _rc=0
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=65534 --regid=65534 --clear-groups "$stage/panic-log.sh" "$stage/unread.bin" \
+            >"$stage/unread.out" 2>"$stage/unread.err" || _rc=$?
+    elif command -v su >/dev/null 2>&1; then
+        su nobody -s /bin/sh -c "\"$stage/panic-log.sh\" \"$stage/unread.bin\"" \
+            >"$stage/unread.out" 2>"$stage/unread.err" || _rc=$?
+    else
+        echo "panic-log: FAIL: root run has no setpriv/su to drop to nobody for the unreadable case" >&2
+        exit 1
+    fi
+    chmod 755 "$stage/unread.bin" 2>/dev/null || true
+    # The dump path in the refusal is the staged path itself.
+    stage_ok=0
+    [ "$_rc" = 2 ] && [ ! -s "$stage/unread.out" ] &&
+        [ "$(wc -l <"$stage/unread.err" | tr -d ' ')" = 1 ] &&
+        grep -qxF "panic-log: cannot read $stage/unread.bin" "$stage/unread.err" && stage_ok=1
+    if [ "$stage_ok" != 1 ]; then
+        echo "panic-log: FAIL: an unreadable dump as nobody gave rc=$_rc" >&2
+        sed -n '1,5p' "$stage/unread.err" >&2
+        rm -rf "$stage"
+        exit 1
+    fi
+    rm -rf "$stage"
+    echo "panic-log: pass: an unreadable dump is refused by name rc=2 as nobody (exact single line)"
 fi
 
 rm -rf "$work"
