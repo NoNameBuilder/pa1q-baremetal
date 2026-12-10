@@ -269,6 +269,12 @@ check() {
 
 fail=0
 run_case painted painted yes ok "run: done" || fail=1
+if ! grep -qF "pitched stride, not packed width*4" "$work/painted.log"; then
+    echo "run-test: FAIL: the pitched fixture frame wrote a packed png (packed bgra would skew it)" >&2
+    fail=1
+else
+    echo "run-test: pass: pitched frame keeps raw screen.bin, no packed png"
+fi
 run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
 run_case no-reboot painted no fail "did not reboot" || fail=1
@@ -399,6 +405,95 @@ if [ "$wait_rc" -ne 2 ] || ! grep -qF "WAIT must be at most five digits" "$work/
     fail=1
 else
     echo "run-test: pass: huge WAIT refused"
+fi
+
+# WAIT=0 passes every digit check, jumps, and then polls zero times: the
+# readback loop never runs. Refuse it before a plan can be printed.
+waitzero_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=0 \
+    "$here/run.sh" --plan >"$work/waitzero.log" 2>&1 || waitzero_rc=$?
+if [ "$waitzero_rc" -ne 2 ] || ! grep -qF "WAIT must be positive" "$work/waitzero.log"; then
+    echo "run-test: FAIL: WAIT=0 gave rc=$waitzero_rc (want 2 with the positive bound)" >&2
+    fail=1
+else
+    echo "run-test: pass: WAIT=0 refused"
+fi
+
+# Zero geometry selects a module default the shell fetch size (H*FB_ROW)
+# does not follow, so the refusal belongs before the jump, not at the
+# post-jump fetch. Each named knob must refuse on its own.
+for geom in 'W=0' 'H=0' 'FB_ROW=0'; do
+    zero_rc=0
+    env CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+        MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+        WAIT=3 FB=0xa1500000 "$geom" \
+        "$here/run.sh" --plan >"$work/zero.log" 2>&1 || zero_rc=$?
+    if [ "$zero_rc" -ne 2 ] || ! grep -qF "must be positive" "$work/zero.log"; then
+        echo "run-test: FAIL: $geom gave rc=$zero_rc (want 2 with the positive bound)" >&2
+        sed -n '1,5p' "$work/zero.log" >&2
+        fail=1
+    else
+        echo "run-test: pass: $geom refused"
+    fi
+done
+
+# A frame smaller than the 32768-byte baseline head can never compare
+# equal to it, so the unchanged-proof would pass vacuously after a jump.
+small_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/small.log" 2>&1 || small_rc=$?
+if [ "$small_rc" -ne 2 ] || ! grep -qF "smaller than the 32768-byte baseline" "$work/small.log"; then
+    echo "run-test: FAIL: a sub-baseline frame gave rc=$small_rc (want 2 with the baseline bound)" >&2
+    fail=1
+else
+    echo "run-test: pass: sub-baseline frame refused"
+fi
+
+# Bare-hex FB must reach the loader as 0x hex: strtoul base 0 stops at the
+# leading letter, and fetch.sh reads the same spelling as hex, so without
+# normalization the two consumers name different addresses.
+bare_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=a1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/bare.log" 2>&1 || bare_rc=$?
+if [ "$bare_rc" -ne 0 ] || ! grep -qF -- "--fb 0xa1500000" "$work/bare.log"; then
+    echo "run-test: FAIL: bare FB gave rc=$bare_rc (want --fb 0xa1500000 in the plan)" >&2
+    fail=1
+else
+    echo "run-test: pass: bare FB normalized to 0x for the loader"
+fi
+
+# The same for FB_VA: 0100 must not reach the loader's base-0 parser as
+# octal 64 while the shell reads it as hex 256.
+bareva_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB_PID=123 FB_VA=0100 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --screen --plan >"$work/bareva.log" 2>&1 || bareva_rc=$?
+if [ "$bareva_rc" -ne 0 ] || ! grep -qF -- "--fb-va 0x0100" "$work/bareva.log"; then
+    echo "run-test: FAIL: bare FB_VA gave rc=$bareva_rc (want --fb-va 0x0100 in the plan)" >&2
+    fail=1
+else
+    echo "run-test: pass: bare FB_VA normalized to 0x for the loader"
+fi
+
+# A long zero-padded hex PANIC_SIZE is the same size fetch.sh accepts;
+# the length bound must count significant digits, not leading zeros.
+longzero_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 \
+    PANIC_SIZE=0x0000000000000000080000 \
+    "$here/run.sh" --headless --plan >"$work/longzero.log" 2>&1 || longzero_rc=$?
+if [ "$longzero_rc" -ne 0 ] || ! grep -qF "0xa1b80000 0x80000" "$work/longzero.log"; then
+    echo "run-test: FAIL: zero-padded PANIC_SIZE gave rc=$longzero_rc (want the stripped 0x80000 in the plan)" >&2
+    fail=1
+else
+    echo "run-test: pass: zero-padded hex PANIC_SIZE stripped before the length bound"
 fi
 
 # WDT is passed on like every other decimal: a leading zero must not reach

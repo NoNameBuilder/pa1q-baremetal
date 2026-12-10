@@ -97,7 +97,11 @@ case "$text" in
 esac
 # Header lines print only now: a refusal above must leave stdout empty so a
 # redirected evidence file never carries bogus fields from a rejected dump.
-echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
+if [ "$magic" = "43474244" ]; then
+    echo "panic-log: version field overwritten by the pstore zap (DBGC; offset 8 holds its size), flags 0x$(printf '%08x' "$flags")"
+else
+    echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
+fi
 echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
 printf '%s\n' "$text"
 exit 0

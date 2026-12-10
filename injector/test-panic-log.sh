@@ -84,6 +84,8 @@ printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
 got=$("$here"/panic-log.sh "$work/zapped.bin")
 echo "$got" | grep -qF "$text" ||
     { echo "panic-log: FAIL: a pstore-zapped log did not print" >&2; exit 1; }
+echo "$got" | grep -qF "version field overwritten by the pstore zap" ||
+    { echo "panic-log: FAIL: DBGC offset 8 (the pstore size) was mislabelled a version: $got" >&2; exit 1; }
 
 # Nonzero flags and stackshot/other ranges print at their own offsets:
 # swapped or hardcoded fields would still pass the zero fixtures above.

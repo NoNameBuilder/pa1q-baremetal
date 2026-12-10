@@ -247,6 +247,14 @@ address() {
     esac
 }
 address fb "$fb"
+# The loader reads --fb with strtoul base 0, where bare a1500000 stops at
+# the a and 0100 is octal 64; fetch.sh reads the same spelling as hex.
+# Normalize a bare address to 0x hex here so both consumers name one
+# address. PANIC is fetch-only and keeps the bare-hex spelling.
+case "$fb" in
+0x*|0X*) ;;
+*) fb="0x$fb" ;;
+esac
 number FB_ROW "$fb_row"
 number W "$width"
 number H "$height"
@@ -261,7 +269,15 @@ address PANIC_SIZE "$panic_size"
 # Leading zeros are stripped like every other decimal here, or shell
 # arithmetic reads 080000 as (invalid) octal instead of decimal 80000.
 case "$panic_size" in
-0x*|0X*) ;;
+0x*|0X*)
+    # Strip leading zeros before the length bound below, like fetch.sh:
+    # 0x000...0080000 is the same size, not a different one.
+    hex_digits=${panic_size#0[xX]}
+    while [ "${#hex_digits}" -gt 1 ]; do
+        case $hex_digits in 0*) hex_digits=${hex_digits#0} ;; *) break ;; esac
+    done
+    panic_size="0x$hex_digits"
+    ;;
 *[!0-9]*)
     echo "run: PANIC_SIZE must be decimal or 0x hex: $panic_size" >&2
     exit 2
@@ -284,6 +300,11 @@ fi
 number WDT "${WDT:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
+[ -n "${FB_VA:-}" ] || FB_VA=
+case "${FB_VA:-}" in
+0x*|0X*|'') ;;
+*) FB_VA="0x$FB_VA" ;;
+esac
 fb_row=$(decimal "$fb_row")
 width=$(decimal "$width")
 height=$(decimal "$height")
@@ -366,6 +387,29 @@ if [ "$headless" != 1 ]; then
         echo "run: W, H and FB_ROW must be at most five digits (the module's bound: 16384, 16384, 65536)" >&2
         exit 2
     fi
+    # Zero geometry is a free slot in the module (it substitutes its own
+    # defaults), but fetch size here is height*fb_row: 0 fetches after the
+    # jump what the module never agreed to. Refuse before the jump.
+    if [ "$width" = 0 ] || [ "$height" = 0 ] || [ "$fb_row" = 0 ]; then
+        echo "run: W, H and FB_ROW must be positive: W=$width H=$height FB_ROW=$fb_row" >&2
+        exit 2
+    fi
+    # The painted unchanged-proof compares a 32768-byte baseline head
+    # against the fetched frame; a frame smaller than the baseline can
+    # never compare equal, so the proof would pass vacuously. Refuse it
+    # here where the geometry is still a choice, not after a jump.
+    if [ "$watch" != 1 ] && [ $((height * fb_row)) -lt 32768 ]; then
+        echo "run: H*FB_ROW is smaller than the 32768-byte baseline: H=$height FB_ROW=$fb_row" >&2
+        exit 2
+    fi
+fi
+
+# WAIT=0 jumps first and then polls zero times: the readback loop below
+# never runs and the run reports not-rebooted with no fetch, after the
+# phone is already taken. A watch run never waits, so it is exempt.
+if [ "$watch" != 1 ] && [ "$wait" = 0 ]; then
+    echo "run: WAIT must be positive for a readback run: $wait" >&2
+    exit 2
 fi
 
 # The default FB slice (0xa1500000) sits inside the ADSP firmware image:
@@ -490,7 +534,11 @@ if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
         echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
         echo "dd if=$out/screen.bin bs=32768 count=1 | cmp - $out/screen.before"
         echo "# the frame must also differ from the stub's bar (56 34 12 ff)"
-        echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+        if [ "$fb_row" -eq $((width * 4)) ]; then
+            echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+        else
+            echo "# pitched frame (FB_ROW $fb_row != width*4 $((width * 4))): packed bgra would skew it; decode row-wise from $out/screen.bin"
+        fi
     fi
     exit 0
 fi
@@ -671,7 +719,12 @@ if [ "$headless" = 0 ]; then
         echo "run: the frame still holds the stub bar; XNU never painted" >&2
         exit 1
     fi
-    if command -v magick >/dev/null 2>&1; then
+    if [ "$fb_row" -ne $((width * 4)) ]; then
+        # bgra import is packed W*4 rows; with a padded pitch it would
+        # skew every row after the first and still look like evidence.
+        # Keep the pitched raw frame and say no png was written.
+        echo "run: FB_ROW $fb_row is a pitched stride, not packed width*4 $((width * 4)); keeping pitched $out/screen.bin, no png written"
+    elif command -v magick >/dev/null 2>&1; then
         magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
         echo "run: screen -> $out/screen.png"
     else
