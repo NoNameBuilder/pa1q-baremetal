@@ -154,7 +154,10 @@ static int try_exec_insmod(void) {
     if (pid < 0) return errno;
     if (pid == 0) {
         /* attr/exec only takes effect on the next execve(). */
-        write_file("/proc/self/attr/exec", ctx_vendor);
+        if (write_file("/proc/self/attr/exec", ctx_vendor) != 0) {
+            say("    attr/exec setcon failed: %s\n", strerror(errno));
+            _exit(2);
+        }
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
         execve(argv[0], argv, envp);
@@ -192,7 +195,10 @@ static int write_ko(void) {
         say("cannot close %s: %s\n", KO_PATH, strerror(errno));
         return -1;
     }
-    chmod(KO_PATH, 0644);
+    if (chmod(KO_PATH, 0644) != 0) {
+        say("cannot chmod %s: %s\n", KO_PATH, strerror(errno));
+        return -1;
+    }
     return 0;
 }
 
