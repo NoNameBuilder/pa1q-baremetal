@@ -32,12 +32,37 @@ trap 'rm -rf "$out"' EXIT INT TERM
 "$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -o "$out/pa1qscan" "$here/scanout.c"
 "$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -shared -o "$out/fake-drm.so" \
     "$here/fake-drm.c" -ldl
+"$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -o "$out/fake-probe" "$here/fake-probe.c"
 
 heaps=$out/heaps
 mkdir -p "$heaps"
 for heap in system qcom,system qcom,display qcom,camera; do
     : > "$heaps/$heap"
 done
+
+# The probe sends bogus requests paqscan never sends, so a fake that
+# accepts anything cannot pass: master ownership, fb/connector/dumb
+# validation, reply-field writes, heap ALLOC refusals, pagemap lifetime.
+probe_status=0
+LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" FAKE_DRM_MODE=dsi \
+    "$out/fake-probe" >"$out/probe.log" 2>&1 || probe_status=$?
+if [ "$probe_status" -ne 0 ]; then
+    echo "scanout: FAIL: fake-drm probe (dsi) rc=$probe_status" >&2
+    sed 's/^/    | /' "$out/probe.log" >&2
+    fail=1
+else
+    echo "scanout: pass: fake-drm probe (bogus requests refused, dsi)"
+fi
+probe_status=0
+LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" FAKE_DRM_MODE=crtc-off \
+    FAKE_PROBE_OFF=1 "$out/fake-probe" >"$out/probe-off.log" 2>&1 || probe_status=$?
+if [ "$probe_status" -ne 0 ]; then
+    echo "scanout: FAIL: fake-drm probe (crtc-off) rc=$probe_status" >&2
+    sed 's/^/    | /' "$out/probe-off.log" >&2
+    fail=1
+else
+    echo "scanout: pass: fake-drm probe (stale replies cleared, crtc-off)"
+fi
 
 # run NAME [ENV=value ...] -- ARGS...
 # The env words are set for the tool only, never for the harness itself.
@@ -133,8 +158,8 @@ check planes "encoder 66: crtc 203, possible_crtcs 0x1" \
     "planes: the encoder's CRTC mask is decoded"
 check planes "plane 138: possible crtc ids 203" \
     "planes: the plane mask is decoded to CRTC ids"
-check planes "plane 138: possible_crtcs 0x1, crtc 0, fb 0, 2 formats" \
-    "planes: the mask is reported"
+check planes "plane 138: possible_crtcs 0x1, crtc 203, fb 394, 2 formats" \
+    "planes: the bound primary plane and its fb are reported"
 check planes "plane 138: type 1 (primary), IN_FORMATS 300" \
     "planes: the primary type and blob are read"
 check planes "plane 138: formats 34325258 34325241" \

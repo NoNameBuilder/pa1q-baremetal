@@ -41,8 +41,8 @@
 
 #include "drm-uapi.h"
 
-#define MAX_FDS 64
-#define MAX_MAPS 8
+#define MAX_FDS 1024
+#define MAX_MAPS 64
 #define PAGE_BYTES 4096u
 
 /* The one connector/crtc pair the fake card exposes. */
@@ -121,7 +121,11 @@ struct mapping {
 
 static struct mapping maps[MAX_MAPS];
 static int map_count;
-static int master_taken;
+/* The fd that took DRM master, or -1. Master is per-open-file in the real
+ * kernel: a global bool let a second fd SETCRTC after another took master,
+ * a second SET_MASTER succeed instead of EBUSY, and a reopened card
+ * SETCRTC with no SET_MASTER once its predecessor closed. */
+static int master_fd = -1;
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
@@ -130,6 +134,7 @@ static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
 static void *(*real_mmap64)(void *, size_t, int, int, int, off_t);
 static ssize_t (*real_pread)(int, void *, size_t, off_t);
 static ssize_t (*real_pread64)(int, void *, size_t, off_t);
+static int (*real_munmap)(void *, size_t);
 
 static void resolve(void)
 {
@@ -141,7 +146,9 @@ static void resolve(void)
         *(void **)(&real_mmap64) = dlsym(RTLD_NEXT, "mmap64");
         *(void **)(&real_pread) = dlsym(RTLD_NEXT, "pread");
         *(void **)(&real_pread64) = dlsym(RTLD_NEXT, "pread64");
-        if (!real_open || !real_ioctl || !real_mmap || !real_pread) {
+        *(void **)(&real_munmap) = dlsym(RTLD_NEXT, "munmap");
+        if (!real_open || !real_ioctl || !real_mmap || !real_pread ||
+            !real_munmap) {
             fprintf(stderr, "fake-drm: cannot resolve libc\n");
             _exit(97);
         }
@@ -265,7 +272,11 @@ static int fake_open(const char *path, int flags, mode_t mode, int use64)
     int (*do_open)(const char *, int, ...) = use64 ? real_open64 : real_open;
 
     if (!strcmp(path, "/dev/dri/card0")) {
-        int fd = real_open("/dev/zero", O_RDWR);
+        /* Keep the caller's access mode and close-on-exec: forcing
+         * O_RDWR handed back a writable, inheritable fd to an
+         * O_RDONLY|O_CLOEXEC caller. */
+        int fd = real_open("/dev/zero",
+                           (flags & (O_ACCMODE | O_CLOEXEC)));
 
         if (fd < 0) {
             return -1;
@@ -283,7 +294,7 @@ static int fake_open(const char *path, int flags, mode_t mode, int use64)
         return fd;
     }
     if (strncmp(path, heap_dir(), prefix) == 0 && path[prefix] == '/') {
-        int fd = do_open(path, O_RDONLY, 0);
+        int fd = do_open(path, flags & (O_ACCMODE | O_CLOEXEC), 0);
 
         if (fd < 0) {
             return -1;
@@ -327,8 +338,14 @@ int open64(const char *path, int flags, ...)
 static void put_ids(uint64_t ptr, uint32_t capacity, const uint32_t *ids,
                     uint32_t count, uint32_t *out_count)
 {
-    if (ptr && capacity >= count) {
-        memcpy((void *)(uintptr_t)ptr, ids, count * sizeof(uint32_t));
+    /* The kernel copies the capacity-sized prefix and reports the total
+     * (drm_mode.c copy_to_user of min(capacity, count)); copying nothing
+     * when capacity < count left the caller's buffer stale while the
+     * reported total invited it to walk ids that were never copied. */
+    if (ptr) {
+        uint32_t n = capacity < count ? capacity : count;
+
+        memcpy((void *)(uintptr_t)ptr, ids, n * sizeof(uint32_t));
     }
     *out_count = count;
 }
@@ -572,18 +589,20 @@ static int card_connector(struct drm_mode_get_connector *conn)
     conn->mm_height = 154;
     conn->count_props = CONNECTOR_PROPS;
     /*
-     * The encoders that can drive this connector. "noenc" has none, which is
-     * what makes the tool fall back to a CRTC directly; "unbound" has the
-     * encoder listed but not attached, which is the composer-stopped case.
+     * The encoders that can drive this connector. The counting call
+     * (encoders_ptr NULL or capacity 0) must still report the total that
+     * can drive it -- reporting 0 there made two-call callers believe no
+     * encoder exists and skip encoder discovery entirely. "noenc" has
+     * none, which is what makes the tool fall back to a CRTC directly;
+     * "unbound" has the encoder listed but not attached, which is the
+     * composer-stopped case.
      */
     if (!no_encoder && conn->encoders_ptr && conn->count_encoders >= 1) {
         uint32_t ids[1] = {DSI_ENCODER};
 
         memcpy((void *)(uintptr_t)conn->encoders_ptr, ids, sizeof ids);
-        conn->count_encoders = 1;
-    } else {
-        conn->count_encoders = 0;
     }
+    conn->count_encoders = no_encoder ? 0 : 1;
     if (strcmp(mode, "nomode") == 0) {
         conn->count_modes = 0;
         return 0;
@@ -640,6 +659,9 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
     /* Unbound after the composer stopped: no CRTC, but the mask remains. */
     enc->crtc_id = strcmp(mode_name(), "unbound") == 0 ? 0 : DSI_CRTC;
     enc->possible_crtcs = 1u << 0;
+    /* The kernel fills every reply field; leaving possible_clones stale
+     * let a reused reply struct carry the previous encoder's value. */
+    enc->possible_clones = 0;
     return 0;
 }
 
@@ -718,6 +740,18 @@ static int card_plane(struct drm_mode_get_plane *plane)
      * exact condition drm_plane_check_pixel_format() rejects before SETCRTC
      * ever reaches the driver.
      */
+    {
+        /* Mirror GETCRTC's live state: a primary plane bound to the panel
+         * CRTC with the live fb, or unbound at 0/0 when the CRTC is off.
+         * Leaving both stale made a reused reply struct report the
+         * previous plane's binding as this plane's. */
+        const char *mode = mode_name();
+        int off = strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
+                  strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0;
+
+        plane->crtc_id = off ? 0 : DSI_CRTC;
+        plane->fb_id = off ? 0 : LIVE_FB;
+    }
     if (strcmp(mode_name(), "nofmt") == 0) {
         put_ids(plane->format_type_ptr, plane->count_format_types, argb, 1,
                 &plane->count_format_types);
@@ -753,16 +787,23 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
         /* Every SDE plane reports type 0 (overlay); the blob is id + 1. */
         values[0] = 0;
         values[1] = props->obj_id + 1;
-        if (props->props_ptr && props->count_props >= count &&
+        if (props->props_ptr && props->count_props >= 1 &&
             !props->prop_values_ptr) {
             errno = EFAULT;
             return -1;
         }
-        if (props->props_ptr && props->count_props >= count) {
+        if (props->props_ptr) {
+            /* The kernel copies the capacity-sized prefix of each array
+             * and reports the total; copying nothing when capacity fell
+             * short left stale ids/values behind a believable count. */
+            uint32_t n = props->count_props < count ? props->count_props : count;
+
             memcpy((void *)(uintptr_t)props->props_ptr, ids,
-                   count * sizeof(uint32_t));
-            memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
-                   count * sizeof(uint64_t));
+                   n * sizeof(uint32_t));
+            if (props->prop_values_ptr) {
+                memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
+                       n * sizeof(uint64_t));
+            }
         }
         props->count_props = count;
         return 0;
@@ -780,11 +821,21 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
         errno = ENOENT;
         return -1;
     }
-    if (props->props_ptr && props->count_props >= count) {
+    if (props->props_ptr && props->count_props >= 1 && !props->prop_values_ptr) {
+        /* Same EFAULT the SDE branch above raises: copying values to a
+         * NULL array segfaulted the harness instead of refusing. */
+        errno = EFAULT;
+        return -1;
+    }
+    if (props->props_ptr) {
+        uint32_t n = props->count_props < count ? props->count_props : count;
+
         memcpy((void *)(uintptr_t)props->props_ptr, ids,
-               count * sizeof(uint32_t));
-        memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
-               count * sizeof(uint64_t));
+               n * sizeof(uint32_t));
+        if (props->prop_values_ptr) {
+            memcpy((void *)(uintptr_t)props->prop_values_ptr, values,
+                   n * sizeof(uint64_t));
+        }
     }
     props->count_props = count;
     return 0;
@@ -854,8 +905,13 @@ static int card_blob(struct drm_mode_get_blob *blob)
         wide.mod.offset = 0;
         wide.mod.modifier = DRM_FORMAT_MOD_LINEAR;
         length = wide.head.modifiers_offset + (uint32_t)sizeof wide.mod;
-        if (blob->data && blob->length >= length) {
-            memcpy((void *)(uintptr_t)blob->data, &wide, length);
+        if (blob->data) {
+            /* The kernel copies the capacity-sized prefix and reports
+             * the total length; copying nothing when the caller's buffer
+             * was short left stale blob bytes under a believable length. */
+            uint32_t n = blob->length < length ? blob->length : length;
+
+            memcpy((void *)(uintptr_t)blob->data, &wide, n);
         }
         blob->length = length;
         return 0;
@@ -879,8 +935,10 @@ static int card_blob(struct drm_mode_get_blob *blob)
     data.mod.modifier = DRM_FORMAT_MOD_LINEAR;
     length = MODIFIERS_OFFSET +
              (count_modifiers ? (uint32_t)sizeof data.mod : 0u);
-    if (blob->data && blob->length >= length) {
-        memcpy((void *)(uintptr_t)blob->data, &data, length);
+    if (blob->data) {
+        uint32_t n = blob->length < length ? blob->length : length;
+
+        memcpy((void *)(uintptr_t)blob->data, &data, n);
     }
     blob->length = length;
     return 0;
@@ -901,6 +959,11 @@ static int card_crtc(struct drm_mode_crtc *crtc)
             if (crtc->crtc_id == DSI_CRTC) {
                 crtc->mode_valid = 1;
                 fill_mode(&crtc->mode);
+            } else {
+                /* The kernel writes mode_valid on every GETCRTC; leaving
+                 * it stale reported the previous CRTC's mode as this
+                 * one's. The fake models no mode for these, so off. */
+                crtc->mode_valid = 0;
             }
             return 0;
         }
@@ -928,6 +991,10 @@ static int card_crtc(struct drm_mode_crtc *crtc)
      */
     if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
         strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0) {
+        /* Off CRTC: the kernel still writes the reply fields, so a reused
+         * struct must not keep reporting the last live mode/fb. */
+        crtc->mode_valid = 0;
+        crtc->fb_id = 0;
         return 0;
     }
     crtc->mode_valid = 1;
@@ -936,10 +1003,41 @@ static int card_crtc(struct drm_mode_crtc *crtc)
     return 0;
 }
 
-static int card_setcrtc(struct drm_mode_crtc *crtc)
+static int known_fb(uint32_t fb_id)
 {
-    /* Real SETCRTC needs DRM master; without it the kernel returns EACCES. */
-    if (!master_taken) {
+    static const uint32_t fbs[] = {LIVE_FB, DUMB_FB, HEAP_FB, SDE_LIVE_FB,
+                                   396, 400};
+    uint32_t index;
+
+    for (index = 0; index < sizeof fbs / sizeof fbs[0]; index++) {
+        if (fb_id == fbs[index]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int known_connector(uint32_t connector_id)
+{
+    static const uint32_t connectors[] = {
+        DSI_CONNECTOR, DP_CONNECTOR, SDE_CONNECTOR_VIRTUAL1,
+        SDE_CONNECTOR_VIRTUAL2, SDE_CONNECTOR_DP
+    };
+    uint32_t index;
+
+    for (index = 0; index < sizeof connectors / sizeof connectors[0]; index++) {
+        if (connector_id == connectors[index]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int card_setcrtc(int fd, struct drm_mode_crtc *crtc)
+{
+    /* Real SETCRTC needs DRM master held by this fd; without it the
+     * kernel returns EACCES. Another fd holding master is not enough. */
+    if (master_fd != fd) {
         errno = EACCES;
         return -1;
     }
@@ -955,6 +1053,30 @@ static int card_setcrtc(struct drm_mode_crtc *crtc)
     if (!crtc->fb_id || !crtc->mode_valid) {
         errno = EINVAL;
         return -1;
+    }
+    /* The kernel looks the fb up before the driver sees the modeset: a
+     * bogus fb_id is ENOENT, not a successful commit. Connectors named
+     * in the modeset must likewise exist and carry a pointer when a
+     * count is given. */
+    if (!known_fb(crtc->fb_id)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (crtc->count_connectors) {
+        const uint32_t *connectors =
+            (const void *)(uintptr_t)crtc->set_connectors_ptr;
+        uint32_t index;
+
+        if (!connectors) {
+            errno = EFAULT;
+            return -1;
+        }
+        for (index = 0; index < crtc->count_connectors; index++) {
+            if (!known_connector(connectors[index])) {
+                errno = EINVAL;
+                return -1;
+            }
+        }
     }
     {
         /*
@@ -976,28 +1098,47 @@ static int card_setcrtc(struct drm_mode_crtc *crtc)
 
 static int card_dumb(struct drm_mode_create_dumb *dumb)
 {
-    dumb->pitch = (dumb->width * dumb->bpp + 7) / 8;
-    dumb->size = (uint64_t)dumb->pitch * dumb->height;
+    uint64_t pitch = ((uint64_t)dumb->width * dumb->bpp + 7) / 8;
+
+    /* The kernel refuses empty and overflowing dumb buffers; computing
+     * pitch in 32 bits wrapped width=1<<30,bpp=32 to pitch 0 and handed
+     * back handle 1 for a zero-size buffer. */
+    if (!dumb->width || !dumb->height || !dumb->bpp || dumb->bpp > 64 ||
+        pitch > 0xffffffffull || pitch > SIZE_MAX / dumb->height) {
+        errno = EINVAL;
+        return -1;
+    }
+    dumb->pitch = (uint32_t)pitch;
+    dumb->size = pitch * dumb->height;
     dumb->handle = 1;
     return 0;
 }
 
-static int card_ioctl(unsigned long req, void *arg)
+static int card_ioctl(int fd, unsigned long req, void *arg)
 {
-    /* SET_MASTER and DROP_MASTER take no argument. */
+    /* SET_MASTER and DROP_MASTER take no argument. Master belongs to the
+     * fd that took it: a second fd's SET_MASTER is EBUSY, DROP_MASTER by
+     * a non-owner does not succeed, and close() releases it. */
     switch (req) {
     case DRM_IOCTL_SET_MASTER:
-        if (strcmp(mode_name(), "nomaster") == 0) {
+        if (master_fd == fd) {
+            return 0;
+        }
+        if (master_fd != -1 || strcmp(mode_name(), "nomaster") == 0) {
             errno = EBUSY;
             return -1;
         }
         /* Logged so a test can prove a path did (or did not) take master:
          * a silent success made the --planes "no master" check vacuous. */
         fprintf(stderr, "fake-drm: SET_MASTER taken\n");
-        master_taken = 1;
+        master_fd = fd;
         return 0;
     case DRM_IOCTL_DROP_MASTER:
-        master_taken = 0;
+        if (master_fd != fd) {
+            errno = EINVAL;
+            return -1;
+        }
+        master_fd = -1;
         return 0;
     default:
         break;
@@ -1016,7 +1157,7 @@ static int card_ioctl(unsigned long req, void *arg)
     case DRM_IOCTL_MODE_GETCRTC:
         return card_crtc(arg);
     case DRM_IOCTL_MODE_SETCRTC:
-        return card_setcrtc(arg);
+        return card_setcrtc(fd, arg);
     case DRM_IOCTL_MODE_GETPLANERESOURCES:
         return card_plane_res(arg);
     case DRM_IOCTL_MODE_GETPLANE:
@@ -1029,18 +1170,51 @@ static int card_ioctl(unsigned long req, void *arg)
         return card_blob(arg);
     case DRM_IOCTL_MODE_CREATE_DUMB:
         return card_dumb(arg);
-    case DRM_IOCTL_MODE_MAP_DUMB:
-        ((struct drm_mode_map_dumb *)arg)->offset = 0;
+    case DRM_IOCTL_MODE_MAP_DUMB: {
+        struct drm_mode_map_dumb *map = arg;
+
+        if (map->handle != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        map->offset = 0;
         return 0;
-    case DRM_IOCTL_MODE_ADDFB:
-        ((struct drm_mode_fb_cmd *)arg)->fb_id = DUMB_FB;
+    }
+    case DRM_IOCTL_MODE_ADDFB: {
+        struct drm_mode_fb_cmd *fb = arg;
+
+        if (!fb->width || !fb->height || !fb->pitch || !fb->bpp ||
+            fb->handle != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        fb->fb_id = DUMB_FB;
         return 0;
-    case DRM_IOCTL_MODE_ADDFB2:
-        ((struct drm_mode_fb_cmd2 *)arg)->fb_id = HEAP_FB;
+    }
+    case DRM_IOCTL_MODE_ADDFB2: {
+        struct drm_mode_fb_cmd2 *fb = arg;
+
+        if (!fb->width || !fb->height || !fb->pixel_format ||
+            (fb->handles[0] != 1 && fb->handles[0] != 2) || !fb->pitches[0]) {
+            errno = EINVAL;
+            return -1;
+        }
+        fb->fb_id = HEAP_FB;
         return 0;
-    case DRM_IOCTL_PRIME_FD_TO_HANDLE:
-        ((struct drm_prime_handle *)arg)->handle = 2;
+    }
+    case DRM_IOCTL_PRIME_FD_TO_HANDLE: {
+        struct drm_prime_handle *prime = arg;
+
+        /* Only a dma-buf fd this card handed out (a heap ALLOC fd) can be
+         * imported; any other fd, and flags past DRM_CLOEXEC, refuse. */
+        if (prime->flags & ~1u || prime->fd < 0 || prime->fd >= MAX_FDS ||
+            kinds[prime->fd] != K_HEAPBUF) {
+            errno = EINVAL;
+            return -1;
+        }
+        prime->handle = 2;
         return 0;
+    }
     default:
         errno = ENOTTY;
         return -1;
@@ -1056,7 +1230,18 @@ static int heap_ioctl(int heap_fd, unsigned long req, void *arg)
         errno = ENOTTY;
         return -1;
     }
-    fd = memfd_create("fake-heap", 0);
+    if (!alloc) {
+        errno = EFAULT;
+        return -1;
+    }
+    /* dma-buf heap fd_flags carry only access mode and O_CLOEXEC; the
+     * memfd honours the close-on-exec bit instead of dropping fd_flags. */
+    if (alloc->fd_flags & ~(O_ACCMODE | O_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    fd = memfd_create("fake-heap",
+                      (alloc->fd_flags & O_CLOEXEC) ? MFD_CLOEXEC : 0);
     if (fd < 0) {
         return -1;
     }
@@ -1087,7 +1272,7 @@ int ioctl(int fd, unsigned long req, ...)
     if (fd >= 0 && fd < MAX_FDS) {
         switch (kinds[fd]) {
         case K_CARD:
-            return card_ioctl(req, arg);
+            return card_ioctl(fd, req, arg);
         case K_HEAP:
             return heap_ioctl(fd, req, arg);
         default:
@@ -1141,6 +1326,34 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
     return fake_mmap(addr, len, prot, flags, fd, offset, 1);
 }
 
+/* Without this a munmapped VA kept answering pagemap entries for the dead
+ * mapping, and after VA reuse the stale first match won the lookup. */
+int munmap(void *addr, size_t len)
+{
+    int index;
+    int result;
+
+    resolve();
+    result = real_munmap(addr, len);
+    if (result == 0) {
+        uintptr_t start = (uintptr_t)addr;
+        uintptr_t end = start + len;
+
+        for (index = 0; index < map_count; index++) {
+            uintptr_t base = maps[index].addr;
+            uintptr_t map_end = base + maps[index].len;
+
+            if (base < end && start < map_end) {
+                memmove(&maps[index], &maps[index + 1],
+                        sizeof maps[0] * (size_t)(map_count - index - 1));
+                map_count--;
+                index--;
+            }
+        }
+    }
+    return result;
+}
+
 /* ------------------------------------------------------------- pagemap --- */
 
 static int pagemap_entry(uint64_t va, uint64_t *out)
@@ -1185,13 +1398,21 @@ static ssize_t fake_pread(int fd, void *buf, size_t count, off_t offset,
 {
     resolve();
     if (fd >= 0 && fd < MAX_FDS && kinds[fd] == K_PAGEMAP &&
-        count == sizeof(uint64_t) && offset >= 0 && offset % 8 == 0) {
-        uint64_t va = (uint64_t)(offset / 8) * PAGE_BYTES;
-        uint64_t entry = 0;
+        count > 0 && count % sizeof(uint64_t) == 0 &&
+        offset >= 0 && offset % 8 == 0) {
+        /* Any whole-entry count, not just one entry: a multi-entry read
+         * used to fall through to the host pagemap and report host PFNs
+         * for a buffer that only exists in this fake. */
+        size_t done;
 
-        pagemap_entry(va, &entry);
-        memcpy(buf, &entry, sizeof entry);
-        return (ssize_t)sizeof entry;
+        for (done = 0; done < count; done += sizeof(uint64_t)) {
+            uint64_t va = (uint64_t)((offset + (off_t)done) / 8) * PAGE_BYTES;
+            uint64_t entry = 0;
+
+            pagemap_entry(va, &entry);
+            memcpy((char *)buf + done, &entry, sizeof entry);
+        }
+        return (ssize_t)count;
     }
     if (use64) {
         return real_pread64(fd, buf, count, offset);
@@ -1216,6 +1437,9 @@ int close(int fd)
     static int (*real_close)(int);
 
     resolve();
+    if (master_fd == fd) {
+        master_fd = -1;
+    }
     forget(fd);
     if (!real_close) {
         *(void **)(&real_close) = dlsym(RTLD_NEXT, "close");
