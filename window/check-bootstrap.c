@@ -230,6 +230,12 @@ static int build_tables(struct build *build, const struct pa1q_kernel *kernel,
     memset(build, 0, sizeof(*build));
     build->phys_base = window_base + offset;
     build->mem_size = window_size - offset;
+    // Guarded after the fact so a wrapping base (phys_base back under
+    // window_base) or an offset past the window cannot model a small,
+    // in-range map out of a nonsense one.
+    if (build->phys_base < window_base || offset > window_size) {
+        return -1;
+    }
     entries = build->mem_size >> 21;
     build->pool.next = 1; // page 0 is the V=P L1, page 1 the KVA L1
     build->pool.used = 2;
@@ -259,9 +265,7 @@ static int build_tables(struct build *build, const struct pa1q_kernel *kernel,
     return 0;
 }
 
-static int check_kernel(const struct build *build, const struct pa1q_kernel *kernel,
-                        uint64_t window_base) {
-    (void)window_base;  // segments below prove the mapping; see the note there
+static int check_kernel(const struct build *build, const struct pa1q_kernel *kernel) {
     for (uint32_t index = 0; index < kernel->count; index++) {
         const struct pa1q_segment *segment = &kernel->segments[index];
         uint64_t within = segment->address - kernel->base;
@@ -284,9 +288,21 @@ static int check_kernel(const struct build *build, const struct pa1q_kernel *ker
             return -1;
         }
     }
-    // The segment translates above prove the mapping. The old padding check
-    // compared window_base + offset against phys_base, which build_tables
-    // defines as exactly that expression, so it could never fail.
+    // The entry point itself must translate V=P to its physical address:
+    // a shifted entry inside a mapped segment would otherwise pass.
+    {
+        uint64_t entry_phys = build->phys_base + (kernel->entry - kernel->base);
+        uint64_t mapped = 0;
+
+        if (translate(&build->pool, 0, entry_phys, &mapped) != 0 ||
+            mapped != entry_phys) {
+            fprintf(stderr, "  entry %llx: V=P -> %llx, expected %llx\n",
+                    (unsigned long long)kernel->entry,
+                    (unsigned long long)mapped,
+                    (unsigned long long)entry_phys);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -406,8 +422,17 @@ int main(int argc, char **argv) {
 
     // 1. The window the injector would pick must build and translate.
     if (build_tables(&build, &kernel, chosen, window_size, fb_pa, fb_bytes, 0) != 0 ||
-        check_kernel(&build, &kernel, chosen) != 0) {
+        check_kernel(&build, &kernel) != 0) {
         fprintf(stderr, "chosen: the bootstrap map does not describe the layout\n");
+        return 1;
+    }
+    // The layout's own phys_base must match the bootstrap model's: both
+    // derive it from the window base, and only this comparison proves the
+    // two derivations agree (build_tables alone is self-consistent).
+    if (layout.phys_base != build.phys_base) {
+        fprintf(stderr, "chosen: layout phys %llx, bootstrap model %llx\n",
+                (unsigned long long)layout.phys_base,
+                (unsigned long long)build.phys_base);
         return 1;
     }
     printf("chosen: pool %d/%d pages, V=P %llu blocks, KVA %llu blocks, fb %llu blocks\n",
@@ -424,7 +449,7 @@ int main(int argc, char **argv) {
         for (unsigned index = 0; index < sizeof(seen) / sizeof(seen[0]); index++) {
             if (build_tables(&build, &kernel, seen[index], window_size, fb_pa,
                              fb_bytes, 0) != 0 ||
-                check_kernel(&build, &kernel, seen[index]) != 0) {
+                check_kernel(&build, &kernel) != 0) {
                 fprintf(stderr, "seen %llx: the bootstrap map fails\n",
                         (unsigned long long)seen[index]);
                 return 1;
@@ -459,7 +484,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    // 4. Sweep every 2 MiB window in the Sun map. A window that does not cover
+    // 4. Sweep every 2 MiB-aligned window in the Sun map (the only bases
+    //    the layout accepts). A window that does not cover
     //    the screen must build: the V=P and KVA walks each fit one L2 page per
     //    1 GiB, and the screen's block must not land on a kernel block.
     // Compare against ram_end - window_size, never base + window_size: near
@@ -467,9 +493,15 @@ int main(int argc, char **argv) {
     // increment wraps past the top back to 0, sweeping forever.
     {
         uint64_t last_base = ram_end >= window_size ? ram_end - window_size : 0;
+        uint64_t base = ram_start;
+        // Align up first: stepping BLOCK from an unaligned ram_start would
+        // sweep only unaligned bases the layout refuses, never a legal one.
+        int aligned_ok = base <= ~(uint64_t)0 - (BLOCK_BYTES - 1);
 
-        for (uint64_t base = ram_start;
-             ram_end >= window_size && base <= last_base;) {
+        if (aligned_ok) {
+            base = (base + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
+        }
+        for (; aligned_ok && ram_end >= window_size && base <= last_base;) {
             if (overlaps(base, base + window_size, excludes, exclude_count)) {
                 if (last_base - base < BLOCK_BYTES) {
                     break;
@@ -479,7 +511,7 @@ int main(int argc, char **argv) {
             }
             checked++;
             if (build_tables(&build, &kernel, base, window_size, fb_pa, fb_bytes, 1) != 0 ||
-                check_kernel(&build, &kernel, base) != 0) {
+                check_kernel(&build, &kernel) != 0) {
                 if (failures < 8) {
                     fprintf(stderr, "window %llx: the bootstrap map fails\n",
                             (unsigned long long)base);

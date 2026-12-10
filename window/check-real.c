@@ -109,6 +109,9 @@ static int truncation_pass(const char *path) {
         uint64_t commands_end = size >= 36 ? 32ull + load32(image + 20) : 32;
         uint64_t sweep = commands_end < size ? commands_end : size;
 
+        // Capped at 1 MiB so a crafted sizeofcmds cannot make the sweep
+        // quadratic; the target kernel's commands end at 5808 bytes, and
+        // the per-segment boundary asserts below cover ends past any cap.
         if (sweep > 1048576) { sweep = 1048576; }
         for (uint64_t n = 0; n < sweep; n++) {
             status = pa1q_parse_kernel(image, n, &kernel);
@@ -119,16 +122,30 @@ static int truncation_pass(const char *path) {
                 return 1;
             }
         }
-        if (pa1q_parse_kernel(image, size, &kernel) == PA1Q_OK) {
+        // The full image must parse: without this gate a garbage file (or
+        // an always-error parser) passed the sweep and the tail below.
+        status = pa1q_parse_kernel(image, size, &kernel);
+        if (status != PA1Q_OK) {
+            fprintf(stderr, "truncate: the full %llu-byte image does not parse (%d)\n",
+                    (unsigned long long)size, status);
+            free(image);
+            return 1;
+        }
+        {
             uint64_t file_ends[PA1Q_MAX_SEGMENTS];
             uint64_t file_sizes[PA1Q_MAX_SEGMENTS];
             uint32_t segments = kernel.count;
 
             // Copy the ends out first: each boundary parse overwrites kernel.
+            uint64_t max_end = 0;
+
             for (uint32_t segment = 0; segment < segments; segment++) {
                 file_ends[segment] = kernel.segments[segment].file_offset +
                                      kernel.segments[segment].file_size;
                 file_sizes[segment] = kernel.segments[segment].file_size;
+                if (file_sizes[segment] > 0 && file_ends[segment] > max_end) {
+                    max_end = file_ends[segment];
+                }
             }
             for (uint32_t segment = 0; segment < segments; segment++) {
                 uint64_t file_end = file_ends[segment];
@@ -153,6 +170,18 @@ static int truncation_pass(const char *path) {
                         free(image);
                         return 1;
                     }
+                }
+            }
+            // At the furthest segment end every file range fits exactly:
+            // a parser with an off-by-one (>=) at the end must not pass.
+            if (max_end > 0 && max_end <= size && max_end >= commands_end) {
+                status = pa1q_parse_kernel(image, max_end, &kernel);
+                if (status != PA1Q_OK) {
+                    fprintf(stderr, "truncate: %llu bytes (furthest segment end) "
+                                    "does not parse (%d)\n",
+                            (unsigned long long)max_end, status);
+                    free(image);
+                    return 1;
                 }
             }
         }
@@ -258,10 +287,11 @@ int main(int argc, char **argv) {
                 (unsigned long long)layout.used);
         return 1;
     }
-    if (layout.entry < window_base || layout.entry - window_base >= layout.used ||
-        (layout.entry & 3) != 0) {
-        fprintf(stderr, "window: entry %llx outside the image\n",
-                (unsigned long long)layout.entry);
+    if (layout.entry != layout.phys_base + (kernel.entry - kernel.base)) {
+        fprintf(stderr, "window: entry %llx, want phys %llx + entry-base %llx\n",
+                (unsigned long long)layout.entry,
+                (unsigned long long)layout.phys_base,
+                (unsigned long long)(kernel.entry - kernel.base));
         return 1;
     }
     printf("kernel: %llu bytes, %u segments, base %llx, entry vmaddr %llx\n",
