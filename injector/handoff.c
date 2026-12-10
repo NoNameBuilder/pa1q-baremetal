@@ -2137,7 +2137,13 @@ static int __init pa1q_handoff_init(void)
     start = (uint64_t)memstart_addr;
     end = 0;
     if (ram_end_param) {
+        // The search walks ram_ranges, which dram_bounds() normally fills
+        // from the live tree. With a caller-named end that call never runs,
+        // so seed the one bank here; without it every unforced search
+        // refused for want of a claim it never looked for.
         end = ram_end_param;
+        ram_range_count = 0;
+        add_ram_range(start, end);
     } else {
         end = dram_bounds(&start);
     }
