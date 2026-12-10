@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host test of board/check.sh modes: a typoed argument is a usage error (not
 # an overlay-only pass), and --firmware takes the first FDT that parses and
-# carries the panel node, bounded by the file size.
+# fully carries the panel (name, geometry, every refresh rate).
 #
 #   ./test-check.sh
 #
@@ -33,9 +33,10 @@ if grep -qF "board: pass" "$work/typo.log"; then
     fail=1
 fi
 
-# A partition-shaped file: junk, the genuine panel DTB, then a bogus FDT
-# magic whose claimed span holds the panel string but which does not parse.
-# The old last-match-wins walk picked the bogus candidate and failed.
+# A partition-shaped file: junk, a bogus FDT whose claimed 59-byte span
+# fits the file (so it is actually extracted and fails to parse), then the
+# genuine panel DTB. The walk must skip the parse failure and select the
+# genuine tree.
 cat >"$work/panel.dts" <<'EOF'
 /dts-v1/;
 / {
@@ -59,9 +60,9 @@ EOF
 }
 {
     printf 'junk-junk-junk'
-    cat "$work/panel.dtb"
-    printf '\320\015\376\355\000\000\010\000'
+    printf '\320\015\376\355\000\000\000\073'
     printf 'PA1_S6E3FAE_AMB616FL03 bogus candidate padding here'
+    cat "$work/panel.dtb"
 } >"$work/partition.bin"
 
 if ! OUT="$work/check-out" "$here/check.sh" --firmware "$work/partition.bin" \
@@ -129,8 +130,59 @@ if [ "$rc" = 0 ]; then
     echo "board-check-test: FAIL: a wrong panel geometry passed the firmware check" >&2
     fail=1
 fi
-grep -q "FAIL:" "$work/geom.log" ||
-    { echo "board-check-test: FAIL: wrong panel geometry reported no FAIL line" >&2; fail=1; }
+grep -qF "FAIL: firmware panel is not 1080 wide" "$work/geom.log" ||
+    { echo "board-check-test: FAIL: wrong panel width was not refused by name" >&2; fail=1; }
+
+# Height and each refresh rate are load-bearing too: refusing on width
+# alone must not let a wrong height or a missing mode pass.
+sed 's/qcom,mdss-dsi-panel-height = <0x924>/qcom,mdss-dsi-panel-height = <0x925>/' \
+    "$work/panel.dts" >"$work/panel-badheight.dts"
+grep -qF 'qcom,mdss-dsi-panel-height = <0x925>' "$work/panel-badheight.dts" ||
+    { echo "board-check-test: FAIL: bad-height fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-badheight.dtb" "$work/panel-badheight.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the bad-height DTB fixture" >&2
+    exit 1
+}
+sed 's/qcom,mdss-dsi-panel-framerate = <0x0a>/qcom,mdss-dsi-panel-framerate = <0x0b>/' \
+    "$work/panel.dts" >"$work/panel-badhz.dts"
+grep -qF 'qcom,mdss-dsi-panel-framerate = <0x0b>' "$work/panel-badhz.dts" ||
+    { echo "board-check-test: FAIL: bad-framerate fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-badhz.dtb" "$work/panel-badhz.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the bad-framerate DTB fixture" >&2
+    exit 1
+}
+refuse_case() { # NAME, DTB, refusal text
+    {
+        printf 'junk-junk-junk'
+        cat "$work/$2"
+    } >"$work/$1.bin"
+    rc=0
+    OUT="$work/$1-out" "$here/check.sh" --firmware "$work/$1.bin" >"$work/$1.log" 2>&1 || rc=$?
+    if [ "$rc" = 0 ]; then
+        echo "board-check-test: FAIL: the $1 firmware DTB passed the firmware check" >&2
+        fail=1
+    fi
+    grep -qF "$3" "$work/$1.log" ||
+        { echo "board-check-test: FAIL: the $1 firmware DTB was not refused on: $3" >&2; fail=1; }
+}
+refuse_case badheight panel-badheight.dtb "FAIL: firmware panel is not 2340 high"
+refuse_case badhz panel-badhz.dtb "FAIL: firmware panel has no 0x0a Hz mode"
+
+# An earlier FDT with the panel name but wrong width must not mask the
+# genuine tree behind it: acceptance is a full panel match, not the name.
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-bad.dtb"
+    cat "$work/panel.dtb"
+} >"$work/badfirst.bin"
+if ! OUT="$work/badfirst-out" "$here/check.sh" --firmware "$work/badfirst.bin" \
+        >"$work/badfirst.log" 2>&1; then
+    echo "board-check-test: FAIL: a wrong-width FDT masked the genuine FDT behind it" >&2
+    sed -n '1,20p' "$work/badfirst.log" >&2
+    fail=1
+fi
+grep -q "carries the same panel" "$work/badfirst.log" ||
+    { echo "board-check-test: FAIL: the genuine FDT behind a bad-width FDT was not selected" >&2; fail=1; }
 
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"

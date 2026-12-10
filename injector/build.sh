@@ -73,10 +73,17 @@ rm -f "$here/stub.dump"
 "$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"
 
 # Same-file copy would fail outright; the tree's own Module.symvers is
-# already where modpost reads it.
+# already where modpost reads it. An empty SYMVERS is never valid (modpost
+# then fails on every symbol as undefined, without naming this file).
+[ -s "$SYMVERS" ] || { echo "build.sh: SYMVERS $SYMVERS is missing or empty" >&2; exit 1; }
 if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
     cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
 fi
+# Always touch it: modpost is an if_changed target keyed on this file's
+# mtime (scripts/Makefile.modpost), so switching KERNEL_DIR to a tree whose
+# Module.symvers predates injector/Module.symvers would skip modpost and
+# keep the previous tree's CRCs.
+touch "$KERNEL_DIR/Module.symvers"
 make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
      CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules
 

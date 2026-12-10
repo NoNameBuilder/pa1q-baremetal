@@ -30,7 +30,24 @@ file=$1
 # One array, `kernel_args = [ "..." , "..." ]`, possibly wrapped over lines.
 # Values are plain boot args, so a quoted string is the whole grammar.
 line=$(awk '
-    function value(s) { return substr(s, RSTART + 1, RLENGTH - 2) }
+    function value(s,   inner, out, i, c, nxt) {
+        inner = substr(s, RSTART + 1, RLENGTH - 2)
+        # The single quote is named by code (39): a literal one would end
+        # the shell quoting around this program.
+        if (substr(s, RSTART, 1) == sprintf("%c", 39)) return inner
+        # A basic string: \" and \\ are escapes for the char itself; any
+        # other backslash pair stays literal (boot args carry none today).
+        out = ""
+        for (i = 1; i <= length(inner); i++) {
+            c = substr(inner, i, 1)
+            if (c == "\\" && i < length(inner)) {
+                nxt = substr(inner, i + 1, 1)
+                if (nxt == "\"" || nxt == "\\") { out = out nxt; i++; continue }
+            }
+            out = out c
+        }
+        return out
+    }
     /^[[:space:]]*\[[^]]+\]/ {
         t = $0
         sub(/^[[:space:]]*\[/, "", t)
@@ -38,6 +55,11 @@ line=$(awk '
         gsub(/[[:space:]"]/, "", t)
         table = t
         any_table = 1
+        # A table header while an array is still open means that array was
+        # never closed: malformed TOML, not a silent abandonment (an open
+        # root array followed by a closed [payload] array used to print
+        # the payload list rc 0 over the wreckage).
+        if (inside) bad = 1
         inside = 0
         next
     }
@@ -59,7 +81,10 @@ line=$(awk '
         # the line is array content, quoted or not, ']' included. Keep the
         # pre-'#' remainder so a ']' before the comment still closes here.
         # Single-quoted literal strings are values too.
-        while (match(s, /"[^"]*"|'\''[^'\'']*'\''|#/)) {
+        # A ',' or ']' inside a quoted value is content; an escaped quote
+        # (\") does not end a basic string, so the closing quote is the
+        # first unescaped one.
+        while (match(s, /"([^"\\]|\\.)*"|'\''[^'\'']*'\''|#/)) {
             if (substr(s, RSTART, RLENGTH) == "#") { s = substr(s, 1, RSTART - 1); break }
             v = value(s)
             if (mode == "payload") {
@@ -83,6 +108,14 @@ line=$(awk '
     END {
         if (bad) {
             print "kernel-args: malformed kernel_args array (unterminated string) in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        # An array still open at EOF was never closed. Without this a
+        # done root array printed rc 0 over an unclosed [payload] array:
+        # the tentative root may only be overridden by a payload array
+        # that actually closed (test 14 pins the empty-but-closed case).
+        if (inside || (seen_payload && !done_payload)) {
+            print "kernel-args: malformed kernel_args array (unterminated array) in " FILENAME > "/dev/stderr"
             exit 1
         }
         if (done_payload) print payload_out

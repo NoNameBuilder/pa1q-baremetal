@@ -94,6 +94,17 @@ s/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-time
 variant zeromem 's/reg = <0x80000000 0x80000000>/reg = <0x0 0x0>/'
 # A compatible outside the binding's exact list is not a PSCI source.
 variant psci99 's/compatible = "arm,psci-1.0"/compatible = "arm,psci-9.9"/'
+# A zero /cpus timebase falls through to a valid timer clock-frequency.
+variant tbzerotimer 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0>/
+s/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x124f800>;\n        };/'
+# A zero timer clock-frequency is never read when /cpus carries the value.
+variant timerzero 's/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x0>;\n        };/'
+# Explicit parent #address-cells = <0> over a 2/1-encoded reg: absent would
+# default to 2, explicit zero must refuse like the handoff's no-pair.
+variant aczero 's/    soc {/    soc {\n        #address-cells = <0>;\n        #size-cells = <1>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/'
+# A size-0 memory window yields no usable range: placeholder, not a pass.
+variant memsize0 's/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0>/'
 
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
@@ -162,6 +173,24 @@ accepted zeromem
 grep -qF "is a placeholder" "$work/zeromem.log" ||
     { echo "live-dt-test: FAIL: the all-zero memory placeholder was not noted" >&2; fail=1; }
 refused psci99 "no usable PSCI method"
+accepted tbzerotimer
+grep -qF "another source carries it" "$work/tbzerotimer.log" ||
+    { echo "live-dt-test: FAIL: the zero /cpus timebase was not noted as carried by the timer" >&2; fail=1; }
+accepted timerzero
+refused aczero "has no usable address/size windows"
+accepted memsize0
+grep -qF "is a placeholder" "$work/memsize0.log" ||
+    { echo "live-dt-test: FAIL: a size-0 memory window was not noted as a placeholder" >&2; fail=1; }
+# Argument count is exact: an explicit empty path is an error (2), not the
+# no-tree skip, and a second argument is never silently ignored.
+rc=0; OUT="$work" "$here/check-live-dt.sh" "" >"$work/argcempty.log" 2>&1 || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "live-dt-test: FAIL: an empty tree argument gave rc $rc, not 2" >&2; fail=1
+fi
+rc=0; OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" "$work/good.dtb" >"$work/argc2.log" 2>&1 || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "live-dt-test: FAIL: two tree arguments gave rc $rc, not 2" >&2; fail=1
+fi
 [ "$fail" = 0 ] || { echo "live-dt-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "live-dt-test: pass"

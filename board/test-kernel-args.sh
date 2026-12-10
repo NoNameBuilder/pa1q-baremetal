@@ -217,5 +217,45 @@ if [ "$(id -u)" != 0 ]; then
 fi
 chmod 644 "$work/unreadable.toml"
 
+# 18. An unclosed [payload] array over a closed root array is malformed,
+#     not a fallback to the tentative root list.
+cat >"$work/unclosedpayload.toml" <<'EOF'
+kernel_args = ["wrong"]
+[payload]
+kernel_args = ["-v"
+EOF
+rc=0; "$tool" "$work/unclosedpayload.toml" >"$work/up.out" 2>"$work/up.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an unclosed payload array over a root array gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/up.out" ]; then
+    echo "FAIL: an unclosed payload array fell back to the root list" >&2; fail=1
+fi
+
+# 19. An escaped quote inside a basic string does not end it: the value
+#     keeps the quote itself.
+cat >"$work/escaped.toml" <<'EOF'
+[payload]
+kernel_args = ["a\"b", "-v"]
+EOF
+want='a"b -v'
+got=$("$tool" "$work/escaped.toml") || { echo "FAIL: escaped-quote array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: escaped-quote array: got '$got'" >&2; fail=1; }
+
+# 20. An unclosed root array abandoned at a new table header is malformed
+#     even when the [payload] array after it closes cleanly.
+cat >"$work/unclosedroot.toml" <<'EOF'
+kernel_args = ["wrong"
+[payload]
+kernel_args = ["-v"]
+EOF
+rc=0; "$tool" "$work/unclosedroot.toml" >"$work/ur.out" 2>"$work/ur.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an unclosed root array before [payload] gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/ur.out" ]; then
+    echo "FAIL: an unclosed root array printed a list" >&2; fail=1
+fi
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

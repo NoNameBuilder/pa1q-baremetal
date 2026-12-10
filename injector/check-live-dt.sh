@@ -9,6 +9,17 @@
 # Needs dtc (DTC overrides it). Skips (exit 0) when no tree is named, so it
 # can sit in test-all.sh without one.
 set -eu
+# Exactly zero or one argument names the tree (env fallback at zero). An
+# explicit empty first argument used to skip rc 0 via ${1:-...}, and extra
+# arguments were silently ignored after the first file.
+if [ $# -gt 1 ]; then
+    echo "usage: $0 [PHONE.dtb]" >&2
+    exit 2
+fi
+if [ $# -eq 1 ] && [ -z "$1" ]; then
+    echo "live-dt: empty tree path" >&2
+    exit 2
+fi
 dtb=${1:-${PA1Q_LIVE_DTB:-}}
 [ -n "$dtb" ] || { echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"; exit 0; }
 [ -f "$dtb" ] || { echo "live-dt: no such file: $dtb" >&2; exit 2; }
@@ -138,11 +149,15 @@ END {
         ac = sc = -1
         if (acv != "" && cells(acv, av) >= 1) ac = smallnum(av[1])
         if (scv != "" && cells(scv, sv) >= 1) sc = smallnum(sv[1])
-        if (ac < 1) ac = 2
+        # Absent defaults to 2 (the binding encoding); an explicit
+        # #address-cells = <0> is not absent -- defaulting it to 2 let a
+        # 2/1-encoded reg pass a tree the handoff cannot decode at all.
+        # (#size-cells explicit 0 already fails below via size_zero.)
+        if (acv == "" && ac < 1) ac = 2
         if (sc < 0) sc = 1
         width = ac + sc
         badwin = 0
-        if (n < 2 * width || n % width != 0) {
+        if (ac < 1 || n < 2 * width || n % width != 0) {
             badwin = 1
         } else {
             for (w = 1; w + width - 1 <= n; w += width) {
@@ -211,9 +226,32 @@ END {
         reg = P[p, "reg"]
         if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
         n = cells(reg, c)
-        allzero = 1
-        for (i = 1; i <= n; i++) if (!zero(c[i])) allzero = 0
-        if (allzero) {
+        # The handoff skips size-0 windows entirely (dram_bounds), so a reg
+        # whose every window has size 0 yields no range at all -- the
+        # placeholder case, whatever the addresses say. Decode window
+        # sizes in the parent cell counts (node, then root; absent
+        # defaults 2/1 like the GIC path) instead of only all-zero cells.
+        par = parent_of(p)
+        macv = P[par, "#address-cells"]; if (macv == "") macv = P[p, "#address-cells"]
+        if (macv == "") macv = P["/", "#address-cells"]
+        mscv = P[par, "#size-cells"]; if (mscv == "") mscv = P[p, "#size-cells"]
+        if (mscv == "") mscv = P["/", "#size-cells"]
+        mac = msc = -1
+        if (macv != "" && cells(macv, av) >= 1) mac = smallnum(av[1])
+        if (mscv != "" && cells(mscv, sv) >= 1) msc = smallnum(sv[1])
+        if (macv == "" && mac < 1) mac = 2
+        if (msc < 0) msc = 1
+        usable = 0
+        if (mac >= 1) {
+            mwidth = mac + msc
+            for (w = 1; w + mwidth - 1 <= n; w += mwidth) {
+                size_zero = 1
+                for (i = 0; i < msc; i++) if (!zero(c[w + mac + i])) size_zero = 0
+                if (!size_zero) usable = 1
+            }
+            if (msc == 0) usable = 0
+        }
+        if (!usable) {
             print "live-dt: note: " p " reg is a placeholder; the bootloader fills it at runtime"
         } else {
             print "live-dt: pass: " p " reg " reg
@@ -231,13 +269,16 @@ END {
 
     # Presence is not enough: a zero timebase divides by zero in the module.
     # The handoff reads cell 0 only, so a nonzero later cell cannot save a
-    # zero first cell.
+    # zero first cell. But the handoff also falls through: CNTFRQ, then
+    # /cpus, then the timer -- a zero source only fails the tree when no
+    # other source carries a nonzero value. Failing on any zero source
+    # refused trees whose fallback the module happily uses.
+    zero_tb = ""
     tb = P["/cpus", "timebase-frequency"]
     if (tb != "") {
         tn = cells(tb, tc)
         if (tn == 0 || zero(tc[1])) {
-            print "live-dt: FAIL: /cpus timebase-frequency " tb " is zero"
-            fail = 1
+            zero_tb = "/cpus timebase-frequency " tb " is zero"
         } else {
             have_timebase = 1
             print "live-dt: pass: /cpus timebase-frequency " tb
@@ -248,15 +289,20 @@ END {
         if (tb != "") {
             tn = cells(tb, tc)
             if (tn == 0 || zero(tc[1])) {
-                print "live-dt: FAIL: " p " clock-frequency " tb " is zero"
-                fail = 1
+                if (zero_tb == "") zero_tb = p " clock-frequency " tb " is zero"
             } else {
                 have_timebase = 1
                 print "live-dt: pass: " p " clock-frequency " tb
             }
         }
     }
-    if (!have_timebase) { print "live-dt: FAIL: no timebase source"; fail = 1 }
+    if (!have_timebase) {
+        if (zero_tb != "") print "live-dt: FAIL: " zero_tb
+        else print "live-dt: FAIL: no timebase source"
+        fail = 1
+    } else if (zero_tb != "") {
+        print "live-dt: note: " zero_tb "; another source carries it"
+    }
 
     if (fail) { print "live-dt: FAIL" }
     else { print "live-dt: pass" }

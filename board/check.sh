@@ -34,7 +34,11 @@ mkdir -p "$out"
     echo "board: FAIL (the overlay does not compile)" >&2
     exit 1
 }
-"$dtc" -I dtb -O dts -o "$out/pa1q-overlay.check.dts" "$out/pa1q-overlay.dtb" 2>/dev/null
+"$dtc" -I dtb -O dts -o "$out/pa1q-overlay.check.dts" "$out/pa1q-overlay.dtb" 2>"$out/dtc-check.log" || {
+    cat "$out/dtc-check.log"
+    echo "board: FAIL (the compiled overlay does not decompile)" >&2
+    exit 1
+}
 
 fail=0
 # need PATTERN COUNT WHAT
@@ -100,23 +104,50 @@ if [ "${1:-}" = "--firmware" ]; then
     # and take the tree whose own bytes contain the panel node.
     magic=$(printf '\320\015\376\355')
     best=""
+    mismatch=""
     srcsize=$(wc -c <"$src" | tr -d ' ')
     for off in $(grep -aob -F -- "$magic" "$src" | cut -d: -f1); do
         size=$(od -An -tu4 --endian=big -j $((off + 4)) -N4 "$src" | tr -d ' \n')
         [ -n "$size" ] || continue
         [ "$size" -ge 8 ] && [ "$size" -le 50000000 ] || continue
         [ $((off + size)) -le "$srcsize" ] || continue
-        # First candidate that actually parses and carries the panel node
-        # wins: a later bogus magic with a panel string in its claimed span
-        # must not displace the genuine tree (only the winner was parsed).
         dd if="$src" of="$out/pa1q-candidate.dtb" bs=1 skip="$off" count="$size" status=none
         "$dtc" -I dtb -O dts -o "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dtb" 2>/dev/null || continue
         grep -q -F 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' "$out/pa1q-candidate.dts" || continue
+        # Panel name alone does not accept the candidate: an earlier FDT
+        # carrying the name with wrong geometry must not mask a later
+        # genuine tree. Accept only a full match (name, geometry, every
+        # refresh rate); remember the first mismatch so the refusal when
+        # no candidate fully matches still names the geometry fact.
+        cand_bad=""
+        grep -q -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$out/pa1q-candidate.dts" ||
+            cand_bad="FAIL: firmware panel is not 1080 wide"
+        if [ -z "$cand_bad" ]; then
+            grep -q -F 'qcom,mdss-dsi-panel-height = <0x924>;' "$out/pa1q-candidate.dts" ||
+                cand_bad="FAIL: firmware panel is not 2340 high"
+        fi
+        if [ -z "$cand_bad" ]; then
+            for hz in 0x78 0x50 0x3c 0x30 0x1e 0x18 0x0a; do
+                grep -q -F "qcom,mdss-dsi-panel-framerate = <$hz>;" "$out/pa1q-candidate.dts" ||
+                    { cand_bad="FAIL: firmware panel has no $hz Hz mode"; break; }
+            done
+        fi
+        if [ -n "$cand_bad" ]; then
+            [ -n "$mismatch" ] || mismatch=$cand_bad
+            continue
+        fi
         best=$off
         bestsize=$size
         break
     done
-    [ -n "$best" ] || { echo "FAIL: no FDT carries the PA1 panel node"; exit 1; }
+    if [ -z "$best" ]; then
+        if [ -n "$mismatch" ]; then
+            echo "$mismatch"
+        else
+            echo "FAIL: no FDT carries the PA1 panel node"
+        fi
+        exit 1
+    fi
 
     dd if="$src" of="$out/pa1q-firmware.dtb" bs=1 skip="$best" count="$bestsize" status=none
     "$dtc" -I dtb -O dts -o "$out/pa1q-firmware.dts" "$out/pa1q-firmware.dtb" 2>/dev/null || {
@@ -127,20 +158,8 @@ if [ "${1:-}" = "--firmware" ]; then
         echo "FAIL: firmware DTB has no PA1 panel node"
         exit 1
     }
-    grep -q -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$out/pa1q-firmware.dts" || {
-        echo "FAIL: firmware panel is not 1080 wide"
-        exit 1
-    }
-    grep -q -F 'qcom,mdss-dsi-panel-height = <0x924>;' "$out/pa1q-firmware.dts" || {
-        echo "FAIL: firmware panel is not 2340 high"
-        exit 1
-    }
-    for hz in 0x78 0x50 0x3c 0x30 0x1e 0x18 0x0a; do
-        grep -q -F "qcom,mdss-dsi-panel-framerate = <$hz>;" "$out/pa1q-firmware.dts" || {
-            echo "FAIL: firmware panel has no $hz Hz mode"
-            exit 1
-        }
-    done
+    # Geometry and refresh rates were the acceptance test in the walk
+    # above; the re-extracted winner carries them by construction.
     echo "board: firmware at offset $best ($bestsize bytes) carries the same panel"
 fi
 
