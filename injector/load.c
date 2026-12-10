@@ -72,8 +72,7 @@ static int write_file(const char *path, const char *s) {
         if (w <= 0) { close(fd); return -1; }
         done += (size_t)w;
     }
-    close(fd);
-    return 0;
+    return close(fd) == 0 ? 0 : -1;
 }
 
 static int module_loaded(void) {

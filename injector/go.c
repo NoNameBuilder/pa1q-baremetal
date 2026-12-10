@@ -213,7 +213,9 @@ static int write_text(const char *path, const char *text)
         }
         done += (size_t)step;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        return -EIO;
+    }
     return 0;
 }
 
@@ -447,21 +449,12 @@ static int cpu_set_online(unsigned int cpu, int on)
 {
     char path[64];
     char value[2] = {on ? '1' : '0', '\0'};
-    int fd;
 
     snprintf(path, sizeof path, PA1Q_CPU_DIR "/cpu%u/online", cpu);
-    fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -errno;
-    }
-    if (write(fd, value, 1) != 1) {
-        int error = errno;
-
-        close(fd);
-        return -error;
-    }
-    close(fd);
-    return 0;
+    // write_text loops EINTR/short writes: a single write() here made a
+    // signal landing during the offline sweep read as a refused hotplug,
+    // restoring every CPU and aborting a load that would have worked.
+    return write_text(path, value);
 }
 
 static void online_restore(void)
