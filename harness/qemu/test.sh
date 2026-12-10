@@ -151,9 +151,9 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT INT TERM
 wait=${PA1Q_WAIT:-12}
 
-python3 - "$out" "$wait" "$NEED" <<'PY'
+python3 - "$out" "$wait" "$NEED" "$window_base" <<'PY'
 import os, socket, sys, time
-work, seconds, need = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0)
+work, seconds, need, window_base = sys.argv[1], float(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4], 0)
 time.sleep(seconds)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(os.path.join(work, 'mon'))
@@ -167,7 +167,7 @@ def command(line):
             break
         data += chunk
     return data
-command('pmemsave %#x %#x "%s"' % (0x60000000, need, os.path.join(work, 'dump.bin')))
+command('pmemsave %#x %#x "%s"' % (window_base, need, os.path.join(work, 'dump.bin')))
 command('quit')
 PY
 set +e
