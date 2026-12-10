@@ -201,7 +201,7 @@ exits; it is the no-jump test that the DPU really scans our buffer.
   phone.
 
 The fake kernel is selected with `FAKE_DRM_MODE`, `FAKE_DRM_PAGES`,
-`FAKE_DRM_PA` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the
+`FAKE_DRM_PA`, `FAKE_DRM_REFRESH` and `PA1Q_HEAP_DIR`; on the phone none of them are set and the
 tool talks to the real kernel.
 
 ## Limits
