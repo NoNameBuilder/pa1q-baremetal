@@ -16,9 +16,10 @@
 #   - the kernel executes past the entry and prints its own boot log, and the
 #     first exception (if any) is taken through the vector table it installed.
 #
-# Needs a host C compiler, an aarch64 cross compiler, python3,
+# Needs a host C compiler, an aarch64 cross compiler and linker, python3,
 # qemu-system-aarch64, and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
-# Nothing here touches a phone.
+# OUT (out/) and CC/CROSS_CC/CROSS_LD/QEMU name the build output and tools;
+# the PA1Q_* replay knobs are tabled in README.md. Nothing here touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
