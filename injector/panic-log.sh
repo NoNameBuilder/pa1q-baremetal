@@ -25,7 +25,11 @@ usage() {
 [ $# -eq 1 ] || usage
 file=$1
 [ -f "$file" ] || { echo "panic-log: no such file: $file" >&2; exit 2; }
+[ -r "$file" ] || { echo "panic-log: cannot read $file" >&2; exit 2; }
 size=$(wc -c <"$file" | tr -d ' ')
+case "$size" in
+''|*[!0-9]*) echo "panic-log: cannot read $file" >&2; exit 2 ;;
+esac
 [ "$size" -ge "$header" ] ||
     { echo "panic-log: $file is $size bytes, shorter than the header" >&2; exit 2; }
 
@@ -55,8 +59,14 @@ shot_len=$(u32 32)
 other_offset=$(u32 36)
 other_len=$(u32 40)
 
-echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
-echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
+# od failing mid-read leaves empty fields (tr masks its status): refuse by
+# name instead of letting the tests below misfire on empty numbers.
+for _field in "$version" "$flags" "$log_offset" "$log_len" \
+              "$shot_offset" "$shot_len" "$other_offset" "$other_len"; do
+    case "$_field" in
+    ''|*[!0-9]*) echo "panic-log: cannot read header fields of $file" >&2; exit 2 ;;
+    esac
+done
 
 if [ "$log_len" -eq 0 ]; then
     echo "panic-log: the header has no panic text" >&2
@@ -78,5 +88,9 @@ case "$text" in
     echo "panic-log: the header's text does not look like a panic" >&2
     exit 1 ;;
 esac
+# Header lines print only now: a refusal above must leave stdout empty so a
+# redirected evidence file never carries bogus fields from a rejected dump.
+echo "panic-log: version $version, flags 0x$(printf '%08x' "$flags")"
+echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
 printf '%s\n' "$text"
 exit 0
