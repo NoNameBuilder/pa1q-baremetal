@@ -24,7 +24,8 @@
 # test), PANIC_PA (0x51000000, the embedded panic log), WINDOW_BASE
 # (0x60000000), WINDOW_SIZE (0x4000000), QEMU_MEM (1024), NVRAM_SIZE (unset;
 # 0 makes the kernel panic on purpose, see below) and KEEP (0; 1 keeps the
-# dump and the logs).
+# dump and the logs). OUT (out/) and CC/CROSS_CC/CROSS_LD/QEMU name the build
+# output directory and the tools.
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler and linker,
 # qemu-system-aarch64, PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho) and
