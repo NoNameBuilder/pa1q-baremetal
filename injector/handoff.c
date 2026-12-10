@@ -1747,6 +1747,10 @@ static int __init pa1q_handoff_init(void)
     uint64_t x4 = 0;
     // Set before the kexec shutdown: the post-shutdown path must not call into OF.
     int disable_wdt = 0;
+    long wdt_rc = 0;
+    // MPIDR marked running in the ADT; rechecked at the one-CPU point below
+    // (see the recheck there for why that closes the migration hole).
+    uint64_t boot_mpidr = 0;
     int hotplug_off = 0;
     uint64_t x5 = 0;
     struct pa1q_jump jump;
@@ -2182,6 +2186,7 @@ static int __init pa1q_handoff_init(void)
         pr_info("pa1q: %u cpu ids from the live tree\n", count);
         __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
         boot_cpu = pa1q_adt_set_boot_cpu(adt, adt_len, mpidr);
+        boot_mpidr = mpidr;
         if (boot_cpu < 0) {
             pr_err("pa1q: the device tree names no cpu\n");
             status = -EINVAL;
@@ -2837,6 +2842,24 @@ static int __init pa1q_handoff_init(void)
         status = -EBUSY;
         goto out;
     }
+    // The ADT marks the CPU that was running at mark time, and sleepable
+    // work followed: with several CPUs online this thread could have
+    // migrated, leaving a different sole survivor than the marked one --
+    // XNU would find no running node for the jumping core and assert.
+    // Recheck here, while refusing still unwinds: exactly one CPU online
+    // and hotplug disabled means no migration target exists from here to
+    // the branch, so a match now is a match at the jump.
+    {
+        uint64_t now;
+
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(now));
+        if (boot_mpidr && now != boot_mpidr) {
+            pr_err("pa1q: boot cpu moved since the ADT was marked (marked %llx, running %llx); refusing\n",
+                   (unsigned long long)boot_mpidr, (unsigned long long)now);
+            status = -EBUSY;
+            goto out;
+        }
+    }
     local_irq_disable();
     // From here an IRQ, FIQ or SError has no CPU that can handle it: the
     // vectors live in the Linux image this jump is about to replace, and the
@@ -2890,11 +2913,23 @@ static int __init pa1q_handoff_init(void)
     // SMC: a platform without Gunyah traps it as an undefined instruction, so
     // the QEMU go harness cannot call it.
     if (disable_wdt) {
-        gunyah_watchdog_disable();
+        wdt_rc = gunyah_watchdog_disable();
+        if (wdt_rc != 0) {
+            pr_warn("pa1q: watchdog disable SMC returned %ld; it may still be armed\n",
+                    wdt_rc);
+        }
     }
-    // Blue: the watchdog is off and the branch is next. If the panel stays
-    // blue, the module reached the stub and the hang is in the stub or XNU.
-    screen_stage(PA1Q_STAGE_JUMP, "[6] watchdog off, jumping");
+    // Blue: the branch is next. If the panel stays blue, the module reached
+    // the stub and the hang is in the stub or XNU. Name the watchdog state
+    // as known, not as hoped: a nonzero SMC or a skipped call leaves it
+    // armed, and "[6] watchdog off" would claim the opposite on the panel.
+    if (!disable_wdt) {
+        screen_stage(PA1Q_STAGE_JUMP, "[6] jumping (watchdog left armed)");
+    } else if (wdt_rc == 0) {
+        screen_stage(PA1Q_STAGE_JUMP, "[6] watchdog off, jumping");
+    } else {
+        screen_stage(PA1Q_STAGE_JUMP, "[6] watchdog rc=%ld, jumping", wdt_rc);
+    }
 
     jump.args = layout.args;
     jump.entry = layout.entry;
