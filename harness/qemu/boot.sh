@@ -107,9 +107,17 @@ if running != 1 or waiting != cpus - 1:
     sys.exit(1)
 PY
 
-if [ "$video_pa" != 0 ]; then
-    export PA1Q_VIDEO=$video_pa
-fi
+# VIDEO_PA=0 (or 0x0) disables: drop any inherited PA1Q_VIDEO too, or load
+# would enable a framebuffer this script then never dumps or checks.
+case "$video_pa" in
+    0|0x0)
+        video_pa=0
+        unset PA1Q_VIDEO
+        ;;
+    *)
+        export PA1Q_VIDEO=$video_pa
+        ;;
+esac
 "$work/load" "$work/kernel.macho" "$work/virt.adt" "$work" "$window_base" "$window_size" \
     "$cmdline" > "$work/load.log"
 set -a
@@ -172,7 +180,14 @@ if video_pa:
 command('pmemsave %#x %#x "%s"' % (panic_pa, panic_size, os.path.join(work, 'panic.bin')))
 command('quit')
 PY
-wait "$pid" || true
+set +e
+wait "$pid"
+qemu_status=$?
+set -e
+if [ "$qemu_status" -ne 0 ]; then
+    echo "qemu-boot: FAIL: qemu exited $qemu_status" >&2
+    exit 1
+fi
 
 python3 - "$work" "$video_pa" "$nvram_size" <<'PY'
 import array, os, re, sys
@@ -209,7 +224,10 @@ for needle in (b'Assertion failed', b'panic('):
 # NVRAM_SIZE=0 is the deliberate panic: the two readback channels are exclusive
 # because a framebuffer makes BootProgress paint and halt, while no framebuffer
 # lets XNU's own panic path fill the log. Assert whichever channel this run has.
-if nvram_size == '0':
+# Parsed as a number, not compared as a string: virt-dt accepts 0x0 too, and
+# the string test sent that run down the normal-boot checks to a false fail.
+deliberate_panic = nvram_size != '' and int(nvram_size, 0) == 0
+if deliberate_panic:
     if video_pa:
         words = array.array('I')
         words.frombytes(open(work + '/video.bin', 'rb').read())

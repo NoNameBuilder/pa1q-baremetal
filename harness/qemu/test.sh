@@ -190,6 +190,10 @@ set +e
 wait "$pid"
 status=$?
 set -e
+if [ "$status" -ne 0 ]; then
+    echo "qemu-load: FAIL: qemu exited $status" >&2
+    exit 1
+fi
 
 if ! grep -q "ENTRY-PROBE: entering unchanged kernel" "$out/serial.log"; then
     cat "$out/serial.log" "$out/qemu.stderr" 2>/dev/null || true
