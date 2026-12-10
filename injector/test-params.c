@@ -132,6 +132,23 @@ int main(void)
         p.cmdline = long_line;
         check(handoff_params_format(big, sizeof big, &p) > 0,
               "a maximum cmdline does not fit", NULL);
+        // One past the limit is refused, not truncated into a valid token.
+        long_line[PA1Q_CMDLINE_BYTES - 1] = 'a';
+        {
+            char over[PA1Q_CMDLINE_BYTES + 2];
+
+            memset(over, 'a', PA1Q_CMDLINE_BYTES + 1);
+            over[PA1Q_CMDLINE_BYTES + 1] = '\0';
+            p.cmdline = over;
+            check(handoff_params_format(big, sizeof big, &p) < 0,
+                  "a cmdline past the limit is accepted", NULL);
+        }
+        // At the limit with a space: the quoted form is two bytes longer and
+        // must still fit the token buffer.
+        long_line[10] = ' ';
+        p.cmdline = long_line;
+        check(handoff_params_format(big, sizeof big, &p) > 0,
+              "a maximum spaced cmdline does not fit", NULL);
         p.cmdline = "-v";
     }
 
