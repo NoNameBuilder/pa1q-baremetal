@@ -18,8 +18,8 @@
 #
 #   ./test.sh            build, run both, assert the payload's PASS line
 #
-# Needs aarch64-linux-gnu-gcc, aarch64-linux-gnu-ld, aarch64-linux-gnu-objcopy
-# and qemu-system-aarch64. Nothing here touches a phone.
+# Needs aarch64-linux-gnu-gcc, aarch64-linux-gnu-ld, aarch64-linux-gnu-objcopy,
+# qemu-system-aarch64 and timeout. Nothing here touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,7 +29,7 @@ ld=${LD:-aarch64-linux-gnu-ld}
 objcopy=${OBJCOPY:-aarch64-linux-gnu-objcopy}
 qemu=${QEMU:-qemu-system-aarch64}
 
-for tool in "$cc" "$ld" "$objcopy" "$qemu"; do
+for tool in "$cc" "$ld" "$objcopy" "$qemu" timeout; do
     command -v "$tool" >/dev/null 2>&1 || { echo "baremetal: missing $tool" >&2; exit 1; }
 done
 
