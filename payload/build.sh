@@ -11,7 +11,9 @@
 #
 # It needs an aarch64 assembler and linker. CC defaults to clang, which
 # assembles for aarch64 with --target and needs no sysroot for this file; the
-# NDK's aarch64-linux-android26-clang works too.
+# NDK's aarch64-linux-android26-clang works too. LD/OBJCOPY default to
+# ld.lld/llvm-objcopy, HOSTCC to cc (it builds mkpayload, which runs here),
+# and OUT to out/.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

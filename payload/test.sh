@@ -4,7 +4,8 @@
 #   ./test.sh
 #
 # Needs an aarch64 assembler/linker (CC defaults to clang) and a host C
-# compiler. Nothing here touches a phone, and nothing here boots QEMU.
+# compiler (HOSTCC, defaults to cc). OUT (out/) names the build directory.
+# Nothing here touches a phone, and nothing here boots QEMU.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
