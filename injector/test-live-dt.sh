@@ -62,6 +62,39 @@ sed 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0>/' \
     "$work/tree.dts" >"$work/zerotb.dts"
 "$dtc" -I dts -O dtb -o "$work/zerotb.dtb" "$work/zerotb.dts" 2>/dev/null
 
+# Variants pinning one checker rule each (built from the good tree).
+variant() { # NAME, sed script
+    sed "$2" "$work/tree.dts" >"$work/$1.dts"
+    "$dtc" -I dts -O dtb -o "$work/$1.dtb" "$work/$1.dts" 2>/dev/null
+}
+# Parent /soc carries 2/1 cells; the node and root keep 1/1, so only the
+# parent-first width reads this 2/1-encoded reg correctly.
+variant wide2 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/'
+# One zero component in one window must refuse (not only both-zero windows).
+variant zerosize 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x0 0x17180000 0x200000>/'
+variant zerosecond 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x10000 0x0 0x0>/'
+# Fewer than the two windows the handoff reads, and a ragged trailing cell.
+variant onewindow 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x10000>/'
+variant fivecell 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x10000 0x17180000 0x200000 0x1>/'
+# Redistributor window before the distributor window.
+variant swappedreg 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17180000 0x200000 0x17100000 0x10000>/'
+# First timebase cell zero, second nonzero: the handoff reads cell 0 only.
+variant tbsecond 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0 0x124f800>/'
+# Stride shapes: one usable cell passes; zero and three-cell values refuse.
+variant stride1 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x40000>/'
+variant stride00 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x00 0x00>/'
+variant stride3 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x0 0x40000 0x1>/'
+# The hvc conduit is usable too.
+variant hvc 's/method = "smc"/method = "hvc"/'
+# No /cpus timebase: the armv8-timer clock-frequency carries it.
+variant timeronly 's/        timebase-frequency = <0x124f800>;//
+s/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x124f800>;\n        };/' 
+# An all-zero memory reg is the bootloader placeholder note, not a failure.
+variant zeromem 's/reg = <0x80000000 0x80000000>/reg = <0x0 0x0>/'
+# A compatible outside the binding's exact list is not a PSCI source.
+variant psci99 's/compatible = "arm,psci-1.0"/compatible = "arm,psci-9.9"/'
+
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
     echo "live-dt-test: FAIL: a good tree was refused" >&2
@@ -94,6 +127,41 @@ if OUT="$work" "$here/check-live-dt.sh" "$work/zerotb.dtb" >"$work/zerotb.log" 2
 fi
 grep -qF "timebase-frequency <0x00> is zero" "$work/zerotb.log" ||
     { echo "live-dt-test: FAIL: the zero-timebase tree was not refused on its value" >&2; fail=1; }
+# The empty watchdog node in the good tree is present by name alone.
+grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/good.log" ||
+    { echo "live-dt-test: FAIL: the empty watchdog node was not seen" >&2; fail=1; }
+
+accepted() { # NAME
+    if ! OUT="$work" "$here/check-live-dt.sh" "$work/$1.dtb" >"$work/$1.log" 2>&1; then
+        echo "live-dt-test: FAIL: the $1 tree was refused" >&2
+        sed -n '1,20p' "$work/$1.log" >&2
+        fail=1
+    fi
+}
+refused() { # NAME, refusal text
+    if OUT="$work" "$here/check-live-dt.sh" "$work/$1.dtb" >"$work/$1.log" 2>&1; then
+        echo "live-dt-test: FAIL: the $1 tree was accepted" >&2
+        fail=1
+    fi
+    grep -qF "$2" "$work/$1.log" ||
+        { echo "live-dt-test: FAIL: the $1 tree was not refused on: $2" >&2; fail=1; }
+}
+accepted wide2
+refused zerosize "has no usable address/size windows"
+refused zerosecond "has no usable address/size windows"
+refused onewindow "has no usable address/size windows"
+refused fivecell "has no usable address/size windows"
+refused swappedreg "windows are not distributor-then-redistributor"
+refused tbsecond "is zero"
+accepted stride1
+refused stride00 "redistributor-stride"
+refused stride3 "is not a usable value"
+accepted hvc
+accepted timeronly
+accepted zeromem
+grep -qF "is a placeholder" "$work/zeromem.log" ||
+    { echo "live-dt-test: FAIL: the all-zero memory placeholder was not noted" >&2; fail=1; }
+refused psci99 "no usable PSCI method"
 [ "$fail" = 0 ] || { echo "live-dt-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "live-dt-test: pass"

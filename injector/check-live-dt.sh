@@ -41,6 +41,16 @@ function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         sub(/^[A-Za-z0-9_]+:[ \t]*/, "", name)
         depth++
         stack[depth] = trim(name)
+        # A node row per se: an empty node (the watchdog often has no
+        # properties at all) emits no property row, and presence checks by
+        # node name would never see it.
+        path = ""
+        for (i = 1; i <= depth; i++) {
+            if (stack[i] == "/") continue
+            path = path "/" stack[i]
+        }
+        if (path == "") path = "/"
+        print path "|<node>|"
         next
     }
     if (line ~ /^[ \t]*\}/) { if (depth > 0) depth--; next }
@@ -98,8 +108,14 @@ BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
     for (i = 4; i <= NF; i++) v = v "|" $i
     P[$1, $2] = v
     if ($2 == "compatible" && v ~ /"arm,gic-v3"/) gic[$1] = 1
-    if (($2 == "compatible" && v ~ /"arm,psci/) || last($1) == "psci") psci[$1] = 1
-    if (last($1) == "qcom,gh-watchdog" ||
+    # Mirror the handoff sources exactly: the /psci path, or a compatible
+    # from the fixed binding list at any depth. A prefix match would pass
+    # "arm,psci-9.9", which the exact handoff list ignores; a bare node
+    # named psci somewhere other than /psci is likewise not a source.
+    if ($1 == "/psci" ||
+        ($2 == "compatible" && (v ~ /"arm,psci-1\.0"/ || v ~ /"arm,psci-0\.2"/ ||
+                                v ~ /"arm,psci"/))) psci[$1] = 1
+    if (($2 == "<node>" && last($1) == "qcom,gh-watchdog") ||
         ($2 == "compatible" && v ~ /"qcom,gh-watchdog"/)) have_wdt = 1
     if ($2 == "device_type" && v == "\"memory\"") mem[$1] = 1
     if ($2 == "compatible" && v ~ /"arm,armv8-timer"/) timer[$1] = 1
@@ -135,8 +151,23 @@ END {
                 for (i = 0; i < sc; i++) if (!zero(c[w + ac + i])) size_zero = 0
                 if (addr_zero || size_zero) badwin = 1
             }
+            # The handoff reads window 0 as the distributor and window 1 as
+            # the redistributor and refuses a pair where the second does not
+            # start at or after the first ends. Compose both addresses (and
+            # the first size) as numbers and compare; cell-count checks alone
+            # pass a swapped pair.
+            if (!badwin) {
+                a1 = 0; s1 = 0; a2 = 0
+                for (i = 0; i < ac; i++) a1 = a1 * 4294967296 + smallnum(c[1 + i])
+                for (i = 0; i < sc; i++) s1 = s1 * 4294967296 + smallnum(c[1 + ac + i])
+                for (i = 0; i < ac; i++) a2 = a2 * 4294967296 + smallnum(c[width + 1 + i])
+                if (a2 < a1 + s1) badwin = 2
+            }
         }
-        if (badwin) {
+        if (badwin == 2) {
+            print "live-dt: FAIL: " p " reg " reg " windows are not distributor-then-redistributor"
+            fail = 1
+        } else if (badwin) {
             print "live-dt: FAIL: " p " reg " reg " has no usable address/size windows"
             fail = 1
         } else {
@@ -199,11 +230,12 @@ END {
     }
 
     # Presence is not enough: a zero timebase divides by zero in the module.
+    # The handoff reads cell 0 only, so a nonzero later cell cannot save a
+    # zero first cell.
     tb = P["/cpus", "timebase-frequency"]
     if (tb != "") {
-        tn = cells(tb, tc); tbzero = 1
-        for (i = 1; i <= tn; i++) if (!zero(tc[i])) tbzero = 0
-        if (tn == 0 || tbzero) {
+        tn = cells(tb, tc)
+        if (tn == 0 || zero(tc[1])) {
             print "live-dt: FAIL: /cpus timebase-frequency " tb " is zero"
             fail = 1
         } else {
@@ -214,9 +246,8 @@ END {
     for (p in timer) {
         tb = P[p, "clock-frequency"]
         if (tb != "") {
-            tn = cells(tb, tc); tbzero = 1
-            for (i = 1; i <= tn; i++) if (!zero(tc[i])) tbzero = 0
-            if (tn == 0 || tbzero) {
+            tn = cells(tb, tc)
+            if (tn == 0 || zero(tc[1])) {
                 print "live-dt: FAIL: " p " clock-frequency " tb " is zero"
                 fail = 1
             } else {
