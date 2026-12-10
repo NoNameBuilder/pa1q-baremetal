@@ -44,8 +44,10 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$window"
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
 "$out/adt-check" --parse "$out/pa1q.adt" >"$out/pa1q.paths"
 grep -qx "/device-tree/pram" "$out/pa1q.paths"
-[ "$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram)" = \
-  "0xa1b80000 0x80000" ] ||
+if ! reg_out=$("$out/adt-check" --reg "$out/pa1q.adt" /device-tree/pram); then
+    echo "adt: FAIL: adt-check --reg pram failed" >&2; exit 1
+fi
+[ "$reg_out" = "0xa1b80000 0x80000" ] ||
     { echo "adt: FAIL: pram.reg does not name the panic region" >&2; exit 1; }
 grep -qx "/device-tree/arm-io/intc" "$out/pa1q.paths"
 grep -qx "/device-tree/chosen/memory-map" "$out/pa1q.paths"
@@ -127,18 +129,37 @@ fi
 # 2^64, a model/target-type that truncates in XNU's fixed buffers, and a
 # ninth CPU whose redistributor frame starts past the GICR region end
 # (8 frames * 0x40000 stride = the 0x200000 region exactly).
-for spec in \
-    "wrap --panic-log 0xfffffffffffff000 --panic-log-size 0x2000" \
-    "longmodel --model 0123456789012345678901234567890123456789" \
-    "longproduct --product 01234567890123456789" \
-    "ninecpus --cpus 9" \
-    "plusmemory --memory +010"; do
-    set -- $spec
-    name=$1; shift
-    if "$out/adtgen" --output "$out/$name.adt" --memory 0x10000000 --cpus 8 \
+for name in wrap longmodel longproduct ninecpus plusmemory; do
+    # Defaults first, then the one offending option replaces (never appends
+    # a second --memory/--cpus): a duplicate-option reply must not be what
+    # "refuses" a case, and each case names its exact rc and refusal line.
+    extra="--memory 0x10000000 --cpus 8"
+    want_rc=1
+    want="adtgen: the tree was rejected"
+    case $name in
+        wrap) extra="$extra --panic-log 0xfffffffffffff000 --panic-log-size 0x2000" ;;
+        longmodel) extra="$extra --model 0123456789012345678901234567890123456789" ;;
+        longproduct) extra="$extra --product 01234567890123456789" ;;
+        ninecpus) extra="--memory 0x10000000 --cpus 9" ;;
+        plusmemory)
+            extra="--memory +010 --cpus 8"; want_rc=2; want="adtgen: bad --memory" ;;
+    esac
+    rm -f "$out/$name.adt"
+    rc=0
+    # shellcheck disable=SC2086 -- $extra is the option list built above
+    "$out/adtgen" --output "$out/$name.adt" $extra \
             --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f \
-            "$@" 2>"$out/$name.err"; then
-        echo "adt: FAIL: adtgen accepted $name ($*)" >&2
+            2>"$out/$name.err" || rc=$?
+    if [ "$rc" = 0 ]; then
+        echo "adt: FAIL: adtgen accepted $name ($extra)" >&2
+        exit 1
+    fi
+    [ "$rc" = "$want_rc" ] ||
+        { echo "adt: FAIL: $name gave rc $rc, not $want_rc" >&2; exit 1; }
+    grep -qxF "$want" "$out/$name.err" ||
+        { echo "adt: FAIL: $name was not refused by name (want '$want')" >&2; exit 1; }
+    if [ -e "$out/$name.adt" ]; then
+        echo "adt: FAIL: $name left an output tree behind its refusal" >&2
         exit 1
     fi
     echo "adt: pass: $name is refused"
@@ -169,7 +190,8 @@ grep -qx "/device-tree/psci" "$out/pa1q-qemu.paths"
 # has no runtime.
 san="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
 parse_check=$out/adt-check
-if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 2>/dev/null; then
+printf 'int main(void){return 0;}\n' > "$out/san-probe.c"
+if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"; then
     rm -f "$out/san-probe"
     "$cc" $flags $san -o "$out/adt-check-san" \
         "$here/adt.c" "$here/pa1q_adt.c" "$here/check.c" "$window/pa1q_window.c"
@@ -178,7 +200,7 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
     parse_check=$out/adt-check-san
     echo "adt: sanitizer pass clean"
 else
-    echo "adt: sanitizers skipped (no ASan/UBSan runtime)"
+    echo "adt: sanitizers skipped (probe failed: $(sed -n '1p' "$out/san-probe.err"))"
 fi
 
 # A truncated tree is the realistic corruption: a short read, a copy that was
