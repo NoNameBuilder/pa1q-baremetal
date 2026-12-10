@@ -79,3 +79,31 @@ grep -q "past the 38-bit TTBR0 range" "$out/fbzero.log" || {
 echo "bootstrap: pass: a frame at FB_PA=0 with huge FB_BYTES is refused"
 
 "$out/window-check-bootstrap" "$@"
+
+# The same run under ASan/UBSan: the model walks attacker-shaped addresses
+# (the sweep bounds, the frame limit), and a plain-only pass leaves those
+# reads unproven. A non-runtime probe failure refuses instead of skipping.
+san="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
+printf 'int main(void){return 0;}\n' >"$out/san-probe.c"
+if ! "$cc" -x c "$out/san-probe.c" -o "$out/san-probe-plain" 2>/dev/null; then
+    echo "bootstrap: FAIL: $cc cannot build a plain program; the sanitizer probe cannot be trusted" >&2
+    exit 1
+fi
+rm -f "$out/san-probe-plain"
+if "$cc" -x c "$out/san-probe.c" $san \
+        -o "$out/san-probe" 2>"$out/san-probe.err"; then
+    rm -f "$out/san-probe"
+    "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
+        -o "$out/window-check-bootstrap-san" "$here/pa1q_window.c" \
+        "$here/check-bootstrap.c"
+    "$out/window-check-bootstrap-san" "$@"
+    echo "bootstrap: sanitizer pass clean"
+else
+    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+        echo "bootstrap: WARNING: sanitizer pass skipped (no runtime: $(sed -n '1p' "$out/san-probe.err"))" >&2
+    else
+        echo "bootstrap: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2
+        cat "$out/san-probe.err" >&2
+        exit 1
+    fi
+fi

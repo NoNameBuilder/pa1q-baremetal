@@ -325,8 +325,107 @@ static uint64_t parse_addr(const char *text, const char *name) {
     return value;
 }
 
+static uint32_t load32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t load64(const uint8_t *p) {
+    return (uint64_t)load32(p) | ((uint64_t)load32(p + 4) << 32);
+}
+
+static void store64(uint8_t *p, uint64_t value) {
+    uint32_t low = (uint32_t)value;
+
+    p[0] = (uint8_t)low;
+    p[1] = (uint8_t)(low >> 8);
+    p[2] = (uint8_t)(low >> 16);
+    p[3] = (uint8_t)(low >> 24);
+    p[4] = (uint8_t)(value >> 32);
+    p[5] = (uint8_t)(value >> 40);
+    p[6] = (uint8_t)(value >> 48);
+    p[7] = (uint8_t)(value >> 56);
+}
+
+// Offset of the first property whose 32-byte name field is `name` and whose
+// length cell is `length`, or size when there is none.
+static uint64_t find_prop(const uint8_t *tree, uint64_t size, const char *name,
+                          uint32_t length) {
+    uint32_t name_length = 0;
+
+    while (name[name_length] != 0) { name_length++; }
+    for (uint64_t at = 0; at + 36 <= size; at++) {
+        uint32_t index = 0;
+
+        while (index < name_length && tree[at + index] == (uint8_t)name[index]) { index++; }
+        if (index != name_length) { continue; }
+        for (uint32_t pad = name_length; pad < 32; pad++) {
+            if (tree[at + pad] != 0) { break; }
+            if (pad == 31 && load32(tree + at + 32) == length) { return at; }
+        }
+    }
+    return size;
+}
+
+struct raw_segment {
+    uint64_t address;
+    uint64_t file_offset;
+    uint64_t file_size;
+};
+
+// Independent Mach-O decode over the raw bytes: the production parse feeds
+// both the model and pa1q_layout, so a shifted entry or a first-segment
+// base would model and lay out the same wrong kernel consistently.
+static int decode_kernel(const uint8_t *image, uint64_t size, uint64_t *base,
+                         uint64_t *entry, struct raw_segment *segments,
+                         uint32_t capacity, uint32_t *count) {
+    uint32_t ncmds;
+    uint64_t end;
+    uint64_t offset = 32;
+    uint32_t stored = 0;
+    int have_entry = 0;
+
+    if (size < 32) { return -1; }
+    ncmds = load32(image + 16);
+    end = 32ull + load32(image + 20);
+    if (end > size) { return -1; }
+    *base = ~(uint64_t)0;
+    for (uint32_t index = 0; index < ncmds; index++) {
+        uint32_t command;
+        uint32_t length;
+
+        if (end - offset < 8) { return -1; }
+        command = load32(image + offset);
+        length = load32(image + offset + 4);
+        if (length < 8 || length > end - offset) { return -1; }
+        if (command == 0x19) { // LC_SEGMENT_64
+            if (length < 72) { return -1; }
+            if (load64(image + offset + 32) != 0) {
+                if (stored >= capacity) { return -1; }
+                segments[stored].address = load64(image + offset + 24);
+                segments[stored].file_offset = load64(image + offset + 40);
+                segments[stored].file_size = load64(image + offset + 48);
+                if (segments[stored].address < *base) {
+                    *base = segments[stored].address;
+                }
+                stored++;
+            }
+        } else if (command == 5) { // LC_UNIXTHREAD
+            if (length != 288) { return -1; }
+            *entry = load64(image + offset + 272);
+            have_entry = 1;
+        }
+        offset += length;
+    }
+    if (offset != end || !have_entry || stored == 0) { return -1; }
+    *count = stored;
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    static uint64_t video[6];
+    // Distinctive nonzero words in pa1q_video_boot_args order: an all-zero
+    // array cannot tell a deleted Video copy loop from a correct one.
+    static uint64_t video[6] = {0x7f800000ull, 0, 4320, 1080, 2400, 32};
     uint8_t *image;
     uint8_t *adt;
     uint8_t *window;
@@ -376,6 +475,70 @@ int main(int argc, char **argv) {
     }
     window_size = declarations.has_window_size ? declarations.window_size
                                                : PA1Q_DEFAULT_WINDOW;
+    // Independent derivations, compared against the production ones: entry,
+    // base-as-minimum and every segment field from the raw Mach-O, and the
+    // window size from the raw ADT property. The staged tree names
+    // darwinboot-memory-size (adtgen always writes it); without it the
+    // agreement pins below have nothing to agree against.
+    {
+        struct raw_segment raw[PA1Q_MAX_SEGMENTS];
+        uint64_t raw_base = 0;
+        uint64_t raw_entry = 0;
+        uint32_t raw_count = 0;
+        uint64_t prop_at;
+
+        if (!declarations.has_window_size) {
+            fprintf(stderr, "adt: precondition: no darwinboot-memory-size\n");
+            return 1;
+        }
+        if (decode_kernel(image, image_size, &raw_base, &raw_entry, raw,
+                          PA1Q_MAX_SEGMENTS, &raw_count) != 0 ||
+            raw_base != kernel.base || raw_entry != kernel.entry ||
+            raw_count != kernel.count) {
+            fprintf(stderr, "kernel: independent decode disagrees with parse "
+                            "(base %llx/%llx entry %llx/%llx count %u/%u)\n",
+                    (unsigned long long)raw_base,
+                    (unsigned long long)kernel.base,
+                    (unsigned long long)raw_entry,
+                    (unsigned long long)kernel.entry, raw_count, kernel.count);
+            return 1;
+        }
+        for (uint32_t index = 0; index < raw_count; index++) {
+            if (raw[index].address != kernel.segments[index].address ||
+                raw[index].file_offset != kernel.segments[index].file_offset ||
+                raw[index].file_size != kernel.segments[index].file_size) {
+                fprintf(stderr, "kernel: segment %u field mismatch\n", index);
+                return 1;
+            }
+        }
+        prop_at = find_prop(adt, adt_size, "darwinboot-memory-size", 8);
+        if (prop_at == adt_size ||
+            load64(adt + prop_at + 36) != declarations.window_size ||
+            declarations.window_offset != prop_at + 36) {
+            fprintf(stderr, "adt: scanner window size disagrees with the bytes\n");
+            return 1;
+        }
+        // A >4 GiB value in the same 8-byte cell pins the scanner's 64-bit
+        // read: at the staged 256 MiB a 32-bit read returns the same word.
+        {
+            uint8_t *patched = malloc((size_t)adt_size);
+            struct pa1q_adt patched_declarations;
+
+            if (patched == 0) {
+                fprintf(stderr, "no memory for the patched ADT\n");
+                return 1;
+            }
+            memcpy(patched, adt, (size_t)adt_size);
+            store64(patched + prop_at + 36, 0x100000000ull);
+            if (pa1q_scan_adt(patched, adt_size, &patched_declarations) != PA1Q_OK ||
+                patched_declarations.window_size != 0x100000000ull) {
+                fprintf(stderr, "adt: scanner does not read a >4 GiB window size\n");
+                free(patched);
+                return 1;
+            }
+            free(patched);
+        }
+    }
 
     memcpy(excludes, reserved, sizeof(reserved));
     exclude_count = sizeof(reserved) / sizeof(reserved[0]);
@@ -400,6 +563,66 @@ int main(int argc, char **argv) {
                 (unsigned long long)window_size);
         return 1;
     }
+    // The choice, exactly: top-down, block-aligned. When the top candidate
+    // is clear of every exclusion the choice must be it (a chooser missing
+    // its overlap loop, step or order still lands somewhere clear); a
+    // synthetic exclusion over the top must step down by exactly one block.
+    {
+        uint64_t top = (ram_end - window_size) & ~(PA1Q_BLOCK - 1);
+        uint64_t want_end = ram_end + 0x100000ull;
+        uint64_t want_top = (want_end - window_size) & ~(PA1Q_BLOCK - 1);
+        struct pa1q_exclude top_exclude[1] = {
+            {top + window_size - PA1Q_BLOCK, top + window_size}};
+        uint64_t stepped = 0;
+        uint64_t masked = 0;
+
+        // The synthetics need top+window_size and ram_end+1MiB to exist:
+        // at a RAM top near 2^64 they wrap, which is exactly the shape the
+        // runner's RAM-top case exercises through the main path instead.
+        if (top + window_size >= top && !overlaps(top, top + window_size,
+                                                  excludes, exclude_count) &&
+            chosen != top) {
+            fprintf(stderr, "window: chose %llx, want the clear top %llx\n",
+                    (unsigned long long)chosen, (unsigned long long)top);
+            return 1;
+        }
+        if (top + window_size >= top) {
+            if (top <= ram_start) {
+                fprintf(stderr, "window: top candidate breaks the step-down precondition\n");
+                return 1;
+            }
+            if (pa1q_choose_window(ram_start, ram_end, window_size, top_exclude, 1,
+                                   &stepped) != PA1Q_OK ||
+                stepped != top - PA1Q_BLOCK) {
+                fprintf(stderr, "window: step-down chose %llx, want %llx\n",
+                        (unsigned long long)stepped,
+                        (unsigned long long)(top - PA1Q_BLOCK));
+                return 1;
+            }
+        }
+        if (ram_end <= ~(uint64_t)0 - 0x100000ull &&
+            (pa1q_choose_window(ram_start, want_end, window_size, 0, 0,
+                                &masked) != PA1Q_OK ||
+             masked != want_top)) {
+            fprintf(stderr, "window: unaligned end chose %llx, want %llx\n",
+                    (unsigned long long)masked, (unsigned long long)want_top);
+            return 1;
+        }
+        // Grow past the tree's own promise: the layout must refuse, or the
+        // shrink-only clause is dead (the main layout passes the scanned
+        // size back into the same clause).
+        {
+            uint64_t used_check = 0;
+            uint64_t phys_check = 0;
+
+            if (pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+                                  window_size + PA1Q_BLOCK, chosen,
+                                  &used_check, &phys_check) != PA1Q_ERR_WINDOW) {
+                fprintf(stderr, "window: oversized window not refused\n");
+                return 1;
+            }
+        }
+    }
     window = calloc(1, (size_t)window_size);
     if (window == 0) {
         fprintf(stderr, "no memory for the window\n");
@@ -409,6 +632,64 @@ int main(int argc, char **argv) {
                     video, "-v", window, &layout) != PA1Q_OK) {
         fprintf(stderr, "window: layout error\n");
         return 1;
+    }
+    // Read the window back before freeing it: segment bytes, boot_args
+    // (Video words included), the patched tree fields and the out-field
+    // formulas. Addresses alone let a deleted copy pass.
+    for (uint32_t index = 0; index < kernel.count; index++) {
+        const struct pa1q_segment *seg = &kernel.segments[index];
+        const uint8_t *at = window + (layout.phys_base - chosen) +
+                            (seg->address - kernel.base);
+
+        if (memcmp(at, image + seg->file_offset, (size_t)seg->file_size) != 0) {
+            fprintf(stderr, "window: segment %u bytes differ\n", index);
+            return 1;
+        }
+    }
+    {
+        const uint8_t *args = window + (layout.args - chosen);
+        const uint8_t *tree_at = window + (layout.tree - chosen);
+
+        if (load64(args + 0x08) != kernel.base ||
+            load64(args + 0x10) != layout.phys_base) {
+            fprintf(stderr, "window: boot_args virt/physBase mismatch\n");
+            return 1;
+        }
+        for (uint32_t index = 0; index < 6; index++) {
+            if (load64(args + 0x28 + index * 8) != video[index]) {
+                fprintf(stderr, "window: boot_args Video[%u] mismatch\n", index);
+                return 1;
+            }
+        }
+        if (load64(args + 0x60) != layout.device_tree ||
+            load32(args + 0x68) != adt_size ||
+            memcmp(args + 0x6c, "-v", 3) != 0) {
+            fprintf(stderr, "window: boot_args tree/commandLine mismatch\n");
+            return 1;
+        }
+        if (load64(tree_at + declarations.window_offset) != window_size) {
+            fprintf(stderr, "window: tree window size not patched\n");
+            return 1;
+        }
+        if (declarations.has_dram_base &&
+            load64(tree_at + declarations.dram_base_offset) != chosen) {
+            fprintf(stderr, "window: tree dram-base not patched\n");
+            return 1;
+        }
+        if (declarations.has_dram_size &&
+            load64(tree_at + declarations.dram_size_offset) != window_size) {
+            fprintf(stderr, "window: tree dram-size not patched\n");
+            return 1;
+        }
+        if (layout.physical_base != chosen ||
+            layout.link_base != kernel.base ||
+            layout.window_size != window_size ||
+            layout.tree_size != adt_size ||
+            layout.entry != layout.phys_base + (kernel.entry - kernel.base) ||
+            layout.device_tree != kernel.base + (layout.tree - layout.phys_base)) {
+            fprintf(stderr, "window: out-field formula mismatch\n");
+            return 1;
+        }
     }
     free(window);
 
@@ -447,6 +728,22 @@ int main(int argc, char **argv) {
     {
         static const uint64_t seen[] = {0xae0c00000ull, 0x370000000ull, 0x9d2800000ull};
         for (unsigned index = 0; index < sizeof(seen) / sizeof(seen[0]); index++) {
+            uint64_t used_check = 0;
+            uint64_t phys_check = 0;
+
+            // The production layout must accept each seen base and refuse
+            // the same base a page in: the model alone never reaches the
+            // layout's base guards (alignment, wrap, offset-past-window).
+            if (pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+                                  window_size, seen[index], &used_check,
+                                  &phys_check) != PA1Q_OK ||
+                pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+                                  window_size, seen[index] + PA1Q_PAGE,
+                                  &used_check, &phys_check) != PA1Q_ERR_WINDOW) {
+                fprintf(stderr, "seen %llx: layout_check disagrees\n",
+                        (unsigned long long)seen[index]);
+                return 1;
+            }
             if (build_tables(&build, &kernel, seen[index], window_size, fb_pa,
                              fb_bytes, 0) != 0 ||
                 check_kernel(&build, &kernel) != 0) {
@@ -461,27 +758,30 @@ int main(int argc, char **argv) {
     }
 
     // 3. The harness must reject a window whose 2 MiB blocks land on the
-    //    screen's blocks: 0xf0000000 shares L1 slot 3 with the splash at
-    //    0xfc800000 and maps past L2 index 484. If this builds, the collision
-    //    check above is dead code. Only when a frame was actually named and
-    //    its blocks overlap the probe window's: with FB_PA=0 (no frame) or a
-    //    frame elsewhere the build rightly succeeds, and expecting a
-    //    collision there failed a correct harness.
+    //    screen's blocks. The probe is derived from the actual frame (the
+    //    window starting at its first block), so it collides for any named
+    //    frame, not only the default splash; the same probe with a zero-byte
+    //    frame is the control -- it must build, proving the refusal above is
+    //    the fb collision and not some other build failure. A fixed probe
+    //    silently skipped whole runs (FB_PA=0, a frame elsewhere).
     if (fb_pa != 0 && fb_bytes > 0) {
-        uint64_t probe = 0xf0000000ull;
-        uint64_t probe_first = probe & ~(BLOCK_BYTES - 1);
-        uint64_t probe_limit = (probe + window_size + BLOCK_BYTES - 1) &
-                                 ~(BLOCK_BYTES - 1);
-        uint64_t fb_first = fb_pa & ~(BLOCK_BYTES - 1);
-        uint64_t fb_limit = (fb_pa + fb_bytes + BLOCK_BYTES - 1) &
-                              ~(BLOCK_BYTES - 1);
+        uint64_t probe = fb_pa & ~(BLOCK_BYTES - 1);
 
-        if (fb_first < probe_limit && probe_first < fb_limit &&
-            build_tables(&build, &kernel, probe, window_size, fb_pa, fb_bytes,
+        if (probe > VA_LIMIT - window_size) {
+            fprintf(stderr, "probe: precondition: probe window past the TTBR0 range\n");
+            return 1;
+        }
+        if (build_tables(&build, &kernel, probe, window_size, fb_pa, fb_bytes,
                          1) == 0) {
             fprintf(stderr, "probe: a window over the screen did not collide\n");
             return 1;
         }
+        if (build_tables(&build, &kernel, probe, window_size, 0, 0, 1) != 0) {
+            fprintf(stderr, "probe: control (no frame bytes) failed to build\n");
+            return 1;
+        }
+        printf("probe: window at %llx collides with the frame; control builds\n",
+               (unsigned long long)probe);
     }
 
     // 4. Sweep every 2 MiB-aligned window in the Sun map (the only bases
@@ -524,6 +824,10 @@ int main(int argc, char **argv) {
             }
             base += BLOCK_BYTES;
         }
+    }
+    if (checked == 0) {
+        fprintf(stderr, "sweep: no window was checked (empty sweep)\n");
+        return 1;
     }
     printf("sweep: %d clear windows, %d failures\n", checked, failures);
     free(image);
