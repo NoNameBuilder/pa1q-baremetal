@@ -62,10 +62,11 @@ fi
 "$here/kernel/test.sh" || fail=1
 
 if command -v "${CC:-clang}" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&
-   command -v "${OBJCOPY:-llvm-objcopy}" >/dev/null 2>&1; then
+   command -v "${OBJCOPY:-llvm-objcopy}" >/dev/null 2>&1 &&
+   command -v "${HOSTCC:-cc}" >/dev/null 2>&1; then
     "$here/payload/test.sh" || fail=1
 else
-    echo "payload: skipped (needs clang, ld.lld and llvm-objcopy)"
+    echo "payload: skipped (needs clang, ld.lld, llvm-objcopy and a host cc)"
 fi
 
 if [ -n "${PA1Q_DEVICE:-}" ]; then
