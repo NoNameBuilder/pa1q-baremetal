@@ -37,7 +37,11 @@ the layout copies it to a window base the build cannot know).
 ## On the phone
 
 The first `--go` is still the owner's decision. With that approval and a clean
-rehearsal, the command is the rehearsal's plus `--go` and this image:
+rehearsal, the command is the rehearsal's plus `--go` and this image. The bars
+need a framebuffer to paint into: name the scanout buffer (`--fb-pid`/`--fb-va`
+from `scanout/pa1qscan`, or `--fb` with a known-safe address). Without one the
+module runs headless, the payload halts at its first framebuffer check, and the
+panel shows nothing — which reads exactly like a load that never happened.
 
 ```sh
 adb push payload/out/pa1q-test.macho /data/local/tmp/payload.macho
