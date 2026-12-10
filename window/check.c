@@ -601,6 +601,35 @@ int main(void) {
                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust), window_base,
                          PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a segment span wider than the window is rejected");
+
+    // One executable segment whose base sits within one placement delta of
+    // 2^64: every physical address fits the window, but the DeviceTree VA
+    // (base + tree-phys_base) wraps to a small value. Refuse it.
+    {
+        uint8_t *threads;
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 2);
+        put32(image + 0x14, 72 + 288);
+        segment(image + 32, "__TEXT", 0xffffffffffffe000ull, 0x1000,
+                0x1000, 0x1000, 5);
+        threads = image + 32 + 72;
+        memset(threads, 0, 288);
+        put32(threads + 0x00, 5);
+        put32(threads + 0x04, 288);
+        put32(threads + 0x08, 6);
+        put32(threads + 0x0c, 68);
+        put64(threads + 272, 0xffffffffffffe000ull);
+        status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), 0x80000000ull,
+                             0x1000000, video, command_line, window, &layout);
+        CHECK(status == PA1Q_ERR_SPACE,
+              "a DeviceTree VA wrapping past 2^64 is rejected");
+    }
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
 
     // The late load may shrink the window to a hole in the live memory map. The

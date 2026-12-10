@@ -101,6 +101,30 @@ grep -q -- "--panic-log-size 0 is not a panic region" "$out/zero.log" || {
 }
 echo "qemu-load: pass: a lone --panic-log-size 0 is refused by name"
 
+# An explicit --panic-log 0 is not "unset" either: relocating it put pram
+# at the DRAM top while boot.sh read the panic bytes at address 0.
+if "$out/virt-dt" --output "$out/zeropa.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log 0 --panic-log-size 0x100000 2>"$out/zeropa.log"; then
+    echo "qemu-load: FAIL: an explicit --panic-log 0 was accepted" >&2
+    exit 1
+fi
+grep -q -- "--panic-log 0 is not a panic region" "$out/zeropa.log" || {
+    echo "qemu-load: FAIL: an explicit --panic-log 0 gave the wrong refusal" >&2
+    exit 1
+}
+echo "qemu-load: pass: an explicit --panic-log 0 is refused by name"
+
+# A leading '+' slips past strtoull's sign handling and past the octal
+# guard ("+010" read as 8): --cpus must refuse it, not build 8 CPUs.
+rc=0
+"$out/virt-dt" --output "$out/plus.adt" --memory 0x10000000 --dram-size 0x20000000 \
+    --cpus +010 2>"$out/plus.log" || rc=$?
+if [ "$rc" -ne 2 ] || ! grep -q "bad --cpus" "$out/plus.log"; then
+    echo "qemu-load: FAIL: --cpus +010 gave rc=$rc (want refusal)" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a leading '+' is refused by parse_size"
+
 # parse_size refuses a leading space, and --cpus goes through it too: a
 # space-prefixed size used to parse because strtoull skips the space, so a
 # typoed harness argument silently named the same machine by luck instead of

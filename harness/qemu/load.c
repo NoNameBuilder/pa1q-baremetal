@@ -54,7 +54,9 @@ static int parse_size(const char *text, uint64_t *value) {
     // strtoull skips leading space and negates a leading '-': " 8" and "-1"
     // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
     // the parser, like pa1qgo's number() does.
-    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+    // '+' is refused too: strtoull skips it, so "+010" would slip past the
+    // octal guard below and parse as 8.
+    if (isspace((unsigned char)text[0]) || text[0] == '-' || text[0] == '+') {
         return -1;
     }
     // Base 0 reads a leading zero as octal: "010" would be 8, not ten.
@@ -291,6 +293,14 @@ int main(int argc, char **argv) {
     }
     image_bytes = parsed.end - parsed.base;
     vector_symbol = find_symbol(image, image_size, "_ExceptionVectorsBase");
+    if (vector_symbol > ~(uint64_t)0 - 0x1000) {
+        fprintf(stderr, "load: _ExceptionVectorsBase %#llx leaves no room for its page\n",
+                (unsigned long long)vector_symbol);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
 
     if (snprintf(path, sizeof(path), "%s/layout.env", output_dir) >=
         (int)sizeof(path)) {

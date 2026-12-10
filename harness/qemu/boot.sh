@@ -98,7 +98,7 @@ printf 'KNUF' > "$work/funk.bin"
 python3 - "$work/virt.adt" "$adt_cpus" <<'PY'
 import sys
 raw = open(sys.argv[1], 'rb').read()
-cpus = int(sys.argv[2])
+cpus = int(sys.argv[2], 0)
 running = raw.count(b'running\0')
 waiting = raw.count(b'waiting\0')
 if running != 1 or waiting != cpus - 1:
@@ -151,7 +151,9 @@ cp "$root/injector/stub.bin" "$work/stub.bin"
 pid=$!
 # A failed monitor pass (QEMU never came up, socket timeout) must not leave
 # the guest running orphaned past this script's exit.
-trap 'kill "$pid" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; exit 130' INT
+trap 'kill "$pid" 2>/dev/null || true; exit 143' TERM
 
 python3 - "$work" "$boot_seconds" "$NEED" "$video_pa" "$panic_pa" "$panic_size" \
     "$window_base" <<'PY'

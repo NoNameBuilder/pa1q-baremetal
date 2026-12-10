@@ -1018,6 +1018,13 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     }
     used = align_up(trust_address + trust_size, 16384) - window_base;
     if (used > window_size - PA1Q_BLOCK) { return PA1Q_ERR_SPACE; }
+    // boot_args' DeviceTree is kernel->base + (tree - phys_base). A crafted
+    // base near 2^64 wraps that VA small while every physical placement
+    // above still fits the window; refuse the unrepresentable VA here so
+    // pa1q_layout and pa1q_layout_check agree.
+    if (kernel->base > ~(uint64_t)0 - (tree - phys_base)) {
+        return PA1Q_ERR_SPACE;
+    }
 
     placement->window_size = window_size;
     placement->phys_base = phys_base;

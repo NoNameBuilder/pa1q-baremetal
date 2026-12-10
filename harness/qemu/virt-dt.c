@@ -57,7 +57,9 @@ static int parse_size(const char *text, uint64_t *value) {
     // strtoull skips leading space and negates a leading '-': " 8" and "-1"
     // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
     // the parser, like pa1qgo's number() does.
-    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+    // '+' is refused too: strtoull skips it, so "+010" would slip past the
+    // octal guard below and parse as 8.
+    if (isspace((unsigned char)text[0]) || text[0] == '-' || text[0] == '+') {
         return -1;
     }
     // Base 0 reads a leading zero as octal: "010" would be 8, not ten.
@@ -85,6 +87,7 @@ int main(int argc, char **argv) {
     uint64_t panic_log = 0;
     uint64_t panic_log_size = 0;
     int panic_log_size_given = 0;
+    int panic_log_given = 0;
     uint32_t cpu_count = 1;
     // Deliberate fault: a zero bank size makes IODTNVRAM::initImageFormat panic
     // after boot_progress_start. With a framebuffer the panic screen is painted
@@ -136,6 +139,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "virt-dt: bad --panic-log\n");
                 return 2;
             }
+            panic_log_given = 1;
         } else if (strcmp(argv[index], "--panic-log-size") == 0 && index + 1 < argc) {
             if (parse_size(argv[++index], &panic_log_size) != 0) {
                 fprintf(stderr, "virt-dt: bad --panic-log-size\n");
@@ -158,6 +162,13 @@ int main(int argc, char **argv) {
     // a tree whose pram.reg XNU could not panic into. QEMU's DRAM top is free;
     // keep the last MiB for it.
     if (panic_log == 0) {
+        // An explicit 0 named no region; relocating it would put pram at
+        // the DRAM top while a caller reading address 0 (boot.sh with
+        // PANIC_PA=0) checks the wrong bytes. Refuse it like adtgen.
+        if (panic_log_given) {
+            fprintf(stderr, "virt-dt: --panic-log 0 is not a panic region\n");
+            return 2;
+        }
         // Default the size only when the caller gave none: a lone
         // --panic-log-size used to be overwritten with 1 MiB, silently
         // placing the region somewhere the caller did not ask for. An
