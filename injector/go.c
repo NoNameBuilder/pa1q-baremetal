@@ -288,61 +288,97 @@ static int write_all(int fd, const void *buf, size_t len)
 
 // The probe's last resort: a child that switches to vendor_modprobe and loads
 // the module there. fork keeps this mm, so the parameter pointers stay valid.
+// The child's errno travels back over a pipe, not the exit code: exit codes
+// are 8 bits, so an errno at or past 128 (EKEYREJECTED, a signature refusal)
+// collapsed to exit 1 and read back as EPERM, and the setup failures lost
+// their errno entirely (an ENOSPC on the module write reported as EPERM).
 static int load_as_vendor(const void *image, size_t image_len, const char *params)
 {
-    pid_t pid = fork();
+    int pipefd[2];
+    pid_t pid;
     int status = 0;
+    int child_error = 0;
+    size_t got = 0;
 
+    if (pipe(pipefd) < 0) {
+        return -errno;
+    }
+    pid = fork();
     if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
         return -errno;
     }
     if (pid == 0) {
-        int fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int fd;
+        int error;
 
+        close(pipefd[0]);
+        // ponytail: report-then-exit; the parent reads one int after waitpid.
+#define VENDOR_FAIL(e) do { \
+        int v = (e); \
+        (void)!write(pipefd[1], &v, sizeof v); \
+        _exit(1); \
+    } while (0)
+        fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
-            _exit(200);
+            VENDOR_FAIL(errno);
         }
         // Write the image here, in this context: the parent reaches this
         // fallback exactly when its own finit_module was refused, and its
         // KO_PATH write may not have landed either. Opening the existing
         // file would load a stale or partial module under this name.
-        if (write_all(fd, image, image_len) != 0 || close(fd) != 0) {
-            _exit(203);
+        if (write_all(fd, image, image_len) != 0) {
+            VENDOR_FAIL(errno);
+        }
+        if (close(fd) != 0) {
+            VENDOR_FAIL(errno);
         }
         // write_text loops EINTR/short writes; the single write() here made
         // an interrupted last-resort load report its own setup failure.
-        if (write_text("/proc/self/attr/current", CTX_VENDOR) != 0) {
-            _exit(202);
+        error = write_text("/proc/self/attr/current", CTX_VENDOR);
+        if (error != 0) {
+            VENDOR_FAIL(-error);
         }
         fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) {
-            _exit(200);
+            VENDOR_FAIL(errno);
         }
         if (syscall(SYS_finit_module, fd, params, 0) != 0) {
-            int error = errno;
-
+            error = errno;
             close(fd);
             // Pass the kernel's errno back so the caller can tell EBUSY
             // (no window) from a real refusal and retry.
-            _exit(error > 1 && error < 128 ? error : 1);
+            VENDOR_FAIL(error);
         }
         close(fd);
         _exit(0);
     }
+    close(pipefd[1]);
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
+            close(pipefd[0]);
             return -errno;
         }
     }
-    if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
+    while (got < sizeof child_error) {
+        ssize_t step = read(pipefd[0], (char *)&child_error + got,
+                            sizeof child_error - got);
 
-        if (code == 0) {
-            return 0;
+        if (step < 0 && errno == EINTR) {
+            continue;
         }
-        // 200.. are the child's own setup failures; everything else is the
-        // kernel's errno for the load.
-        return code >= 200 ? -EPERM : -code;
+        if (step <= 0) {
+            break;
+        }
+        got += (size_t)step;
+    }
+    close(pipefd[0]);
+    if (got == sizeof child_error && child_error > 0) {
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -child_error;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return 0;
     }
     return -EPERM;
 }

@@ -14,10 +14,11 @@
  *
  * Knobs, all optional:
  *
- *   FAKE_DRM_MODE   dsi (default) | sde | none | nodsi | nomaster | nomode |
- *                   noenc | unknown | crtc-off | unbound | setcrtc-fail |
- *                   nofmt | nomod | noblob | manyids | manyplanes
- *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
+ *   FAKE_DRM_MODE   dsi (default) | sde | sde-unbound | none | nodsi |
+ *                   nomaster | nomode | noenc | unknown | crtc-off |
+ *                   unbound | setcrtc-fail | nofmt | nomod | noblob |
+ *                   manyids | manyplanes
+ *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden | partial
  *   FAKE_DRM_PA     base physical address of a buffer (default 0x90000000)
  *   FAKE_DRM_REFRESH  120 (default) | 60, the panel's recorded LTPS refresh snapshots
  *   PA1Q_HEAP_DIR   the directory the tool reads heaps from
