@@ -58,8 +58,11 @@ build.
 PA1Q_LINUX_IMAGE=/path/to/dzif/out_boot/kernel ./harness/linux/run.sh   # phone image
 ```
 
-`./test-all.sh` runs it when an image and a module are present, and skips
-cleanly otherwise. `KEEP=1` keeps `harness/linux/out/boot/` with the QEMU log,
+`./test-all.sh` runs it when `PA1Q_KERNEL`, an image and a module are present
+and QEMU plus its tool set (`aarch64-linux-gnu-gcc`, a host cc, `python3`,
+`cpio`, `gzip`, `xxd`, `timeout`) exist; it skips cleanly otherwise, except an
+explicit `PA1Q_LINUX_IMAGE`/`PA1Q_MODULE` naming no file fails by name.
+`KEEP=1` keeps `harness/linux/out/boot/` with the QEMU log,
 the initramfs and the kernel it booted.
 
 ## The QEMU stubs (phone image only)
