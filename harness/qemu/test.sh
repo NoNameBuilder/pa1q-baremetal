@@ -88,12 +88,15 @@ echo "qemu-load: pass: a panic region past the DRAM top is refused"
 
 # A lone --panic-log-size used to be overwritten with the 1 MiB default, so
 # a size larger than DRAM was silently shrunk instead of refused.
-if "$out/virt-dt" --output "$out/bigpanic.adt" --memory 0x10000000 --dram-size 0x20000000 \
-        --panic-log-size 0x40000000 2>"$out/bigpanic.log"; then
-    echo "qemu-load: FAIL: a lone oversized --panic-log-size was accepted" >&2
+rc=0
+"$out/virt-dt" --output "$out/bigpanic.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log-size 0x40000000 2>"$out/bigpanic.log" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "qemu-load: FAIL: a lone oversized --panic-log-size gave rc $rc, not 2" >&2
     exit 1
 fi
-grep -q "too small for the default panic region" "$out/bigpanic.log" || {
+grep -qxF "virt-dt: --dram-size is too small for the default panic region" \
+    "$out/bigpanic.log" || {
     echo "qemu-load: FAIL: the oversized --panic-log-size gave the wrong refusal" >&2
     exit 1
 }
@@ -101,12 +104,14 @@ echo "qemu-load: pass: a lone oversized --panic-log-size is refused, not shrunk"
 
 # An explicit lone --panic-log-size 0 is not "unset": it used to take the
 # 1 MiB default in place of the asked-for region, like adtgen's twin.
-if "$out/virt-dt" --output "$out/zero.adt" --memory 0x10000000 --dram-size 0x20000000 \
-        --panic-log-size 0 2>"$out/zero.log"; then
-    echo "qemu-load: FAIL: a lone --panic-log-size 0 was accepted" >&2
+rc=0
+"$out/virt-dt" --output "$out/zero.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log-size 0 2>"$out/zero.log" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "qemu-load: FAIL: a lone --panic-log-size 0 gave rc $rc, not 2" >&2
     exit 1
 fi
-grep -q -- "--panic-log-size 0 is not a panic region" "$out/zero.log" || {
+grep -qxF "virt-dt: --panic-log-size 0 is not a panic region" "$out/zero.log" || {
     echo "qemu-load: FAIL: a lone --panic-log-size 0 gave the wrong refusal" >&2
     exit 1
 }
@@ -114,12 +119,14 @@ echo "qemu-load: pass: a lone --panic-log-size 0 is refused by name"
 
 # An explicit --panic-log 0 is not "unset" either: relocating it put pram
 # at the DRAM top while boot.sh read the panic bytes at address 0.
-if "$out/virt-dt" --output "$out/zeropa.adt" --memory 0x10000000 --dram-size 0x20000000 \
-        --panic-log 0 --panic-log-size 0x100000 2>"$out/zeropa.log"; then
-    echo "qemu-load: FAIL: an explicit --panic-log 0 was accepted" >&2
+rc=0
+"$out/virt-dt" --output "$out/zeropa.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log 0 --panic-log-size 0x100000 2>"$out/zeropa.log" || rc=$?
+if [ "$rc" != 2 ]; then
+    echo "qemu-load: FAIL: an explicit --panic-log 0 gave rc $rc, not 2" >&2
     exit 1
 fi
-grep -q -- "--panic-log 0 is not a panic region" "$out/zeropa.log" || {
+grep -qxF "virt-dt: --panic-log 0 is not a panic region" "$out/zeropa.log" || {
     echo "qemu-load: FAIL: an explicit --panic-log 0 gave the wrong refusal" >&2
     exit 1
 }
@@ -140,12 +147,18 @@ echo "qemu-load: pass: a leading '+' is refused by parse_size"
 # space-prefixed size used to parse because strtoull skips the space, so a
 # typoed harness argument silently named the same machine by luck instead of
 # failing. "-1" negated to 2^64-1 the same way.
-if "$out/virt-dt" --output "$out/neg.adt" --memory " 0x10000000" 2>/dev/null; then
-    echo "qemu-load: FAIL: virt-dt accepted a leading-space --memory" >&2
+rc=0
+"$out/virt-dt" --output "$out/neg.adt" --memory " 0x10000000" \
+    2>"$out/negmem.log" || rc=$?
+if [ "$rc" != 2 ] || ! grep -qxF "virt-dt: bad --memory" "$out/negmem.log"; then
+    echo "qemu-load: FAIL: a leading-space --memory gave rc=$rc (want 2, bad --memory)" >&2
     exit 1
 fi
-if "$out/virt-dt" --output "$out/neg.adt" --cpus " 8" 2>/dev/null; then
-    echo "qemu-load: FAIL: virt-dt accepted a leading-space --cpus" >&2
+rc=0
+"$out/virt-dt" --output "$out/neg.adt" --cpus " 8" \
+    2>"$out/negcpus.log" || rc=$?
+if [ "$rc" != 2 ] || ! grep -qxF "virt-dt: bad --cpus" "$out/negcpus.log"; then
+    echo "qemu-load: FAIL: a leading-space --cpus gave rc=$rc (want 2, bad --cpus)" >&2
     exit 1
 fi
 echo "qemu-load: pass: a leading-space size is refused at the parser"
@@ -153,9 +166,11 @@ echo "qemu-load: pass: a leading-space size is refused at the parser"
 # A full device refuses the write: virt-dt must say so by name, not leave a
 # partial tree behind a success exit.
 if [ -w /dev/full ]; then
-    if "$out/virt-dt" --output /dev/full --memory 0x10000000 --dram-size 0x20000000 \
-            2>"$out/full.log"; then
-        echo "qemu-load: FAIL: virt-dt accepted a write to /dev/full" >&2
+    rc=0
+    "$out/virt-dt" --output /dev/full --memory 0x10000000 --dram-size 0x20000000 \
+            2>"$out/full.log" || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo "qemu-load: FAIL: a write to /dev/full gave rc $rc, not 1" >&2
         exit 1
     fi
     grep -qx "virt-dt: cannot write /dev/full" "$out/full.log" || {
@@ -163,6 +178,8 @@ if [ -w /dev/full ]; then
         exit 1
     }
     echo "qemu-load: pass: a write to /dev/full is refused by name"
+else
+    echo "qemu-load: WARNING: /dev/full write case skipped (not writable); a short-write mutant would slip here" >&2
 fi
 
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
@@ -199,7 +216,9 @@ pid=$!
 # The monitor python below runs under set -e: if it fails (no monitor socket,
 # a recv timeout) the script exits at once, and without this trap the guest
 # keeps running behind it. boot.sh carries the same trap for the same reason.
-trap 'kill "$pid" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; exit 130' INT
+trap 'kill "$pid" 2>/dev/null || true; exit 143' TERM
 wait=${PA1Q_WAIT:-12}
 
 python3 - "$out" "$wait" "$NEED" "$window_base" <<'PY'
@@ -296,30 +315,38 @@ if [ -n "$elr" ]; then
         0|0x0) vector_symbol=0 ;;
         *) vector_symbol=1 ;;
     esac
-    if [ "$vector_symbol" -eq 1 ]; then
-        if ! inside "$vector" "$VECTOR_SYMBOL" "$VECTOR_END"; then
-            echo "qemu-load: FAIL: the kernel did not install its exception vectors" >&2
-            echo "  ELR $elr, vector $vector, expected $VECTOR_SYMBOL; trace $out/trace.log" >&2
-            exit 1
-        fi
-    elif ! inside "$vector" "$LINK_BASE" "$LINK_END" &&
-         ! inside "$vector" 0x40080000 0x40090000; then
-        echo "qemu-load: FAIL: exception vector $vector is not in the image" >&2
-        echo "  ELR $elr, FAR ${far:-none}; trace $out/trace.log" >&2
+    if [ "$vector_symbol" -eq 0 ]; then
+        # Without the symbol there is no way to tell a fault through the
+        # kernel's vectors from one through the fixture's at 0x40080000:
+        # accepting either range passed a kernel that never installed its
+        # table. The unstripped kernel this harness boots has the symbol.
+        echo "qemu-load: FAIL: the kernel has no _ExceptionVectorsBase to check the fault against" >&2
+        echo "  ELR $elr, vector ${vector:-none}; trace $out/trace.log" >&2
+        exit 1
+    fi
+    if ! inside "$vector" "$VECTOR_SYMBOL" "$VECTOR_END"; then
+        echo "qemu-load: FAIL: the kernel did not install its exception vectors" >&2
+        echo "  ELR $elr, vector $vector, expected $VECTOR_SYMBOL; trace $out/trace.log" >&2
         exit 1
     fi
     reach="$where $elr"
 else
-    reach="no guest exception"
+    # No traced exception at all: the banner-only log check below would
+    # pass a kernel that stalled after printing it, or one whose permissive
+    # pmap never took the sysctl fault. The fault through the kernel's
+    # vectors is the proof this gate exists for, so its absence fails.
+    echo "qemu-load: FAIL: no guest exception was traced; the first fault through the kernel vectors did not occur" >&2
+    echo "  trace $out/trace.log" >&2
+    exit 1
 fi
 
 # The dump holds the kernel's early log ring. Its banner is the proof that the
 # bytes pa1q_layout() wrote were not only entered but executed far enough to
 # print through the kernel's own kprintf, which the exception trace alone does
 # not show (a fault inside the image can still be a kernel that never started).
-python3 - "$out" <<'PY'
+python3 - "$out" "$panic_log" <<'PY'
 import re, sys
-work = sys.argv[1]
+work, panic_log = sys.argv[1], sys.argv[2]
 raw = open(work + '/dump.bin', 'rb').read()
 starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
 if not starts:
@@ -340,6 +367,14 @@ for line in lines:
     if 'panic(' in line or 'Assertion failed' in line:
         print('qemu-load: FAIL: %s' % line, file=sys.stderr)
         sys.exit(1)
+# With PA1Q_PANIC_LOG the funk bytes sit at the pram PA the generated ADT
+# names; pe_init prints this warning when it reads the FUNK magic there.
+# Its absence means the kernel never consumed the pram node, however far
+# the boot got.
+if panic_log and not any("didn't extract panic log" in line for line in lines):
+    print('qemu-load: FAIL: the kernel never read the FUNK panic region at %s '
+          '(no previous-panic warning in the early log)' % panic_log, file=sys.stderr)
+    sys.exit(1)
 print('qemu-load: %d boot log lines' % len(lines))
 PY
 

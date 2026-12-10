@@ -84,6 +84,14 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 "$cc" $flags -o "$work/load" "$here/load.c" "$root/window/pa1q_window.c" \
     "$root/window/pa1q_video.c"
 "$cc" $flags -o "$work/virt-dt" "$here/virt-dt.c" "$root/adt/adt.c"
+# --nvram-size exists only on the generated tree below. With ADT_FILE it
+# would be dropped silently while the checker still took the deliberate-
+# panic path from the env var alone, passing on any later panic that
+# painted the bands. Refuse the combination by name instead.
+if [ -n "${ADT_FILE:-}" ] && [ -n "$nvram_size" ]; then
+    echo "qemu-boot: FAIL: NVRAM_SIZE=$nvram_size has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE" >&2
+    exit 2
+fi
 # The embedded panic log is the read-back channel the phone lacks: XNU writes
 # the panic text there, and the region survives a reboot.
 if [ -n "${ADT_FILE:-}" ]; then
@@ -191,10 +199,15 @@ if [ "$qemu_status" -ne 0 ]; then
     exit 1
 fi
 
-python3 - "$work" "$video_pa" "$nvram_size" <<'PY'
+# With a generated tree the FUNK bytes sit exactly at the pram PA the tree
+# names, so the kernel's previous-panic warning must appear in the log; with
+# a fixed ADT_FILE the tree may name a different PA than PANIC_PA.
+funk_expected=0
+[ -n "${ADT_FILE:-}" ] || funk_expected=1
+python3 - "$work" "$video_pa" "$nvram_size" "$funk_expected" <<'PY'
 import array, os, re, sys
 work, video_pa = sys.argv[1], int(sys.argv[2], 0)
-nvram_size = sys.argv[3]
+nvram_size, funk_expected = sys.argv[3], sys.argv[4] == '1'
 raw = open(work + '/dump.bin', 'rb').read()
 starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
 if not starts:
@@ -223,6 +236,16 @@ for needle in (b'Assertion failed', b'panic('):
         print(text[:4000])
         break
 
+# The FUNK magic at the pram PA only matters if pe_init read it there: the
+# warning it prints proves the kernel consumed the pram node at all.
+if "didn't extract panic log" not in log:
+    if funk_expected:
+        print('qemu-boot: FAIL: the kernel never read the FUNK panic region '
+              '(no previous-panic warning in the early log)', file=sys.stderr)
+        sys.exit(1)
+    print('qemu-boot: WARNING: no previous-panic warning with ADT_FILE; the '
+          'FUNK bytes may not be at the PA the fixed tree names for pram')
+
 # NVRAM_SIZE=0 is the deliberate panic: the two readback channels are exclusive
 # because a framebuffer makes BootProgress paint and halt, while no framebuffer
 # lets XNU's own panic path fill the log. Assert whichever channel this run has.
@@ -231,6 +254,11 @@ for needle in (b'Assertion failed', b'panic('):
 deliberate_panic = nvram_size != '' and int(nvram_size, 0) == 0
 if deliberate_panic:
     if video_pa:
+        # With a framebuffer the panic paints and halts before the text
+        # reaches either serial or the embedded log, so the bands are all
+        # this channel can prove. The same deliberate panic headless (no
+        # VIDEO_PA) pins its identity in the embedded log below; run that
+        # twin to prove which panic painted.
         words = array.array('I')
         words.frombytes(open(work + '/video.bin', 'rb').read())
         bands = sum(1 for word in words if word in (0xffff4040, 0xff40ff40, 0xff4080ff))
