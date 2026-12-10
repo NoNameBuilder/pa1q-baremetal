@@ -268,9 +268,27 @@ static void reclaim(void)
     meminfo("memory after:");
 }
 
+static int write_all(int fd, const void *buf, size_t len)
+{
+    size_t done = 0;
+
+    while (done < len) {
+        ssize_t step = write(fd, (const char *)buf + done, len - done);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            return -1;
+        }
+        done += (size_t)step;
+    }
+    return 0;
+}
+
 // The probe's last resort: a child that switches to vendor_modprobe and loads
 // the module there. fork keeps this mm, so the parameter pointers stay valid.
-static int load_as_vendor(const char *params)
+static int load_as_vendor(const void *image, size_t image_len, const char *params)
 {
     pid_t pid = fork();
     int status = 0;
@@ -279,16 +297,26 @@ static int load_as_vendor(const char *params)
         return -errno;
     }
     if (pid == 0) {
-        int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 
         if (fd < 0) {
             _exit(200);
         }
+        // Write the image here, in this context: the parent reaches this
+        // fallback exactly when its own finit_module was refused, and its
+        // KO_PATH write may not have landed either. Opening the existing
+        // file would load a stale or partial module under this name.
+        if (write_all(fd, image, image_len) != 0 || close(fd) != 0) {
+            _exit(203);
+        }
         // write_text loops EINTR/short writes; the single write() here made
         // an interrupted last-resort load report its own setup failure.
         if (write_text("/proc/self/attr/current", CTX_VENDOR) != 0) {
-            close(fd);
             _exit(202);
+        }
+        fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            _exit(200);
         }
         if (syscall(SYS_finit_module, fd, params, 0) != 0) {
             int error = errno;
@@ -330,23 +358,12 @@ static int load_module(const void *image, size_t image_len, const char *params)
     // make the kernel load a stale or truncated module under this name.
     fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
-        ssize_t written = 0;
+        int landed = write_all(fd, image, image_len) == 0;
 
-        while ((size_t)written < image_len) {
-            ssize_t step = write(fd, (const char *)image + written, image_len - written);
-
-            if (step < 0 && errno == EINTR) {
-                continue;
-            }
-            if (step <= 0) {
-                break;
-            }
-            written += step;
-        }
         if (close(fd) != 0) {
-            written = -1;
+            landed = 0;
         }
-        if ((size_t)written != image_len) {
+        if (!landed) {
             fd = -1;
         } else {
             fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -374,7 +391,7 @@ static int load_module(const void *image, size_t image_len, const char *params)
     if (error != EPERM && error != EACCES) {
         return -error;
     }
-    return load_as_vendor(params);
+    return load_as_vendor(image, image_len, params);
 }
 
 // Read the four addresses from /proc/kallsyms. The module needs
