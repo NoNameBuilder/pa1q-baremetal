@@ -365,11 +365,16 @@ int main(int argc, char **argv) {
 
     memcpy(excludes, reserved, sizeof(reserved));
     exclude_count = sizeof(reserved) / sizeof(reserved[0]);
+    // Refuse a frame past the TTBR0 range unconditionally: the wrap check
+    // used to sit inside if (fb_pa != 0), so FB_PA=0 with a huge FB_BYTES
+    // skipped it, build_tables skipped the fb map for the same reason, and
+    // the block count printed below wrapped to a small value. A frame of
+    // zero bytes stays exempt (no frame named).
+    if (fb_bytes > 0 && (fb_pa >= VA_LIMIT || fb_bytes > VA_LIMIT - fb_pa)) {
+        fprintf(stderr, "check-bootstrap: FB_PA+FB_BYTES past the 38-bit TTBR0 range\n");
+        return 2;
+    }
     if (fb_pa != 0) {
-        if (fb_bytes > ~0ull - fb_pa) {
-            fprintf(stderr, "check-bootstrap: FB_PA+FB_BYTES wraps\n");
-            return 2;
-        }
         excludes[exclude_count].start = fb_pa;
         excludes[exclude_count].end = fb_pa + fb_bytes;
         exclude_count++;

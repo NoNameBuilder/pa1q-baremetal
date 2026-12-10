@@ -52,4 +52,17 @@ if command -v timeout >/dev/null 2>&1; then
     echo "bootstrap: pass: a RAM top at 2^64-1 is refused"
 fi
 
+# FB_PA=0 skips the frame map, so a huge FB_BYTES there used to skip the
+# wrap check too and the block count printed wrapped to 0. Refuse by name.
+if "$out/window-check-bootstrap" "$1" "$2" 0x80000000 0xb00000000 \
+        0 0xffffffffffffffff >"$out/fbzero.log" 2>&1; then
+    echo "bootstrap: FAIL: a frame at FB_PA=0 with huge FB_BYTES was accepted" >&2
+    exit 1
+fi
+grep -q "past the 38-bit TTBR0 range" "$out/fbzero.log" || {
+    echo "bootstrap: FAIL: the FB_PA=0 huge frame gave the wrong refusal" >&2
+    exit 1
+}
+echo "bootstrap: pass: a frame at FB_PA=0 with huge FB_BYTES is refused"
+
 "$out/window-check-bootstrap" "$@"
