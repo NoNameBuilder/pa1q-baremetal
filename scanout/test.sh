@@ -535,6 +535,12 @@ status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0
 check list "qcom,display" "list: qcom,display"
 check list "qcom,camera" "list: qcom,camera"
+# A heap directory that cannot be opened is an error, not an empty list:
+# the tool must exit 1 and name the path, not print "(none)" and exit 0.
+status_of listbad PA1Q_HEAP_DIR=/nonexistent-pa1q-heaps -- --list-heaps
+check_status listbad 1
+check listbad "/nonexistent-pa1q-heaps: No such file or directory" \
+    "listbad: an unopenable heap dir is refused by name"
 
 echo "scanout: --- --hold keeps the buffer alive"
 LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
@@ -569,6 +575,26 @@ if [ -w /dev/full ]; then
         --plan /dev/full
     check_status fullplan 1
     check fullplan "write failed" "fullplan: a plan write to /dev/full is refused"
+fi
+# A paint whose stdout cannot be flushed must fail before the hold sleep,
+# not sleep on the pinned CRTC and exit 0 with the output lost.
+if [ -w /dev/full ]; then
+    fullflush_rc=0
+    LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+        FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+        "$out/pa1qscan" --paint 0000ff --heap qcom,display --seconds 1 \
+        > /dev/full 2>"$out/fullflush.log" || fullflush_rc=$?
+    if [ "$fullflush_rc" != 1 ]; then
+        echo "scanout: FAIL: fullflush exit $fullflush_rc, wanted 1" >&2
+        sed 's/^/    | /' "$out/fullflush.log" >&2
+        fail=1
+    elif grep -qF "cannot flush the output" "$out/fullflush.log"; then
+        echo "scanout: pass: fullflush: an unflushable stdout is refused before holding"
+    else
+        echo "scanout: FAIL: fullflush gave no flush refusal" >&2
+        sed 's/^/    | /' "$out/fullflush.log" >&2
+        fail=1
+    fi
 fi
 
 echo "scanout: --- the same paths under ASan/UBSan"

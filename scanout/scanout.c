@@ -1750,7 +1750,13 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
         }
     }
     printf("pa1qscan: showing for %u s\n", seconds);
-    fflush(stdout);
+    if (fflush(stdout) != 0) {
+        // Same rule as --hold above: an operator who never saw the output
+        // must not leave the tool sleeping on a pinned CRTC, exiting 0.
+        fprintf(stderr, "pa1qscan: cannot flush the output (%s); "
+                        "not holding\n", strerror(errno));
+        return 1;
+    }
     sleep(seconds);
     printf("pa1qscan: done; the CRTC is released with this process.\n"
            "  setprop ctl.start vendor.qti.hardware.display.composer\n"
@@ -1758,18 +1764,21 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     return 0;
 }
 
-/* Every heap the kernel exposes, so the next run can name a contiguous one. */
-static void list_heaps(void)
+/* Every heap the kernel exposes, so the next run can name a contiguous one.
+ * Returns 1 when the directory cannot be read: an empty-looking list from a
+ * failed opendir/readdir must not pass as "no heaps". */
+static int list_heaps(void)
 {
     DIR *dir = opendir(heap_dir());
     struct dirent *entry;
     unsigned count = 0;
 
     if (!dir) {
-        printf("pa1qscan: %s: %s\n", heap_dir(), strerror(errno));
-        return;
+        fprintf(stderr, "pa1qscan: %s: %s\n", heap_dir(), strerror(errno));
+        return 1;
     }
     printf("pa1qscan: dma-buf heaps:");
+    errno = 0;
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') {
             continue;
@@ -1777,8 +1786,14 @@ static void list_heaps(void)
         printf(" %s", entry->d_name);
         count++;
     }
+    if (errno != 0) {
+        fprintf(stderr, "pa1qscan: %s: %s\n", heap_dir(), strerror(errno));
+        closedir(dir);
+        return 1;
+    }
     printf("%s\n", count ? "" : " (none)");
     closedir(dir);
+    return 0;
 }
 
 /*
@@ -1851,8 +1866,7 @@ int main(int argc, char **argv)
     }
 
     if (list_only) {
-        list_heaps();
-        return 0;
+        return list_heaps();
     }
     if (paint && plan_path) {
         fprintf(stderr, "pa1qscan: --plan records a plan; it is not used with "
@@ -1878,7 +1892,7 @@ int main(int argc, char **argv)
 
         if (!paint) {
             int status = cmd_query(fd, plan_path);
-            list_heaps();
+            (void)list_heaps(); // advisory after the query; its failure is on stderr
             return status;
         }
         return cmd_paint(fd, color, hold, seconds, heap, crtc_arg, plan_file);
