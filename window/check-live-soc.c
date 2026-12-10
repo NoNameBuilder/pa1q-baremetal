@@ -86,10 +86,13 @@ struct dump {
     uint64_t ranges_base;
     uint64_t ranges_span;
     uint64_t intc[4];
-    uint32_t stride;
+    uint64_t stride;
     char method[8];
     char psci_method[8];
+    uint32_t method_length;
+    uint32_t psci_method_length;
     uint32_t timebase;
+    int timebase_mixed;
     int have_ranges;
     int have_reg;
     int have_stride;
@@ -134,22 +137,30 @@ static int walk_read(uint8_t *data, uint64_t size, uint64_t *offset,
             }
             out->have_reg = 1;
         } else if (field_is(field, "redistributor-stride") && length == 8) {
-            out->stride = (uint32_t)rd64(field + 36);
+            out->stride = rd64(field + 36);
             out->have_stride = 1;
         } else if (field_is(field, "method") && length >= 4) {
-            for (uint32_t at = 0; at < 3; at++) {
+            // Copy all four stored bytes and record the length: copying
+            // only three and forcing a NUL would read "hvcX" back as "hvc".
+            out->method_length = length;
+            for (uint32_t at = 0; at < 4; at++) {
                 out->method[at] = (char)field[36 + at];
             }
-            out->method[3] = 0;
             out->have_method = 1;
         } else if (field_is(field, "psci-method") && length >= 4) {
-            for (uint32_t at = 0; at < 3; at++) {
+            out->psci_method_length = length;
+            for (uint32_t at = 0; at < 4; at++) {
                 out->psci_method[at] = (char)field[36 + at];
             }
-            out->psci_method[3] = 0;
             out->have_psci_method = 1;
         } else if (field_is(field, "timebase-frequency") && length == 4) {
-            out->timebase = rd32(field + 36);
+            // Keep the first value and flag any later disagreement: the
+            // last value alone would pass a tree patched on one CPU only.
+            if (out->timebase_count == 0) {
+                out->timebase = rd32(field + 36);
+            } else if (out->timebase != rd32(field + 36)) {
+                out->timebase_mixed = 1;
+            }
             out->timebase_count++;
         } else if (field_is(field, "random-seed") && length == 64) {
             for (uint32_t at = 0; at < 64; at++) {
@@ -226,10 +237,13 @@ int main(void) {
     CHECK(dump.have_stride);
     CHECK(dump.stride == live.gicr_stride);
     CHECK(dump.timebase_count == 8);
+    CHECK(dump.timebase_mixed == 0);
     CHECK(dump.timebase == live.timebase);
     CHECK(dump.have_psci_method);
+    CHECK(dump.psci_method_length == 4);
     CHECK(strcmp(dump.psci_method, "hvc") == 0);
     CHECK(dump.have_method);
+    CHECK(dump.method_length == 4);
     CHECK(strcmp(dump.method, "hvc") == 0);
 
     // Every tree carries /psci; the live method replaces the generated "smc"
@@ -246,6 +260,7 @@ int main(void) {
         CHECK(walk_read(tree, size, &offset, &dump) == 0);
     }
     CHECK(dump.have_method);
+    CHECK(dump.method_length == 4);
     CHECK(strcmp(dump.method, "hvc") == 0);
 
     memset(&live, 0, sizeof(live));
@@ -258,9 +273,12 @@ int main(void) {
         uint64_t offset = 0;
         CHECK(walk_read(tree, size, &offset, &dump) == 0);
     }
+    CHECK(dump.timebase_mixed == 0);
     CHECK(dump.timebase == 19200000);
     CHECK(dump.have_psci_method);
+    CHECK(dump.psci_method_length == 4);
     CHECK(strcmp(dump.psci_method, "smc") == 0);
+    CHECK(dump.method_length == 4);
     CHECK(strcmp(dump.method, "smc") == 0);
 
     // A live stride with no property to land in must be refused: keeping the
@@ -386,6 +404,7 @@ int main(void) {
     // patched halfway and booted on the generated fallback.
     {
         uint8_t broken[65536];
+        uint8_t before[65536];
         uint64_t broken_size = 0;
 
         memset(&live, 0, sizeof(live));
@@ -399,7 +418,9 @@ int main(void) {
             uint64_t at = 0;
             CHECK(mutate(broken, broken_size, &at, "name", "psci", "pscx"));
         }
+        memcpy(before, broken, broken_size);
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
 
         // No /chosen/psci-method: the newer reader would keep it.
         CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
@@ -408,7 +429,9 @@ int main(void) {
             CHECK(mutate(broken, broken_size, &at, "psci-method", 0,
                          "psci-methoX"));
         }
+        memcpy(before, broken, broken_size);
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
 
         // No timebase-frequency on the cpus.
         CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
@@ -423,7 +446,9 @@ int main(void) {
             }
             CHECK(renamed > 0);
         }
+        memcpy(before, broken, broken_size);
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
 
         // No 32-byte root model to replace.
         CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
@@ -431,7 +456,9 @@ int main(void) {
             uint64_t at = 0;
             CHECK(mutate(broken, broken_size, &at, "model", 0, "modex"));
         }
+        memcpy(before, broken, broken_size);
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
 
         // A live tree that has the GIC node but no usable pair is refused:
         // the generated phone windows are not this machine's.
@@ -439,7 +466,45 @@ int main(void) {
         live.psci_hvc = -1;
         live.gic_present = 1;
         CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        memcpy(before, broken, broken_size);
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
+    }
+
+    // A wrapping or overlapping live GIC pair is refused with the tree left
+    // byte for byte alone: the guards in the patcher (gic_ok) are what keep
+    // a nonsense child-relative offset out of intc/reg.
+    {
+        static const struct {
+            uint64_t gic_base, gic_size, gicr_base, gicr_size;
+        } bad_pairs[] = {
+            {~0ull - 0xfffull, 0x2000, 0x10000, 0x10000},       // distributor wraps
+            {0x16000000, 0x10000, ~0ull - 0xfffull, 0x2000},    // redistributor wraps
+            {0x16000000, 0x20000, 0x16008000, 0x200000},         // redistributor overlaps
+            {0x16000000, 0x10000, 0x15000000, 0x200000},         // redistributor below
+            {0x16000000, 0, 0x16080000, 0x200000},               // zero distributor size
+            {0x16000000, 0x10000, 0x16080000, 0},                // zero redistributor size
+        };
+
+        for (uint32_t index = 0;
+             index < sizeof(bad_pairs) / sizeof(bad_pairs[0]); index++) {
+            uint8_t broken[65536];
+            uint8_t before[65536];
+            uint64_t broken_size = 0;
+
+            memset(&live, 0, sizeof(live));
+            live.gic_base = bad_pairs[index].gic_base;
+            live.gic_size = bad_pairs[index].gic_size;
+            live.gicr_base = bad_pairs[index].gicr_base;
+            live.gicr_size = bad_pairs[index].gicr_size;
+            live.gicr_stride = 0x40000;
+            live.gic_present = 1;
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+            memcpy(before, broken, broken_size);
+            CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+            CHECK(memcmp(before, broken, broken_size) == 0);
+        }
     }
 
     // pram.reg is read back from the same tree XNU gets: the panic path writes
@@ -462,6 +527,10 @@ int main(void) {
         CHECK(bytes == 0x80000);
         CHECK(pa1q_adt_set_pram(tree, size, 0, 0x80000) == PA1Q_ERR_ADT);
         CHECK(pa1q_adt_set_pram(tree, size, 0x880b02000ull, 0) == PA1Q_ERR_ADT);
+        // A refused rewrite leaves the pair it was handed in place.
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == 0x880b02000ull);
+        CHECK(bytes == 0x80000);
 
         // embedded-panic-log-size reads back from the same tree: pe_init
         // maps nothing when it does not fit inside pram.reg, so the

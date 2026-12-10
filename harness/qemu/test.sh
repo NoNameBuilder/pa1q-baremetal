@@ -68,11 +68,22 @@ fi
 # A panic region past the DRAM top used to pass: top - panic_log wrapped to a
 # huge value, so the size comparison always succeeded and the tree named a
 # pram outside guest RAM. 0x40000000 + 0x20000000 is the top used above.
-if "$out/virt-dt" --output "$out/beyond.adt" --memory 0x10000000 --dram-size 0x20000000 \
-        --panic-log 0x100000000 --panic-log-size 0x100000 2>"$out/beyond.log"; then
+beyond_rc=0
+"$out/virt-dt" --output "$out/beyond.adt" --memory 0x10000000 --dram-size 0x20000000 \
+        --panic-log 0x100000000 --panic-log-size 0x100000 2>"$out/beyond.log" || beyond_rc=$?
+if [ "$beyond_rc" = 0 ]; then
     echo "qemu-load: FAIL: a panic region past the DRAM top was accepted" >&2
     exit 1
 fi
+[ "$beyond_rc" = 2 ] || {
+    echo "qemu-load: FAIL: a panic region past the DRAM top gave rc $beyond_rc, not 2" >&2
+    exit 1
+}
+grep -qxF "virt-dt: --panic-log needs a page-aligned region of at least 64 KiB inside DRAM" \
+    "$out/beyond.log" || {
+    echo "qemu-load: FAIL: a panic region past the DRAM top gave the wrong refusal" >&2
+    exit 1
+}
 echo "qemu-load: pass: a panic region past the DRAM top is refused"
 
 # A lone --panic-log-size used to be overwritten with the 1 MiB default, so
@@ -225,9 +236,22 @@ if ! grep -q "ENTRY-PROBE: entering unchanged kernel" "$out/serial.log"; then
     exit 1
 fi
 
-elr=$(grep -o "with ELR 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $3}')
-far=$(grep -o "with FAR 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $3}')
-vector=$(grep -o "to EL1 PC 0x[0-9a-f]*" "$out/trace.log" 2>/dev/null | head -1 | awk '{print $4}')
+# grep rc 1 (no match) is a guest that took no traced exception; rc > 1
+# (unreadable trace) must fail here, not read as "no guest exception" below.
+# A pipeline into awk would mask grep's status behind awk's 0.
+elr_rc=0
+grep -o "with ELR 0x[0-9a-f]*" "$out/trace.log" >"$out/elr.match" 2>/dev/null || elr_rc=$?
+far_rc=0
+grep -o "with FAR 0x[0-9a-f]*" "$out/trace.log" >"$out/far.match" 2>/dev/null || far_rc=$?
+vector_rc=0
+grep -o "to EL1 PC 0x[0-9a-f]*" "$out/trace.log" >"$out/vector.match" 2>/dev/null || vector_rc=$?
+if [ "$elr_rc" -gt 1 ] || [ "$far_rc" -gt 1 ] || [ "$vector_rc" -gt 1 ]; then
+    echo "qemu-load: FAIL: the exception trace $out/trace.log cannot be read" >&2
+    exit 1
+fi
+elr=$(awk '{print $3; exit}' "$out/elr.match")
+far=$(awk '{print $3; exit}' "$out/far.match")
+vector=$(awk '{print $4; exit}' "$out/vector.match")
 
 # A fault is expected (the fixture has no I/O for a full boot), but it must be
 # inside the image the layout wrote, in either the physical window or the

@@ -122,6 +122,26 @@ static int overlaps(uint64_t low, uint64_t high, const struct pa1q_exclude *rang
     return range->start < high && range->end > low;
 }
 
+// FNV-1a over every start/end word, in fixture order. The asserted banks
+// below only exercise the ranges overlapping them; this pin is what makes
+// an address edit anywhere else in the snapshot fail instead of passing
+// silently. Recompute only when the live map is re-measured.
+static uint64_t fixture_sum(const struct pa1q_exclude *ranges, uint32_t count) {
+    uint64_t hash = 14695981039346656037ull;
+
+    for (uint32_t index = 0; index < count; index++) {
+        uint64_t words[2] = {ranges[index].start, ranges[index].end};
+
+        for (uint32_t word = 0; word < 2; word++) {
+            for (uint32_t byte = 0; byte < 8; byte++) {
+                hash ^= (words[word] >> (8 * byte)) & 0xffull;
+                hash *= 1099511628211ull;
+            }
+        }
+    }
+    return hash;
+}
+
 static int has_bank(uint64_t low, uint64_t high) {
     for (uint32_t index = 0; index < sizeof(memory) / sizeof(memory[0]); index++) {
         if (memory[index].start == low && memory[index].end == high) {
@@ -145,6 +165,11 @@ int main(void) {
 
     CHECK(all == 57, "the live tree has 57 reserved children");
     CHECK(all <= PA1Q_MAX_EXCLUDE, "the live tree fits the exclusion table");
+    CHECK(sizeof(memory) / sizeof(memory[0]) == 21, "the live map has 21 banks");
+    CHECK(fixture_sum(memory, sizeof(memory) / sizeof(memory[0])) ==
+          0xb550bd2c287d61a4ull, "every bank address matches the measured map");
+    CHECK(fixture_sum(reserved, all) == 0x8041a0e11cfd28e2ull,
+          "every reserved address matches the measured map");
     CHECK(need == 0x1400000ull, "the measured layout claims ten pageblocks");
     CHECK(has_bank(0xe2c60000ull, 0xf37ff000ull),
           "the live map still has the e2c60000 bank");
@@ -160,15 +185,14 @@ int main(void) {
     hole_low = gaps[0].start;
     hole_high = gaps[0].end;
     CHECK(gaps[0].end - gaps[0].start == 0x10800000ull, "the hole is 264 MiB");
-    CHECK(gaps[0].end - gaps[0].start >= need, "the hole holds the measured claim");
 
     // The dry run stepped the claim inside that hole to e5000000 because the
     // first pageblocks were CMA. The window it reported must still be inside
     // the hole and clear of every reserved child.
-    CHECK(0xe5000000ull >= gaps[0].start && 0xf3600000ull <= gaps[0].end,
-          "the reported window is inside the hole");
+    CHECK(0xe5000000ull >= gaps[0].start && 0xe5000000ull + need <= gaps[0].end,
+          "the reported window (start plus claim) is inside the hole");
     for (uint32_t index = 0; index < all; index++) {
-        CHECK(!overlaps(0xe5000000ull, 0xf3600000ull, &reserved[index]),
+        CHECK(!overlaps(0xe5000000ull, 0xe5000000ull + need, &reserved[index]),
               "no reserved child covers the reported window");
     }
 
@@ -188,7 +212,9 @@ int main(void) {
     CHECK(largest_low == 0xf7c00000ull && largest_high == 0xfc800000ull,
           "the largest fallback is between trust_ui_vm and the splash");
     CHECK(largest == 0x4c00000ull, "the fallback hole is 76 MiB");
-    CHECK(largest >= need, "the fallback hole also holds the measured claim");
+    CHECK(gaps[0].start == 0xf7c00000ull && gaps[0].end == 0xfc800000ull &&
+          gaps[1].start == 0xff400000ull && gaps[1].end == 0xff800000ull,
+          "both fallback holes are exact, not only the largest");
 
     // Regression: the old 32-entry cap saw none of the children in this bank,
     // so it would have called the whole 192 MiB free -- trusted-UI VM, splash

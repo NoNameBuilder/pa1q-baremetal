@@ -117,7 +117,7 @@ static uint64_t find_symbol(const uint8_t *image, uint64_t size, const char *nam
                 if (string >= strsize) { continue; }
                 if (strsize - string < name_length + 1) { continue; }
                 if (memcmp(image + stroff + string, name, name_length) == 0 &&
-                    image[stroff + string + name_length] == 0) {
+                    image[(uint64_t)stroff + string + name_length] == 0) {
                     return load_u64(entry + 8);
                 }
             }
