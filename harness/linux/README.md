@@ -92,7 +92,7 @@ module is built from, so it has no Samsung security stack to stub out.
 ## What it proves
 
 - The module loads in the kernel it was linked against (same vermagic/CRC
-  rules, signed by the build).
+  rules; the built kernel has module signing off, so it loads unsigned).
 - `register_kprobe(kallsyms_lookup_name)` and the kallsyms lookups succeed.
 - The ADT and the Mach-O parse, the window scan claims a pageblock-aligned
   range from the allocator, the layout runs, the reservations are released and
