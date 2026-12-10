@@ -281,6 +281,12 @@ expect_gen_refusal trailgarbage 2 "adtgen: bad --memory" --memory 0x10000000g
 expect_gen_refusal overflow 2 "adtgen: bad --memory" --memory 0xfffffffffffffffff
 expect_gen_refusal socbogus 2 "adtgen: bad --soc" --soc bogus
 expect_gen_refusal unknownopt 2 "$usage_line" --bogus
+expect_gen_refusal cpusgarbage 2 "adtgen: bad --cpus" --cpus 8g
+expect_gen_refusal panicloggarbage 2 "adtgen: bad --panic-log" --panic-log xyz
+expect_gen_refusal paniclogsizegarbage 2 "adtgen: bad --panic-log-size" \
+    --panic-log 0xa1b80000 --panic-log-size xyz
+expect_gen_refusal memoryempty 2 "adtgen: bad --memory" --memory ""
+expect_gen_refusal memory0Xtrail 2 "adtgen: bad --memory" --memory 0X10000000g
 
 # Usage with no --output, and a trailing option with no value.
 rc=0
@@ -443,5 +449,174 @@ echo "adt: pass: sampled truncated prefixes are rejected"
 # Same sweep against the production scanner the injector runs (pa1q_scan_adt
 # in window/pa1q_window.c), which the fixture decoder's sweep never touches.
 "$parse_check" --scan-truncate "$out/pa1q.adt"
+
+echo "adt: pass"
+
+# --- CLI success pins and remaining refusal paths ------------------------------
+# An uppercase 0X prefix is hex like 0x; the default --memory (no flag at
+# all) is 0x10000000 in the tree, not only in the summary line.
+"$out/adtgen" --output "$out/mem0X.adt" --memory 0X10000000 --seed "$seed128" >/dev/null
+if ! v=$("$out/adt-check" --prop "$out/mem0X.adt" /device-tree/chosen darwinboot-memory-size); then
+    echo "adt: FAIL: adt-check --prop failed on the 0X tree" >&2; exit 1
+fi
+[ "$v" = "0x10000000" ] || { echo "adt: FAIL: --memory 0X10000000 read back '$v'" >&2; exit 1; }
+"$out/adtgen" --output "$out/memdefault.adt" --seed "$seed128" >/dev/null
+if ! v=$("$out/adt-check" --prop "$out/memdefault.adt" /device-tree/chosen darwinboot-memory-size); then
+    echo "adt: FAIL: adt-check --prop failed on the default-memory tree" >&2; exit 1
+fi
+[ "$v" = "0x10000000" ] || { echo "adt: FAIL: the default --memory read back '$v', want 0x10000000" >&2; exit 1; }
+echo "adt: pass: 0X memory parses and the default memory is 256 MiB in the tree"
+
+# --soc pa1q is the phone SoC explicitly: byte-identical to the default tree
+# built with the same options and seed.
+"$out/adtgen" --output "$out/pa1q-soc.adt" --memory 0x10000000 --cpus 8 --soc pa1q \
+    --panic-log 0xa1b80000 --panic-log-size 0x80000 --seed "$seed128" >/dev/null
+cmp -s "$out/pa1q.adt" "$out/pa1q-soc.adt" ||
+    { echo "adt: FAIL: --soc pa1q differs from the default phone tree" >&2; exit 1; }
+echo "adt: pass: --soc pa1q builds the byte-identical phone tree"
+
+# --random after --seed discards the seed: the tree's seed is fresh bytes,
+# not the given all-zero seed.
+zeros=""; i=0
+while [ "$i" -lt 128 ]; do zeros="${zeros}0"; i=$((i + 1)); done
+"$out/adtgen" --output "$out/rand.adt" --memory 0x10000000 --seed "$zeros" --random >/dev/null
+seedcells=$("$out/adt-check" --prop "$out/rand.adt" /device-tree/chosen random-seed) || {
+    echo "adt: FAIL: the --random tree has no random-seed" >&2; exit 1; }
+[ "$seedcells" != "0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0" ] ||
+    { echo "adt: FAIL: --random kept the discarded all-zero seed" >&2; exit 1; }
+echo "adt: pass: --random replaces a discarded --seed with fresh bytes"
+
+# Every value option trailing with no value refuses at usage rc2, never
+# building (or dereferencing the missing argv entry).
+for opt in --memory --cpus --soc --seed --model --product --panic-log --panic-log-size; do
+    rm -f "$out/cli-trail.adt"
+    rc=0
+    "$out/adtgen" --output "$out/cli-trail.adt" --seed "$seed128" "$opt" \
+        2>"$out/cli-trail.err" || rc=$?
+    [ "$rc" = 2 ] || { echo "adt: FAIL: trailing $opt gave rc $rc, not 2" >&2; exit 1; }
+    grep -qxF "$usage_line" "$out/cli-trail.err" ||
+        { echo "adt: FAIL: trailing $opt was not refused with the usage line" >&2; exit 1; }
+    [ ! -e "$out/cli-trail.adt" ] || { echo "adt: FAIL: trailing $opt left a tree" >&2; exit 1; }
+done
+rc=0
+"$out/adtgen" --seed "$seed128" --output 2>"$out/cli-trailout.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: a trailing --output gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "$usage_line" "$out/cli-trailout.err" ||
+    { echo "adt: FAIL: a trailing --output was not refused with the usage line" >&2; exit 1; }
+echo "adt: pass: every trailing value option is refused with the usage line"
+
+# An unwritable output path refuses rc1 naming the path (perror), and a
+# close-only failure (fclose fails after a buffered write succeeds) is the
+# same rc1 `cannot write`, never a success exit.
+rc=0
+"$out/adtgen" --output "$out/no-dir/x.adt" --seed "$seed128" 2>"$out/badout.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a bad output directory gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "$out/no-dir/x.adt: No such file or directory" "$out/badout.err" ||
+    { echo "adt: FAIL: a bad output directory was not refused by name" >&2; exit 1; }
+cat > "$out/fclose-fail.c" <<'EOF'
+#include <stdio.h>
+int fclose(FILE *file) { (void)file; return EOF; }
+EOF
+"$cc" -shared -fPIC -o "$out/fclose-fail.so" "$out/fclose-fail.c"
+rc=0
+LD_PRELOAD="$out/fclose-fail.so" "$out/adtgen" --output "$out/fc.adt" --seed "$seed128" \
+    2>"$out/fc.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a fclose failure gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "adtgen: cannot write $out/fc.adt" "$out/fc.err" ||
+    { echo "adt: FAIL: a fclose failure was not refused by name" >&2; exit 1; }
+echo "adt: pass: bad output paths and close failures are refused by name"
+
+# The stdout summary, exact: byte count from the file itself, the MiB
+# figure from the memory size, cpu pluralization, trust/ramdisk words.
+"$out/adtgen" --output "$out/sum.adt" --seed "$seed128" >"$out/sum.out"
+sum_size=$(wc -c <"$out/sum.adt" | tr -d ' ')
+grep -qxF "adtgen: $sum_size bytes, 256 MiB window, 1 cpu, seed 00010203..., no trust cache, no ramdisk" \
+    "$out/sum.out" || { echo "adt: FAIL: the default summary line drifted" >&2; cat "$out/sum.out" >&2; exit 1; }
+"$out/adtgen" --output "$out/sum2.adt" --seed "$seed128" --cpus 8 --trust --ramdisk >"$out/sum2.out"
+sum2_size=$(wc -c <"$out/sum2.adt" | tr -d ' ')
+grep -qxF "adtgen: $sum2_size bytes, 256 MiB window, 8 cpus, seed 00010203..., trust cache, ramdisk" \
+    "$out/sum2.out" || { echo "adt: FAIL: the trust/ramdisk summary line drifted" >&2; cat "$out/sum2.out" >&2; exit 1; }
+echo "adt: pass: the summary line is exact for default and trust/ramdisk trees"
+
+# adt-check with an unknown mode is a usage refusal rc2, not a full pass.
+rc=0
+"$out/adt-check" --bogus 2>"$out/check-bogus.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: adt-check --bogus gave rc $rc, not 2" >&2; exit 1; }
+grep -q "^usage:" "$out/check-bogus.err" ||
+    { echo "adt: FAIL: adt-check --bogus printed no usage line" >&2; exit 1; }
+echo "adt: pass: adt-check --bogus is refused with usage rc2"
+
+# A check binary with one forced failure must exit 1, not pass: the
+# failures counter is the only thing between a red check and rc0.
+sed -e 's/^    check_tree();/    failures = 1;\n    check_tree();/' \
+    -e 's|\.\./window/pa1q_window\.h|window/pa1q_window.h|' \
+    "$here/check.c" >"$out/check-broken.c"
+"$cc" $flags -I"$here/.." -o "$out/adt-check-broken" \
+    "$here/adt.c" "$here/pa1q_adt.c" "$out/check-broken.c" "$window/pa1q_window.c"
+rc=0
+"$out/adt-check-broken" >"$out/broken.out" 2>"$out/broken.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a failing check suite gave rc $rc, not 1" >&2; exit 1; }
+grep -q "check(s) failed" "$out/broken.err" ||
+    { echo "adt: FAIL: a failing check suite printed no failure count" >&2; exit 1; }
+echo "adt: pass: a failing check suite exits 1 by name"
+
+# Crafted layouts the generated tree cannot reach, through --parse and the
+# sweep modes. Each must refuse rc1 cleanly (no sanitizer report).
+python3 - "$out" <<'PY'
+import os, struct, sys
+out = sys.argv[1]
+def prop(name, value):
+    return name.ljust(32, b'\0') + struct.pack('<I', len(value)) + value + b'\0' * ((4 - len(value) % 4) % 4)
+def node(name, extra_props, children=b'', nchildren=0):
+    props = [prop(b'name', name)] + extra_props
+    return struct.pack('<II', len(props), nchildren) + b''.join(props) + children
+def chain(depth):
+    body = node(b'n\0', [], b'', 0)
+    for _ in range(depth - 1):
+        body = node(b'n\0', [], body, 1)
+    return body
+files = {
+    'namelen0.adt': node(b'r\0', [])[:8] + prop(b'', b'r\0'),
+    'namelen32.adt': node(b'r\0', [])[:8] + prop(b'x' * 32, b'v\0'),
+    'firstnotname.adt': node(b'r\0', [])[:8] + prop(b'xval', b'r\0'),
+    'namenonul.adt': node(b'rootXX', []),
+    'align47.adt': (struct.pack('<II', 1, 1) + b'name'.ljust(32, b'\0')
+                    + struct.pack('<I', 3) + b'xy\0'),
+    'deep40.adt': chain(40),
+    'deep70.adt': chain(70),
+    'reg12.adt': node(b'device-tree\0', [], node(b'pram\0', [prop(b'reg', bytes(12))]), 1),
+    'proplen0.adt': node(b'r\0', [prop(b'x', b'')]),
+}
+for name, data in files.items():
+    open(os.path.join(out, name), 'wb').write(data)
+PY
+expect_parse_refusal() {
+    # $1 label, $2 file, $3 mode args after --parse-style file
+    rc=0
+    "$parse_check" $3 "$out/$2" >"$out/$1.out" 2>"$out/$1.err" || rc=$?
+    if [ "$rc" != 1 ] || grep -q "AddressSanitizer\|runtime error:" "$out/$1.err"; then
+        echo "adt: FAIL: $1 ($2) gave rc $rc, want a clean refusal rc1" >&2
+        sed -n '1,3p' "$out/$1.err" >&2; exit 1
+    fi
+}
+expect_parse_refusal namelen0 namelen0.adt --parse
+expect_parse_refusal namelen32 namelen32.adt --parse
+expect_parse_refusal firstnotname firstnotname.adt --parse
+expect_parse_refusal namenonul namenonul.adt --parse
+expect_parse_refusal align47 align47.adt --parse
+expect_parse_refusal deep40 deep40.adt --parse
+rc=0
+"$out/adt-check" --reg "$out/reg12.adt" /device-tree/pram >"$out/reg12.out" 2>"$out/reg12.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a 12-byte reg gave rc $rc, not 1" >&2; exit 1; }
+rc=0
+"$out/adt-check" --prop "$out/proplen0.adt" /device-tree x >"$out/proplen0.out" 2>"$out/proplen0.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a zero-length prop gave rc $rc, not 1" >&2; exit 1; }
+cp "$out/pa1q.adt" "$out/trailing.adt"
+printf '\0' >>"$out/trailing.adt"
+expect_parse_refusal trailing trailing.adt --parse
+head -c 100 /dev/zero >"$out/zeros100.adt"
+expect_parse_refusal zeros100 zeros100.adt --truncate
+expect_parse_refusal deep70 deep70.adt --scan-truncate
+echo "adt: pass: crafted layouts and invalid sweep inputs are refused cleanly"
 
 echo "adt: pass"

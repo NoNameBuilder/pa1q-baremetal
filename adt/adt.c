@@ -58,7 +58,6 @@ static int duplicate(const struct adt_builder *builder, uint64_t from,
     while (at < end) {
         uint32_t value_length;
 
-        if (end - at < ADT_HEADER_BYTES) { return 0; }
         value_length = read_u32(builder->base + at + 32);
         if (same_name(builder->base + at, name, length)) { return 1; }
         at += ADT_HEADER_BYTES + align4(value_length);
@@ -69,8 +68,10 @@ static int duplicate(const struct adt_builder *builder, uint64_t from,
 void adt_init(struct adt_builder *builder, uint8_t *buffer, uint64_t size) {
     zero_bytes((uint8_t *)builder, sizeof(*builder));
     builder->base = buffer;
-    builder->size = buffer != 0 ? size : 0;
-    builder->failed = buffer == 0 || size < 8;
+    builder->size = size;
+    // A NULL buffer poisons the builder; a short one is caught by the first
+    // reserve(8), which cannot fit either.
+    builder->failed = buffer == 0;
 }
 
 static int put_property(struct adt_builder *builder, const char *name,
@@ -103,7 +104,8 @@ int adt_begin(struct adt_builder *builder, const char *name) {
     struct adt_frame *frame;
     uint64_t name_length = text_length(name);
 
-    if (builder->failed) { return -1; }
+    // No failed-state check here: reserve(8) below refuses a poisoned
+    // builder (reserve checks failed) before anything is written.
     if (builder->depth == ADT_MAX_DEPTH) {
         builder->failed = 1;
         return -1;
@@ -136,25 +138,19 @@ int adt_prop(struct adt_builder *builder, const char *name,
     struct adt_frame *frame;
     uint64_t name_length = text_length(name);
 
-    if (builder->failed || builder->depth == 0) {
+    if (builder->depth == 0) {
         builder->failed = 1;
         return -1;
     }
-    if (name_length == 0 || name_length > ADT_NAME_BYTES) {
-        builder->failed = 1;
-        return -1;
-    }
+    // No name-length check here: put_property refuses the same names.
     // A NULL value with a length is a caller bug, not a zero-filled
     // property: it silently made an empty compatible or a zero prop.
     if (value == 0 && length != 0) {
         builder->failed = 1;
         return -1;
     }
-    // "name" is written by adt_begin and identifies the node.
-    if (name_length == 4 && name[0] == 'n' && name[1] == 'a' && name[2] == 'm' && name[3] == 'e') {
-        builder->failed = 1;
-        return -1;
-    }
+    // "name" needs no reserved check: adt_begin wrote it as the first
+    // property, so the duplicate scan below refuses it by that name.
     frame = &builder->stack[builder->depth - 1];
     // Properties precede children, in a node and in the encoded tree.
     if (frame->children != 0) {

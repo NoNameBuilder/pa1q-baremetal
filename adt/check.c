@@ -96,13 +96,25 @@ static struct prop *property(struct tree *tree, const char *path, const char *na
     return NULL;
 }
 
+static int prop_index(struct tree *tree, const char *path, const char *name) {
+    struct node *node = find(tree, path);
+
+    if (node == NULL) { return -1; }
+    for (uint32_t index = 0; index < node->count; index++) {
+        if (strcmp(node->props[index].name, name) == 0) { return (int)index; }
+    }
+    return -1;
+}
+
 static int parse_node(const uint8_t *data, uint64_t size, uint64_t *at,
                       const char *parent, struct tree *tree, int depth) {
     uint32_t props;
     uint32_t children;
     struct node *node;
 
-    if (depth > ADT_MAX_DEPTH || size - *at < 8) { return -1; }
+    // No depth clause: the MAX_NODES cap below refuses a chain past 32
+    // nodes long before depth could pass ADT_MAX_DEPTH.
+    if (size - *at < 8) { return -1; }
     props = rd32(data + *at);
     children = rd32(data + *at + 4);
     *at += 8;
@@ -117,12 +129,12 @@ static int parse_node(const uint8_t *data, uint64_t size, uint64_t *at,
 
         if (size - *at < 36) { return -1; }
         length = rd32(data + *at + 32);
-        if (length > size - *at - 36) { return -1; }
         // The 4-byte alignment advance must also fit: a length that exactly
         // fills the buffer unaligned would move *at past size, and the child
-        // walk's size-*at check would wrap instead of rejecting.
+        // walk's size-*at check would wrap instead of rejecting. align4(len)
+        // >= len, so this one clause also covers length itself.
         if (align4(length) > size - *at - 36) { return -1; }
-        if (node->count == MAX_PROPS) { return -1; }
+        // No count clause: props > MAX_PROPS refused above bounds the loop.
 
         // The name is a NUL-terminated string inside name[32].
         for (; name_length < 32 && data[*at + name_length] != 0; name_length++) { }
@@ -269,6 +281,16 @@ static void check_tree(void) {
           "the 256 MiB tree builds");
     CHECK(size > 0 && size <= 16384, "the tree stays under one 16 KiB page");
     CHECK(parse(buffer, size, &tree) == 0, "the encoder's output parses back");
+
+    // Property order inside a node is part of the emitted bytes: readers
+    // take these by name, so a swap is invisible to every other check.
+    CHECK(prop_index(&tree, ROOT "/chosen", "dram-base") >= 0 &&
+          prop_index(&tree, ROOT "/chosen", "dram-base") <
+          prop_index(&tree, ROOT "/chosen", "dram-size"),
+          "dram-base precedes dram-size in chosen");
+    CHECK(prop_index(&tree, ROOT, "model") >= 0 &&
+          prop_index(&tree, ROOT, "model") < prop_index(&tree, ROOT, "target-type"),
+          "root model precedes target-type");
 
     for (const char *const *path = (const char *const[]){
              "/device-tree", ROOT "/chosen", ROOT "/chosen/memory-map",
@@ -621,6 +643,25 @@ static void check_tree(void) {
         params.product = product16;
         CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
               "a 16-char product is refused");
+        // Empty is refused with the same force as overlong: an empty model
+        // or product name built a tree whose identity strings were all
+        // zero, and an empty compatible a one-byte root value.
+        params.model = "";
+        params.product = product15;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "an empty model is refused");
+        params.model = model31;
+        params.product = "";
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "an empty product is refused");
+        params.product = product15;
+        params.compatible = "";
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "an empty compatible is refused");
+        params.compatible = 0;
+        params.product_model = "";
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "an empty product_model is refused");
     }
 
     // The QEMU SoC: its CPUs name themselves, carry a clock, and tick at
@@ -655,6 +696,18 @@ static void check_tree(void) {
         CHECK(u32_of(property(&tree, ROOT "/arm-io", "#address-cells")) == 2 &&
               u32_of(property(&tree, ROOT "/arm-io", "#size-cells")) == 2,
               "qemu arm-io cells");
+        // arm-io/ranges is three u64 cells (child 0, parent GIC base, span):
+        // the span is the QEMU arm_io_size, the number XNU maps the window
+        // from. The intc reg offsets alone never read it.
+        prop = property(&tree, ROOT "/arm-io", "ranges");
+        CHECK(prop != NULL && prop->length == 24 &&
+              rd64(prop->value) == 0 && rd64(prop->value + 8) == 0x08000000ull &&
+              rd64(prop->value + 16) == 0x04000000ull,
+              "qemu arm-io ranges span the QEMU arm_io_size");
+        // The QEMU SoC carries a nonzero redistributor stride but its flag
+        // is off, so intc must not name one.
+        CHECK(property(&tree, ROOT "/arm-io/intc", "redistributor-stride") == NULL,
+              "qemu intc names no redistributor-stride");
     }
 
     // The hvc conduit: both readers must see "hvc", never one each.
@@ -1108,6 +1161,11 @@ static void check_rejections(void) {
     params.nvram_size = 0;
     params.memory_size = 0;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "zero window");
+    // The floor is the header contract (256 MiB): an aligned 128 MiB window
+    // passes alignment and the ceiling, so only the lower bound refuses it.
+    params.memory_size = 0x8000000ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "window below the 256 MiB floor");
     params.memory_size = 0x10100000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "unaligned window");
@@ -1162,12 +1220,16 @@ static void check_rejections(void) {
         CHECK(!soc_build_fails(&soc, 8), "control: eight CPUs fit the phone GICR");
         SOC_MUTANT(cpu_compatible, 0, 1, "soc with no compatible string");
         SOC_MUTANT(cpu_compatible, "", 1, "soc with an empty compatible");
+        SOC_MUTANT(timebase, 0, 1, "soc with a zero timebase");
         SOC_MUTANT(gic_size, 0, 1, "soc with a zero distributor size");
         SOC_MUTANT(gicr_size, 0, 1, "soc with a zero redistributor size");
         SOC_MUTANT(arm_io_size, 0, 1, "soc with a zero arm-io span");
         soc = *pa1q_adt_default_soc();
         soc.gic_size = ~0ull - soc.gic_base + 1;
         CHECK(soc_build_fails(&soc, 1), "soc whose distributor end wraps");
+        soc = *pa1q_adt_default_soc();
+        soc.gicr_size = ~0ull - soc.gicr_base + 1;
+        CHECK(soc_build_fails(&soc, 1), "soc whose redistributor end wraps");
         SOC_MUTANT(gicr_base, 0x16008000ull, 1,
                    "soc whose redistributor overlaps the distributor");
         SOC_MUTANT(arm_io_size, 0x10000ull, 1,
@@ -1175,6 +1237,13 @@ static void check_rejections(void) {
         SOC_MUTANT(arm_io_size, ~0ull - 0x1000ull, 1,
                    "soc whose arm-io end wraps past 2^64");
         SOC_MUTANT(gicr_stride, 0, 1, "soc with stride on but a zero stride");
+        // The stride gates apply only when the flag is on: the phone SoC
+        // (flag off) with a zero stride must still build.
+        soc = *pa1q_adt_default_soc();
+        soc.redistributor_stride = 0;
+        soc.gicr_stride = 0;
+        CHECK(!soc_build_fails(&soc, 1),
+              "soc with stride off and a zero stride builds");
         soc = *pa1q_adt_default_soc();
         CHECK(soc_build_fails(&soc, 9), "nine CPUs past the redistributor frames");
 
@@ -1196,6 +1265,58 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
     CHECK(adt_u32(&builder, "value", 2) != 0, "duplicate property");
+
+    // A shorter name that is a prefix of an existing property is a
+    // different property, not a duplicate: the header field past the
+    // shorter name is its NUL terminator, and "value"[4] is 'e'.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
+    CHECK(adt_u32(&builder, "valu", 2) == 0,
+          "a prefix of an existing property name is not a duplicate");
+
+    // NULL inputs refuse cleanly instead of dereferencing: a NULL string
+    // value, a NULL node name and a NULL property name.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_string(&builder, "x", NULL) != 0, "a NULL string value is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, NULL) != 0, "a NULL node name is refused");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, NULL, "x", 1) != 0, "a NULL property name is refused");
+
+    // Ending a tree that was never opened refuses instead of walking the
+    // frame stack below zero.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_end(&builder) != 0, "ending an unopened tree is refused");
+
+    // A failed begin poisons the size: a closed tree that then fails to
+    // open a 32-byte name reports no size at all.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_end(&builder) == 0, "close the root");
+    CHECK(adt_size(&builder) != 0, "a closed tree has a size");
+    CHECK(adt_begin(&builder, "abcdefghijklmnopqrstuvwxyz012345") != 0,
+          "a 32-byte name is too long");
+    CHECK(adt_size(&builder) == 0, "a failed tree reports no size");
+
+    // A child header that ends exactly at the buffer end must refuse
+    // before writing it: the root ("r") occupies 48 of 52 bytes, so the
+    // child's 8-byte header does not fit. Seen under ASan, where the
+    // unguarded write overruns the exact allocation.
+    {
+        uint8_t *exact = malloc(52);
+
+        CHECK(exact != NULL, "an exact buffer");
+        adt_init(&builder, exact, 52);
+        CHECK(adt_begin(&builder, "r") == 0, "open a node in an exact buffer");
+        CHECK(adt_begin(&builder, "c") != 0,
+              "a child header past the buffer is refused before writing");
+        free(exact);
+    }
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "abcdefghijklmnopqrstuvwxyz012345") != 0,

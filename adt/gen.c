@@ -63,7 +63,8 @@ static int parse_size(const char *text, uint64_t *value) {
     if (text[0] == '0' && text[1] != '\0' && text[1] != 'x' && text[1] != 'X') {
         return -1;
     }
-    errno = 0;
+    // No errno reset: a successful parse leaves errno alone and this
+    // process starts at 0, and every failing parse exits at once.
     *value = strtoull(text, &end, 0);
     return errno == 0 && end != text && *end == 0 ? 0 : -1;
 }

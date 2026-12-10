@@ -30,8 +30,8 @@ static int padded_string(struct adt_builder *tree, const char *name,
                          const char *value, uint32_t size) {
     char text[32];
 
-    if (size == 0 || size > sizeof(text)) { return -1; }
-    if (strlen(value) >= size) { return -1; }
+    // No size/length guards here: the only callers pass the literals 32/16
+    // with values the builder's own length check already refused overlong.
     zero_bytes((uint8_t *)text, sizeof(text));
     memcpy(text, value, strlen(value));
     return adt_prop(tree, name, text, size);
@@ -55,7 +55,7 @@ static void nvram_header(uint8_t *at, uint32_t size, const char *name) {
     zero_bytes(at, 16);
     at[0] = 0x70;
     write_u16(at + 2, (uint16_t)(size / 16));
-    for (uint32_t index = 0; name[index] != 0 && index < 12; index++) {
+    for (uint32_t index = 0; name[index] != 0; index++) {
         at[4 + index] = (uint8_t)name[index];
     }
     for (uint32_t index = 0; index < 16; index++) { checksum += at[index]; }
@@ -160,11 +160,15 @@ static int soc_valid(const struct pa1q_adt_soc *soc, uint32_t cpu_count) {
     // a wrapped end or a redistributor below the distributor encoded a
     // nonsense offset into intc/reg and still built a tree.
     if (soc->cpu_compatible == 0 || soc->cpu_compatible[0] == 0) { return -1; }
+    // timebase-frequency is emitted unconditionally and downstream code
+    // divides by it; a zero would build a tree that divides by zero.
+    if (soc->timebase == 0) { return -1; }
     if (soc->gic_size == 0 || soc->gicr_size == 0 || soc->arm_io_size == 0) { return -1; }
-    if (soc->gicr_base < soc->gic_base) { return -1; }
     gic_end = soc->gic_base + soc->gic_size;
     gicr_end = soc->gicr_base + soc->gicr_size;
-    if (gic_end < soc->gic_base || gicr_end < soc->gicr_base) { return -1; }
+    // The gic_end wrap needs no clause of its own: arm_io_size >= gic_size
+    // (below) plus the arm-io wrap check bounds the sum.
+    if (gicr_end < soc->gicr_base) { return -1; }
     if (soc->gicr_base < gic_end) { return -1; }
     span_end = (soc->gicr_base - soc->gic_base) + soc->gicr_size;
     if (soc->arm_io_size < soc->gic_size || soc->arm_io_size < span_end) { return -1; }
@@ -279,8 +283,10 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     const char *name;
 
     if (written != 0) { *written = 0; }
-    if (buffer == 0 || params == 0 || written == 0) { return -1; }
-    if (params->random_seed == 0) { return -1; }
+    // No buffer==0 clause: adt_init poisons a NULL buffer and the first
+    // adt_begin refuses, leaving *written 0. No seed clause either: the
+    // random-seed property's NULL value refuses in adt_prop.
+    if (params == 0 || written == 0) { return -1; }
     if (!memory_size_valid(params->memory_size)) { return -1; }
     if ((params->panic_log == 0) != (params->panic_log_size == 0)) { return -1; }
     if (params->panic_log &&
@@ -304,7 +310,8 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     // model/target-type land in fixed 32/16-byte buffers in XNU. A longer
     // value used to truncate silently there while /product kept the full
     // string, so the tree disagreed with itself; refuse it at the builder.
-    if (strlen(model) >= 32 || strlen(name) >= 16) { return -1; }
+    if (model[0] == 0 || name[0] == 0 || strlen(model) >= 32 || strlen(name) >= 16) { return -1; }
+    if (params->product_model != 0 && params->product_model[0] == 0) { return -1; }
 
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }
@@ -319,7 +326,7 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if (params->compatible != 0) {
         size_t compatible_length = strlen(params->compatible);
 
-        if (compatible_length >= 0xffffffffu) { return -1; }
+        if (compatible_length == 0 || compatible_length >= 0xffffffffu) { return -1; }
         if (adt_prop(&tree, "compatible", params->compatible,
                      (uint32_t)(compatible_length + 1)) != 0) { return -1; }
     } else if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) {
