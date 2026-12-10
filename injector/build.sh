@@ -20,6 +20,7 @@ set -eu
 
 : "${KERNEL_DIR:?set KERNEL_DIR to the configured android15-6.6 tree}"
 : "${SYMVERS:?set SYMVERS to the phone's extracted Module.symvers}"
+[ -d "$KERNEL_DIR" ] || { echo "build.sh: KERNEL_DIR $KERNEL_DIR is not a directory" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-aarch64-linux-android26-clang}
@@ -31,6 +32,15 @@ strip=${STRIP:-llvm-strip}
 for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
+
+# A failed rebuild must not leave the previous pair behind: run.sh's
+# freshness check would accept a stale loader built from older sources.
+rm -f "$here/stub.o" "$here/stub.elf" "$here/stub.bin" "$here/stub.dump" \
+      "$here/stub_img.h" "$here/ko_img.h" "$here/go_img.h" \
+      "$here/pa1q_el1.ko" "$here/pa1q_el1.full.ko" \
+      "$here/pa1q_handoff.ko" "$here/pa1q_handoff.full.ko" \
+      "$here/pa1qload" "$here/pa1qload-static" \
+      "$here/pa1qgo" "$here/pa1qgo-static"
 
 # The stub the module copies into the window: the .stub section alone, as a
 # position-independent blob. It has to be linked first: the section is
@@ -52,7 +62,7 @@ fi
 # Dump to a file first: in a pipeline the status is grep's alone, so a
 # failing od would look like "no unresolved branch" and skip the check.
 od -An -tx4 -v "$here/stub.bin" > "$here/stub.dump" ||
-    { echo "build.sh: cannot dump the stub blob" >&2; exit 1; }
+    { echo "build.sh: cannot dump the stub blob" >&2; rm -f "$here/stub.dump"; exit 1; }
 grep_rc=0
 grep -qwE '94000000|14000000' "$here/stub.dump" || grep_rc=$?
 case $grep_rc in
@@ -91,6 +101,8 @@ make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
 for module in pa1q_el1 pa1q_handoff; do
     cp "$here/$module.ko" "$here/$module.full.ko"
     "$strip" -d -o "$here/$module.ko" "$here/$module.full.ko"
+    [ -s "$here/$module.ko" ] ||
+        { echo "build.sh: $module.ko is missing or empty after make/strip" >&2; exit 1; }
 done
 
 "$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"
