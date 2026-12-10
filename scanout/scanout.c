@@ -950,7 +950,12 @@ static int plan_write(const char *path, const struct panel *panel,
                 ((const unsigned char *)&panel->crtc.mode)[index]);
     }
     fprintf(file, "\n");
-    if (ferror(file) || fclose(file) != 0) {
+    // Always close, even after a failed write: || would skip fclose, and a
+    // buffered error can still surface only at close.
+    if (ferror(file)) {
+        status = -1;
+    }
+    if (fclose(file) != 0) {
         status = -1;
     }
     if (status) {

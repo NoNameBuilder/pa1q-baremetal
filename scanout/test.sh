@@ -511,6 +511,14 @@ status_of planfilenopaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --plan-file "$out/plan.txt"
 check_status planfilenopaint 2
 check planfilenopaint "needs --paint" "planfilenopaint: --plan-file alone is rejected"
+# A full device refuses the plan write (buffered, so it surfaces at close):
+# the tool must fail, not print "plan written" over a partial plan.
+if [ -w /dev/full ]; then
+    status_of fullplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+        --plan /dev/full
+    check_status fullplan 1
+    check fullplan "write failed" "fullplan: a plan write to /dev/full is refused"
+fi
 
 echo "scanout: --- the same paths under ASan/UBSan"
 # The tool parses a plan file and a heap directory as root; an out-of-bounds
