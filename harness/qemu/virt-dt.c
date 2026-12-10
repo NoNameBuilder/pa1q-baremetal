@@ -11,9 +11,12 @@
 //   timebase   62.5 MHz
 //
 //   virt-dt --output virt.adt [--memory 0x10000000] [--dram-size 0x20000000]
-//           [--cpus 1] [--seed HEX128]
+//           [--cpus 1] [--seed HEX128] [--panic-log ADDR]
+//           [--panic-log-size SIZE] [--nvram-size SIZE]
 //
-// The seed defaults to 00..3f so a failing run is reproducible.
+// The seed defaults to 00..3f so a failing run is reproducible. Without
+// --panic-log the panic region defaults to the last 1 MiB of DRAM (or the
+// --panic-log-size given); a lone --panic-log-size 0 is refused.
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
