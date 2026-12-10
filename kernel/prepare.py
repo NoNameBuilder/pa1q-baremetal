@@ -225,13 +225,20 @@ def main():
     }
     if not args.check:
         path = args.output or args.kernel
-        with open(path, 'wb') as stream:
-            if stream.write(raw) != len(raw):
-                raise SystemExit(f'{path}: short write, kernel image is incomplete')
+        try:
+            with open(path, 'wb') as stream:
+                if stream.write(raw) != len(raw):
+                    raise SystemExit(f'{path}: short write, kernel image is incomplete')
+        except OSError as exc:
+            raise SystemExit(f'{path}: cannot write kernel image ({exc})')
         report['kernel_sha256'] = hashlib.sha256(raw).hexdigest()
-        with open(path + '.prepare.json', 'w') as stream:
-            json.dump(report, stream, indent=2)
-            stream.write('\n')
+        try:
+            with open(path + '.prepare.json', 'w') as stream:
+                json.dump(report, stream, indent=2)
+                if stream.write('\n') != 1:
+                    raise OSError('short write')
+        except OSError as exc:
+            raise SystemExit(f'{path}: cannot write report ({exc})')
         if path != args.kernel:
             print(f'prepare: wrote {path} ({len(raw)} bytes, sha256 {report["kernel_sha256"]})')
     print(f'prepare: {views} kalloc views, {changed} still KT_DATA_ONLY')

@@ -216,7 +216,13 @@ def main():
                and 'Traceback' not in result.stderr,
                'prepare must refuse a missing image cleanly', result)
 
-    print('prepare-test: pass: 3 views, seal, idempotence, --output and six refusals')
+        # An unwritable output is the same class: named, no traceback.
+        result = run(src_path, '--output', os.path.join(tmp, 'no_dir', 'out.macho'))
+        expect(result.returncode != 0 and 'cannot write kernel image' in result.stderr
+               and 'Traceback' not in result.stderr,
+               'prepare must refuse an unwritable output cleanly', result)
+
+    print('prepare-test: pass: 3 views, seal, idempotence, --output and seven refusals')
     return 0
 
 
