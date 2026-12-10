@@ -30,7 +30,8 @@
 #          run (needs PA1Q_KERNEL for the XNU image run.sh stages, or the
 #          default out/kernel/pa1q-kernel.macho; defaults to the built kernel
 #          + module; PA1Q_LINUX_IMAGE selects the phone image + shipped
-#          module; skipped otherwise)
+#          module; skipped otherwise, except an explicit PA1Q_LINUX_IMAGE or
+#          PA1Q_MODULE naming no file fails by name)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
