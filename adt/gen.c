@@ -7,6 +7,8 @@
 //
 // The seed is 64 bytes. Without --seed or --random it is read from /dev/urandom,
 // which is what the injector does with get_random_bytes() on the phone.
+// --panic-log without --panic-log-size defaults the size to 0x40000; a lone
+// --panic-log-size is refused.
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
