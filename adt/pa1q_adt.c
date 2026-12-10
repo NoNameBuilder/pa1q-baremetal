@@ -31,12 +31,9 @@ static int padded_string(struct adt_builder *tree, const char *name,
     char text[32];
 
     if (size == 0 || size > sizeof(text)) { return -1; }
+    if (strlen(value) >= size) { return -1; }
     zero_bytes((uint8_t *)text, sizeof(text));
-    if (strlen(value) >= size) {
-        memcpy(text, value, size - 1);
-    } else {
-        memcpy(text, value, strlen(value));
-    }
+    memcpy(text, value, strlen(value));
     return adt_prop(tree, name, text, size);
 }
 
@@ -154,6 +151,30 @@ const struct pa1q_adt_soc *pa1q_adt_qemu_soc(void) {
     return &qemu_soc;
 }
 
+static int soc_valid(const struct pa1q_adt_soc *soc, uint32_t cpu_count) {
+    uint64_t gic_end;
+    uint64_t gicr_end;
+    uint64_t span_end;
+
+    // A caller-supplied SoC is trusted for its numbers, not for arithmetic:
+    // a wrapped end or a redistributor below the distributor encoded a
+    // nonsense offset into intc/reg and still built a tree.
+    if (soc->cpu_compatible == 0 || soc->cpu_compatible[0] == 0) { return -1; }
+    if (soc->gic_size == 0 || soc->gicr_size == 0 || soc->arm_io_size == 0) { return -1; }
+    if (soc->gicr_base < soc->gic_base) { return -1; }
+    gic_end = soc->gic_base + soc->gic_size;
+    gicr_end = soc->gicr_base + soc->gicr_size;
+    if (gic_end < soc->gic_base || gicr_end < soc->gicr_base) { return -1; }
+    if (soc->gicr_base < gic_end) { return -1; }
+    span_end = (soc->gicr_base - soc->gic_base) + soc->gicr_size;
+    if (soc->arm_io_size < soc->gic_size || soc->arm_io_size < span_end) { return -1; }
+    if (soc->redistributor_stride) {
+        if (soc->gicr_stride == 0) { return -1; }
+        if ((uint64_t)cpu_count > soc->gicr_size / soc->gicr_stride) { return -1; }
+    }
+    return 0;
+}
+
 static int cpus(struct adt_builder *tree, uint32_t count,
                 const struct pa1q_adt_soc *soc) {
     if (count == 0) { count = 1; }
@@ -261,7 +282,8 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     if ((params->panic_log == 0) != (params->panic_log_size == 0)) { return -1; }
     if (params->panic_log &&
         ((params->panic_log & 0xfffULL) || (params->panic_log_size & 0xfffULL) ||
-         params->panic_log_size > 0xffffffffULL)) { return -1; }
+         params->panic_log_size > 0xffffffffULL ||
+         params->panic_log_size > ~0ULL - params->panic_log)) { return -1; }
 
     zero_bytes(bank, sizeof(bank));
     if (params->nvram_empty) {
@@ -271,8 +293,15 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
         if (nvram_bank(bank, nvram_size) != 0) { return -1; }
     }
     params_soc = params->soc != 0 ? params->soc : pa1q_adt_default_soc();
+    if (soc_valid(params_soc, params->cpu_count == 0 ? 1 : params->cpu_count) != 0) {
+        return -1;
+    }
     model = params->model != 0 ? params->model : default_model;
     name = params->product != 0 ? params->product : default_product;
+    // model/target-type land in fixed 32/16-byte buffers in XNU. A longer
+    // value used to truncate silently there while /product kept the full
+    // string, so the tree disagreed with itself; refuse it at the builder.
+    if (strlen(model) >= 32 || strlen(name) >= 16) { return -1; }
 
     adt_init(&tree, buffer, size);
     if (adt_begin(&tree, "device-tree") != 0) { return -1; }

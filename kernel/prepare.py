@@ -82,28 +82,53 @@ class MachO:
         self.symbols = {}
         offset = 32
         for _ in range(ncmds):
+            if offset + 8 > len(data):
+                raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                 f'(load command at {offset} runs past the file)')
             cmd, length = struct.unpack_from('<II', data, offset)
             # A zero (or undersized) length never advances the walk: with a
             # large claimed ncmds the parser would spin on one command.
-            if length < 8:
+            if length < 8 or offset + length > len(data):
                 raise SystemExit(f'{path}: truncated or malformed Mach-O '
                                  f'(load command at {offset} has length {length})')
             if cmd == LC_SEGMENT_64:
+                if length < 72:
+                    raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                     f'(LC_SEGMENT_64 at {offset} is shorter than its header)')
                 segment = cstr(data, offset + 8, 16)
                 nsects = struct.unpack_from('<I', data, offset + 64)[0]
+                if 72 + nsects * 80 > length:
+                    raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                     f'(LC_SEGMENT_64 at {offset} claims {nsects} sections '
+                                     f'in {length} bytes)')
                 for index in range(nsects):
                     base = offset + 72 + index * 80
                     name = cstr(data, base, 16)
                     addr, size, fileoff = struct.unpack_from('<QQI', data, base + 32)
+                    # A repeated (segment, name) key would silently keep the
+                    # last section's extent; text() etc. must not guess.
+                    if (segment, name) in self.sections:
+                        raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                         f'(duplicate section {segment},{name})')
                     self.sections[(segment, name)] = (addr, size, fileoff)
             elif cmd == LC_SYMTAB:
+                if length < 24:
+                    raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                     f'(LC_SYMTAB at {offset} is shorter than its fields)')
                 self.symtab = struct.unpack_from('<4I', data, offset + 8)
             offset += length
         if self.symtab:
-            symoff, nsyms, stroff, _ = self.symtab
+            symoff, nsyms, stroff, strsize = self.symtab
+            if symoff + nsyms * 16 > len(data) or stroff + strsize > len(data):
+                raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                 f'(symbol table runs past the file)')
             for index in range(nsyms):
                 strx, kind, _, _, value = struct.unpack_from('<IBBHQ', data, symoff + index * 16)
-                name = cstr(data, stroff + strx, 4096)
+                if strx >= strsize:
+                    raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                     f'(symbol {index} name offset {strx} is past the '
+                                     f'{strsize}-byte string table)')
+                name = cstr(data, stroff + strx, strsize - strx)
                 self.symbols.setdefault(name, set()).add((value, kind))
 
     def section(self, segment, name):
@@ -153,11 +178,25 @@ def fix_kalloc(macho, data, check):
         # The view count comes from the symbols the compiler emitted next to
         # the views, so a struct change is noticed instead of mis-strided.
         count = view_count(macho, addr, size)
+        base_stride = stride
         if count and size % count == 0 and size // count >= stride:
             stride = size // count
         if size % stride:
             raise SystemExit(f'{name}: {size:#x} bytes is not a whole number of {stride}-byte views')
         views = size // stride
+        if stride != base_stride:
+            # Symbols on only every other view double the inferred stride,
+            # and the per-view flag check below still passes at the even
+            # views it visits -- the odd ones keep KT_DATA_ONLY unseen.
+            # A view-shaped flag word between visited views means the
+            # inference landed on every other real view; refuse instead.
+            for pos in range(base_stride, size, base_stride):
+                if pos % stride == 0:
+                    continue
+                flags = struct.unpack_from('<I', data, fileoff + pos + flag_off)[0]
+                if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2):
+                    raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
+                                     f'a view at +{pos:#x}; symbol coverage is incomplete')
         for index in range(views):
             off = fileoff + index * stride + flag_off
             flags = struct.unpack_from('<I', data, off)[0]
@@ -175,6 +214,13 @@ def fix_kalloc(macho, data, check):
 def fix_seal(macho, data, check):
     """Fill __TEXT,__fips_hmacs with HMAC-SHA256(key=00, __TEXT,__text)."""
     if not macho.has_symbol('_source_corecrypto14_bootstrap'):
+        # A present-but-empty/absent symtab cannot distinguish "not a source
+        # corecrypto kernel" from "stripped": guessing leaves the placeholder
+        # HMAC in place on an image that needed the seal. A populated symtab
+        # without the symbol is a kernel that genuinely has no bootstrap.
+        if not macho.symtab or macho.symtab[1] == 0:
+            raise SystemExit(f'{macho.path}: no symbol table; cannot tell whether the POST '
+                             'seal is needed (stripped image?)')
         return None
     if macho.has_symbol('_static_if_tests_setup'):
         raise SystemExit(f'{macho.path}: the static_if test initializer is present; its boot-time '
@@ -184,8 +230,11 @@ def fix_seal(macho, data, check):
     hmac_addr, hmac_size, hmac_off = macho.section('__TEXT', '__fips_hmacs')
     if hmac_size != 32:
         raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
-    if fileoff <= hmac_off < fileoff + size:
-        raise SystemExit('__fips_hmacs is inside the hashed text')
+    # Interval overlap, not just the field start: a field beginning 16 bytes
+    # before the text still overwrites the first 16 hashed bytes with digest
+    # computed over the pre-write text.
+    if hmac_off < fileoff + size and fileoff < hmac_off + 32:
+        raise SystemExit('__fips_hmacs overlaps the hashed text')
     digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
     stored = bytes(data[hmac_off:hmac_off + 32])
     if not check and stored != digest:

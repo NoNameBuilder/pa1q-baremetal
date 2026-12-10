@@ -111,6 +111,27 @@ if [ -w /dev/full ]; then
     echo "adt: pass: a write to /dev/full is refused by name"
 fi
 
+# Builder refusals that used to emit a tree: a panic region wrapping past
+# 2^64, a model/target-type that truncates in XNU's fixed buffers, and a
+# ninth CPU whose redistributor frame starts past the GICR region end
+# (8 frames * 0x40000 stride = the 0x200000 region exactly).
+for spec in \
+    "wrap --panic-log 0xfffffffffffff000 --panic-log-size 0x2000" \
+    "longmodel --model 0123456789012345678901234567890123456789" \
+    "longproduct --product 01234567890123456789" \
+    "ninecpus --cpus 9" \
+    "plusmemory --memory +010"; do
+    set -- $spec
+    name=$1; shift
+    if "$out/adtgen" --output "$out/$name.adt" --memory 0x10000000 --cpus 8 \
+            --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f \
+            "$@" 2>"$out/$name.err"; then
+        echo "adt: FAIL: adtgen accepted $name ($*)" >&2
+        exit 1
+    fi
+    echo "adt: pass: $name is refused"
+done
+
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
 # marks the core it runs on as the boot CPU before the branch.

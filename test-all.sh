@@ -53,6 +53,7 @@ else
     echo "board: skipped (no ${DTC:-dtc})"
 fi
 "$here/board/test-kernel-args.sh" || fail=1
+"$here/board/test-check.sh" || fail=1
 "$here/injector/test-params.sh" || fail=1
 "$here/injector/test-fetch.sh" || fail=1
 "$here/injector/test-panic-log.sh" || fail=1

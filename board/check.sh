@@ -19,6 +19,14 @@ out=${OUT:-"$here/out"}
 dtc=${DTC:-dtc}
 
 command -v "$dtc" >/dev/null 2>&1 || { echo "board: missing $dtc" >&2; exit 1; }
+# Only the documented forms run: a typoed first argument used to fall through
+# to the overlay-only checks and print a pass for a firmware check that
+# never happened.
+case $# in
+0) ;;
+2) [ "$1" = "--firmware" ] || { echo "board: usage: check.sh [--firmware FILE]" >&2; exit 2; } ;;
+*) echo "board: usage: check.sh [--firmware FILE]" >&2; exit 2 ;;
+esac
 mkdir -p "$out"
 
 "$dtc" -I dts -O dtb -o "$out/pa1q-overlay.dtb" "$dts" 2>"$out/dtc.log" || {
@@ -83,14 +91,21 @@ if [ "${1:-}" = "--firmware" ]; then
     # and take the tree whose own bytes contain the panel node.
     magic=$(printf '\320\015\376\355')
     best=""
+    srcsize=$(wc -c <"$src" | tr -d ' ')
     for off in $(grep -aob -F -- "$magic" "$src" | cut -d: -f1); do
         size=$(od -An -tu4 --endian=big -j $((off + 4)) -N4 "$src" | tr -d ' \n')
         [ -n "$size" ] || continue
         [ "$size" -ge 8 ] && [ "$size" -le 50000000 ] || continue
-        if dd if="$src" bs=1 skip="$off" count="$size" status=none | grep -a -q -m1 "PA1_S6E3FAE"; then
-            best=$off
-            bestsize=$size
-        fi
+        [ $((off + size)) -le "$srcsize" ] || continue
+        # First candidate that actually parses and carries the panel node
+        # wins: a later bogus magic with a panel string in its claimed span
+        # must not displace the genuine tree (only the winner was parsed).
+        dd if="$src" of="$out/pa1q-candidate.dtb" bs=1 skip="$off" count="$size" status=none
+        "$dtc" -I dtb -O dts -o "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dtb" 2>/dev/null || continue
+        grep -q -F 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' "$out/pa1q-candidate.dts" || continue
+        best=$off
+        bestsize=$size
+        break
     done
     [ -n "$best" ] || { echo "FAIL: no FDT carries the PA1 panel node"; exit 1; }
 

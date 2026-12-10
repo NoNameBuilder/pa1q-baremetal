@@ -46,7 +46,7 @@ def segment(name, vmaddr, vmsize, fileoff, filesize, sections, maxprot=7, initpr
                        fileoff, filesize, maxprot, initprot, len(sections), 0) + body
 
 
-def build(with_static_if=False, kind=2):
+def build(with_static_if=False, kind=2, drop_view=False):
     """A Mach-O with __TEXT (__text, __fips_hmacs) and __DATA_CONST (views)."""
     text = bytes((index * 7 + 3) & 0xff for index in range(TEXT_SIZE))
     hmac_field = bytes(32)                       # the placeholder
@@ -65,6 +65,8 @@ def build(with_static_if=False, kind=2):
 
     symbols = [(1, '_source_corecrypto14_bootstrap', TEXT_VA)]
     for index in range(KALLOC_FIXED):
+        if drop_view and index == 1:
+            continue
         symbols.append((2, '_view_%d' % index, DATA_VA + index * 64))
     for index in range(KALLOC_VAR):
         symbols.append((2, '_var_%d' % index, DATA_VA + 0x80 + index * 80))
@@ -232,7 +234,71 @@ def main():
                and 'Traceback' not in result.stderr,
                'prepare must refuse an unwritable output cleanly', result)
 
-    print('prepare-test: pass: 3 views, seal, idempotence, --output and eight refusals')
+        # Only one of two views carries a symbol: the inferred stride would
+        # double and skip the second view. Refuse on the skipped view shape.
+        sparse, _ = build(drop_view=True)
+        sparse_path = os.path.join(tmp, 'sparse.macho')
+        open(sparse_path, 'wb').write(sparse)
+        result = run(sparse_path)
+        expect(result.returncode != 0 and 'symbol coverage is incomplete' in result.stderr,
+               'prepare must refuse a stride inferred from sparse symbols', result)
+
+        # LC_SEGMENT_64 claiming two sections in a header-only command: the
+        # old walk read phantom sections out of the next command's bytes.
+        shortcmd = bytearray(image)
+        struct.pack_into('<I', shortcmd, 36, 72)
+        shortcmd_path = os.path.join(tmp, 'shortcmd.macho')
+        open(shortcmd_path, 'wb').write(shortcmd)
+        result = run(shortcmd_path)
+        expect(result.returncode != 0 and 'truncated or malformed' in result.stderr,
+               'prepare must refuse a segment command too short for its sections', result)
+
+        # A second __text in __TEXT: the dict key must not quietly keep the
+        # last extent.
+        dup = bytearray(image)
+        at = dup.find(b'__fips_hmacs\0\0\0\0')
+        expect(at > 0, 'fixture carries the __fips_hmacs section name', result)
+        dup[at:at + 16] = b'__text' + b'\0' * 10
+        dup_path = os.path.join(tmp, 'dup.macho')
+        open(dup_path, 'wb').write(dup)
+        result = run(dup_path)
+        expect(result.returncode != 0 and 'duplicate section' in result.stderr,
+               'prepare must refuse a duplicate section', result)
+
+        # String table shrunk under the symbols: names past its end are
+        # malformed, not whatever bytes follow the table in the file. The
+        # LC_SYMTAB fields sit at 496+8 (two 232-byte segments after the
+        # 32-byte header); strsize is the fourth field.
+        badstr = bytearray(image)
+        struct.pack_into('<I', badstr, 496 + 8 + 12, 1)
+        badstr_path = os.path.join(tmp, 'badstr.macho')
+        open(badstr_path, 'wb').write(badstr)
+        result = run(badstr_path)
+        expect(result.returncode != 0 and 'string table' in result.stderr,
+               'prepare must refuse symbol names past the string table', result)
+
+        # No symbols at all: a stripped image cannot prove the seal is not
+        # needed, so it must not exit 0 past the placeholder HMAC.
+        nosym = bytearray(image)
+        struct.pack_into('<I', nosym, 496 + 8 + 4, 0)
+        nosym_path = os.path.join(tmp, 'nosym.macho')
+        open(nosym_path, 'wb').write(nosym)
+        result = run(nosym_path)
+        expect(result.returncode != 0 and 'no symbol table' in result.stderr,
+               'prepare must refuse a stripped image', result)
+
+        # __fips_hmacs starting 16 bytes before __text overlaps the hashed
+        # range even though its start is outside it.
+        overlap = bytearray(image)
+        struct.pack_into('<I', overlap, 232, 0x400 - 16)
+        overlap_path = os.path.join(tmp, 'overlap.macho')
+        open(overlap_path, 'wb').write(overlap)
+        result = run(overlap_path)
+        expect(result.returncode != 0 and 'overlaps the hashed text' in result.stderr
+               and bytes(overlap) == open(overlap_path, 'rb').read(),
+               'prepare must refuse a partially overlapping HMAC field', result)
+
+    print('prepare-test: pass: 3 views, seal, idempotence, --output and fourteen refusals')
     return 0
 
 

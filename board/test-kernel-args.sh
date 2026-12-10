@@ -81,5 +81,31 @@ if [ "$rc" != 2 ]; then
     echo "FAIL: a missing file gave rc $rc, not 2" >&2; fail=1
 fi
 
+# 8. Only the [payload] array is the boot list: an array under another table
+#    is a different setting and must not concatenate onto it.
+cat >"$work/tables.toml" <<'EOF'
+[other]
+kernel_args = ["wrong"]
+[payload]
+kernel_args = ["-v", "serial=0"]
+EOF
+want='-v serial=0'
+got=$("$tool" "$work/tables.toml") || { echo "FAIL: two-table file rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: two-table file: got '$got'" >&2; fail=1; }
+printf '[other]\nkernel_args = ["wrong"]\n' >"$work/otheronly.toml"
+rc=0; "$tool" "$work/otheronly.toml" >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an other-table-only array gave rc $rc, not 1" >&2; fail=1
+fi
+
+# 9. Single-quoted TOML literal strings are values too.
+cat >"$work/literal.toml" <<'EOF'
+[payload]
+kernel_args = ['-v', "serial=0", 'cpus=8']
+EOF
+want='-v serial=0 cpus=8'
+got=$("$tool" "$work/literal.toml") || { echo "FAIL: literal-string array rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: literal-string array: got '$got'" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

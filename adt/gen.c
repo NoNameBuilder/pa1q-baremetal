@@ -55,7 +55,7 @@ static int parse_size(const char *text, uint64_t *value) {
     // strtoull skips leading space and negates a leading '-': " 8" and "-1"
     // would parse as 8 and 2^64-1 instead of failing. Refuse both here, at
     // the parser, like pa1qgo's number() does.
-    if (isspace((unsigned char)text[0]) || text[0] == '-') {
+    if (isspace((unsigned char)text[0]) || text[0] == '-' || text[0] == '+') {
         return -1;
     }
     // Base 0 reads a leading zero as octal: "010" would be 8, not ten.

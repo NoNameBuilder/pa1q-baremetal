@@ -28,13 +28,31 @@ file=$1
 # Values are plain boot args, so a quoted string is the whole grammar.
 line=$(awk '
     function value(s) { return substr(s, RSTART + 1, RLENGTH - 2) }
-    /^[[:space:]]*kernel_args[[:space:]]*=/ { inside = 1 }
+    /^[[:space:]]*\[[^]]+\]/ {
+        t = $0
+        sub(/^[[:space:]]*\[/, "", t)
+        sub(/\].*/, "", t)
+        gsub(/[[:space:]"]/, "", t)
+        table = t
+        inside = 0
+        next
+    }
+    /^[[:space:]]*kernel_args[[:space:]]*=/ {
+        # Only the [payload] array (or a table-less file) is the boot list:
+        # an array under any other table is a different setting, and a
+        # second kernel_args must not concatenate onto the first.
+        if (!done && !seen && (table == "" || table == "payload")) {
+            inside = 1
+            seen = 1
+        }
+    }
     inside {
         s = $0
         # A '#' outside a value starts a TOML comment: nothing after it on
         # the line is array content, quoted or not, ']' included. Keep the
         # pre-'#' remainder so a ']' before the comment still closes here.
-        while (match(s, /"[^"]*"|#/)) {
+        # Single-quoted literal strings are values too.
+        while (match(s, /"[^"]*"|'\''[^'\'']*'\''|#/)) {
             if (substr(s, RSTART, RLENGTH) == "#") { s = substr(s, 1, RSTART - 1); break }
             out = out (out == "" ? "" : " ") value(s)
             s = substr(s, RSTART + RLENGTH)

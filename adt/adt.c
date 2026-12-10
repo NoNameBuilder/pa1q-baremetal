@@ -142,6 +142,12 @@ int adt_prop(struct adt_builder *builder, const char *name,
         builder->failed = 1;
         return -1;
     }
+    // A NULL value with a length is a caller bug, not a zero-filled
+    // property: it silently made an empty compatible or a zero prop.
+    if (value == 0 && length != 0) {
+        builder->failed = 1;
+        return -1;
+    }
     // "name" is written by adt_begin and identifies the node.
     if (name_length == 4 && name[0] == 'n' && name[1] == 'a' && name[2] == 'm' && name[3] == 'e') {
         builder->failed = 1;
