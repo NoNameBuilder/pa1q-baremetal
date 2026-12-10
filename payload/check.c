@@ -48,6 +48,41 @@ static int read_all(const char *path, uint8_t **bytes, size_t *length)
         }                                                                             \
     } while (0)
 
+static uint64_t align_up64(uint64_t value, uint64_t alignment)
+{
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+static void put32(uint8_t *at, uint32_t value)
+{
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
+    at[2] = (uint8_t)(value >> 16);
+    at[3] = (uint8_t)(value >> 24);
+}
+
+static void put64(uint8_t *at, uint64_t value)
+{
+    put32(at, (uint32_t)value);
+    put32(at + 4, (uint32_t)(value >> 32));
+}
+
+static uint16_t rd16(const uint8_t *at)
+{
+    return (uint16_t)(at[0] | ((uint16_t)at[1] << 8));
+}
+
+static uint32_t rd32(const uint8_t *at)
+{
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |
+           ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
+}
+
+static uint64_t rd64(const uint8_t *at)
+{
+    return rd32(at) | ((uint64_t)rd32(at + 4) << 32);
+}
+
 int main(int argc, char **argv)
 {
     static const uint8_t seed[64] = {0};
@@ -77,8 +112,18 @@ int main(int argc, char **argv)
     CHECK(kernel.count == 1, "one segment");
     CHECK(kernel.base == 0x100000000ull, "the segment is linked at 0x100000000");
     CHECK(kernel.entry == kernel.base, "the entry is the segment's first byte");
-    CHECK(kernel.end - kernel.base >= code_size, "the segment holds the payload");
-    CHECK((kernel.segments[0].protection & 4) != 0, "the segment is executable");
+    /* Exact, not at-least: mkpayload rounds vmsize up to the page, and a
+     * parser that dropped the rounding would shift every later placement. */
+    CHECK(kernel.end - kernel.base == align_up64(code_size, PA1Q_PAGE),
+          "the segment span is exactly the page-rounded payload");
+    CHECK(kernel.segments[0].address == 0x100000000ull &&
+          kernel.segments[0].file_offset == 0x4000 &&
+          kernel.segments[0].file_size == code_size &&
+          kernel.segments[0].size == align_up64(code_size, PA1Q_PAGE),
+          "the segment fields are read from the right offsets");
+    /* Exactly read+execute (5): initprot is the field the parser reads, and
+     * an executable-only or read/write-execute segment must not pass. */
+    CHECK(kernel.segments[0].protection == 5, "the segment is read+execute exactly");
 
     memset(&params, 0, sizeof(params));
     params.memory_size = PA1Q_DEFAULT_WINDOW;
@@ -90,10 +135,136 @@ int main(int argc, char **argv)
     status = pa1q_layout(image, image_size, adt, adt_size, NULL, 0, NULL, 0,
                          window_base, PA1Q_DEFAULT_WINDOW, video, "-v", window, &layout);
     CHECK(status == PA1Q_OK, "the payload lays out");
-    CHECK(layout.entry == window_base, "the physical entry is the window base");
-    CHECK(layout.args >= window_base + code_size, "the args follow the payload");
+    /* physBase carries kernel.base's low 21 bits into the window; this
+     * fixture's base has none, so physBase is the window base itself. */
+    CHECK(layout.phys_base == window_base, "the physical base is the window base");
+    CHECK(layout.entry == layout.phys_base, "the physical entry follows physBase");
+    CHECK(layout.args == align_up64(layout.phys_base + (kernel.end - kernel.base), 16384),
+          "the args sit exactly 16 KiB-aligned after the segment");
+    CHECK(layout.tree == layout.args + PA1Q_PAGE && layout.tree_size == adt_size,
+          "the tree sits one page after the args with the ADT length");
     CHECK(memcmp(window + (layout.entry - window_base), code, code_size) == 0,
           "the code is at the entry");
+
+    /* The boot_args bytes themselves: phone.S reads Video at fixed offsets
+     * and halts on any nonzero word or a depth other than 32, so the words
+     * the layout writes are checked here, not only where they sit. */
+    {
+        const uint8_t *args = window + (layout.args - window_base);
+        uint32_t video_index;
+
+        CHECK(rd16(args + 0x00) == 2 && rd16(args + 0x02) == 2,
+              "boot_args revision/version are 2");
+        CHECK(rd64(args + 0x08) == kernel.base, "boot_args virtBase is the link base");
+        CHECK(rd64(args + 0x10) == layout.phys_base, "boot_args physBase is phys_base");
+        CHECK(rd64(args + 0x18) ==
+              PA1Q_DEFAULT_WINDOW - (layout.phys_base - window_base),
+              "boot_args MemorySize is the window minus the base offset");
+        for (video_index = 0; video_index < 6; video_index++) {
+            CHECK(rd64(args + 0x28 + video_index * 8) == video[video_index],
+                  "boot_args Video words match the caller's six words");
+        }
+        CHECK(rd64(args + 0x60) == kernel.base + (layout.tree - layout.phys_base),
+              "boot_args DeviceTree is the tree rebased to the link base");
+        CHECK(rd32(args + 0x68) == adt_size, "boot_args DeviceTreeLength is the ADT length");
+        CHECK(memcmp(args + 0x6c, "-v", 3) == 0, "boot_args commandLine is \"-v\"");
+        CHECK(rd64(args + 0x470) == 0, "boot_args flags are zero");
+        CHECK(rd64(args + 0x478) == PA1Q_DEFAULT_WINDOW,
+              "boot_args MemorySizeActual is the window size");
+    }
+
+    /* Mutated copies pin the refusals the happy fixture cannot reach: each
+     * edit below is one deleted check in pa1q_parse_kernel/layout. Offsets
+     * are mkpayload's: header counts at 16/20, LC_SEGMENT_64 at 32 (cmdlen
+     * +4, vmaddr +24, vmsize +32, initprot +60, nsects +64), LC_UNIXTHREAD
+     * at 104 (pc at +272). */
+    {
+        struct pa1q_kernel mutated;
+        struct pa1q_window mutated_layout;
+        uint8_t *copy = malloc(image_size);
+
+        CHECK(copy != NULL, "a mutation copy");
+
+        /* Truncated below the 32-byte Mach-O header. */
+        CHECK(pa1q_parse_kernel(image, 20, &mutated) == PA1Q_ERR_TRUNCATED,
+              "a truncated header is refused");
+
+        /* sizeofcmds running past the file. */
+        memcpy(copy, image, image_size);
+        put32(copy + 20, (uint32_t)image_size);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
+              "commands past the file are refused");
+
+        /* A third command the sizeofcmds span does not hold. */
+        memcpy(copy, image, image_size);
+        put32(copy + 16, 3);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
+              "a trailing command past sizeofcmds is refused");
+
+        /* A command length that is not a multiple of 8. */
+        memcpy(copy, image, image_size);
+        put32(copy + 32 + 4, 73);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,
+              "a misaligned command length is refused");
+
+        /* nsects lying past the command it sits in. */
+        memcpy(copy, image, image_size);
+        put32(copy + 32 + 64, 1);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_SEGMENT,
+              "sections past the segment command are refused");
+
+        /* Entry two bytes in: unaligned. */
+        memcpy(copy, image, image_size);
+        put64(copy + 104 + 272, kernel.base + 2);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,
+              "an unaligned entry is refused");
+
+        /* Entry at the first byte past the file-backed code: BSS, not code. */
+        memcpy(copy, image, image_size);
+        put64(copy + 104 + 272, kernel.base + code_size);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,
+              "an entry past the file-backed bytes is refused");
+
+        /* Entry in a read-only segment: present, but not executable. */
+        memcpy(copy, image, image_size);
+        put32(copy + 32 + 60, 1);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,
+              "an entry in a non-executable segment is refused");
+
+        /* A second segment over the first: the overlap must refuse. */
+        memcpy(copy, image, image_size);
+        put32(copy + 16, 3);
+        put32(copy + 20, 72 + 288 + 72);
+        memset(copy + 392, 0, 72);
+        put32(copy + 392 + 0, 0x19);
+        put32(copy + 392 + 4, 72);
+        put64(copy + 392 + 24, 0x100000000ull);
+        put64(copy + 392 + 32, 0x1000);
+        put64(copy + 392 + 40, 0x4000);
+        put32(copy + 392 + 56, 5);
+        put32(copy + 392 + 60, 5);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_OVERLAP,
+              "overlapping segments are refused");
+
+        /* Entry offset inside the segment propagates to the physical entry:
+         * the rebasing is physBase + (entry - base), not physBase alone. */
+        memcpy(copy, image, image_size);
+        put64(copy + 104 + 272, kernel.base + 8);
+        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_OK,
+              "an entry eight bytes in parses");
+        CHECK(mutated.entry == kernel.base + 8, "the entry offset is preserved");
+        status = pa1q_layout(copy, image_size, adt, adt_size, NULL, 0, NULL, 0,
+                             window_base, PA1Q_DEFAULT_WINDOW, video, "-v",
+                             window, &mutated_layout);
+        CHECK(status == PA1Q_OK, "the offset-entry payload lays out");
+        CHECK(mutated_layout.entry == mutated_layout.phys_base + 8,
+              "the physical entry carries the entry offset");
+        CHECK(memcmp(window + (mutated_layout.entry - window_base),
+                     code + 8, code_size - 8) == 0,
+              "the code follows the offset entry");
+
+        free(copy);
+    }
 
     printf("payload: pass (%zu bytes, args at +%llu)\n", code_size,
            (unsigned long long)(layout.args - window_base));

@@ -33,3 +33,29 @@ grep -q "cannot write" "$out/full.log" || {
     exit 1
 }
 echo "payload: pass: mkpayload refuses /dev/full"
+
+# mkpayload must refuse an empty payload and one past its size cap by name:
+# either would otherwise be wrapped with a vmsize that does not hold it.
+: > "$out/empty.bin"
+empty_rc=0
+"$out/mkpayload" "$out/empty.bin" "$out/empty.macho" >"$out/empty.log" 2>&1 || empty_rc=$?
+[ "$empty_rc" = 1 ] || {
+    echo "payload: FAIL: mkpayload accepted an empty payload (rc $empty_rc)" >&2
+    exit 1
+}
+grep -q "not a payload" "$out/empty.log" || {
+    echo "payload: FAIL: mkpayload gave the wrong refusal for an empty payload" >&2
+    exit 1
+}
+dd if=/dev/zero of="$out/big.bin" bs=65537 count=1 2>/dev/null
+big_rc=0
+"$out/mkpayload" "$out/big.bin" "$out/big.macho" >"$out/big.log" 2>&1 || big_rc=$?
+[ "$big_rc" = 1 ] || {
+    echo "payload: FAIL: mkpayload accepted an oversize payload (rc $big_rc)" >&2
+    exit 1
+}
+grep -q "not a payload" "$out/big.log" || {
+    echo "payload: FAIL: mkpayload gave the wrong refusal for an oversize payload" >&2
+    exit 1
+}
+echo "payload: pass: mkpayload refuses empty and oversize payloads"
