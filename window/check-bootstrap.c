@@ -278,8 +278,9 @@ static int check_kernel(const struct build *build, const struct pa1q_kernel *ker
 }
 
 // Operator addresses are hex: refuse the strtoull silent accepts (leading
-// space, minus negation, trailing junk, overflow) instead of modelling a
-// nonsense map. Same parser as check-real.
+// space, minus negation, trailing junk, overflow, and a leading zero that
+// base 0 would read as octal) instead of modelling a nonsense map. Same
+// parser as check-real; write the address with its 0x.
 static uint64_t parse_addr(const char *text, const char *name) {
     char *end = 0;
     uint64_t value;
@@ -287,6 +288,7 @@ static uint64_t parse_addr(const char *text, const char *name) {
     errno = 0;
     value = strtoull(text, &end, 0);
     if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        (text[0] == '0' && text[1] != '\0' && text[1] != 'x' && text[1] != 'X') ||
         end == text || *end != '\0' || errno != 0) {
         fprintf(stderr, "check-bootstrap: %s is not a number: %s\n", name, text);
         exit(2);
