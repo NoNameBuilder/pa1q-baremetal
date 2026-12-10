@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     // Deliberate fault: a zero bank size makes IODTNVRAM::initImageFormat panic
     // after boot_progress_start. With a framebuffer the panic screen is painted
     // and boot_progress_panic halts; VIDEO_PA=0 leaves the embedded log as the
-    // only channel. See harness/qemu/out/panic-channels/README.md.
+    // only channel. See the NVRAM_SIZE note in boot.sh.
     uint32_t nvram_size = PA1Q_NVRAM_BYTES;
     uint8_t seed[PA1Q_SEED_BYTES];
     struct pa1q_adt_params params;
