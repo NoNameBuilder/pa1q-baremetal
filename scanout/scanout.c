@@ -1039,6 +1039,13 @@ static int plan_read(const char *path, struct panel *panel,
             }
         }
     }
+    // A read error is not EOF: a plan truncated by a dying medium must not
+    // pass on the fields read so far. plan_write checks ferror the same way.
+    if (ferror(file)) {
+        fprintf(stderr, "pa1qscan: %s: read failed (%s)\n", path, strerror(errno));
+        fclose(file);
+        return -1;
+    }
     fclose(file);
     if (!header || !panel->crtc_id || !panel->connector_id || !mode) {
         fprintf(stderr,

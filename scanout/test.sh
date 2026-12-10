@@ -417,6 +417,11 @@ status_of emptyplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/empty.txt"
 check_status emptyplan 1
 check emptyplan "not a plan file" "emptyplan: an empty file is refused"
+# A directory opens but every read fails: that is a read error, not EOF.
+status_of dirplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out"
+check_status dirplan 1
+check dirplan "read failed" "dirplan: a read error is refused, not read as EOF"
 printf 'pa1qscan plan 1\ncrtc 203\nconnector 68\n' > "$out/nomode.txt"
 status_of nomodeplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/nomode.txt"
