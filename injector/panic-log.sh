@@ -35,7 +35,7 @@ esac
 
 # od reads the host's little-endian order, which is the guest's.
 u32() {
-    od -An -tu4 -j "$1" -N4 "$file" | tr -d ' \n'
+    od -An -tu4 -j "$1" -N4 "$file" | tr -d ' '
 }
 
 # od failing here leaves an empty field and printf would render '' as
@@ -104,4 +104,3 @@ else
 fi
 echo "panic-log: log $log_offset+$log_len, stackshot $shot_offset+$shot_len, other $other_offset+$other_len"
 printf '%s\n' "$text"
-exit 0
