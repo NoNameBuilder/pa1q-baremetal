@@ -186,6 +186,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "load: the video request is invalid\n");
             return 1;
         }
+        // The module refuses a framebuffer inside the window (handoff.c);
+        // the loader handing one to the kernel would point boot_args'
+        // Video block into the payload it just laid out.
+        if (pa1q_video_overlaps(&frame, window_base, window_size, 0)) {
+            fprintf(stderr, "load: the framebuffer overlaps the window\n");
+            return 1;
+        }
         pa1q_video_boot_args(&frame, video);
     }
 

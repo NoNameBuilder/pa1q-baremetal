@@ -189,6 +189,19 @@ window_size=0x4000000
 
 "$out/load" "$kernel" "${PA1Q_ADT:-$out/virt.adt}" "$out" "$window_base" "$window_size" \
     ${PA1Q_CMDLINE:+"$PA1Q_CMDLINE"}
+
+# A framebuffer inside the window overlaps the payload the loader just laid
+# out; the module refuses that jump, and the loader must refuse it too
+# instead of pointing boot_args' Video block into the image.
+rc=0
+PA1Q_VIDEO=0x61000000 "$out/load" "$kernel" "${PA1Q_ADT:-$out/virt.adt}" "$out" \
+    "$window_base" "$window_size" 2>"$out/video-overlap.log" || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "load: the framebuffer overlaps the window" "$out/video-overlap.log"; then
+    echo "qemu-load: FAIL: an in-window PA1Q_VIDEO gave rc=$rc (want 1, overlap refusal)" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an in-window framebuffer is refused by the loader"
+
 set -a
 . "$out/layout.env"
 set +a
