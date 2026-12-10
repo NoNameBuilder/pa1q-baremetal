@@ -12,12 +12,14 @@ cc=${CC:-aarch64-linux-android26-clang}
 command -v "$cc" >/dev/null 2>&1 || { echo "scanout: missing $cc" >&2; exit 1; }
 
 # Existence is not architecture: CC=gcc built an x86-64 pa1qscan the phone
-# cannot exec and reported success. The compiler must target aarch64 -- the
-# phone build, by construction, never names a host target.
+# cannot exec and reported success. The compiler must target
+# aarch64-android: aarch64-linux-gnu also contains "aarch64" but links a
+# dynamic glibc binary (ld-linux-aarch64.so.1) the Android phone has no
+# interpreter for. The NDK clang prints aarch64-linux-android<api> here.
 case $("$cc" -dumpmachine 2>/dev/null) in
-*aarch64*) ;;
+*aarch64*android*) ;;
 *)
-    echo "scanout: $cc does not target aarch64 (dumpmachine: $("$cc" -dumpmachine 2>/dev/null)); refusing to build a host binary" >&2
+    echo "scanout: $cc does not target aarch64-android (dumpmachine: $("$cc" -dumpmachine 2>/dev/null)); refusing to build a binary the phone cannot exec" >&2
     exit 1
     ;;
 esac
