@@ -19,7 +19,8 @@
 # scanout/ the DRM UAPI sizes and ioctl numbers pa1qscan sends (host C)
 # safety/  no register, block-device or file-write primitive on the phone side
 # kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
-# test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
+# test.sh  the EL1 stub, under QEMU (skipped unless qemu, the aarch64 cross
+#          tools and timeout are present)
 # harness/qemu/test.sh  the real kernel through pa1q_layout(), under QEMU
 #          (needs PA1Q_KERNEL, a host cc, an aarch64 cross compiler+linker
 #          and python3; skipped otherwise)
@@ -81,10 +82,14 @@ else
     echo "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)"
 fi
 
-if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1; then
+if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
+   command -v "${CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
+   command -v "${LD:-aarch64-linux-gnu-ld}" >/dev/null 2>&1 &&
+   command -v "${OBJCOPY:-aarch64-linux-gnu-objcopy}" >/dev/null 2>&1 &&
+   command -v timeout >/dev/null 2>&1; then
     "$here/test.sh" || fail=1
 else
-    echo "stub: skipped (no ${QEMU:-qemu-system-aarch64})"
+    echo "stub: skipped (needs ${QEMU:-qemu-system-aarch64}, ${CC:-aarch64-linux-gnu-gcc}, ${LD:-aarch64-linux-gnu-ld}, ${OBJCOPY:-aarch64-linux-gnu-objcopy} and timeout)"
 fi
 
 # The real kernel, laid out by the injector's own code and booted on QEMU virt.
