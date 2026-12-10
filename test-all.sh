@@ -21,9 +21,10 @@
 # kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
 # test.sh  the EL1 stub, under QEMU (skipped if qemu-system-aarch64 is absent)
 # harness/qemu/test.sh  the real kernel through pa1q_layout(), under QEMU
-#          (needs PA1Q_KERNEL and an aarch64 cross compiler; skipped otherwise)
+#          (needs PA1Q_KERNEL, a host cc, an aarch64 cross compiler+linker
+#          and python3; skipped otherwise)
 # harness/qemu/boot.sh  the real kernel through the real stub, to BSD autoconf
-#          (same switches; needs python3 too)
+#          (same switches, plus injector/stub.bin from injector/build.sh)
 # harness/linux/run.sh  the phone's Linux kernel, running the real module's dry
 #          run (needs PA1Q_KERNEL for the XNU image run.sh stages, or the
 #          default out/kernel/pa1q-kernel.macho; defaults to the built kernel
@@ -87,17 +88,24 @@ else
 fi
 
 # The real kernel, laid out by the injector's own code and booted on QEMU virt.
-# It needs the kernel image and an aarch64 cross compiler, so it is skipped
-# unless both are present; PA1Q_KERNEL is the same switch the real-layout
-# checks above use.
-if [ -n "${PA1Q_KERNEL:-}" ] && command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
+# It needs the kernel image and the host/cross tool set, so it is skipped
+# unless all are present (boot additionally needs the stub blob); PA1Q_KERNEL
+# is the same switch the real-layout checks above use.
+if [ -n "${PA1Q_KERNEL:-}" ] &&
+   command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
+   command -v "${CC:-cc}" >/dev/null 2>&1 &&
    command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
+   command -v "${CROSS_LD:-aarch64-linux-gnu-ld}" >/dev/null 2>&1 &&
    command -v python3 >/dev/null 2>&1; then
     "$here/harness/qemu/test.sh" || fail=1
-    "$here/harness/qemu/boot.sh" || fail=1
+    if [ -f "$here/injector/stub.bin" ]; then
+        "$here/harness/qemu/boot.sh" || fail=1
+    else
+        echo "qemu-boot: skipped (needs injector/stub.bin, built by injector/build.sh)"
+    fi
 else
-    echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
-    echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc and python3)"
+    echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, a host cc, aarch64-linux-gnu-gcc/ld and python3)"
+    echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, a host cc, aarch64-linux-gnu-gcc/ld, python3 and injector/stub.bin)"
 fi
 
 # The phone's Linux kernel (or the one build-kernel.sh built), running the real
