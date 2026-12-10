@@ -21,7 +21,9 @@
 # Environment: BOOT_SECONDS (45), SMP (8), ADT_CPUS (SMP), CMDLINE
 # ("-v serial=0 debug=0x14e"), ADT_FILE (boot a fixed tree instead of the
 # generated one), VIDEO_PA (0x50000000; 0 disables the framebuffer
-# test), PANIC_PA (0x51000000, the embedded panic log) and KEEP (0; 1 keeps the
+# test), PANIC_PA (0x51000000, the embedded panic log), WINDOW_BASE
+# (0x60000000), WINDOW_SIZE (0x4000000), QEMU_MEM (1024), NVRAM_SIZE (unset;
+# 0 makes the kernel panic on purpose, see below) and KEEP (0; 1 keeps the
 # dump and the logs).
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler,
@@ -49,8 +51,9 @@ keep=${KEEP:-0}
 panic_pa=${PANIC_PA:-0x51000000}
 panic_size=0x80000
 # Where the window lands. The phone's window sits at 0xae0c4000, past the 32-bit
-# boundary; QEMU RAM starts at 0x40000000 and is contiguous, so a window at
-# 0x100000000 tests the same wide-PA arithmetic with WINDOW_SIZE as the claim.
+# boundary; QEMU RAM starts at 0x40000000 and is contiguous, so the default
+# 0x60000000 window stays in 32 bits and WINDOW_BASE past 4 GiB (with QEMU_MEM
+# to cover it) tests the same wide-PA arithmetic with WINDOW_SIZE as the claim.
 window_base=${WINDOW_BASE:-0x60000000}
 window_size=${WINDOW_SIZE:-0x4000000}
 qemu_mem=${QEMU_MEM:-1024}
