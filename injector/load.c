@@ -92,6 +92,7 @@ static const char *errname(int e) {
     case EBADF: return "EBADF";
     case ENOMEM: return "ENOMEM";
     case ENOENT: return "ENOENT";
+    case EIO: return "EIO (insmod child failed; its own error is above)";
     case ENOSYS: return "ENOSYS (no syscall support)";
     case EOPNOTSUPP: return "EOPNOTSUPP";
     default: return "other";
@@ -157,12 +158,16 @@ static int try_exec_insmod(void) {
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
         execve(argv[0], argv, envp);
+        say("    exec %s: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
     int st = 0;
-    if (wait_child(pid, &st) != 0) return -1;
-    if (WIFEXITED(st)) return WEXITSTATUS(st) ? -1 : 0;
-    return -1;
+    /* Positive errno out, like try_finit: errno at the caller is whatever
+       the last library call left, not why this child failed. insmod prints
+       its own error in the child, so a nonzero exit needs no detail. */
+    if (wait_child(pid, &st) != 0) return errno ? errno : EIO;
+    if (WIFEXITED(st)) return WEXITSTATUS(st) ? EIO : 0;
+    return EIO;
 }
 
 static int write_ko(void) {
@@ -275,7 +280,7 @@ int main(void) {
             rc = 0;
             how = "insmod as vendor_modprobe";
         } else {
-            say("    -> failed (%s)\n", strerror(errno ? errno : EPERM));
+            say("    -> failed (%s)\n", errname(e));
             rc = EPERM;
             if (!first_err) first_err = EPERM;
         }
