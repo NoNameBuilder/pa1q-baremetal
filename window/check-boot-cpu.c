@@ -128,6 +128,52 @@ static uint32_t regs_of(const uint8_t *tree, uint64_t size, uint32_t *regs,
     return count;
 }
 
+static void wr32(uint8_t *at, uint32_t value) {
+    at[0] = (uint8_t)value;
+    at[1] = (uint8_t)(value >> 8);
+    at[2] = (uint8_t)(value >> 16);
+    at[3] = (uint8_t)(value >> 24);
+}
+
+// Offset of the first property whose 32-byte name field is `name` and whose
+// length cell is `length`, or size when there is none. Locates fixture byte
+// patches by content, not by a magic offset a builder change would stale.
+static uint64_t find_prop(const uint8_t *tree, uint64_t size, const char *name,
+                          uint32_t length) {
+    uint32_t name_length = 0;
+
+    while (name[name_length] != 0) { name_length++; }
+    for (uint64_t at = 0; at + 36 <= size; at++) {
+        uint32_t index = 0;
+
+        while (index < name_length && tree[at + index] == (uint8_t)name[index]) { index++; }
+        if (index != name_length) { continue; }
+        for (uint32_t pad = name_length; pad < 32; pad++) {
+            if (tree[at + pad] != 0) { break; }
+            if (pad == 31 && rd32(tree + at + 32) == length) { return at; }
+        }
+    }
+    return size;
+}
+
+// Count of `cpu\0` device_type values (the only c-p-u-NUL run in a generated
+// tree: node names are cpu0..cpu7, property names never spell it). Patching
+// them to gpu exercises the production device_type clause, which this file's
+// own walker mirrors too faithfully to pin alone.
+static uint32_t patch_cpu_types(uint8_t *tree, uint64_t size) {
+    uint32_t patched = 0;
+
+    for (uint64_t at = 0; at + 4 <= size; at++) {
+        if (tree[at] == 'c' && tree[at + 1] == 'p' && tree[at + 2] == 'u' &&
+            tree[at + 3] == 0) {
+            tree[at] = 'g';
+            patched++;
+            at += 3;
+        }
+    }
+    return patched;
+}
+
 int main(void) {
     static const uint32_t real[8] = {0x0, 0x100, 0x200, 0x300,
                                      0x400, 0x500, 0x10000, 0x10100};
@@ -164,17 +210,25 @@ int main(void) {
     CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
 
     // A core it does not name: the first node takes the identity, so the match
-    // is still unique and the tree still scans.
+    // is still unique and the tree still scans. Every other node's reg must
+    // keep its generated id: a fallback that wrote the mpidr into every slot
+    // still left running_reg right while duplicating the boot core.
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 0);
     CHECK(running_reg(tree, size, &running) == 0x300);
     CHECK(running == 1);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    CHECK(got[0] == 0x300);
+    for (uint32_t index = 1; index < 8; index++) { CHECK(got[index] == index); }
     CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
 
-    // Repeating the call is idempotent.
+    // Repeating the call is idempotent, regs included.
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 0);
     CHECK(running_reg(tree, size, &running) == 0x300);
     CHECK(running == 1);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    CHECK(got[0] == 0x300);
+    for (uint32_t index = 1; index < 8; index++) { CHECK(got[index] == index); }
 
     // The live tree's ids: 0x0, 0x100, ... 0x10100. A generated tree numbers
     // the cores 0..7; after the copy the nodes carry the firmware's values,
@@ -186,7 +240,33 @@ int main(void) {
     CHECK(pa1q_adt_cpu_count(0, size) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 8) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 0) == PA1Q_OK);
-    CHECK(pa1q_adt_set_pram(tree, size, 0xfffffffffffff000ull, 0x2000) == PA1Q_ERR_ADT);
+    // set_pram needs a tree that names a pram node: on the panic-less tree an
+    // immediate ERR says nothing about the wrap clause, because the no-pram
+    // refusal behind it returns the same code. With pram present, only the
+    // wrap clause can refuse the wrapping pair; the valid pair must land
+    // byte for byte (read back through pa1q_adt_pram, not the writer).
+    {
+        uint64_t pa = 0;
+        uint64_t bytes = 0;
+
+        params.panic_log = 0xa1b80000ull;
+        params.panic_log_size = 0x80000;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == 0xa1b80000ull && bytes == 0x80000);
+        CHECK(pa1q_adt_set_pram(tree, size, 0xfffffffffffff000ull, 0x2000) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == 0xa1b80000ull && bytes == 0x80000);
+        CHECK(pa1q_adt_set_pram(tree, size, 0x90000000ull, 0x100000) == PA1Q_OK);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
+        CHECK(pa == 0x90000000ull && bytes == 0x100000);
+        params.panic_log = 0;
+        params.panic_log_size = 0;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_pram(tree, size, 0x90000000ull, 0x100000) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    }
 
     // More cpu nodes than the slot table holds must refuse, not silently
     // cap: a capped walk let set_boot_cpu overwrite slot 0's reg when the
@@ -236,7 +316,9 @@ int main(void) {
     CHECK(running_reg(tree, size, &running) == 0x10100);
     CHECK(running == 1);
     CHECK(bad_states(tree, size) == 0);
-    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x100000300ull) == 3);
+    // Bit 32 alone would not pin the mask: the (uint32_t) compare drops it
+    // anyway. Bit 24 survives the cast, so only the mask keeps this at node 3.
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x101000300ull) == 3);
     CHECK(running_reg(tree, size, &running) == 0x300);
     CHECK(running == 1);
 
@@ -290,9 +372,91 @@ int main(void) {
     // exactly at size, or silently accepted slack would hide a second tree.
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     memset(tree + size, 0, 64);
+    CHECK(pa1q_scan_adt(tree, size + 16, &declarations) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_cpu_count(tree, size + 16) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_boot_cpu(tree, size + 16, 0) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size + 16, real, 8) == PA1Q_ERR_ADT);
+
+    // Scan readback, not smoke: the declarations must name the window size
+    // the builder wrote, at the offset it sits. The >4 GiB size also pins
+    // the scanner's 64-bit read: a 32-bit read would return its low word.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
+    CHECK(declarations.has_window_size == 1);
+    CHECK(declarations.window_size == params.memory_size);
+    CHECK(declarations.window_offset + 8 <= size);
+    CHECK((((uint64_t)rd32(tree + declarations.window_offset)) |
+           (((uint64_t)rd32(tree + declarations.window_offset + 4)) << 32)) ==
+          params.memory_size);
+    params.memory_size = 0x100000000ull;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
+    CHECK(declarations.window_size == 0x100000000ull);
+    params.memory_size = 0x10000000;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+
+    // CPU identification clauses, one patch at a time. The generated tree
+    // always spells device_type "cpu" with reg/state at the exact lengths,
+    // so only a byte patch can refuse: each patch must drop the count by
+    // the node it touches, or the clause it names is dead.
+    {
+        uint64_t at = find_prop(tree, size, "device_type", 4);
+
+        CHECK(at + 36 + 4 <= size && memcmp(tree + at + 36, "cpu", 4) == 0);
+        tree[at + 36] = 'g';
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(patch_cpu_types(tree, size) == 8);
+    CHECK(pa1q_adt_cpu_count(tree, size) == 0);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // reg at length 8 (4 real bytes + 4 inserted): not a cpu reg cell.
+        uint64_t at = find_prop(tree, size, "reg", 4);
+
+        CHECK(at != size);
+        memmove(tree + at + 36 + 8, tree + at + 36 + 4, size - (at + 36 + 4));
+        memset(tree + at + 36 + 4, 0, 4);
+        wr32(tree + at + 32, 8);
+        size += 4;
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // state at length 4 ("runn" of "running"): not the 8-byte state.
+        uint64_t at = find_prop(tree, size, "state", 8);
+
+        CHECK(at != size);
+        memmove(tree + at + 36 + 4, tree + at + 36 + 8, size - (at + 36 + 8));
+        wr32(tree + at + 32, 4);
+        size -= 4;
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+
+    // Walk guards no generated tree reaches: nesting past the depth limit
+    // and a property length past the buffer refuse at every entry point.
+    {
+        static uint8_t deep[8 * 72];
+        uint64_t deep_size = 0;
+
+        memset(deep, 0, sizeof(deep));
+        for (uint32_t index = 0; index < 70; index++) {
+            wr32(deep + deep_size + 4, 1);
+            deep_size += 8;
+        }
+        deep_size += 8;
+        CHECK(pa1q_adt_cpu_count(deep, deep_size) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_boot_cpu(deep, deep_size, 0) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_cpu_regs(deep, deep_size, real, 8) == PA1Q_ERR_ADT);
+    }
+    wr32(tree + 8 + 32, 0xffffffffu);
+    CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
     // The cpu count is the tree's, not a constant: 1-cpu and 4-cpu trees
     // count and match at their own last index.
