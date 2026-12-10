@@ -123,6 +123,9 @@ run planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
 check planes "2 planes, 2 crtcs" "planes: the list is read"
 check planes "crtc[0] 203: fb 394, mode 1080x2340@120" \
     "planes: the live CRTC and its fb are reported"
+check planes "crtc[1] 70: fb 0, mode invalid" \
+    "planes: the idle CRTC answers mode_valid=0, not GETCRTC ENOENT"
+check_absent planes "GETCRTC:" "planes: no advertised CRTC fails lookup"
 check planes "connector 68: DSI-1, encoder 66, 1 possible encoders" \
     "planes: the panel's encoder is reported"
 check planes "encoder 66: crtc 203, possible_crtcs 0x1" \
@@ -135,7 +138,9 @@ check planes "plane 138: type 1 (primary), IN_FORMATS 300" \
     "planes: the primary type and blob are read"
 check planes "plane 138: formats 34325258 34325241" \
     "planes: XRGB8888 and ARGB8888 are listed"
-check_absent planes "SET_MASTER" "planes: no master is taken"
+check planes "connector 39: DP-1, encoder 0, 0 possible encoders" \
+    "planes: the idle connector reports its real (zero) encoder count"
+check_absent planes "SET_MASTER taken" "planes: no master is taken"
 
 echo "scanout: --- SDE marks every plane overlay, so the bound plane is used"
 run sdeplanes FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- --planes
@@ -155,6 +160,19 @@ check sdeplan "primary plane 154: ok (plane 154: XRGB8888 linear)" \
 check sdeplan "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120" \
     "sdeplan: the live CRTC still reports fb 0"
 
+# SDE topology with no plane bound: the format is unknown, not refused. The
+# plan records unknown and still replays a modeset; refusing it would leave
+# the phone's own (composer-stopped) shape unusable.
+status_of sdeunbound FAKE_DRM_MODE=sde-unbound FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/sde-unbound.plan"
+check_status sdeunbound 0
+check sdeunbound "primary plane 0: unknown (crtc 203: no plane is marked primary and none is bound)" \
+    "sdeunbound: no bound plane is unknown, not a refusal"
+status_of sdeunboundreplay FAKE_DRM_MODE=sde-unbound FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/sde-unbound.plan" --seconds 0
+check_status sdeunboundreplay 0
+check sdeunboundreplay "painted 0000ff into fb" "sdeunboundreplay: an unknown-format plan still modesets"
+
 echo "scanout: --- a dumb buffer is linear but scattered"
 run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
 check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4320" "dumb: painted its own buffer"
@@ -172,6 +190,7 @@ check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 
     "heap: the exact pa1qgo arguments"
 check heap "showing for 0 s" "heap: the timed path runs"
 check heap "the CRTC is released" "heap: says how to get the display back"
+check heap "SET_MASTER taken" "heap: master is taken before SETCRTC (fake enforces it)"
 
 echo "scanout: --- a different base address comes back"
 run base FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0x80000000 -- \
@@ -217,6 +236,16 @@ echo "scanout: --- the PFN is hidden"
 run hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- --paint 0000ff --heap qcom,display
 check hidden "PFNs hidden" "hidden: pagemap is explained"
 check hidden "cannot read the physical address" "hidden: refuses to invent one"
+
+# Half the PFNs hidden: contiguity is unproven even though the visible half
+# is one run. The visible!=total refusal must fire, not a --fb suggestion
+# built from the visible half.
+status_of partial FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=partial -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status partial 0
+check partial "readable; contiguity not proven" "partial: half-hidden PFNs refuse the jump address"
+check partial "not one physical run" "partial: tells the caller the address is unproven"
+check_absent partial "jump with --fb" "partial: no --fb base is invented from half the pages"
 
 echo "scanout: --- the CRTC refuses a linear primary plane"
 status_of setcrtc FAKE_DRM_MODE=setcrtc-fail FAKE_DRM_PAGES=contiguous -- --paint 0000ff
@@ -356,6 +385,7 @@ check_status badplan 1
 check badplan "No such file or directory" "badplan: a missing plan is reported"
 status_of nomodplan FAKE_DRM_MODE=nomod FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/nomod.txt"
+check_status nomodplan 0
 check nomodplan "the modeset would be refused" "nomodplan: the plan records the refusal"
 status_of nomodreplay FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/nomod.txt"

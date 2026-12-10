@@ -120,6 +120,7 @@ struct mapping {
 
 static struct mapping maps[MAX_MAPS];
 static int map_count;
+static int master_taken;
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
@@ -160,7 +161,7 @@ static const char *mode_name(void)
     static const char *const modes[] = {
         "dsi", "sde", "none", "nodsi", "nomaster", "nomode", "noenc",
         "unknown", "crtc-off", "unbound", "setcrtc-fail", "nofmt", "nomod",
-        "noblob", "manyids", "manyplanes",
+        "noblob", "manyids", "manyplanes", "sde-unbound",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -181,12 +182,15 @@ static const char *mode_name(void)
 
 static int is_sde(void)
 {
-    return strcmp(mode_name(), "sde") == 0;
+    /* sde-unbound is the SDE topology with no plane bound to the CRTC. */
+    return strcmp(mode_name(), "sde") == 0 ||
+           strcmp(mode_name(), "sde-unbound") == 0;
 }
 
 static const char *pages_name(void)
 {
-    static const char *const pages[] = {"contiguous", "scattered", "hidden"};
+    static const char *const pages[] = {"contiguous", "scattered", "hidden",
+                                  "partial"};
     const char *value = getenv("FAKE_DRM_PAGES");
     size_t index;
 
@@ -547,6 +551,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
         conn->connection = 2; /* disconnected */
         conn->encoder_id = 0;
         conn->count_modes = 0;
+        /* The kernel writes the actual possible count (0 here); leaving the
+         * caller's input in place printed the input value as fact. */
+        conn->count_encoders = 0;
         conn->count_props = CONNECTOR_PROPS;
         return 0;
     }
@@ -673,8 +680,13 @@ static int card_plane(struct drm_mode_get_plane *plane)
         for (index = 0; index < SDE_PLANE_COUNT; index++) {
             if (plane->plane_id == sde_planes[index]) {
                 plane->possible_crtcs = 0xff;
-                plane->crtc_id = sde_plane_fb[index] ? DSI_CRTC : 0;
-                plane->fb_id = sde_plane_fb[index];
+                if (strcmp(mode_name(), "sde-unbound") == 0) {
+                    plane->crtc_id = 0;
+                    plane->fb_id = 0;
+                } else {
+                    plane->crtc_id = sde_plane_fb[index] ? DSI_CRTC : 0;
+                    plane->fb_id = sde_plane_fb[index];
+                }
                 plane->gamma_size = 0;
                 put_ids(plane->format_type_ptr, plane->count_format_types,
                         sde_formats,
@@ -895,6 +907,14 @@ static int card_crtc(struct drm_mode_crtc *crtc)
         return -1;
     }
 
+    if (crtc->crtc_id == IDLE_CRTC) {
+        /* Advertised in resources: a real idle CRTC answers GETCRTC with
+         * mode_valid=0, fb 0 -- not ENOENT. */
+        crtc->gamma_size = 0;
+        crtc->mode_valid = 0;
+        crtc->fb_id = 0;
+        return 0;
+    }
     if (crtc->crtc_id != DSI_CRTC) {
         errno = ENOENT;
         return -1;
@@ -917,6 +937,11 @@ static int card_crtc(struct drm_mode_crtc *crtc)
 
 static int card_setcrtc(struct drm_mode_crtc *crtc)
 {
+    /* Real SETCRTC needs DRM master; without it the kernel returns EACCES. */
+    if (!master_taken) {
+        errno = EACCES;
+        return -1;
+    }
     if (crtc->crtc_id != DSI_CRTC) {
         /* drm_mode_setcrtc() looks the CRTC up first; a stale id is ENOENT. */
         errno = ENOENT;
@@ -965,8 +990,13 @@ static int card_ioctl(unsigned long req, void *arg)
             errno = EBUSY;
             return -1;
         }
+        /* Logged so a test can prove a path did (or did not) take master:
+         * a silent success made the --planes "no master" check vacuous. */
+        fprintf(stderr, "fake-drm: SET_MASTER taken\n");
+        master_taken = 1;
         return 0;
     case DRM_IOCTL_DROP_MASTER:
+        master_taken = 0;
         return 0;
     default:
         break;
@@ -1124,6 +1154,12 @@ static int pagemap_entry(uint64_t va, uint64_t *out)
             continue;
         }
         if (strcmp(pages_name(), "hidden") == 0) {
+            *out = 1ull << 63; /* present, PFN zero */
+            return 1;
+        }
+        if (strcmp(pages_name(), "partial") == 0 &&
+            (va - base) / PAGE_BYTES < (maps[index].len / PAGE_BYTES) / 2) {
+            /* First half hidden, second half visible: visible != total. */
             *out = 1ull << 63; /* present, PFN zero */
             return 1;
         }
