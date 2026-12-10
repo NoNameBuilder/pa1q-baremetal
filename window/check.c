@@ -296,6 +296,16 @@ static void check_gaps(void) {
           "a sub-block bank is not a gap");
     CHECK(pa1q_gaps(0x200000ull, 0x200000ull, 0, 0, gaps, 8) == 0,
           "an empty bank is not a gap");
+    // At the top of the address space the aligned-up cursor used to wrap
+    // to 0 and emit a gap from the bottom; a bank starting inside the
+    // last block has no aligned window, one ending there keeps its last
+    // full block.
+    CHECK(pa1q_gaps(0xfffffffffffff000ull, ~(uint64_t)0, 0, 0, gaps, 8) == 0,
+          "a bank inside the last block is not a gap");
+    count = pa1q_gaps(0xffffffffffc00000ull, ~(uint64_t)0, 0, 0, gaps, 8);
+    CHECK(count == 1 && gaps[0].start == 0xffffffffffc00000ull &&
+          gaps[0].end == (~(uint64_t)0 & ~(PA1Q_BLOCK - 1)),
+          "the last full block at the top of memory is a gap");
 
     // Output is capped and bad input is refused.
     count = pa1q_gaps(0, 0x10000000ull, 0, 0, gaps, 0);

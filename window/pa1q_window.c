@@ -884,8 +884,14 @@ uint32_t pa1q_gaps(uint64_t low, uint64_t high,
     cursor = low;
     for (index = 0; index <= used; index++) {
         uint64_t next = (index < used) ? sorted[index].start : high;
-        uint64_t gap_start = (cursor + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
         uint64_t gap_end = next & ~(PA1Q_BLOCK - 1);
+        // Aligning up a cursor within one block of 2^64 wrapped to 0 and
+        // emitted a gap starting at the bottom of the address space. At
+        // the top no aligned start fits, so the gap is empty: the sentinel
+        // ~0 keeps the start<end test below false.
+        uint64_t gap_start = cursor > ~(uint64_t)0 - (PA1Q_BLOCK - 1)
+            ? ~(uint64_t)0
+            : (cursor + PA1Q_BLOCK - 1) & ~(PA1Q_BLOCK - 1);
 
         if (gap_start < gap_end && out < max) {
             gaps[out].start = gap_start;
