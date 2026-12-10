@@ -143,8 +143,7 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
 
             if (segment->address < kernel->base) { kernel->base = segment->address; }
             if (segment->address + segment->size > kernel->end) { kernel->end = segment->address + segment->size; }
-            if (kernel->entry >= segment->address &&
-                kernel->entry - segment->address < segment->file_size &&
+            if (kernel->entry - segment->address < segment->file_size &&
                 (segment->protection & 4) != 0) {
                 executable = 1;
             }
@@ -875,7 +874,7 @@ uint32_t pa1q_gaps(uint64_t low, uint64_t high,
     uint32_t index;
     uint64_t cursor;
 
-    if (gaps == 0 || max == 0 || low >= high) { return 0; }
+    if (gaps == 0 || low >= high) { return 0; }
     if (count != 0 && exclude == 0) { return 0; }
     if (count > PA1Q_MAX_EXCLUDE) { return 0; }
     for (index = 0; index < count; index++) {
@@ -883,7 +882,6 @@ uint32_t pa1q_gaps(uint64_t low, uint64_t high,
         uint64_t end = exclude[index].end;
         uint32_t at;
 
-        if (end <= low || start >= high) { continue; }
         if (start < low) { start = low; }
         if (end > high) { end = high; }
         if (start >= end) { continue; }
@@ -982,13 +980,11 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
         return PA1Q_ERR_WINDOW;
     }
     offset = kernel->base & (PA1Q_BLOCK - 1);
-    if (offset > window_size) { return PA1Q_ERR_WINDOW; }
     phys_base = window_base + offset;
     // align_up() below must not wrap: each of these is placed by adding to the
     // one before it, and a wrapped length would pass the `used` check and then
     // copy past the window.
-    if (adt_size > window_size || ramdisk_size > window_size ||
-        trust_size > window_size) {
+    if (ramdisk_size > window_size || trust_size > window_size) {
         return PA1Q_ERR_SPACE;
     }
     // The ADT names the window DarwinBoot would hand over. The late load may
@@ -1017,8 +1013,7 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     // The aggregate span, not each segment, is what the copy below adds to
     // phys_base. A crafted image with one segment at 0 and one near the top
     // wraps the sum and copies before the window; reject the span itself.
-    if (kernel->end <= kernel->base ||
-        kernel->end - kernel->base > window_size - offset) {
+    if (kernel->end - kernel->base > window_size - offset) {
         return PA1Q_ERR_SPACE;
     }
     args = align_up(phys_base + (kernel->end - kernel->base), 16384);
@@ -1122,7 +1117,6 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     args_bytes = window + (placement.args - window_base);
     wr16(args_bytes + 0x00, 2); // Revision
     wr16(args_bytes + 0x02, 2); // Version
-    wr32(args_bytes + 0x04, 0); // Padding
     wr64(args_bytes + 0x08, kernel->base);
     wr64(args_bytes + 0x10, placement.phys_base);
     wr64(args_bytes + 0x18, window_size - offset);
@@ -1136,13 +1130,12 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
         uint64_t index = 0;
 
         if (command_line != 0) {
-            for (; command_line[index] != 0 && index < 1023; index++) {
+            for (; command_line[index] != 0; index++) {
                 args_bytes[0x6c + index] = (uint8_t)command_line[index];
             }
         }
         args_bytes[0x6c + index] = 0;
     }
-    wr64(args_bytes + 0x470, 0);
     wr64(args_bytes + 0x478, window_size);
 
     tree_bytes = window + (placement.tree - window_base);

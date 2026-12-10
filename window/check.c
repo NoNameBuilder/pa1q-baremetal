@@ -268,6 +268,30 @@ static void check_window_choice(void) {
     CHECK(base == 0x36FE00000ull, "the unaligned top steps down exactly one block grid step");
     CHECK((base & (PA1Q_BLOCK - 1)) == 0, "the chosen window is 2 MiB aligned");
     CHECK(base >= ram_start && base + size <= ram_end, "the chosen window is in RAM");
+
+    // Size validity boundaries are exact: the maximum size chooses, one
+    // block past it refuses.
+    CHECK(pa1q_choose_window(0x1000000000ull, 0x1000000000ull + PA1Q_MAX_WINDOW,
+                             PA1Q_MAX_WINDOW, 0, 0, &base) == PA1Q_OK &&
+          base == 0x1000000000ull,
+          "a window of exactly the maximum size is chosen at the span base");
+    CHECK(pa1q_choose_window(0x1000000000ull,
+                             0x1000000000ull + PA1Q_MAX_WINDOW + 2 * PA1Q_BLOCK,
+                             PA1Q_MAX_WINDOW + PA1Q_BLOCK, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "a window one block past the maximum size is refused");
+
+    // A RAM range smaller than the window at address zero refuses instead
+    // of wrapping the first candidate to the top of the address space.
+    CHECK(pa1q_choose_window(0, 0x1000, PA1Q_MIN_WINDOW, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "a RAM range smaller than the window at address zero is refused");
+
+    // Stepping below block zero stops: with only block zero left and it
+    // excluded by overlap, the search refuses instead of wrapping.
+    exclude[0].start = PA1Q_BLOCK;
+    exclude[0].end = PA1Q_BLOCK + PA1Q_MIN_WINDOW;
+    CHECK(pa1q_choose_window(0, PA1Q_BLOCK + PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW,
+                             exclude, 1, &base) == PA1Q_ERR_WINDOW,
+          "stepping below block zero stops instead of wrapping");
 }
 
 // The late load does not ask for "a 256 MiB window"; it splits each live bank
@@ -774,6 +798,180 @@ int main(void) {
     put64(image + 32 + 0x20, TEXT_VMSIZE - 0x1000);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "an unaligned base is rejected");
 
+    // Null parse arguments refuse as truncated, not dereferenced.
+    CHECK(pa1q_parse_kernel(0, IMAGE_SIZE, &kernel) == PA1Q_ERR_TRUNCATED,
+          "a null image is rejected");
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, 0) == PA1Q_ERR_TRUNCATED,
+          "a null kernel output is rejected");
+
+    // sizeofcmds exactly filling the file accepts (the guard is `>`, not
+    // `>=`): a one-segment image whose commands end at the last byte.
+    // One byte less of file refuses.
+    {
+        uint8_t *threads;
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 2);
+        put32(image + 0x14, 72 + 288);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 32, 360, 5);
+        threads = image + 32 + 72;
+        memset(threads, 0, 288);
+        put32(threads + 0x00, 5);
+        put32(threads + 0x04, 288);
+        put32(threads + 0x08, 6);
+        put32(threads + 0x0c, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, 32 + 72 + 288, &kernel) == PA1Q_OK,
+              "sizeofcmds filling the file exactly accepts");
+        CHECK(pa1q_parse_kernel(image, 31 + 72 + 288, &kernel) == PA1Q_ERR_COMMANDS,
+              "sizeofcmds one byte past the file is rejected");
+    }
+
+    // A zero command length refuses as COMMANDS (the length<8 clause, not
+    // the segment clause a zero-length segment would fall into).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 4, 0);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "a zero-length command is rejected");
+
+    // An unknown command with an unaligned length after the real commands
+    // refuses: the alignment clause alone can reject it (skipping it would
+    // still land exactly on the end and parse).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x10, 5);
+    put32(image + 0x14, 72 + 72 + 72 + 288 + 9);
+    memset(image + 536, 0, 16);
+    put32(image + 536 + 0, 0x99);
+    put32(image + 536 + 4, 9);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "an unaligned unknown command length is rejected");
+
+    // A segment command claiming bytes past sizeofcmds refuses before it
+    // is stored: the count stays at the three real segments.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x10, 5);
+    put32(image + 0x14, 72 + 72 + 72 + 288 + 8);
+    segment(image + 536, "__DATA", TEXT_VMADDR + 0x20000, 0x1000, 0, 0, 1);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS &&
+          kernel.count == 3,
+          "a segment command overshooting sizeofcmds is rejected before it is stored");
+
+    // Fewer than 8 bytes of commands left refuses without reading the
+    // would-be header past the image: the image ends at a PROT_NONE page.
+    {
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        const uint64_t img_size = 32 + 72 + 72 + 72 + 288 + 4;
+        uint8_t *map;
+        uint8_t *g;
+
+        if (page == 0) { page = 4096; }
+        map = mmap(NULL, page * 2, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(map != MAP_FAILED, "the short-commands guard maps");
+        if (map != MAP_FAILED) {
+            g = map + (page - img_size);
+            memset(g, 0, (size_t)img_size);
+            put32(g + 0x00, 0xfeedfacf);
+            put32(g + 0x04, 0x0100000c);
+            put32(g + 0x0c, 2);
+            put32(g + 0x10, 5);
+            put32(g + 0x14, 72 + 72 + 72 + 288 + 4);
+            segment(g + 32, "__TEXT", TEXT_VMADDR, 0x8000, 0x100, 0x100, 5);
+            segment(g + 104, "__DATA", TEXT_VMADDR + 0x10000, 0x8000, 0x100, 0x100, 3);
+            segment(g + 176, "__LINKEDIT", TEXT_VMADDR + 0x18000, 0x8000, 0x100, 0x100, 1);
+            memset(g + 248, 0, 288);
+            put32(g + 248 + 0, 5);
+            put32(g + 248 + 4, 288);
+            put32(g + 248 + 8, 6);
+            put32(g + 248 + 12, 68);
+            put64(g + 248 + 272, TEXT_VMADDR + 0x10);
+            CHECK(mprotect(map + page, page, PROT_NONE) == 0,
+                  "the short-commands guard page is protected");
+            CHECK(pa1q_parse_kernel(g, img_size, &kernel) == PA1Q_ERR_COMMANDS,
+                  "fewer than 8 bytes of commands left is rejected without reading past");
+            munmap(map, page * 2);
+        }
+    }
+
+    // A segment command shorter than LC_SEGMENT_64 refuses as SEGMENT,
+    // and a section count that does not fit the command refuses too.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 4, 64);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a segment command shorter than 72 bytes is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 64, 1);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a section past a 72-byte segment command is rejected");
+
+    // Exactly one section fits a 152-byte segment command and parses.
+    {
+        uint8_t *threads;
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 2);
+        put32(image + 0x14, 152 + 288);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, TEXT_VMSIZE, TEXT_FILEOFF, TEXT_FILESIZE, 5);
+        put32(image + 32 + 4, 152);
+        put32(image + 32 + 64, 1);
+        threads = image + 32 + 152;
+        memset(threads, 0, 288);
+        put32(threads + 0x00, 5);
+        put32(threads + 0x04, 288);
+        put32(threads + 0x08, 6);
+        put32(threads + 0x0c, 68);
+        put64(threads + 272, ENTRY_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK,
+              "a segment with exactly one section fits its command length");
+    }
+
+    // A thread command of the wrong length refuses as ENTRY (not the
+    // COMMANDS a misaligned walk would produce without the length clause).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 248 + 4, 280);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "a thread command of the wrong length is rejected");
+
+    // sizeofcmds extending past the last consumed command refuses: only
+    // the offset==end clause can reject it (every command parsed clean).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x14, 72 + 72 + 72 + 288 + 8);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "sizeofcmds trailing past the last command is rejected");
+
+    // No thread command at all, and a thread with no segments, both
+    // refuse as COMMANDS (the entry/count clauses, ahead of ENTRY).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 248, 0x99);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "an image with no entry command is rejected");
+    {
+        uint8_t *threads;
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 1);
+        put32(image + 0x14, 288);
+        threads = image + 32;
+        memset(threads, 0, 288);
+        put32(threads + 0x00, 5);
+        put32(threads + 0x04, 288);
+        put32(threads + 0x08, 6);
+        put32(threads + 0x0c, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+              "an image with an entry but no segments is rejected");
+    }
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+
     // Segment guards: size past the window cap, address+size wrap, file
     // bytes past vmsize, file offset past the image.
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
@@ -878,6 +1076,41 @@ int main(void) {
                           window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
                           window, &layout) == PA1Q_ERR_ADT,
               "half a DRAM pair is rejected");
+    }
+
+    // An ADT naming none of ramdisk/trust/dram/window: the layout succeeds
+    // with zero ramdisk/trust outputs, no placeholder is patched (the
+    // copied tree is byte-identical), and a zero window size takes the
+    // default. Each absent-field patch guard would otherwise write at
+    // offset zero of the tree.
+    {
+        struct adt_builder minimal;
+        uint64_t minimal_size;
+
+        memset(&minimal, 0, sizeof(minimal));
+        adt_node(&minimal, "device-tree", 1, 1);
+        adt_node(&minimal, "chosen", 1, 1);
+        adt_node(&minimal, "memory-map", 1, 0);
+        minimal_size = minimal.used;
+        status = pa1q_layout(image, IMAGE_SIZE, minimal.bytes, minimal_size, 0, 0, 0, 0,
+                             window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                             window, &layout);
+        CHECK(status == PA1Q_OK, "an ADT naming no ramdisk/trust/dram/window lays out");
+        if (status == PA1Q_OK) {
+            uint64_t u = 0;
+            uint64_t p = 0;
+
+            CHECK(layout.ramdisk == 0 && layout.ramdisk_size == 0 &&
+                  layout.trust == 0 && layout.trust_size == 0,
+                  "absent ramdisk and trust cache report zero");
+            CHECK(memcmp(window + (layout.tree - window_base), minimal.bytes,
+                         (size_t)minimal_size) == 0,
+                  "absent ADT fields are not patched");
+            CHECK(pa1q_layout_check(image, IMAGE_SIZE, minimal.bytes, minimal_size,
+                                    0, 0, 0, window_base, &u, &p) == PA1Q_OK &&
+                  u == layout.used,
+                  "a zero window size with no ADT size takes the default");
+        }
     }
 
     // Pointer/size agreement and null outputs: each mismatch refuses by name
@@ -1028,6 +1261,36 @@ int main(void) {
                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
                          window_base, 0x200000, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_WINDOW, "a sub-minimum window is rejected");
+
+    // A zero window size substitutes the ADT's declared size; a window
+    // base whose top wraps past 2^64, and ramdisk/trust sizes larger than
+    // the window, refuse by name. layout_check reads sizes only, so the
+    // oversize buffers are never dereferenced.
+    {
+        uint64_t u = 0;
+        uint64_t p = 0;
+
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust), 0, window_base,
+                                &u, &p) == PA1Q_OK &&
+              u == expect_used && p == phys_base,
+              "a zero window size takes the ADT's declared size");
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, 0xfffffffff0000000ull,
+                                &u, &p) == PA1Q_ERR_WINDOW,
+              "a window base wrapping past 2^64 is rejected");
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                PA1Q_DEFAULT_WINDOW + PA1Q_PAGE, sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "a ramdisk larger than the window is rejected");
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), PA1Q_DEFAULT_WINDOW + PA1Q_PAGE,
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "a trust cache larger than the window is rejected");
+    }
 
     // The copy adds the segment span to phys_base, so per-segment bounds are
     // not enough: a segment far above __TEXT would make that sum land outside
