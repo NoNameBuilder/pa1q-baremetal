@@ -149,6 +149,12 @@ if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] 
 elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ ! -f "$linux_image" ]; then
     echo "linux-boot: PA1Q_LINUX_IMAGE=$linux_image is not a file" >&2
     fail=1
+elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ ! -f "$linux_module" ]; then
+    # The phone image is paired with injector/pa1q_handoff.ko by default:
+    # naming the image asked for the run, so a missing module is a failure,
+    # not a skip.
+    echo "linux-boot: PA1Q_LINUX_IMAGE=$linux_image pairs with $linux_module, which is not a file" >&2
+    fail=1
 elif [ -n "${PA1Q_MODULE:-}" ] && [ ! -f "$linux_module" ]; then
     echo "linux-boot: PA1Q_MODULE=$linux_module is not a file" >&2
     fail=1
