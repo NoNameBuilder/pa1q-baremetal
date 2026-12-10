@@ -205,7 +205,11 @@ def main():
                         help='report and verify, do not write')
     args = parser.parse_args()
 
-    raw = bytearray(open(args.kernel, 'rb').read())
+    try:
+        with open(args.kernel, 'rb') as stream:
+            raw = bytearray(stream.read())
+    except OSError as exc:
+        raise SystemExit(f'{args.kernel}: cannot read kernel image ({exc})')
     try:
         macho = MachO(raw, args.kernel)
         views, changed = fix_kalloc(macho, raw, args.check)

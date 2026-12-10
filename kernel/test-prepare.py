@@ -194,7 +194,29 @@ def main():
         expect(result.returncode != 0 and 'truncated or malformed' in result.stderr,
                'prepare must refuse a truncated image', result)
 
-    print('prepare-test: pass: 3 views, seal, idempotence and five refusals')
+        # --output prepares the copy and leaves the input byte-identical;
+        # the sidecar report lands next to the output, not the input.
+        src_path = os.path.join(tmp, 'source.macho')
+        out_path = os.path.join(tmp, 'prepared.macho')
+        open(src_path, 'wb').write(image)
+        result = run(src_path, '--output', out_path)
+        expect(result.returncode == 0, '--output prepare must succeed', result)
+        expect(open(src_path, 'rb').read() == image,
+               '--output must leave the input unchanged', result)
+        expect(open(out_path, 'rb').read() == fixed,
+               '--output must write the prepared bytes', result)
+        expect(os.path.exists(out_path + '.prepare.json'),
+               '--output must write the sidecar report', result)
+        expect(not os.path.exists(src_path + '.prepare.json'),
+               '--output must not write a sidecar next to the input', result)
+
+        # A missing input is refused by name, not as a traceback.
+        result = run(os.path.join(tmp, 'absent.macho'))
+        expect(result.returncode != 0 and 'cannot read kernel image' in result.stderr
+               and 'Traceback' not in result.stderr,
+               'prepare must refuse a missing image cleanly', result)
+
+    print('prepare-test: pass: 3 views, seal, idempotence, --output and six refusals')
     return 0
 
 
