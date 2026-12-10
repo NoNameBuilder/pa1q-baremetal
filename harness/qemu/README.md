@@ -39,7 +39,7 @@ through `_early_boot_progress_vectors` instead. This harness rejects that.
 PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./harness/qemu/test.sh
 ```
 
-It needs `cc`, `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-ld` and
+It needs `cc`, `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-ld`, `python3` and
 `qemu-system-aarch64`. `./test-all.sh` runs it when `PA1Q_KERNEL` is set and
 those tools exist, and skips it cleanly otherwise.
 
