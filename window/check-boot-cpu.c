@@ -198,6 +198,7 @@ int main(void) {
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
     params.soc = NULL;
     params.cpu_count = 8;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);
     for (uint32_t index = 0; index < 8; index++) { CHECK(got[index] == real[index]); }
