@@ -78,6 +78,11 @@ case $bytes in
     total=$((bytes)) ;;
 esac
 [ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }
+# want below doubles total to count hex digits: past 2^62-1 that product
+# wraps negative, the length check compares against a wrapped want, and a
+# full read reports as short (or the plan loops on a wrapped offset).
+[ "$total" -le 4611686018427387903 ] ||
+    { echo "fetch: BYTES is too large" >&2; exit 2; }
 case $chunk in
 ''|*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;
 esac

@@ -103,6 +103,11 @@ if "$fetch" --plan 0xfffffffffffffff0 70000 >/dev/null 2>&1; then
 fi
 "$fetch" --plan 0x8000000000000000 70000 | grep -qx "insmod /data/local/tmp/pa1q_handoff.ko peek=0x8000000000008000 peek_bytes=32768" ||
     { echo "fetch: FAIL: a range above 2^63 with a valid end was refused or wrapped" >&2; exit 1; }
+# BYTES past 2^62-1 wraps the doubled hex-digit count the length check uses.
+if "$fetch" --plan 0xa1b80000 0x4000000000000000 >/dev/null 2>&1; then
+    echo "fetch: FAIL: a BYTES value past 2^62-1 was accepted" >&2
+    exit 1
+fi
 # A CHUNK past int64 made `[` error (status 2, false here), bypassing the
 # 1..32768 cap and printing a wrapped peek_bytes into the device script. The
 # refusal must be clean: exit 2 and no plan line at all (the old code exited 1
