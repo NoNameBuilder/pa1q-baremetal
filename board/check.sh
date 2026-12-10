@@ -9,7 +9,8 @@
 # PA1 panel string, extracts it, and checks that the overlay's panel facts come
 # from it. It is optional because the dump is not in this repository.
 #
-# Needs dtc. Nothing here touches a phone.
+# Needs dtc (DTC overrides it). OUT names the build directory. Nothing here
+# touches a phone.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

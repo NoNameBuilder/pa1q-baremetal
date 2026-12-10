@@ -3,7 +3,8 @@
 #
 #   window/test.sh
 #
-# Needs a host C compiler. Nothing here touches a phone or QEMU: the layout,
+# Needs a host C compiler (CC, defaults to cc; OUT names the build directory).
+# Nothing here touches a phone or QEMU: the layout,
 # the framebuffer decision and the on-screen fill are pure arithmetic over a
 # buffer, so they are tested as such.
 set -eu

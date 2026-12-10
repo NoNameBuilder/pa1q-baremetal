@@ -3,7 +3,7 @@
 #
 #   aarch64-linux-android26-clang must be on PATH (the NDK's
 #   toolchains/llvm/prebuilt/linux-x86_64/bin), the same compiler injector/
-#   uses for pa1qgo.
+#   uses for pa1qgo. CC overrides it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

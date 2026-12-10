@@ -3,7 +3,8 @@
 #
 #   adt/test.sh
 #
-# Needs a host C compiler. The encoder is the same code the injector will call;
+# Needs a host C compiler (CC, defaults to cc; OUT names the build directory).
+# The encoder is the same code the injector will call;
 # this only exercises it on the host and reads the bytes back.
 set -eu
 
