@@ -1,12 +1,12 @@
 // The framebuffer the handoff bar is painted on.
 //
-// The bootloader leaves the panel scanning out its own splash buffer, and the
-// module paints a blue bar into the top of it before it jumps: a black screen
-// then means "the stub never ran", and a bar means it did. The address comes
-// from the live tree (/reserved-memory/cont_splash_region, which the bootloader
-// adds), so the caller usually knows the region's size but not the panel's
-// geometry; this decides the frame from whatever it was given and refuses a
-// frame that cannot be painted safely.
+// The module paints its progress bar into a framebuffer the caller names
+// explicitly (fb=ADDR, or a live userspace mapping resolved to one physical
+// run): a black screen then means "the stub never ran", and a bar means it
+// did. The bootloader's splash region is reported, never painted -- Android's
+// display driver owns it by the time a module loads. The caller may know the
+// region's size but not the panel's geometry; this decides the frame from
+// whatever it was given and refuses a frame that cannot be painted safely.
 //
 // Freestanding like the window code: the module and the host test compile the
 // same functions.
