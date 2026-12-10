@@ -184,11 +184,14 @@ static uint64_t base_pa(void)
         return 0x90000000ull;
     }
     // Garbage used to become a partial address (or 0) and the test then
-    // proved a run nobody asked for. Refuse like resolve() refuses.
+    // proved a run nobody asked for. Refuse like resolve() refuses, and
+    // refuse a leading zero too: base 0 would read 010000000 as octal.
     errno = 0;
     parsed = strtoull(value, &end, 0);
-    if (value[0] == '-' || isspace((unsigned char)value[0]) || end == value ||
-        *end != '\0' || errno != 0) {
+    if (value[0] == '-' || isspace((unsigned char)value[0]) ||
+        (value[0] == '0' && value[1] != '\0' && value[1] != 'x' &&
+         value[1] != 'X') ||
+        end == value || *end != '\0' || errno != 0) {
         fprintf(stderr, "fake-drm: FAKE_DRM_PA is not a number: %s\n", value);
         _exit(97);
     }

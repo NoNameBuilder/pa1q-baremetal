@@ -970,6 +970,7 @@ static int plan_u32(const char *text, uint32_t *out)
     errno = 0;
     value = strtoul(text, &end, 0);
     if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        (text[0] == '0' && text[1] != '\0' && text[1] != 'x' && text[1] != 'X') ||
         end == text || *end != '\0' ||
         errno == ERANGE || value > UINT_MAX) {
         return -1;
@@ -1725,6 +1726,8 @@ static uint32_t arg_u32(const char *opt, const char *text, int base)
     errno = 0;
     value = strtoul(text, &end, base);
     if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
+        (base == 0 && text[0] == '0' && text[1] != '\0' && text[1] != 'x' &&
+         text[1] != 'X') ||
         end == text || *end != '\0' ||
         errno == ERANGE || value > UINT_MAX) {
         fprintf(stderr, "pa1qscan: %s takes an unsigned number: %s\n",

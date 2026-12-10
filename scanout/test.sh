@@ -180,6 +180,10 @@ status_of badbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=garbag
     --paint 0000ff --heap system --seconds 0
 check_status badbase 97
 check badbase "FAKE_DRM_PA is not a number" "badbase: a garbage PA is refused, not served as 0"
+status_of octbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=010000000 -- \
+    --paint 0000ff --heap system --seconds 0
+check_status octbase 97
+check octbase "FAKE_DRM_PA is not a number" "octbase: a leading-zero PA is refused, not read as octal"
 
 echo "scanout: --- a heap that does not exist"
 status_of noheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
@@ -367,6 +371,15 @@ status_of spacearg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --crtc " 203"
 check_status spacearg 2
 check spacearg "takes an unsigned number" "spacearg: a leading-space --crtc is refused"
+status_of octarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --crtc 0103
+check_status octarg 2
+check octarg "takes an unsigned number" "octarg: a leading-zero --crtc is refused, not read as octal"
+sed 's/^crtc 203$/crtc 0103/' "$out/plan.txt" > "$out/octcrtc.txt"
+status_of octcrtc FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/octcrtc.txt"
+check_status octcrtc 1
+check octcrtc "not a plan file" "octcrtc: a leading-zero CRTC is refused as malformed"
 
 echo "scanout: --- a plan is replayed, not rebuilt"
 # One byte in the recorded mode: the tool must forward the plan's bytes, and
