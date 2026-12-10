@@ -8,13 +8,23 @@
  *
  * so the first dry run never reached init. This runs on the host, no phone.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "params.h"
 
-static const char *const names[] = {PA1Q_PARAM_NAMES};
+/* Independent copy of the emitted names, in order. Using PA1Q_PARAM_NAMES
+ * here would move the oracle with the code: a rename in params.h would pass
+ * against itself. peek/peek_bytes are module parameters too, but only the
+ * direct-insmod path sets them; the loader never emits them. */
+static const char *const names[] = {
+    "image", "image_len", "adt", "adt_len", "trust", "trust_len", "ramdisk",
+    "ramdisk_len", "window", "ram_end", "fb", "fb_pid", "fb_va", "fb_row",
+    "fb_width", "fb_height", "fb_depth", "cmdline", "go", "bar", "kick",
+    "wdt", "kln_idmap", "kln_clean", "kln_font", "kln_random",
+};
 #define NAME_COUNT (sizeof names / sizeof names[0])
 
 static int failures;
@@ -35,10 +45,10 @@ int main(void)
         .image_len = 18960768,
         .adt = 0x5678,
         .adt_len = 10144,
-        .trust = 0,
-        .trust_len = 0,
-        .ramdisk = 0,
-        .ramdisk_len = 0,
+        .trust = 0x1111,
+        .trust_len = 2222,
+        .ramdisk = 0x3333,
+        .ramdisk_len = 4444,
         .window = 0x370000000UL,
         .ram_end = 0x380000000UL,
         .fb = 0x47000000,
@@ -49,7 +59,7 @@ int main(void)
         .fb_height = 2340,
         .fb_depth = 32,
         .cmdline = "-v",
-        .go = 0,
+        .go = 1,
         .bar = 0,
         .kick = 0,
         .wdt = 1,
@@ -75,7 +85,14 @@ int main(void)
 
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0, "formatting", NULL);
+    if (n <= 0) {
+        return 1;   /* params holds nothing parseable; stop before reading it */
+    }
     check(strchr(params, ',') == NULL, "no comma in the string", params);
+    /* strtok below collapses separator runs, so doubled/leading/trailing
+     * spaces must be refused here, before it can hide them. */
+    check(params[0] != ' ' && params[n - 1] != ' ' && strstr(params, "  ") == NULL,
+          "tokens are not separated by single spaces", params);
 
     strcpy(copy, params);
     for (token = strtok(copy, " "); token; token = strtok(NULL, " "), index++) {
@@ -97,8 +114,12 @@ int main(void)
             check(strcmp(eq + 1, "-v") == 0, "cmdline value", eq + 1);
         } else if (index < NAME_COUNT) {
             char *end = NULL;
-            unsigned long got = strtoul(eq + 1, &end, 0);
-            check(end && *end == '\0', "a value is not one number", eq + 1);
+            unsigned long got;
+
+            errno = 0;
+            got = strtoul(eq + 1, &end, 0);
+            check(end && end != eq + 1 && *end == '\0' && errno != ERANGE,
+                  "a value is not one number", eq + 1);
             check(got == values[index], "a value changed", eq + 1);
         }
     }
@@ -117,6 +138,30 @@ int main(void)
     check(n > 0, "formatting with a newline cmdline", NULL);
     check(strstr(params, " cmdline=\"-v\nserial=0\" ") != NULL,
           "a newline cmdline is not quoted", params);
+    /* Every isspace the kernel splits on must quote, not only blank/newline. */
+    {
+        static const char spaces[] = " \t\n\v\f\r";
+        char wl[16];
+        char want[32];
+        size_t wi;
+
+        for (wi = 0; spaces[wi] != '\0'; wi++) {
+            snprintf(wl, sizeof wl, "-v%cserial", spaces[wi]);
+            snprintf(want, sizeof want, " cmdline=\"%s\" ", wl);
+            p.cmdline = wl;
+            n = handoff_params_format(params, sizeof params, &p);
+            check(n > 0 && strstr(params, want) != NULL,
+                  "a whitespace cmdline is not quoted whole", params);
+        }
+    }
+    /* NULL must refuse, not crash in strlen; empty would emit "cmdline= "
+     * and the kernel would take it as the whole boot-args. */
+    p.cmdline = NULL;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "a NULL cmdline is accepted", NULL);
+    p.cmdline = "";
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "an empty cmdline is accepted", NULL);
     p.cmdline = "a\"b";
     check(handoff_params_format(params, sizeof params, &p) < 0,
           "a quote in the cmdline is accepted", NULL);
@@ -156,7 +201,23 @@ int main(void)
           "a buffer too small is accepted", NULL);
 
     // wdt/go/bar/kick are flags: a value past 1 used to reach the kernel's
-    // uint parse (ERANGE past UINT_MAX, silently 1 below it).
+    // uint parse (ERANGE past UINT_MAX, silently 1 below it). Every flag is
+    // refused past 1, not only wdt.
+    p.go = 2;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "go=2 is accepted", NULL);
+    p.go = ~0UL;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "go=ULONG_MAX is accepted", NULL);
+    p.go = 1;
+    p.bar = 2;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "bar=2 is accepted", NULL);
+    p.bar = 0;
+    p.kick = 2;
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "kick=2 is accepted", NULL);
+    p.kick = 0;
     p.wdt = 2;
     check(handoff_params_format(params, sizeof params, &p) < 0,
           "wdt=2 is accepted", NULL);
@@ -165,10 +226,27 @@ int main(void)
           "wdt=ULONG_MAX is accepted", NULL);
     p.wdt = 1;
 
+    // The second flag assignment: bar armed, go/kick not. The primary fixture
+    // (go=1, bar=kick=0) cannot tell a bar/kick swap apart; this one can.
+    p.go = 0;
+    p.bar = 1;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " go=0 bar=1 kick=0 wdt=1 ") != NULL,
+          "the bar-only flag assignment is not emitted as such", params);
+    p.go = 1;
+    p.bar = 0;
+
+    // A full-width address round-trips as unsigned hex: printed %lx and read
+    // back base-0 it must come back ULONG_MAX, not a wrapped negative.
+    p.kln_random = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, "kln_random=0xffffffffffffffff") != NULL,
+          "ULONG_MAX is not emitted as unsigned hex", params);
+
     if (failures) {
         return 1;
     }
-    printf("params: pass (%zu tokens, spaces only, all names of handoff.c)\n",
+    printf("params: pass (%zu tokens, single spaces, loader-emitted names)\n",
            index);
     return 0;
 }

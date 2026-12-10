@@ -24,6 +24,7 @@ static int failures;
 struct cpu {
     uint32_t reg;
     int running;
+    int waiting;
 };
 
 static uint32_t rd32(const uint8_t *at) {
@@ -72,6 +73,7 @@ static int walk(const uint8_t *data, uint64_t size, uint64_t *offset,
     if (is_cpu && reg != 0 && state != 0 && *count < 64) {
         cpus[*count].reg = rd32(reg);
         cpus[*count].running = memcmp(state, "running", 8) == 0;
+        cpus[*count].waiting = memcmp(state, "waiting", 8) == 0;
         (*count)++;
     }
     for (uint32_t index = 0; index < children; index++) {
@@ -95,6 +97,22 @@ static uint32_t running_reg(const uint8_t *tree, uint64_t size, uint32_t *runnin
         }
     }
     return reg;
+}
+
+// Cpus whose state is neither exactly "running" nor exactly "waiting":
+// set_boot_cpu owes every non-boot node the literal "waiting", because XNU
+// splits the topology on that string. Garbage there must fail here.
+static uint32_t bad_states(const uint8_t *tree, uint64_t size) {
+    struct cpu cpus[64];
+    uint32_t count = 0;
+    uint64_t offset = 0;
+    uint32_t bad = 0;
+
+    if (walk(tree, size, &offset, cpus, &count) != 0) { return 0xffffffffu; }
+    for (uint32_t index = 0; index < count; index++) {
+        if (!cpus[index].running && !cpus[index].waiting) { bad++; }
+    }
+    return bad;
 }
 
 // Every cpu node's "reg", in tree order, read by this file's own walker.
@@ -127,11 +145,22 @@ int main(void) {
     params.random_seed = seed;
     params.cpu_count = 8;
 
-    // A core the tree already names: that node runs, the rest wait.
+    // A core the tree already names: that node runs, the rest wait. The
+    // regs themselves must not move: set_boot_cpu changes states only, so a
+    // copy that also rewrote another node's reg would duplicate the boot
+    // core and lose a real one while running_reg still looked right.
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(regs_of(tree, size, got, 8) == 8);
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 3) == 3);
     CHECK(running_reg(tree, size, &running) == 3);
     CHECK(running == 1);
+    CHECK(bad_states(tree, size) == 0);
+    {
+        uint32_t after[8];
+
+        CHECK(regs_of(tree, size, after, 8) == 8);
+        for (uint32_t index = 0; index < 8; index++) { CHECK(after[index] == got[index]); }
+    }
     CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
 
     // A core it does not name: the first node takes the identity, so the match
@@ -163,24 +192,90 @@ int main(void) {
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x300) == 3);
     CHECK(running_reg(tree, size, &running) == 0x300);
     CHECK(running == 1);
+    CHECK(bad_states(tree, size) == 0);
     CHECK(pa1q_scan_adt(tree, size, &declarations) == PA1Q_OK);
 
+    // The last node matches too (a `< count - 1` loop would fall back to
+    // node 0), and a raw MPIDR with AFF3 set matches on the low 24 bits
+    // (the mask in set_boot_cpu), as the caller's MPIDR_EL1 read needs.
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x10100) == 7);
+    CHECK(running_reg(tree, size, &running) == 0x10100);
+    CHECK(running == 1);
+    CHECK(bad_states(tree, size) == 0);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x100000300ull) == 3);
+    CHECK(running_reg(tree, size, &running) == 0x300);
+    CHECK(running == 1);
+
+    // Duplicate regs: the first match wins, the twin keeps waiting.
+    {
+        static const uint32_t dup[8] = {0x100, 0x100, 2, 3, 4, 5, 6, 7};
+
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        CHECK(pa1q_adt_set_cpu_regs(tree, size, dup, 8) == PA1Q_OK);
+        CHECK(pa1q_adt_set_boot_cpu(tree, size, 0x100) == 0);
+        CHECK(running_reg(tree, size, &running) == 0x100);
+        CHECK(running == 1);
+        CHECK(bad_states(tree, size) == 0);
+    }
+
     // A live list shorter than the tree writes only what it has; an empty list
-    // or a count past the end is not an error. The rest keep their ids.
+    // or a count past the end is not an error. The rest keep their ids, and
+    // the written prefix is exactly the live list, node for node.
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 2) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);
-    CHECK(got[0] == 0 && got[1] == 0x100 && got[2] == 2);
+    CHECK(got[0] == real[0] && got[1] == real[1]);
+    for (uint32_t index = 2; index < 8; index++) { CHECK(got[index] == index); }
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 64) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);
-    CHECK(got[7] == 0x10100);
-    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 0) == PA1Q_OK);
-    CHECK(pa1q_adt_set_cpu_regs(tree, size - 4, real, 8) == PA1Q_ERR_ADT);
-    CHECK(pa1q_adt_set_cpu_regs(0, size, real, 8) == PA1Q_ERR_ADT);
+    for (uint32_t index = 0; index < 8; index++) { CHECK(got[index] == real[index]); }
+    {
+        uint32_t before[8];
 
-    // A tree cut short is refused, not patched into something invalid.
-    CHECK(pa1q_adt_set_boot_cpu(tree, size - 4, 0) == PA1Q_ERR_ADT);
-    CHECK(pa1q_adt_set_boot_cpu(0, size, 0) == PA1Q_ERR_ADT);
+        CHECK(regs_of(tree, size, before, 8) == 8);
+        CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 0) == PA1Q_OK);
+        CHECK(regs_of(tree, size, got, 8) == 8);
+        for (uint32_t index = 0; index < 8; index++) { CHECK(got[index] == before[index]); }
+    }
+
+    // A tree cut short is refused and left byte for byte alone, not patched
+    // into something invalid on the way to the error.
+    {
+        static uint8_t before[65536];
+
+        memcpy(before, tree, size);
+        CHECK(pa1q_adt_set_cpu_regs(tree, size - 4, real, 8) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+        CHECK(pa1q_adt_set_cpu_regs(0, size, real, 8) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_boot_cpu(tree, size - 4, 0) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+        CHECK(pa1q_adt_set_boot_cpu(0, size, 0) == PA1Q_ERR_ADT);
+    }
+
+    // Trailing bytes past the tree are refused too: the walk must end
+    // exactly at size, or silently accepted slack would hide a second tree.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    memset(tree + size, 0, 64);
+    CHECK(pa1q_adt_cpu_count(tree, size + 16) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size + 16, 0) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_set_cpu_regs(tree, size + 16, real, 8) == PA1Q_ERR_ADT);
+
+    // The cpu count is the tree's, not a constant: 1-cpu and 4-cpu trees
+    // count and match at their own last index.
+    params.cpu_count = 1;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_cpu_count(tree, size) == 1);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == 0);
+    CHECK(running_reg(tree, size, &running) == 0);
+    CHECK(running == 1);
+    params.cpu_count = 4;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(pa1q_adt_cpu_count(tree, size) == 4);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 3) == 3);
+    CHECK(running_reg(tree, size, &running) == 3);
+    CHECK(running == 1);
+    CHECK(bad_states(tree, size) == 0);
+    params.cpu_count = 8;
 
     if (failures != 0) { return 1; }
     printf("boot-cpu: pass\n");

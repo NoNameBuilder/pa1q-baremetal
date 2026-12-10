@@ -59,7 +59,10 @@ struct handoff_params {
     unsigned long kln_random;
 };
 
-/* Names and order the module declares; the test checks the string against them. */
+/* Names and order the loader emits. handoff.c declares these plus peek and
+ * peek_bytes, which only the direct-insmod path sets: the loader never emits
+ * them, so they take their 0 defaults on this path. The host test carries its
+ * own copy of this list so a rename here cannot move the oracle with it. */
 #define PA1Q_PARAM_NAMES                                                       \
     "image", "image_len", "adt", "adt_len", "trust", "trust_len", "ramdisk",   \
         "ramdisk_len", "window", "ram_end", "fb", "fb_pid", "fb_va",            \
@@ -74,9 +77,16 @@ struct handoff_params {
 
 static int handoff_cmdline_token(char *out, size_t size, const char *cmdline)
 {
-    size_t length = strlen(cmdline);
+    size_t length;
 
-    if (length > PA1Q_CMDLINE_BYTES || strchr(cmdline, '"') != NULL) {
+    /* NULL would crash in strlen; empty would emit "cmdline= " and the
+     * kernel would take it as the whole boot-args (no -v), silently. */
+    if (cmdline == NULL) {
+        return -1;
+    }
+    length = strlen(cmdline);
+    if (length == 0 || length > PA1Q_CMDLINE_BYTES ||
+        strchr(cmdline, '"') != NULL) {
         return -1;
     }
     /* next_arg splits on any isspace, not just blank/tab: a newline that
