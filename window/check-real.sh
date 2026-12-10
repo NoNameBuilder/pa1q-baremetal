@@ -25,6 +25,10 @@ mkdir -p "$out"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/window-check-real" "$here/pa1q_window.c" "$here/check-real.c"
 "$out/window-check-real" "$@"
+# The truncation sweep runs on the plain build unconditionally: it is logic,
+# not only memory safety, and gating it on the sanitizer probe let a missing
+# runtime skip the sweep, the boundaries and the exact codes with rc 0.
+"$out/window-check-real" --truncate "$1"
 
 # The image is a file the loader reads from /data/local/tmp. The same parser
 # under ASan/UBSan on every header prefix and segment boundary of the real
@@ -49,7 +53,14 @@ if "$cc" -x c "$out/san-probe.c" $san \
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/window-check-real-san" "$here/pa1q_window.c" \
         "$here/check-real.c"
+    "$out/window-check-real-san" "$@"
     "$out/window-check-real-san" --truncate "$1"
 else
-    echo "window: WARNING: kernel truncation skipped (no ASan/UBSan runtime: $(sed -n '1p' "$out/san-probe.err"))" >&2
+    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+        echo "window: WARNING: sanitizer pass skipped (no runtime: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
+    else
+        echo "window: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2
+        cat "$out/san-probe.err" >&2
+        exit 1
+    fi
 fi

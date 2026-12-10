@@ -79,25 +79,60 @@ static uint32_t load32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// Feed the parser every header prefix of the real image, plus each segment's
-// file-end boundary. The parser reads only the header and its load commands
-// (pa1q_parse_kernel: rd32(image+20) bounds the walk before any command byte
-// is touched), and the only other size-dependent outcomes are its per-segment
-// file-range checks, which flip exactly at a segment's file end. So sweeping
-// every length below the commands' end, and +/-1 around each segment end,
-// covers every prefix whose result can differ; the tail samples below cover
-// the rest. A prefix at or past a segment's command end must not parse, and
-// the boundary-minus-one lengths assert that directly. ASan/UBSan catch
-// reads past the allocation (the full image) here, not past the prefix
-// length n: bytes in image[n..size) are inside the one allocation, so a
-// parser that ignored its size bound yet stayed inside the file would pass
-// the sweep -- the non-OK and boundary assertions are what catch it.
+static uint64_t load64(const uint8_t *p) {
+    return (uint64_t)load32(p) | ((uint64_t)load32(p + 4) << 32);
+}
+
+// The outcome a prefix of length n must produce, derived from the full
+// parse: below the header TRUNCATED, below the commands' end the
+// sizeofcmds bound, otherwise the first segment whose file range runs
+// past n refuses SEGMENT, and a prefix fitting every range parses. The
+// sweep asserts these exact codes: asserting only non-OK let deleting
+// the size<32 or sizeofcmds clauses pass, because the next clause in
+// line refuses the same prefixes with a different code.
+static int expected_prefix(uint64_t n, uint64_t commands_end,
+                           const struct pa1q_kernel *kernel) {
+    if (n < 32) { return PA1Q_ERR_TRUNCATED; }
+    if (n < commands_end) { return PA1Q_ERR_COMMANDS; }
+    for (uint32_t segment = 0; segment < kernel->count; segment++) {
+        const struct pa1q_segment *seg = &kernel->segments[segment];
+
+        if (seg->file_offset > n || seg->file_size > n - seg->file_offset) {
+            return PA1Q_ERR_SEGMENT;
+        }
+    }
+    return PA1Q_OK;
+}
+
+// Parse one exact-size copy of the first n bytes: ASan then catches reads
+// past n itself, not only past the whole allocation.
+static int parse_prefix(const uint8_t *image, uint64_t n,
+                        struct pa1q_kernel *kernel) {
+    uint8_t *copy = malloc(n != 0 ? (size_t)n : 1);
+    int status;
+
+    if (copy == 0) { return -1; }
+    memcpy(copy, image, (size_t)n);
+    status = pa1q_parse_kernel(copy, n, kernel);
+    free(copy);
+    return status;
+}
+
+// Feed the parser every header prefix of the real image, plus each
+// segment's file-end boundary. The parser reads only the header and its
+// load commands (pa1q_parse_kernel: rd32(image+20) bounds the walk before
+// any command byte is touched), and the only other size-dependent
+// outcomes are its per-segment file-range checks, which flip exactly at
+// a segment's file end. So sweeping every length below the commands'
+// end, and +/-1 around each segment end, covers every prefix whose
+// result can differ; the tail samples below cover the rest. Every
+// length asserts its exact expected code (expected_prefix), so each
+// clause is pinned by the fixture that reaches it and no other.
 static int truncation_pass(const char *path) {
     uint8_t *image;
     uint64_t size = 0;
-    uint64_t index;
-    uint64_t length;
     struct pa1q_kernel kernel;
+    struct pa1q_kernel full;
     int status;
 
     image = slurp(path, &size);
@@ -109,22 +144,34 @@ static int truncation_pass(const char *path) {
         uint64_t commands_end = size >= 36 ? 32ull + load32(image + 20) : 32;
         uint64_t sweep = commands_end < size ? commands_end : size;
 
-        // Capped at 1 MiB so a crafted sizeofcmds cannot make the sweep
-        // quadratic; the target kernel's commands end at 5808 bytes, and
-        // the per-segment boundary asserts below cover ends past any cap.
-        if (sweep > 1048576) { sweep = 1048576; }
+        // Precondition, asserted instead of silently capping: the sweep
+        // is linear in the commands' end, so a crafted multi-gigabyte
+        // sizeofcmds would make it quadratic in wall time. The target
+        // kernel's commands end at 5808 bytes; a bigger claim is a
+        // different image than this pass is written for -- fail by name.
+        if (commands_end > 1048576) {
+            fprintf(stderr, "truncate: commands end at %llu bytes, past the "
+                            "1 MiB sweep precondition\n",
+                    (unsigned long long)commands_end);
+            free(image);
+            return 1;
+        }
         for (uint64_t n = 0; n < sweep; n++) {
-            status = pa1q_parse_kernel(image, n, &kernel);
-            if (status == PA1Q_OK) {
-                fprintf(stderr, "truncate: %llu bytes parsed as a Mach-O\n",
-                        (unsigned long long)n);
+            int want;
+            status = parse_prefix(image, n, &kernel);
+            // The expectation for n < commands_end needs no segments:
+            // TRUNCATED below 32, COMMANDS up to the commands' end.
+            want = n < 32 ? PA1Q_ERR_TRUNCATED : PA1Q_ERR_COMMANDS;
+            if (status != want) {
+                fprintf(stderr, "truncate: %llu bytes gave %d, want %d\n",
+                        (unsigned long long)n, status, want);
                 free(image);
                 return 1;
             }
         }
         // The full image must parse: without this gate a garbage file (or
         // an always-error parser) passed the sweep and the tail below.
-        status = pa1q_parse_kernel(image, size, &kernel);
+        status = pa1q_parse_kernel(image, size, &full);
         if (status != PA1Q_OK) {
             fprintf(stderr, "truncate: the full %llu-byte image does not parse (%d)\n",
                     (unsigned long long)size, status);
@@ -133,40 +180,46 @@ static int truncation_pass(const char *path) {
         }
         {
             uint64_t file_ends[PA1Q_MAX_SEGMENTS];
-            uint64_t file_sizes[PA1Q_MAX_SEGMENTS];
-            uint32_t segments = kernel.count;
-
-            // Copy the ends out first: each boundary parse overwrites kernel.
             uint64_t max_end = 0;
 
-            for (uint32_t segment = 0; segment < segments; segment++) {
-                file_ends[segment] = kernel.segments[segment].file_offset +
-                                     kernel.segments[segment].file_size;
-                file_sizes[segment] = kernel.segments[segment].file_size;
-                if (file_sizes[segment] > 0 && file_ends[segment] > max_end) {
+            for (uint32_t segment = 0; segment < full.count; segment++) {
+                file_ends[segment] = full.segments[segment].file_offset +
+                                     full.segments[segment].file_size;
+                if (full.segments[segment].file_size > 0 &&
+                    file_ends[segment] > max_end) {
                     max_end = file_ends[segment];
                 }
             }
-            for (uint32_t segment = 0; segment < segments; segment++) {
+            // Precondition for the exact-fit assert below, failed loudly
+            // instead of skipped: the furthest segment end must lie
+            // inside the file and past the commands.
+            if (!(max_end > 0 && max_end <= size && max_end >= commands_end)) {
+                fprintf(stderr, "truncate: furthest segment end %llu breaks "
+                                "the exact-fit precondition (size %llu)\n",
+                        (unsigned long long)max_end,
+                        (unsigned long long)size);
+                free(image);
+                return 1;
+            }
+            for (uint32_t segment = 0; segment < full.count; segment++) {
                 uint64_t file_end = file_ends[segment];
 
                 for (int step = -1; step <= 1; step++) {
                     uint64_t n;
+                    int want;
 
                     if (step < 0 && file_end < (uint64_t)-step) { continue; }
                     n = step < 0 ? file_end - (uint64_t)-step
                                  : file_end + (uint64_t)step;
                     if (n > size) { continue; }
-                    status = pa1q_parse_kernel(image, n, &kernel);
-                    // One byte short of a non-empty segment's file end, the
-                    // file-range check must refuse. Discarding this result
-                    // (as before) let a parser that dropped the range check
-                    // pass every boundary.
-                    if (step < 0 && file_sizes[segment] > 0 &&
-                        status == PA1Q_OK) {
+                    want = expected_prefix(n, commands_end, &full);
+                    status = parse_prefix(image, n, &kernel);
+                    if (status != want) {
                         fprintf(stderr,
-                                "truncate: %llu bytes (segment %u file end - 1) parsed\n",
-                                (unsigned long long)n, segment);
+                                "truncate: %llu bytes (segment %u file end %+d) "
+                                "gave %d, want %d\n",
+                                (unsigned long long)n, segment, step,
+                                status, want);
                         free(image);
                         return 1;
                     }
@@ -174,25 +227,39 @@ static int truncation_pass(const char *path) {
             }
             // At the furthest segment end every file range fits exactly:
             // a parser with an off-by-one (>=) at the end must not pass.
-            if (max_end > 0 && max_end <= size && max_end >= commands_end) {
-                status = pa1q_parse_kernel(image, max_end, &kernel);
-                if (status != PA1Q_OK) {
-                    fprintf(stderr, "truncate: %llu bytes (furthest segment end) "
-                                    "does not parse (%d)\n",
-                            (unsigned long long)max_end, status);
+            status = parse_prefix(image, max_end, &kernel);
+            if (status != PA1Q_OK) {
+                fprintf(stderr, "truncate: %llu bytes (furthest segment end) "
+                                "does not parse (%d)\n",
+                        (unsigned long long)max_end, status);
+                free(image);
+                return 1;
+            }
+        }
+        /* The tail: one byte short, half, and a page short -- each with
+         * its exact expected code instead of a discarded result. */
+        {
+            uint64_t tail[3];
+            uint64_t count = 0;
+
+            tail[count++] = size - 1;
+            tail[count++] = size / 2;
+            if (size > 4096) { tail[count++] = size - 4096; }
+            for (uint64_t index = 0; index < count; index++) {
+                uint64_t n = tail[index];
+                int want;
+
+                if (n == 0 || n >= size) { continue; }
+                want = expected_prefix(n, commands_end, &full);
+                status = parse_prefix(image, n, &kernel);
+                if (status != want) {
+                    fprintf(stderr, "truncate: tail prefix %llu gave %d, want %d\n",
+                            (unsigned long long)n, status, want);
                     free(image);
                     return 1;
                 }
             }
         }
-    }
-    /* The tail: one byte short, half, and a page short. */
-    length = size > 4096 ? size - 4096 : 0;
-    for (index = 0; index < 3; index++) {
-        uint64_t n = index == 0 ? size - 1 : index == 1 ? size / 2 : length;
-
-        if (n == 0 || n >= size) { continue; }
-        (void)pa1q_parse_kernel(image, n, &kernel);
     }
     printf("kernel: truncation pass clean (%llu bytes)\n",
            (unsigned long long)size);
@@ -201,7 +268,9 @@ static int truncation_pass(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    static uint64_t video[6];
+    // Distinctive nonzero words in pa1q_video_boot_args order: an all-zero
+    // array cannot tell a deleted Video copy loop from a correct one.
+    static uint64_t video[6] = {0x7f800000ull, 0, 4320, 1080, 2400, 32};
     uint8_t *image;
     uint8_t *adt;
     uint8_t *trust;
@@ -294,6 +363,117 @@ int main(int argc, char **argv) {
                 (unsigned long long)(kernel.entry - kernel.base));
         return 1;
     }
+    // phys_base is the window base plus the link base's low block bits, by
+    // formula -- not merely self-consistent with the entry check above.
+    if (layout.phys_base != window_base + (kernel.base & (PA1Q_BLOCK - 1))) {
+        fprintf(stderr, "window: phys_base %llx, want base %llx + low bits %llx\n",
+                (unsigned long long)layout.phys_base,
+                (unsigned long long)window_base,
+                (unsigned long long)(kernel.base & (PA1Q_BLOCK - 1)));
+        return 1;
+    }
+    // The chosen window, exactly: top-down from RAM end, block-aligned. The
+    // top candidate is clear of every reserved region on the default map,
+    // so the choice must be it; a chooser that skipped the overlap loop,
+    // the step or the alignment mask would still land somewhere clear.
+    {
+        uint64_t top = (ram_end - window_size) & ~(PA1Q_BLOCK - 1);
+        int clear = 1;
+
+        for (uint32_t index = 0;
+             index < sizeof(reserved) / sizeof(reserved[0]); index++) {
+            if (reserved[index].end > reserved[index].start &&
+                top < reserved[index].end &&
+                reserved[index].start < top + window_size) {
+                clear = 0;
+            }
+        }
+        if (clear && window_base != top) {
+            fprintf(stderr, "window: chose %llx, want the clear top %llx\n",
+                    (unsigned long long)window_base,
+                    (unsigned long long)top);
+            return 1;
+        }
+        if (top <= ram_start) {
+            fprintf(stderr, "window: top candidate breaks the step-down precondition\n");
+            return 1;
+        }
+        {
+            struct pa1q_exclude stepped_exclude[1] = {
+                {top + window_size - PA1Q_BLOCK, top + window_size}};
+            uint64_t stepped = 0;
+            uint64_t want_end = ram_end + 0x100000ull;
+            uint64_t want_top = (want_end - window_size) & ~(PA1Q_BLOCK - 1);
+            uint64_t masked = 0;
+
+            status = pa1q_choose_window(ram_start, ram_end, window_size,
+                                        stepped_exclude, 1, &stepped);
+            if (status != PA1Q_OK || stepped != top - PA1Q_BLOCK) {
+                fprintf(stderr, "window: step-down chose %llx (%d), want %llx\n",
+                        (unsigned long long)stepped, status,
+                        (unsigned long long)(top - PA1Q_BLOCK));
+                return 1;
+            }
+            status = pa1q_choose_window(ram_start, want_end, window_size,
+                                        0, 0, &masked);
+            if (status != PA1Q_OK || masked != want_top) {
+                fprintf(stderr, "window: unaligned end chose %llx (%d), want %llx\n",
+                        (unsigned long long)masked, status,
+                        (unsigned long long)want_top);
+                return 1;
+            }
+        }
+    }
+    // Caller/tree agreement, both directions the staged tree allows: the
+    // main layout above passes sizes derived from the same declarations it
+    // rescans, so the agreement clauses can never fire there. Opposite
+    // sizes through pa1q_layout_check must refuse.
+    if (!declarations.has_window_size) {
+        fprintf(stderr, "window: precondition: the ADT names no "
+                        "darwinboot-memory-size to agree against\n");
+        return 1;
+    }
+    {
+        uint64_t used_check = 0;
+        uint64_t phys_check = 0;
+        uint64_t trust_right = declarations.has_trust ? 4096 : 0;
+        uint64_t trust_wrong = declarations.has_trust ? 0 : 4096;
+        uint64_t ramdisk_right = declarations.has_ramdisk ? 4096 : 0;
+        uint64_t ramdisk_wrong = declarations.has_ramdisk ? 0 : 4096;
+
+        status = pa1q_layout_check(image, image_size, adt, adt_size,
+                                   ramdisk_right, trust_right, window_size,
+                                   window_base, &used_check, &phys_check);
+        if (status != PA1Q_OK) {
+            fprintf(stderr, "window: agreeing sizes refused (%d)\n", status);
+            return 1;
+        }
+        status = pa1q_layout_check(image, image_size, adt, adt_size,
+                                   ramdisk_right, trust_wrong, window_size,
+                                   window_base, &used_check, &phys_check);
+        if (status != PA1Q_ERR_ADT) {
+            fprintf(stderr, "window: disagreeing trust size gave %d, want ERR_ADT\n",
+                    status);
+            return 1;
+        }
+        status = pa1q_layout_check(image, image_size, adt, adt_size,
+                                   ramdisk_wrong, trust_right, window_size,
+                                   window_base, &used_check, &phys_check);
+        if (status != PA1Q_ERR_ADT) {
+            fprintf(stderr, "window: disagreeing ramdisk size gave %d, want ERR_ADT\n",
+                    status);
+            return 1;
+        }
+        status = pa1q_layout_check(image, image_size, adt, adt_size,
+                                   ramdisk_right, trust_right,
+                                   window_size + PA1Q_BLOCK, window_base,
+                                   &used_check, &phys_check);
+        if (status != PA1Q_ERR_WINDOW) {
+            fprintf(stderr, "window: oversized window gave %d, want ERR_WINDOW\n",
+                    status);
+            return 1;
+        }
+    }
     printf("kernel: %llu bytes, %u segments, base %llx, entry vmaddr %llx\n",
            (unsigned long long)image_size, kernel.count,
            (unsigned long long)kernel.base, (unsigned long long)kernel.entry);
@@ -307,6 +487,68 @@ int main(int argc, char **argv) {
            (unsigned long long)layout.trust, (unsigned long long)layout.trust_size);
     if (!declarations.has_trust) {
         printf("trust: the tree names none; pass no --trust (the injector has no cache yet)\n");
+    }
+    // Read the window back before freeing it: every segment byte, the trust
+    // fill, boot_args (Video words included) and the patched tree fields.
+    // Printing layout numbers alone let a deleted segment copy or a
+    // permuted boot_args write pass while every address still looked right.
+    for (uint32_t segment = 0; segment < kernel.count; segment++) {
+        const struct pa1q_segment *seg = &kernel.segments[segment];
+        const uint8_t *at = window + (layout.phys_base - window_base) +
+                            (seg->address - kernel.base);
+
+        if (memcmp(at, image + seg->file_offset, (size_t)seg->file_size) != 0) {
+            fprintf(stderr, "window: segment %u bytes differ at phys %llx\n",
+                    segment,
+                    (unsigned long long)(layout.phys_base +
+                                         (seg->address - kernel.base)));
+            return 1;
+        }
+    }
+    if (trust != 0) {
+        const uint8_t *at = window + (layout.trust - window_base);
+
+        for (uint64_t index = 0; index < layout.trust_size; index++) {
+            if (at[index] != 0x5a) {
+                fprintf(stderr, "window: trust byte %llu is %02x, want 5a\n",
+                        (unsigned long long)index, at[index]);
+                return 1;
+            }
+        }
+    }
+    {
+        const uint8_t *args = window + (layout.args - window_base);
+        const uint8_t *tree_at = window + (layout.tree - window_base);
+
+        if (load64(args + 0x08) != kernel.base ||
+            load64(args + 0x10) != layout.phys_base) {
+            fprintf(stderr, "window: boot_args virt/physBase mismatch\n");
+            return 1;
+        }
+        for (uint32_t index = 0; index < 6; index++) {
+            if (load64(args + 0x28 + index * 8) != video[index]) {
+                fprintf(stderr, "window: boot_args Video[%u] mismatch\n", index);
+                return 1;
+            }
+        }
+        if (load64(args + 0x60) != layout.device_tree ||
+            load32(args + 0x68) != adt_size ||
+            memcmp(args + 0x6c, "-v", 3) != 0) {
+            fprintf(stderr, "window: boot_args tree/commandLine mismatch\n");
+            return 1;
+        }
+        if (load64(tree_at + declarations.window_offset) != window_size) {
+            fprintf(stderr, "window: tree window size was not patched\n");
+            return 1;
+        }
+        if (layout.physical_base != window_base ||
+            layout.link_base != kernel.base ||
+            layout.window_size != window_size ||
+            layout.tree_size != adt_size ||
+            layout.device_tree != kernel.base + (layout.tree - layout.phys_base)) {
+            fprintf(stderr, "window: out-field formula mismatch\n");
+            return 1;
+        }
     }
     free(window);
     free(trust);
