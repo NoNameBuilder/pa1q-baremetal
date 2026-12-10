@@ -25,7 +25,8 @@
 # dump and the logs).
 #
 # Needs: python3, a host C compiler, an aarch64 cross compiler,
-# qemu-system-aarch64 and PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho).
+# qemu-system-aarch64, PA1Q_KERNEL (or out/kernel/pa1q-kernel.macho) and
+# injector/stub.bin (from injector/build.sh).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -36,8 +37,8 @@ cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
-# The dump is taken after the boot has settled. 30 s lands while the kernel is
-# still waiting on its root media, and the console paints a line per kprintf, so
+# The dump is taken after the boot has settled. At 30 s the kernel is still
+# waiting on its root media, and the console paints a line per kprintf, so
 # the row check reads a half-painted screen; past that wait it keeps painting.
 boot_seconds=${BOOT_SECONDS:-45}
 smp=${SMP:-8}
@@ -64,6 +65,7 @@ for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
 done
 [ -f "$kernel" ] || { echo "qemu-boot: missing kernel $kernel" >&2; exit 1; }
+[ -f "$root/injector/stub.bin" ] || { echo "qemu-boot: missing $root/injector/stub.bin (run injector/build.sh)" >&2; exit 1; }
 
 mkdir -p "$out"
 rm -rf "$out/boot"
