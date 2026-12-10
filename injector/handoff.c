@@ -1002,7 +1002,10 @@ static uint64_t dram_bounds(uint64_t *low)
             }
         }
         *low = start;
-        return ram_ranges[0].end;
+        // add_ram_range() keeps the list sorted by end, so the top of DRAM
+        // is the last range's end, not the first one's: returning [0] would
+        // clamp every later bank at the smallest range's end.
+        return ram_ranges[ram_range_count - 1].end;
     }
 
     pr_warn("pa1q: the device tree has no usable /memory range; reading iomem\n");
