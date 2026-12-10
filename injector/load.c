@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -52,11 +53,11 @@ static int read_file(const char *path, char *buf, size_t n) {
     while ((size_t)r < n - 1) {
         ssize_t step = read(fd, buf + r, n - 1 - (size_t)r);
         if (step < 0 && errno == EINTR) continue;
-        if (step <= 0) break;
+        if (step < 0) { close(fd); return -1; }
+        if (step == 0) break;
         r += step;
     }
     close(fd);
-    if (r < 0) return -1;
     buf[r] = 0;
     while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r')) buf[--r] = 0;
     return (int)r;
@@ -99,28 +100,70 @@ static const char *errname(int e) {
     }
 }
 
-/* Read the kernel ring buffer and print the lines that explain a refusal. */
+/* Does the line segment [s, s+len) mention a module-load keyword? */
+static int line_has(const char *s, size_t len, const char *word) {
+    size_t wlen = strlen(word);
+    size_t i;
+
+    if (wlen > len) return 0;
+    for (i = 0; i + wlen <= len; i++) {
+        if (strncasecmp(s + i, word, wlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int line_matches(const char *s, size_t len) {
+    static const char *const words[] = {
+        "module", "pa1q", "vermagic", "defex", "sig"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof words / sizeof words[0]; i++) {
+        if (line_has(s, len, words[i])) return 1;
+    }
+    return 0;
+}
+
+/* Read the kernel ring buffer and print the lines that explain a refusal.
+ * The refusal was just written, so the newest matching lines are the ones
+ * that matter: scanning oldest-first and stopping at 25 omitted them
+ * whenever earlier boot logs already held 25 matches. Walk backwards and
+ * keep the last 25. */
 static void dump_klog(void) {
     static char buf[1 << 18];
     long n = syscall(SYS_syslog, 3 /* READ_ALL */, buf, sizeof(buf) - 1);
+    char *cursor;
+    size_t offsets[25];
+    size_t lengths[25];
+    int found = 0;
+    int i;
+
     if (n <= 0) {
         say("klog: unavailable (syslog=%ld errno=%d)\n", n, errno);
         return;
     }
     buf[n] = 0;
     say("\n-- kernel log (module-related) --\n");
-    int shown = 0;
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save); line && shown < 25;
-         line = strtok_r(NULL, "\n", &save)) {
-        if (strcasestr(line, "module") || strcasestr(line, "pa1q") ||
-            strcasestr(line, "vermagic") || strcasestr(line, "defex") ||
-            strcasestr(line, "sig")) {
-            say("%s\n", line);
-            shown++;
+    cursor = buf + n;
+    while (cursor > buf && found < 25) {
+        char *line_end = cursor;
+        char *line_start;
+
+        if (line_end > buf && line_end[-1] == '\n') line_end--;
+        line_start = line_end;
+        while (line_start > buf && line_start[-1] != '\n') line_start--;
+        if (line_matches(line_start, (size_t)(line_end - line_start))) {
+            offsets[found] = (size_t)(line_start - buf);
+            lengths[found] = (size_t)(line_end - line_start);
+            found++;
         }
+        if (line_start == buf) break;
+        cursor = line_start;
     }
-    if (!shown) say("(no matching lines)\n");
+    for (i = found - 1; i >= 0; i--) {
+        say("%.*s\n", (int)lengths[i], buf + offsets[i]);
+    }
+    if (!found) say("(no matching lines)\n");
 }
 
 static int try_finit(int fd) {
@@ -218,8 +261,14 @@ static int try_exec_insmod(void) {
     return EIO;
 }
 
+/* Writes the embedded image and returns the still-open fd rewound for
+ * finit_module, or -1. O_NOFOLLOW refuses a pre-planted symlink at KO_PATH
+ * instead of truncating its target, and handing back the same fd (rather
+ * than reopening by pathname) loads the bytes just written even if the
+ * path is replaced afterwards. */
 static int write_ko(void) {
-    int fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(KO_PATH,
+                  O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     size_t done = 0;
 
     if (fd < 0) {
@@ -236,15 +285,17 @@ static int write_ko(void) {
         }
         done += (size_t)w;
     }
-    if (close(fd) != 0) {
-        say("cannot close %s: %s\n", KO_PATH, strerror(errno));
-        return -1;
-    }
-    if (chmod(KO_PATH, 0644) != 0) {
+    if (fchmod(fd, 0644) != 0) {
         say("cannot chmod %s: %s\n", KO_PATH, strerror(errno));
+        close(fd);
         return -1;
     }
-    return 0;
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        say("cannot rewind %s: %s\n", KO_PATH, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 int main(void) {
@@ -274,13 +325,9 @@ int main(void) {
         return 0;
     }
 
-    if (write_ko() != 0) {
-        /* A truncated image would only be refused by the loader anyway. */
-        return 1;
-    }
-    int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = write_ko();
     if (fd < 0) {
-        say("cannot open %s: %s\n", KO_PATH, strerror(errno));
+        /* A truncated image would only be refused by the loader anyway. */
         return 1;
     }
 

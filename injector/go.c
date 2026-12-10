@@ -98,7 +98,12 @@ static int read_input(const char *path, struct input *input)
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
         return -1;
     }
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (st.st_size <= 0) {
         fprintf(stderr, "%s: not a file with bytes\n", path);
         close(fd);
         return -1;
@@ -176,7 +181,14 @@ static int read_text(const char *path, char *buf, size_t n)
         if (step < 0 && errno == EINTR) {
             continue;
         }
-        if (step <= 0) {
+        if (step < 0) {
+            // A read error is not EOF: returning success with whatever
+            // partial bytes landed made describe() print an empty context
+            // instead of "?", and would have printed truncated meminfo.
+            close(fd);
+            return -1;
+        }
+        if (step == 0) {
             break;
         }
         done += step;
@@ -194,8 +206,14 @@ static void describe(char *out, size_t n)
     char ctx[128] = "?";
     char disabled[32] = "?";
 
-    read_text("/proc/self/attr/current", ctx, sizeof ctx);
-    read_text("/proc/sys/kernel/modules_disabled", disabled, sizeof disabled);
+    if (read_text("/proc/self/attr/current", ctx, sizeof ctx) != 0 ||
+        ctx[0] == '\0') {
+        strcpy(ctx, "?");
+    }
+    if (read_text("/proc/sys/kernel/modules_disabled", disabled,
+                  sizeof disabled) != 0 || disabled[0] == '\0') {
+        strcpy(disabled, "?");
+    }
     snprintf(out, n, "uid=%d euid=%d ctx=%s modules_disabled=%s",
              (int)getuid(), (int)geteuid(), ctx, disabled);
 }
@@ -217,14 +235,22 @@ static int write_text(const char *path, const char *text)
         if (step < 0 && errno == EINTR) {
             continue;
         }
-        if (step <= 0) {
+        if (step < 0) {
+            int error = errno;
+
+            close(fd);
+            return error ? -error : -EIO;
+        }
+        if (step == 0) {
             close(fd);
             return -EIO;
         }
         done += (size_t)step;
     }
     if (close(fd) != 0) {
-        return -EIO;
+        // Preserve the close errno: reclaim()/cpu_set_online print
+        // strerror(-status), so collapsing to EIO hid EPERM/EBUSY/EROFS.
+        return errno ? -errno : -EIO;
     }
     return 0;
 }
@@ -320,7 +346,12 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         (void)!write(pipefd[1], &v, sizeof v); \
         _exit(1); \
     } while (0)
-        fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        // O_NOFOLLOW: a pre-planted symlink at KO_PATH must not redirect
+        // the truncate/write onto its target. The fd stays open and is
+        // rewound for finit_module: reopening by pathname after close
+        // loaded whatever replaced the file in between.
+        fd = open(KO_PATH,
+                  O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd < 0) {
             VENDOR_FAIL(errno);
         }
@@ -331,7 +362,7 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         if (write_all(fd, image, image_len) != 0) {
             VENDOR_FAIL(errno);
         }
-        if (close(fd) != 0) {
+        if (lseek(fd, 0, SEEK_SET) < 0) {
             VENDOR_FAIL(errno);
         }
         // write_text loops EINTR/short writes; the single write() here made
@@ -339,10 +370,6 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         error = write_text("/proc/self/attr/current", CTX_VENDOR);
         if (error != 0) {
             VENDOR_FAIL(-error);
-        }
-        fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (fd < 0) {
-            VENDOR_FAIL(errno);
         }
         if (syscall(SYS_finit_module, fd, params, 0) != 0) {
             error = errno;
@@ -392,17 +419,18 @@ static int load_module(const void *image, size_t image_len, const char *params)
     // finit_module from this process: the parameter pointers are this mm's.
     // Only try it when the whole image landed in KO_PATH; a short write would
     // make the kernel load a stale or truncated module under this name.
-    fd = open(KO_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    // O_NOFOLLOW + O_RDWR: no symlink redirect onto a pre-planted target,
+    // and the same fd (rewound) feeds finit_module, so a pathname reopen
+    // cannot pick up a file swapped in after the write landed.
+    fd = open(KO_PATH,
+              O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd >= 0) {
-        int landed = write_all(fd, image, image_len) == 0;
+        int landed = write_all(fd, image, image_len) == 0 &&
+                     lseek(fd, 0, SEEK_SET) >= 0;
 
-        if (close(fd) != 0) {
-            landed = 0;
-        }
         if (!landed) {
+            close(fd);
             fd = -1;
-        } else {
-            fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         }
     }
     if (fd >= 0) {
@@ -584,7 +612,17 @@ static int offline_others(void)
             do {
                 got = read(fd, one, sizeof one - 1);
             } while (got < 0 && errno == EINTR);
-            if (got > 0 && one[0] == '0') {
+            if (got <= 0) {
+                // Error or EOF: the CPU's state is unknown. Writing 0 here
+                // and recording it as ours could power a CPU back on at
+                // restore that was never online. Refuse the sweep instead.
+                fprintf(stderr, "pa1qgo: cannot read %s: %s\n", path,
+                        got < 0 ? strerror(errno) : "empty");
+                close(fd);
+                online_restore();
+                return -1;
+            }
+            if (one[0] == '0') {
                 close(fd);
                 continue; /* already off; not ours to bring back */
             }
@@ -594,6 +632,26 @@ static int offline_others(void)
         if (status) {
             fprintf(stderr, "pa1qgo: cannot power off cpu%u: %s\n", cpu,
                     strerror(-status));
+            {
+                // The write may have landed and only close() failed: this
+                // CPU is then already off but not yet in the restore list,
+                // and leaving it off strands a core. Read it back.
+                int again = open(path, O_RDONLY | O_CLOEXEC);
+                char state[4] = {0};
+
+                if (again >= 0) {
+                    ssize_t got;
+
+                    do {
+                        got = read(again, state, sizeof state - 1);
+                    } while (got < 0 && errno == EINTR);
+                    if (got > 0 && state[0] == '0' &&
+                        offlined_count < PA1Q_MAX_CPU) {
+                        offlined_cpus[offlined_count++] = cpu;
+                    }
+                    close(again);
+                }
+            }
             online_restore();
             return -1;
         }
@@ -719,6 +777,10 @@ int main(int argc, char **argv)
     // The kernel's parameter parser splits the string on spaces only, so the
     // boot-args token is quoted when it holds any (params.h). A quote inside
     // cannot be escaped through that parser; a tab or newline would split too.
+    if (cmdline[0] == '\0') {
+        fprintf(stderr, "pa1qgo: --cmdline must not be empty\n");
+        return 2;
+    }
     if (strpbrk(cmdline, "\"'\t\n\v\f\r")) {
         fprintf(stderr, "pa1qgo: --cmdline must not contain quotes or whitespace other than space\n");
         return 2;

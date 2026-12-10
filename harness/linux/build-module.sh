@@ -16,6 +16,13 @@ root=$(cd "$here/../.." && pwd)
 out=${OUT:-"$here/out"}
 build=${KERNEL_BUILD:-"$out/kernel"}
 ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
+# Absolutize NDK_BIN: the -x guard evaluates in the caller's cwd, but the
+# PATH entry handed to injector/build.sh resolves under that script's cwd,
+# so a relative NDK_BIN passed the guard and vanished inside the build.
+case $ndk in
+/*) ;;
+*) ndk=$PWD/$ndk ;;
+esac
 scratch=$out/module
 
 [ -f "$build/Module.symvers" ] ||
@@ -26,14 +33,16 @@ scratch=$out/module
 
 # The scratch tree is wiped below, so the prepared kernel tree must not be
 # it (or inside it): KERNEL_BUILD=$OUT/module would delete the tree --
-# Module.symvers included -- before line 45 copies from it.
-if [ "$build" -ef "$scratch" ]; then
+# Module.symvers included -- before line 45 copies from it. Compare physical
+# canonical paths: KERNEL_BUILD may be relative (documented above) while
+# $scratch is absolute, and ./ or symlink spellings differ likewise; -ef
+# caught only the exact same inode at the top level, never a nested tree.
+mkdir -p "$out"
+build_abs=$(cd "$build" && pwd -P)
+scratch_abs=$(cd "$out" && pwd -P)/module
+case $build_abs/ in
+"$scratch_abs"/*)
     echo "build-module: KERNEL_BUILD $build is the scratch tree $scratch; refusing to delete the kernel tree" >&2
-    exit 1
-fi
-case $build/ in
-"$scratch"/*)
-    echo "build-module: KERNEL_BUILD $build is inside the scratch tree $scratch; refusing to delete the kernel tree" >&2
     exit 1
     ;;
 esac
@@ -62,6 +71,10 @@ fi
 PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
     "$scratch/injector/build.sh"
 
+[ -s "$scratch/injector/pa1q_handoff.ko" ] ||
+    { echo "build-module: build left no pa1q_handoff.ko" >&2; exit 1; }
+[ -s "$scratch/injector/pa1q_handoff.full.ko" ] ||
+    { echo "build-module: build left no pa1q_handoff.full.ko" >&2; exit 1; }
 cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko"
 cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko"
 bytes=$(wc -c < "$out/pa1q_handoff.ko")

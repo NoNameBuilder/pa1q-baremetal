@@ -24,11 +24,21 @@ case $out in
 esac
 jobs=${JOBS:-10}
 ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
+# Absolutize NDK_BIN too: the -x guard below runs in the caller's cwd, but
+# the exported PATH entry resolves under make -C's cwd (the build tree), so
+# a relative NDK_BIN passed the guard and vanished inside make, after the
+# old worktree was already deleted.
+case $ndk in
+/*) ;;
+*) ndk=$PWD/$ndk ;;
+esac
 build=$out/kernel
 
 [ -n "$src" ] || { echo "build-kernel: set PA1Q_KERNEL_SRC to the android15-6.6 tree" >&2; exit 1; }
 [ -d "$src" ] || { echo "build-kernel: missing $src" >&2; exit 1; }
-[ -f "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
+# -s, not -f: an empty .config passed existence, olddefconfig expanded it to
+# defaults, and the script reported success for a generic kernel.
+[ -s "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
 for tool in make git; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
 done
@@ -48,8 +58,11 @@ mkdir -p "$out"
 # would rm -rf a tracked subdirectory of the phone tree, and an unrelated
 # checkout sitting at the build path must never be deleted for being in the
 # way. OUT is absolutized above; canonicalize both sides before comparing.
-src_abs=$(cd "$src" && pwd)
-out_abs=$(cd "$out" && pwd)
+# Physical (pwd -P): a logical pwd keeps a symlinked spelling of $src, and
+# an OUT spelled through the real path then slips past the prefix check and
+# the plain-directory branch rm -rf's inside the source tree.
+src_abs=$(cd "$src" && pwd -P)
+out_abs=$(cd "$out" && pwd -P)
 build_abs=$out_abs/kernel
 case $build_abs/ in
 "$src_abs"/*)
@@ -61,7 +74,13 @@ if [ -e "$build/.git" ]; then
     # Only a worktree registered to $src may be removed, and by git itself:
     # no prune (it would clear unrelated stale registrations) and no rm -rf
     # fallback (it would delete somebody else's checkout).
-    if git -C "$src" worktree list --porcelain | grep -qx "worktree $build_abs"; then
+    # Capture the list first: in a pipeline only grep's status survives, so
+    # a failed git read fell through to the not-registered refusal, and the
+    # unanchored regex pattern could miss (or false-match) a build path
+    # holding regex metacharacters. -F makes the path literal.
+    worktrees=$(git -C "$src" worktree list --porcelain) ||
+        { echo "build-kernel: cannot list worktrees of $src" >&2; exit 1; }
+    if printf '%s\n' "$worktrees" | grep -qxF "worktree $build_abs"; then
         git -C "$src" worktree remove --force "$build" ||
             { echo "build-kernel: cannot remove the old worktree at $build" >&2; exit 1; }
     else
@@ -89,6 +108,8 @@ make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 # `modules` is not for the modules: it is what writes the complete
 # Module.symvers, including the built-in exports a module links against.
 make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
+[ -s "$build/arch/arm64/boot/Image" ] ||
+    { echo "build-kernel: make left no Image at $build/arch/arm64/boot/Image" >&2; exit 1; }
 cp "$build/arch/arm64/boot/Image" "$out/Image"
 
 bytes=$(wc -c < "$out/Image")
