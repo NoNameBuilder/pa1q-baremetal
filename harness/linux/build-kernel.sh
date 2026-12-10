@@ -62,6 +62,16 @@ if [ -n "$dirty" ]; then
     printf '%s\n' "$dirty" >&2
     exit 1
 fi
+# status --porcelain hides edits to files flagged --assume-unchanged
+# (shown lowercase by ls-files -v) or --skip-worktree (shown 'S'): on disk
+# they may differ from HEAD while git reports clean, and the worktree
+# below would silently build the HEAD copy. Refuse those too.
+hidden=$(git -C "$src" ls-files -v | grep -E '^[a-zS]' || true)
+if [ -n "$hidden" ]; then
+    echo "build-kernel: $src has assume-unchanged/skip-worktree tracked files; their edits would be silently excluded from the worktree build" >&2
+    printf '%s\n' "$hidden" >&2
+    exit 1
+fi
 
 # arm64 Image magic ("ARM\x64") at offset 56 (0x38), checked before and
 # after the copy: -s alone passed a 1-byte or truncated Image.
@@ -70,7 +80,6 @@ check_image() {
     [ "$magic" = "41524d64" ]
 }
 
-mkdir -p "$out"
 # The build tree is deleted and recreated below, so it must be provably ours
 # before anything removes it: a build path inside the source tree (OUT=$src)
 # would rm -rf a tracked subdirectory of the phone tree, and an unrelated
@@ -80,7 +89,16 @@ mkdir -p "$out"
 # an OUT spelled through the real path then slips past the prefix check and
 # the plain-directory branch rm -rf's inside the source tree.
 src_abs=$(cd "$src" && pwd -P)
-out_abs=$(cd "$out" && pwd -P)
+# Canonicalize $out without creating it: mkdir first would leave an empty
+# directory inside $src on exactly the refused runs below. Resolve the
+# nearest existing ancestor and re-append the missing suffix.
+out_existing=$out
+out_suffix=
+while [ ! -d "$out_existing" ]; do
+    out_suffix=/$(basename "$out_existing")$out_suffix
+    out_existing=$(dirname "$out_existing")
+done
+out_abs=$(cd "$out_existing" && pwd -P)$out_suffix
 build_abs=$out_abs/kernel
 case $build_abs/ in
 "$src_abs"/*)
@@ -88,6 +106,7 @@ case $build_abs/ in
     exit 1
     ;;
 esac
+mkdir -p "$out"
 if [ -e "$build/.git" ]; then
     # Only a worktree registered to $src may be removed, and by git itself:
     # no prune (it would clear unrelated stale registrations) and no rm -rf
@@ -116,13 +135,14 @@ elif [ -e "$build" ]; then
         echo "build-kernel: $build exists and is neither an empty directory nor a worktree of $src; refusing to delete it" >&2
         exit 1
     fi
-    rmdir "$build"
+    # An empty plain directory is left in place: worktree add accepts it.
+    :
 fi
 # Invalidate the previous Image only after every refusal above: a failed
 # build must not leave a stale artifact the gate can still pass on, but
 # a refused run must not delete the previous Image either.
 rm -f "$out/Image"
-git -C "$src" worktree add --detach "$build" HEAD
+git -C "$src" worktree add "$build" HEAD
 cp "$src/.config" "$build/.config"
 
 # The phone config enables GKI module signing and trims unused ksymtab entries
@@ -148,7 +168,7 @@ src_bytes=$(wc -c < "$build/arch/arm64/boot/Image")
 [ "$src_bytes" -ge 1048576 ] ||
     { echo "build-kernel: $build/arch/arm64/boot/Image is only $src_bytes bytes; refusing a truncated Image" >&2; exit 1; }
 cp "$build/arch/arm64/boot/Image" "$out/Image"
-if ! [ -s "$out/Image" ] || ! check_image "$out/Image"; then
+if ! check_image "$out/Image"; then
     echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2
     rm -f "$out/Image"
     exit 1
