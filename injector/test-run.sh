@@ -457,6 +457,45 @@ else
     echo "run-test: pass: sub-baseline frame refused"
 fi
 
+# Geometry the digit bound lets through but the module itself refuses
+# (BAD_GEOMETRY after push+baseline, depth refused by pa1qgo on the phone)
+# must refuse here instead, each on its own named bound.
+for geom in 'W=20000 FB_ROW=4352 H=1470|exceed the module maxima' \
+            'W=1088 FB_ROW=4000 H=1470|smaller than W*4' \
+            'W=1088 FB_ROW=4354 H=1470|not a whole number of pixels' \
+            'DEPTH=16|DEPTH must be 32'; do
+    want=${geom##*|}
+    env CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+        MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+        WAIT=3 FB=0xa1500000 W=1088 H=1470 FB_ROW=4352 ${geom%|*} \
+        "$here/run.sh" --plan >"$work/geom2.log" 2>&1 || geom2_rc=$?
+    geom2_rc=${geom2_rc:-0}
+    if [ "$geom2_rc" -ne 2 ] || ! grep -qF "$want" "$work/geom2.log"; then
+        echo "run-test: FAIL: $geom gave rc=$geom2_rc (want 2 with '$want')" >&2
+        sed -n '1,5p' "$work/geom2.log" >&2
+        fail=1
+    else
+        echo "run-test: pass: $geom refused"
+    fi
+    geom2_rc=0
+done
+
+# A missing board package must refuse, not invent a bare -v jump behind a
+# warning: CMDLINE=-v is the deliberate spelling of that experiment.
+board_rc=0
+PA1Q_DEVICE="$work/no-such-device" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 FB=0xa1500000 \
+    "$here/run.sh" --plan >"$work/board.log" 2>&1 || board_rc=$?
+if [ "$board_rc" -ne 1 ] || ! grep -qF "no board package" "$work/board.log"; then
+    echo "run-test: FAIL: a missing board package gave rc=$board_rc (want 1 with the board refusal)" >&2
+    sed -n '1,5p' "$work/board.log" >&2
+    fail=1
+else
+    echo "run-test: pass: missing board package refused (no invented -v)"
+fi
+
 # Bare-hex FB must reach the loader as 0x hex: strtoul base 0 stops at the
 # leading letter, and fetch.sh reads the same spelling as hex, so without
 # normalization the two consumers name different addresses.

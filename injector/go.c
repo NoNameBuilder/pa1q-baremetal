@@ -45,6 +45,49 @@
 
 #define MOD_NAME "pa1q_handoff"
 #define KO_PATH "/data/local/tmp/pa1q_handoff.ko"
+
+// Closes the writer fd and reopens KO_PATH read-only for finit_module.
+// kernel_read_file() deny_write_access()s the inode, so finit_module on a
+// still-open O_RDWR fd fails ETXTBSY (proven in harness/linux boot logs);
+// the same fd cannot be finit'ed. The reopen is pinned by fstat: dev+ino
+// must match the file just written and size must be want_len, so a path
+// swapped for a different file in between is refused, not loaded.
+// ponytail: an in-place rewrite of the same inode in the close/reopen gap
+// is not excluded; the file is loader-owned 0644, upgrade only if the
+// directory gains other writers. Takes ownership of wfd (closed always).
+static int ko_read_fd(int wfd, size_t want_len)
+{
+    struct stat before, after;
+    int error = 0;
+
+    if (fstat(wfd, &before) != 0) {
+        error = errno;
+    }
+    if (close(wfd) != 0 && !error) {
+        error = errno;
+    }
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return -1;
+    }
+    error = EIO;
+    if (fstat(fd, &after) == 0 &&
+        after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
+        after.st_size == (off_t)want_len) {
+        return fd;
+    }
+    if (fstat(fd, &after) != 0) {
+        error = errno;
+    }
+    close(fd);
+    errno = error;
+    return -1;
+    return fd;
+}
 #define CTX_VENDOR "u:r:vendor_modprobe:s0"
 
 struct input {
@@ -347,9 +390,9 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         _exit(1); \
     } while (0)
         // O_NOFOLLOW: a pre-planted symlink at KO_PATH must not redirect
-        // the truncate/write onto its target. The fd stays open and is
-        // rewound for finit_module: reopening by pathname after close
-        // loaded whatever replaced the file in between.
+        // the truncate/write onto its target. finit_module needs a
+        // read-only fd (deny_write_access), so ko_read_fd closes the
+        // writer and reopens pinned by dev+ino+size.
         fd = open(KO_PATH,
                   O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd < 0) {
@@ -362,7 +405,8 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         if (write_all(fd, image, image_len) != 0) {
             VENDOR_FAIL(errno);
         }
-        if (lseek(fd, 0, SEEK_SET) < 0) {
+        fd = ko_read_fd(fd, image_len);
+        if (fd < 0) {
             VENDOR_FAIL(errno);
         }
         // write_text loops EINTR/short writes; the single write() here made
@@ -419,18 +463,16 @@ static int load_module(const void *image, size_t image_len, const char *params)
     // finit_module from this process: the parameter pointers are this mm's.
     // Only try it when the whole image landed in KO_PATH; a short write would
     // make the kernel load a stale or truncated module under this name.
-    // O_NOFOLLOW + O_RDWR: no symlink redirect onto a pre-planted target,
-    // and the same fd (rewound) feeds finit_module, so a pathname reopen
-    // cannot pick up a file swapped in after the write landed.
+    // O_NOFOLLOW on both opens: no symlink redirect onto a pre-planted
+    // target, and ko_read_fd pins the reopen to the written inode.
     fd = open(KO_PATH,
               O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd >= 0) {
-        int landed = write_all(fd, image, image_len) == 0 &&
-                     lseek(fd, 0, SEEK_SET) >= 0;
-
-        if (!landed) {
+        if (write_all(fd, image, image_len) != 0) {
             close(fd);
             fd = -1;
+        } else {
+            fd = ko_read_fd(fd, image_len);
         }
     }
     if (fd >= 0) {

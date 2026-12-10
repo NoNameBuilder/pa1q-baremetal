@@ -39,7 +39,9 @@
 #   CMDLINE                                boot-args handed to XNU; default is
 #                       the board package's [payload] kernel_args (serial=0,
 #                       cpus=8, sheng-smp, offline-legacy-*), because a run
-#                       with only -v is not the kernel the board was built for
+#                       with only -v is not the kernel the board was built for.
+#                       A missing board package refuses; pass CMDLINE=-v
+#                       deliberately for exactly that experiment
 #   PA1Q_DEVICE         the board package (default ~/pa1q-kernel-build/device)
 #   KLN                                    unexported symbol addresses to pass
 #                       verbatim, e.g. "--kln-idmap 0x.. \
@@ -150,6 +152,15 @@ if [ -z "${LOADER:-}" ]; then
         "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
         "$here"/go.c "$here"/params.h "$here"/go_img.h "$here"/build.sh "$module"
 fi
+# The default kernel is the same kind of build product (kernel/build.sh ->
+# out/kernel/pa1q-kernel.macho, then prepare.py fixes it in place), so it
+# gets the same stale refusal the module and loader get. A caller-named
+# KERNEL= is theirs to keep fresh.
+if [ -z "${KERNEL:-}" ]; then
+    check_fresh "$kernel" \
+        "$root/kernel/build.sh" \
+        "$root/kernel/build.sh" "$root/kernel/prepare.py"
+fi
 
 # The panic mailbox is the phone's ramoops region: AP-owned reserved RAM
 # firmware allocates from alloc-ranges at boot, so its address exists only
@@ -214,9 +225,13 @@ else
         [ -n "$cmdline" ] ||
             { echo "run: $board_toml has no kernel_args" >&2; exit 1; }
     else
-        cmdline=-v
-        echo "run: no board package at $board_toml; CMDLINE defaults to '-v'" >&2
-        echo "run: pass CMDLINE or set PA1Q_DEVICE for the board's own boot args" >&2
+        # No board package, no invented boot args: a bare -v jump is not
+        # the kernel the board was built for (serial hunt, no SMP, no
+        # mobile-display set), and it used to leave here behind a warning
+        # nobody reads at jump time. CMDLINE=-v remains the deliberate
+        # way to ask for exactly that.
+        echo "run: no board package at $board_toml (or $args_tool not executable); set PA1Q_DEVICE, or pass CMDLINE deliberately" >&2
+        exit 1
     fi
 fi
 wait=${WAIT:-150}
@@ -401,6 +416,42 @@ if [ "$headless" != 1 ]; then
     if [ "$watch" != 1 ] && [ $((height * fb_row)) -lt 32768 ]; then
         echo "run: H*FB_ROW is smaller than the 32768-byte baseline: H=$height FB_ROW=$fb_row" >&2
         exit 2
+    fi
+    # The digit bound above is looser than the module's own maxima: a
+    # five-digit value can still exceed them, and the module then refuses
+    # BAD_GEOMETRY only after the push and the baseline peek. Same for a
+    # pitch shorter than W*4 or not a whole number of pixels, a frame over
+    # the module's byte cap, and any depth but the 32 the renderer writes
+    # (pa1qgo refuses it on the phone, after the push). Refuse here, where
+    # the geometry is still a choice.
+    if [ "$width" -gt 16384 ] || [ "$height" -gt 16384 ] || [ "$fb_row" -gt 65536 ]; then
+        echo "run: W, H and FB_ROW exceed the module maxima (16384, 16384, 65536): W=$width H=$height FB_ROW=$fb_row" >&2
+        exit 2
+    fi
+    if [ "$fb_row" -lt $((width * 4)) ]; then
+        echo "run: FB_ROW $fb_row is smaller than W*4 $((width * 4))" >&2
+        exit 2
+    fi
+    if [ $((fb_row % 4)) -ne 0 ]; then
+        echo "run: FB_ROW $fb_row is not a whole number of pixels" >&2
+        exit 2
+    fi
+    if [ $((height * fb_row)) -gt 268435456 ]; then
+        echo "run: H*FB_ROW exceeds the module's 256 MiB frame cap: H=$height FB_ROW=$fb_row" >&2
+        exit 2
+    fi
+    if [ "$depth" != 32 ]; then
+        echo "run: DEPTH must be 32 (the renderer writes 32-bit pixels): $depth" >&2
+        exit 2
+    fi
+    # BootProgress (XNU's early console) refuses geometry outside its own
+    # limits and paints nothing there, while the module only warns and
+    # jumps: a painted readback would then report "XNU never painted" for
+    # a console that was never allowed to. Warn before the jump, by name;
+    # a deliberate experiment can still proceed.
+    if [ "$width" -gt 8192 ] || [ "$height" -gt 8192 ] || [ "$fb_row" -gt 32768 ] ||
+       [ $((height * fb_row)) -gt 67108864 ] || [ "$width" -lt 18 ] || [ "$height" -lt 294 ]; then
+        echo "run: warning: fb ${width}x${height} pitch $fb_row is outside the BootProgress limits; early text and the panic screen will not paint" >&2
     fi
 fi
 

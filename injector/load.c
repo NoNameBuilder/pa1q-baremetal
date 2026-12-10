@@ -261,14 +261,18 @@ static int try_exec_insmod(void) {
     return EIO;
 }
 
-/* Writes the embedded image and returns the still-open fd rewound for
- * finit_module, or -1. O_NOFOLLOW refuses a pre-planted symlink at KO_PATH
- * instead of truncating its target, and handing back the same fd (rather
- * than reopening by pathname) loads the bytes just written even if the
- * path is replaced afterwards. */
+/* Writes the embedded image and returns a read-only fd for finit_module,
+ * or -1. O_NOFOLLOW refuses a pre-planted symlink at KO_PATH instead of
+ * truncating its target. finit_module on the still-open writer fd fails
+ * ETXTBSY (kernel_read_file deny_write_access), so the writer is closed
+ * and KO_PATH reopened O_RDONLY, pinned by an fstat dev+ino+size match
+ * against the file just written: a path swapped for another file in
+ * between is refused, not loaded. ponytail: an in-place rewrite of the
+ * same loader-owned inode in the gap is not excluded. */
 static int write_ko(void) {
     int fd = open(KO_PATH,
                   O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    struct stat before, after;
     size_t done = 0;
 
     if (fd < 0) {
@@ -285,14 +289,19 @@ static int write_ko(void) {
         }
         done += (size_t)w;
     }
-    if (fchmod(fd, 0644) != 0) {
-        say("cannot chmod %s: %s\n", KO_PATH, strerror(errno));
+    if (fchmod(fd, 0644) != 0 || fstat(fd, &before) != 0) {
+        say("cannot prepare %s: %s\n", KO_PATH, strerror(errno));
         close(fd);
         return -1;
     }
-    if (lseek(fd, 0, SEEK_SET) < 0) {
-        say("cannot rewind %s: %s\n", KO_PATH, strerror(errno));
-        close(fd);
+    close(fd);
+    fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0 || fstat(fd, &after) != 0 ||
+        after.st_dev != before.st_dev || after.st_ino != before.st_ino ||
+        after.st_size != (off_t)ko_img_len) {
+        say("cannot reopen %s read-only as written: %s\n",
+            KO_PATH, strerror(errno));
+        if (fd >= 0) close(fd);
         return -1;
     }
     return fd;

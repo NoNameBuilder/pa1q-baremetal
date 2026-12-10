@@ -32,13 +32,18 @@
 #          default out/kernel/pa1q-kernel.macho; defaults to the built kernel
 #          + module; PA1Q_LINUX_IMAGE selects the phone image + shipped
 #          module; skipped otherwise, except an explicit PA1Q_LINUX_IMAGE or
-#          PA1Q_MODULE naming no file fails by name)
+#          PA1Q_MODULE naming no file -- or naming one whose run's other
+#          prerequisites are missing -- fails by name)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 
 # The built payload is the default subject of the real-kernel checks and of the
 # QEMU load test, so they run without setting PA1Q_KERNEL by hand.
+# Remember whether it was explicit first: an explicit PA1Q_KERNEL whose
+# gates then skip for missing tools is a failed run, not a documented skip.
+kernel_explicit=0
+[ -n "${PA1Q_KERNEL:-}" ] && kernel_explicit=1
 if [ -z "${PA1Q_KERNEL:-}" ] && [ -f "$here/out/kernel/pa1q-kernel.macho" ]; then
     PA1Q_KERNEL=$here/out/kernel/pa1q-kernel.macho
     export PA1Q_KERNEL
@@ -154,6 +159,11 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
     else
         echo "qemu-boot: skipped (needs injector/stub.bin, built by injector/build.sh)"
     fi
+elif [ "$kernel_explicit" = 1 ]; then
+    # PA1Q_KERNEL was named, so the run was asked for; missing tools are a
+    # failure by name, not the documented default skip.
+    echo "qemu-load: FAIL: PA1Q_KERNEL=$PA1Q_KERNEL named but qemu-system-aarch64, a host cc, aarch64-linux-gnu-gcc/ld or python3 is missing" >&2
+    fail=1
 else
     echo "qemu-load: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, a host cc, aarch64-linux-gnu-gcc/ld and python3)"
     echo "qemu-boot: skipped (needs PA1Q_KERNEL, qemu-system-aarch64, a host cc, aarch64-linux-gnu-gcc/ld, python3 and injector/stub.bin)"
@@ -219,6 +229,13 @@ elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ ! -f "$linux_module" ]; then
     fail=1
 elif [ -n "${PA1Q_MODULE:-}" ] && [ ! -f "$linux_module" ]; then
     echo "linux-boot: PA1Q_MODULE=$linux_module is not a file" >&2
+    fail=1
+elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] || [ -n "${PA1Q_MODULE:-}" ]; then
+    # Explicitly configured and the named files exist, so the gate above
+    # skipped only on a missing conjunct (PA1Q_KERNEL or a tool). That is
+    # a failed run by name, not the documented default skip: an explicit
+    # image/module must never print all: pass without running.
+    echo "linux-boot: FAIL: PA1Q_LINUX_IMAGE/PA1Q_MODULE configured but PA1Q_KERNEL, qemu-system-aarch64, aarch64-linux-gnu-gcc, a host cc, python3, cpio, gzip, xxd or timeout is missing" >&2
     fail=1
 else
     echo "linux-boot: skipped (needs PA1Q_KERNEL, run harness/linux/build-kernel.sh"
