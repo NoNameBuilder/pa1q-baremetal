@@ -25,8 +25,10 @@
 # harness/qemu/boot.sh  the real kernel through the real stub, to BSD autoconf
 #          (same switches; needs python3 too)
 # harness/linux/run.sh  the phone's Linux kernel, running the real module's dry
-#          run (defaults to the built kernel + module; PA1Q_LINUX_IMAGE
-#          selects the phone image + shipped module; skipped otherwise)
+#          run (needs PA1Q_KERNEL for the XNU image run.sh stages, or the
+#          default out/kernel/pa1q-kernel.macho; defaults to the built kernel
+#          + module; PA1Q_LINUX_IMAGE selects the phone image + shipped
+#          module; skipped otherwise)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
