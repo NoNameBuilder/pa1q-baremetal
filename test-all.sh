@@ -124,6 +124,7 @@ fi
 if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "${CROSS_CC:-aarch64-linux-gnu-gcc}" >/dev/null 2>&1 &&
+   command -v "${CC:-cc}" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 &&
    command -v cpio >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 &&
    command -v xxd >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     "$here/harness/linux/run.sh" || fail=1
@@ -171,8 +172,8 @@ elif [ -n "${PA1Q_MODULE:-}" ] && [ ! -f "$linux_module" ]; then
 else
     echo "linux-boot: skipped (needs PA1Q_KERNEL, run harness/linux/build-kernel.sh"
     echo "             and build-module.sh, or set PA1Q_LINUX_IMAGE; needs"
-    echo "             qemu-system-aarch64, aarch64-linux-gnu-gcc, cpio, gzip, xxd"
-    echo "             and timeout)"
+    echo "             qemu-system-aarch64, aarch64-linux-gnu-gcc, a host cc,"
+    echo "             python3, cpio, gzip, xxd and timeout)"
 fi
 
 if [ "$fail" -ne 0 ]; then
