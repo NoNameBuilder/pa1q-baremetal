@@ -147,14 +147,14 @@ int main(void) {
     CHECK(all <= PA1Q_MAX_EXCLUDE, "the live tree fits the exclusion table");
     CHECK(need == 0x1400000ull, "the measured layout claims ten pageblocks");
     CHECK(has_bank(0xe2c60000ull, 0xf37ff000ull),
-          "the live map still has the 280 MiB bank");
+          "the live map still has the e2c60000 bank");
     CHECK(has_bank(0xf3800000ull, 0xff800000ull),
           "the live map still has the 192 MiB bank");
 
     // The bank the dry run used. Every firmware child in it is outside the
     // aligned span, so the whole 264 MiB hole is available.
     count = gaps_for(0xe2c60000ull, 0xf37ff000ull, all, gaps);
-    CHECK(count == 1, "the 280 MiB bank is one hole after the exclusions");
+    CHECK(count == 1, "the e2c60000 bank is one hole after the exclusions");
     CHECK(gaps[0].start == 0xe2e00000ull && gaps[0].end == 0xf3600000ull,
           "the hole is e2e00000..f3600000");
     hole_low = gaps[0].start;
