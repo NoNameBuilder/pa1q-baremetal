@@ -243,65 +243,34 @@ def main():
 
         # Refusals.
         static_if, _ = build(with_static_if=True)
-        static_path = os.path.join(tmp, 'static-if.macho')
-        open(static_path, 'wb').write(static_if)
-        result = run(static_path)
-        expect(result.returncode != 0 and 'static_if' in result.stderr,
-               'prepare must refuse an image with static_if text patches', result)
-        expect_unchanged(static_path, static_if, result, 'static-if image')
+        expect_refusal(tmp, 'static-if.macho', static_if, 'static_if')
 
         collection, _ = build(kind=12)
-        collection_path = os.path.join(tmp, 'collection')
-        open(collection_path, 'wb').write(collection)
-        result = run(collection_path)
-        expect(result.returncode != 0 and 'kernel collection' in result.stderr,
-               'prepare must refuse a kernel collection', result)
-        expect_unchanged(collection_path, collection, result, 'kernel collection')
+        expect_refusal(tmp, 'collection', collection, 'kernel collection')
 
         member, _ = build()
         member = bytearray(member)
         struct.pack_into('<I', member, 24, 0x200001 | 0x80000000)
-        member_path = os.path.join(tmp, 'member.macho')
-        open(member_path, 'wb').write(member)
-        result = run(member_path)
-        expect(result.returncode != 0 and 'kernelcache member' in result.stderr,
-               'prepare must refuse a kernelcache member', result)
-        expect_unchanged(member_path, member, result, 'kernelcache member')
+        expect_refusal(tmp, 'member.macho', member, 'kernelcache member')
 
         # A view whose flags were not parsed (the fallback changed shape).
         broken = bytearray(image)
         struct.pack_into('<I', broken, 0x400 + TEXT_SIZE + 32 + 40, KT_DATA_ONLY)
-        broken_path = os.path.join(tmp, 'broken.macho')
-        open(broken_path, 'wb').write(broken)
-        result = run(broken_path)
-        expect(result.returncode != 0 and 'not a parsed kalloc_type_view' in result.stderr,
-               'prepare must refuse an unparsed view', result)
-        expect_unchanged(broken_path, broken, result, 'broken-view image')
+        expect_refusal(tmp, 'broken.macho', broken, 'not a parsed kalloc_type_view')
 
         # A truncated image: the symtab walk runs past the buffer and the
         # struct.error is reported as a malformed Mach-O, not a traceback.
-        truncated_path = os.path.join(tmp, 'truncated.macho')
-        open(truncated_path, 'wb').write(image[:0x1000])
-        result = run(truncated_path)
         # The symtab bounds check names this refusal; asserting only the
         # shared prefix would pass with that check deleted and a later
         # struct.error caught instead.
-        expect(result.returncode != 0
-               and 'symbol table runs past the file' in result.stderr
-               and 'Traceback' not in result.stderr,
-               'prepare must refuse a truncated image at the symtab bounds', result)
-        expect_unchanged(truncated_path, image[:0x1000], result, 'truncated image')
+        expect_refusal(tmp, 'truncated.macho', image[:0x1000],
+                       'symbol table runs past the file')
 
         # A zero-length load command never advances the parser walk.
         zerolen = bytearray(image)
         struct.pack_into('<I', zerolen, 36, 0)
-        zerolen_path = os.path.join(tmp, 'zerolen.macho')
-        open(zerolen_path, 'wb').write(zerolen)
-        result = run(zerolen_path)
-        expect(result.returncode != 0 and 'has length 0, past sizeofcmds' in result.stderr
-               and 'Traceback' not in result.stderr,
-               'prepare must refuse a zero-length load command cleanly', result)
-        expect_unchanged(zerolen_path, zerolen, result, 'zero-length-command image')
+        expect_refusal(tmp, 'zerolen.macho', zerolen,
+                       'has length 0, past sizeofcmds')
 
         # --output prepares the copy and leaves the input byte-identical;
         # the sidecar report lands next to the output, not the input.
@@ -341,24 +310,15 @@ def main():
         # Only one of two views carries a symbol: the inferred stride would
         # double and skip the second view. Refuse on the skipped view shape.
         sparse, _ = build(drop_view=True)
-        sparse_path = os.path.join(tmp, 'sparse.macho')
-        open(sparse_path, 'wb').write(sparse)
-        result = run(sparse_path)
-        expect(result.returncode != 0 and 'symbol coverage is incomplete' in result.stderr,
-               'prepare must refuse a stride inferred from sparse symbols', result)
-        expect_unchanged(sparse_path, sparse, result, 'sparse-symbol image')
+        expect_refusal(tmp, 'sparse.macho', sparse,
+                       'symbol coverage is incomplete')
 
         # LC_SEGMENT_64 claiming two sections in a header-only command: the
         # old walk read phantom sections out of the next command's bytes.
         shortcmd = bytearray(image)
         struct.pack_into('<I', shortcmd, 36, 72)
-        shortcmd_path = os.path.join(tmp, 'shortcmd.macho')
-        open(shortcmd_path, 'wb').write(shortcmd)
-        result = run(shortcmd_path)
-        expect(result.returncode != 0
-               and 'claims 2 sections in 72 bytes' in result.stderr,
-               'prepare must refuse a segment command too short for its sections', result)
-        expect_unchanged(shortcmd_path, shortcmd, result, 'short-segment image')
+        expect_refusal(tmp, 'shortcmd.macho', shortcmd,
+                       'claims 2 sections in 72 bytes')
 
         # A second __text in __TEXT: the dict key must not quietly keep the
         # last extent.
@@ -366,12 +326,7 @@ def main():
         at = dup.find(b'__fips_hmacs\0\0\0\0')
         expect(at > 0, 'fixture carries the __fips_hmacs section name', result)
         dup[at:at + 16] = b'__text' + b'\0' * 10
-        dup_path = os.path.join(tmp, 'dup.macho')
-        open(dup_path, 'wb').write(dup)
-        result = run(dup_path)
-        expect(result.returncode != 0 and 'duplicate section' in result.stderr,
-               'prepare must refuse a duplicate section', result)
-        expect_unchanged(dup_path, dup, result, 'duplicate-section image')
+        expect_refusal(tmp, 'dup.macho', dup, 'duplicate section')
 
         # String table shrunk under the symbols: names past its end are
         # malformed, not whatever bytes follow the table in the file. The
@@ -379,23 +334,13 @@ def main():
         # 32-byte header); strsize is the fourth field.
         badstr = bytearray(image)
         struct.pack_into('<I', badstr, 496 + 8 + 12, 1)
-        badstr_path = os.path.join(tmp, 'badstr.macho')
-        open(badstr_path, 'wb').write(badstr)
-        result = run(badstr_path)
-        expect(result.returncode != 0 and 'string table' in result.stderr,
-               'prepare must refuse symbol names past the string table', result)
-        expect_unchanged(badstr_path, badstr, result, 'bad-string-table image')
+        expect_refusal(tmp, 'badstr.macho', badstr, 'string table')
 
         # No symbols at all: a stripped image cannot prove the seal is not
         # needed, so it must not exit 0 past the placeholder HMAC.
         nosym = bytearray(image)
         struct.pack_into('<I', nosym, 496 + 8 + 4, 0)
-        nosym_path = os.path.join(tmp, 'nosym.macho')
-        open(nosym_path, 'wb').write(nosym)
-        result = run(nosym_path)
-        expect(result.returncode != 0 and 'no symbol table' in result.stderr,
-               'prepare must refuse a stripped image', result)
-        expect_unchanged(nosym_path, nosym, result, 'stripped image')
+        expect_refusal(tmp, 'nosym.macho', nosym, 'no symbol table')
 
         # __fips_hmacs starting 16 bytes before __text overlaps the hashed
         # range even though its start is outside it. Addr moves with the
@@ -403,23 +348,13 @@ def main():
         overlap = bytearray(image)
         struct.pack_into('<Q', overlap, 216, TEXT_VA - 16)
         struct.pack_into('<I', overlap, 232, 0x400 - 16)
-        overlap_path = os.path.join(tmp, 'overlap.macho')
-        open(overlap_path, 'wb').write(overlap)
-        result = run(overlap_path)
-        expect(result.returncode != 0 and 'overlaps the hashed text' in result.stderr
-               and bytes(overlap) == open(overlap_path, 'rb').read(),
-               'prepare must refuse a partially overlapping HMAC field', result)
+        expect_refusal(tmp, 'overlap.macho', overlap, 'overlaps the hashed text')
 
         # __fips_hmacs fileoff inside the file but outside __TEXT's file
         # range: the digest would land on bytes the VA never maps.
         outside = bytearray(image)
         struct.pack_into('<I', outside, 232, 0x2500)
-        outside_path = os.path.join(tmp, 'outside.macho')
-        open(outside_path, 'wb').write(outside)
-        result = run(outside_path)
-        expect(result.returncode != 0 and 'outside its segment' in result.stderr
-               and bytes(outside) == open(outside_path, 'rb').read(),
-               'prepare must refuse a section outside its segment', result)
+        expect_refusal(tmp, 'outside.macho', outside, 'outside its segment')
 
         # __kalloc_var claiming the __kalloc_type bytes: clearing/checking
         # the same flag words twice must not pass as two sections. The var
@@ -429,23 +364,13 @@ def main():
         koverlap = bytearray(image)
         struct.pack_into('<I', koverlap, 464, data_off)
         struct.pack_into('<Q', koverlap, 448, DATA_VA)
-        koverlap_path = os.path.join(tmp, 'koverlap.macho')
-        open(koverlap_path, 'wb').write(koverlap)
-        result = run(koverlap_path)
-        expect(result.returncode != 0 and 'overlaps __kalloc_type' in result.stderr
-               and bytes(koverlap) == open(koverlap_path, 'rb').read(),
-               'prepare must refuse overlapping kalloc sections', result)
+        expect_refusal(tmp, 'koverlap.macho', koverlap, 'overlaps __kalloc_type')
 
         # sizeofcmds shrunk to 0: commands past the declared area are not
         # genuine, however well-formed they look.
         badsize = bytearray(image)
         struct.pack_into('<I', badsize, 20, 0)
-        badsize_path = os.path.join(tmp, 'badsize.macho')
-        open(badsize_path, 'wb').write(badsize)
-        result = run(badsize_path)
-        expect(result.returncode != 0 and 'past sizeofcmds 0' in result.stderr,
-               'prepare must refuse commands past sizeofcmds', result)
-        expect_unchanged(badsize_path, badsize, result, 'bad-sizeofcmds image')
+        expect_refusal(tmp, 'badsize.macho', badsize, 'past sizeofcmds 0')
 
         # sizeofcmds shrunk to exclude only the last command: the per-command
         # bound (not the final end check) is what refuses it, and the text
@@ -456,12 +381,7 @@ def main():
 
         # A second LC_SYMTAB must not silently replace the first table.
         dupsym, _ = build(dup_symtab=True)
-        dupsym_path = os.path.join(tmp, 'dupsym.macho')
-        open(dupsym_path, 'wb').write(dupsym)
-        result = run(dupsym_path)
-        expect(result.returncode != 0 and 'duplicate LC_SYMTAB' in result.stderr,
-               'prepare must refuse a duplicate LC_SYMTAB', result)
-        expect_unchanged(dupsym_path, dupsym, result, 'duplicate-symtab image')
+        expect_refusal(tmp, 'dupsym.macho', dupsym, 'duplicate LC_SYMTAB')
 
         # Header-kind refusals, each with its own message. Field offsets in
         # this fixture: magic 0, filetype 12, first cmdlen 36, __text addr
@@ -573,7 +493,8 @@ def main():
         zinconc = bytearray(image)
         struct.pack_into('<I', zinconc, 248, 0x1)
         struct.pack_into('<I', zinconc, 232, 0x2500)
-        expect_refusal(tmp, 'z-incongruent.macho', zinconc, 'incongruent')
+        expect_refusal(tmp, 'z-incongruent.macho', zinconc,
+                       'addr/file offsets disagree')
 
         # A congruent zerofill seal field in the segment's zero-fill tail
         # (segment filesize shrunk to the field's fileoff): the loader
@@ -586,10 +507,17 @@ def main():
                        'outside its segment file range')
 
         # A regular seal field inside its segment but off its VA offset:
-        # incongruent (fileoff 0x2410 vs addr offset 0x2400).
+        # incongruent (fileoff 0x2410 vs addr offset 0x2400). The segment
+        # filesize is widened first: at the fixture's 0x2420 the parse-time
+        # containment refuses before congruence is ever reached, and the
+        # old needle 'incongruent' still passed because it matched the
+        # fixture's own filename in the error path. Needle on the
+        # congruence message itself instead.
         incongruent = bytearray(image)
+        struct.pack_into('<Q', incongruent, 80, 0x3000)
         struct.pack_into('<I', incongruent, 232, 0x2410)
-        expect_refusal(tmp, 'incongruent.macho', incongruent, 'incongruent')
+        expect_refusal(tmp, 'incongruent.macho', incongruent,
+                       'addr/file offsets disagree')
 
         # A congruent seal field relocated onto the Mach-O header: the
         # digest would overwrite the magic and load commands.
