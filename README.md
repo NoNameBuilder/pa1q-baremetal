@@ -132,7 +132,7 @@ stepping down past a short exclude list. XNU's bootstrap block mapping needs `ph
 real tree through the same code, with the Sun map from the firmware (DRAM `0x80000000` to 14 GiB) and its
 reserved regions — gunyah, the modem, the DSP, ramdump, TZ, the trust-UI VM and the LLCC — as the
 exclusions. For the current kernel it chooses `0x370000000`, kernel physical base `0x370004000`, entry
-`0x37043d488`, `boot_args` `0x37130c000`, tree `0x37130d000`, no trust cache (the staged tree names none
+`0x37044d488`, `boot_args` `0x37135c000`, tree `0x37135d000`, no trust cache (the staged tree names none
 until there is a real one).
 
 ## The framebuffer
