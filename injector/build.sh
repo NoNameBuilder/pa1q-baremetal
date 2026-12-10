@@ -65,10 +65,10 @@ done
 
 "$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"
 "$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/go_img.h"
-"$cc" -Os -s -o "$here/pa1qload" "$here/load.c"
-"$cc" -static -Os -s -o "$here/pa1qload-static" "$here/load.c"
-"$cc" -Os -s -o "$here/pa1qgo" "$here/go.c"
-"$cc" -static -Os -s -o "$here/pa1qgo-static" "$here/go.c"
+"$cc" -Os -Wall -Wextra -Werror -s -o "$here/pa1qload" "$here/load.c"
+"$cc" -static -Os -Wall -Wextra -Werror -s -o "$here/pa1qload-static" "$here/load.c"
+"$cc" -Os -Wall -Wextra -Werror -s -o "$here/pa1qgo" "$here/go.c"
+"$cc" -static -Os -Wall -Wextra -Werror -s -o "$here/pa1qgo-static" "$here/go.c"
 
 echo "injector: $here/pa1q_el1.ko"
 echo "injector: $here/pa1q_handoff.ko ($(wc -c < "$here/stub.bin") bytes of stub)"
