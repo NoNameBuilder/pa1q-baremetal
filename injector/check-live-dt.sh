@@ -24,8 +24,8 @@ table=$out/live-dt.table
 "$dtc" -I dtb -O dts "$dtb" >"$dts" 2>/dev/null ||
     { echo "live-dt: cannot decompile $dtb" >&2; exit 2; }
 
-# Flatten the tree to PATH|PROPERTY|VALUE, one property per line. A property
-# value never contains a pipe, so splitting on it is safe.
+# Flatten the tree to PATH|PROPERTY|VALUE, one property per line. The reader
+# below rejoins fields 3..NF, so a pipe inside a string value is safe too.
 awk '
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 {
@@ -73,13 +73,15 @@ function last(path,   a, n) { n = split(path, a, "/"); return a[n] }
 BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
         have_model = 0; have_timebase = 0; have_stride = 0 }
 {
-    P[$1, $2] = $3
-    if ($2 == "compatible" && $3 ~ /"arm,gic-v3"/) gic[$1] = 1
-    if (($2 == "compatible" && $3 ~ /"arm,psci/) || last($1) == "psci") psci[$1] = 1
+    v = $3
+    for (i = 4; i <= NF; i++) v = v "|" $i
+    P[$1, $2] = v
+    if ($2 == "compatible" && v ~ /"arm,gic-v3"/) gic[$1] = 1
+    if (($2 == "compatible" && v ~ /"arm,psci/) || last($1) == "psci") psci[$1] = 1
     if (last($1) == "qcom,gh-watchdog" ||
-        ($2 == "compatible" && $3 ~ /"qcom,gh-watchdog"/)) have_wdt = 1
-    if ($2 == "device_type" && $3 == "\"memory\"") mem[$1] = 1
-    if ($2 == "compatible" && $3 ~ /"arm,armv8-timer"/) timer[$1] = 1
+        ($2 == "compatible" && v ~ /"qcom,gh-watchdog"/)) have_wdt = 1
+    if ($2 == "device_type" && v == "\"memory\"") mem[$1] = 1
+    if ($2 == "compatible" && v ~ /"arm,armv8-timer"/) timer[$1] = 1
 }
 END {
     for (p in gic) {

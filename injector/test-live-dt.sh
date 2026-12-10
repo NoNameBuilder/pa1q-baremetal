@@ -15,7 +15,7 @@ mkdir -p "$work"
 cat >"$work/tree.dts" <<'EOF'
 /dts-v1/;
 / {
-    model = "Test SoC";
+    model = "Test | SoC";
     #address-cells = <1>;
     #size-cells = <1>;
     memory@80000000 {
@@ -64,6 +64,10 @@ grep -qF "redistributor-stride <0x40000 0x00> is not a usable value" "$work/bad.
     { echo "live-dt-test: FAIL: the bad tree was not refused on its stride" >&2; fail=1; }
 grep -qF "redistributor-stride <0x00 0x40000> (two cells)" "$work/good.log" ||
     { echo "live-dt-test: FAIL: the good tree's stride was not accepted as two cells" >&2; fail=1; }
+# The table separator can appear inside a string value: the printed model
+# must be the whole value, not the part before the pipe.
+grep -qF 'root model "Test | SoC"' "$work/good.log" ||
+    { echo "live-dt-test: FAIL: a pipe in the model string truncated it" >&2; fail=1; }
 [ "$fail" = 0 ] || { echo "live-dt-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
 echo "live-dt-test: pass"
