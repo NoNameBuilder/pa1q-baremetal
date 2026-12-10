@@ -2731,15 +2731,6 @@ static int __init pa1q_handoff_init(void)
     } else {
         disable_wdt = 1;
     }
-    // The stub occupies the claim's last page. A blob grown past one page
-    // would spill into the advertised tail XNU owns, past the point where
-    // refusing is still clean, so refuse it here with everything still live.
-    if (stub_img_len > PA1Q_PAGE) {
-        pr_err("pa1q: the embedded stub is %u bytes, over one page; refusing\n",
-               stub_img_len);
-        status = -EINVAL;
-        goto out;
-    }
     // Forked kexec entry (kernel/kexec_core.c:1270 calls machine_shutdown()
     // then machine_kexec()). The phone kernel has CONFIG_KEXEC=n, so no
     // syscall exists; shutdown is the loader's sysfs writes above, checked
