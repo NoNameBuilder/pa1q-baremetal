@@ -97,6 +97,18 @@ fi
 grep -qx "adtgen: --panic-log-size 0 is not a panic region" "$out/zero.err" ||
     { echo "adt: FAIL: --panic-log-size 0 was not refused by name" >&2; exit 1; }
 echo "adt: pass: a lone or zero --panic-log-size is refused at the parser"
+# An explicit --panic-log 0 alone used to equal omitting the flag: exit 0
+# and a tree with no pram node at all.
+if "$out/adtgen" --output "$out/zeroaddr.adt" --panic-log 0 2>"$out/zeroaddr.err"; then
+    echo "adt: FAIL: adtgen accepted an explicit --panic-log 0" >&2
+    exit 1
+else
+    rc=$?
+fi
+[ "$rc" = 2 ] || { echo "adt: FAIL: --panic-log 0 gave rc $rc, not 2" >&2; exit 1; }
+grep -qx "adtgen: --panic-log 0 is not a panic region" "$out/zeroaddr.err" ||
+    { echo "adt: FAIL: --panic-log 0 was not refused by name" >&2; exit 1; }
+echo "adt: pass: an explicit --panic-log 0 is refused at the parser"
 
 # A full device refuses the write: adtgen must say so by name, not leave a
 # partial tree behind a success exit.
