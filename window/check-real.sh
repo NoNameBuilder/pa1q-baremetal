@@ -25,6 +25,50 @@ mkdir -p "$out"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/window-check-real" "$here/pa1q_window.c" "$here/check-real.c"
 "$out/window-check-real" "$@"
+
+# Operator-address refusals: the default argv never reaches parse_ram, so
+# every silent-accept clause (space, minus, octal, trailing junk, overflow)
+# was deletable while the suite passed. Each spelling must refuse rc 2 by
+# name in the RAM_START slot.
+for bad in '' '-1' ' 0x1' '010' '0xzz' '0x1g' '0x10000000000000000'; do
+    if "$out/window-check-real" "$1" "$2" "$bad" 0xb00000000 \
+            >"$out/parse-probe.log" 2>&1; then
+        echo "window: FAIL: RAM_START '$bad' was accepted" >&2
+        exit 1
+    fi
+    grep -Fq "check-real: RAM_START is not a number: $bad" "$out/parse-probe.log" || {
+        echo "window: FAIL: RAM_START '$bad' gave the wrong refusal" >&2
+        cat "$out/parse-probe.log" >&2
+        exit 1
+    }
+done
+echo "window: pass: malformed RAM_START spellings are refused"
+
+# A tree naming a trust cache and a ramdisk: the staged ADT names neither,
+# so the payload branches (alloc, patterned readback) never ran. Build
+# adtgen here rather than trusting adt/out to be fresh, name both payloads,
+# and require the layout to place a 4096-byte trust cache.
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here/../adt" \
+    -o "$out/adtgen" "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" \
+    "$here/../adt/gen.c" || { echo "window: FAIL: cannot build adtgen for the payload fixture" >&2; exit 1; }
+"$out/adtgen" --output "$out/payload.adt" --memory 0x10000000 --cpus 8 \
+    --trust --ramdisk >"$out/adtgen.log" 2>&1 || {
+    echo "window: FAIL: adtgen cannot emit the trust+ramdisk fixture" >&2
+    cat "$out/adtgen.log" >&2
+    exit 1
+}
+"$out/window-check-real" "$1" "$out/payload.adt" >"$out/payload.log" 2>&1 || {
+    echo "window: FAIL: the trust+ramdisk tree does not lay out" >&2
+    cat "$out/payload.log" >&2
+    exit 1
+}
+grep -Eq 'trust [0-9a-f]+\+4096$' "$out/payload.log" || {
+    echo "window: FAIL: the trust+ramdisk run placed no 4096-byte trust cache" >&2
+    cat "$out/payload.log" >&2
+    exit 1
+}
+echo "window: pass: a trust+ramdisk tree lays out with patterned payloads"
+
 # The truncation sweep runs on the plain build unconditionally: it is logic,
 # not only memory safety, and gating it on the sanitizer probe let a missing
 # runtime skip the sweep, the boundaries and the exact codes with rc 0.
@@ -56,7 +100,9 @@ if "$cc" -x c "$out/san-probe.c" $san \
     "$out/window-check-real-san" "$@"
     "$out/window-check-real-san" --truncate "$1"
 else
-    if grep -qiE 'asan|ubsan|sanitizer' "$out/san-probe.err"; then
+    # Exact linker phrases only: a whole-file substring match let any
+    # unrelated failure whose path or text mentioned "asan" skip the pass.
+    if grep -Eq 'cannot find -lasan|cannot find -lubsan|libclang_rt\.asan|library not found for -lasan|undefined reference to __(asan|ubsan)_' "$out/san-probe.err"; then
         echo "window: WARNING: sanitizer pass skipped (no runtime: $(sed -n '1p' "$out/san-probe.err")); parser memory safety unproven on this host" >&2
     else
         echo "window: FAIL: sanitizer probe failed for a non-runtime reason; refusing to skip the sanitizer pass" >&2

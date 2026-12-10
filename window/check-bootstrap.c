@@ -100,14 +100,9 @@ static int map_framebuffer(struct pool *pool, int l1_page, uint64_t fb_pa,
         return -1;
     }
     limit = (fb_pa + fb_bytes + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
-
-    if (limit > VA_LIMIT) {
-        if (!quiet) {
-            fprintf(stderr, "  fb: %llx is past the %u-bit TTBR0 range\n",
-                    (unsigned long long)limit, 64 - T0SZ_BOOT);
-        }
-        return -1;
-    }
+    // No second limit check: VA_LIMIT is block aligned and the check above
+    // bounds fb_pa+fb_bytes <= VA_LIMIT without overflow, so the rounded-up
+    // limit cannot pass it. (A limit > VA_LIMIT clause here was dead.)
     for (uint64_t pa = first; pa < limit; pa += BLOCK_BYTES) {
         uint64_t slot = l1[L1_INDEX(pa)];
         struct page *l2;
@@ -451,6 +446,79 @@ int main(int argc, char **argv) {
                 argv[0]);
         return 2;
     }
+    // The modelling constants, pinned against independent literals: writers
+    // and translate() share these macros, so a symmetric edit (index XOR,
+    // wider TTE) modelled a wrong-but-self-consistent map and passed.
+    if (BLOCK_TTE != 0x601ull || TABLE_TTE != 0x3ull ||
+        BLOCK_MASK != 0x0000ffffffe00000ull ||
+        TABLE_MASK != 0x0000fffffffff000ull ||
+        VA_LIMIT != (1ull << 38) || POOL_PAGES != 34 ||
+        L1_INDEX(1ull << 30) != 1 || L1_INDEX(0x3fc0000000ull) != 255 ||
+        L2_INDEX(1ull << 21) != 1 || L2_INDEX(0x3fe00000ull) != 511) {
+        fprintf(stderr, "bootstrap: page-table constants drifted from the "
+                        "start.s values they model\n");
+        return 1;
+    }
+    // The reserved table, pinned entry for entry: a dropped or grown entry
+    // changed the sweep count but no individual probe noticed.
+    {
+        static const struct pa1q_exclude want_reserved[] = {
+            {0x80000000ull, 0x81200000ull},
+            {0x8ba00000ull, 0x8ba00000ull + 0x0f600000ull},
+            {0x9ee00000ull, 0x9ee00000ull + 0x03a80000ull},
+            {0xb8000000ull, 0xb8000000ull + 0x001c0000ull},
+            {0xd8000000ull, 0xd8000000ull + 0x00600000ull},
+            {0xf3800000ull, 0xf3800000ull + 0x04400000ull},
+            {0xff800000ull, 0xff800000ull + 0x00800000ull},
+        };
+
+        if (sizeof(reserved) / sizeof(reserved[0]) !=
+                sizeof(want_reserved) / sizeof(want_reserved[0]) ||
+            memcmp(reserved, want_reserved, sizeof(reserved)) != 0) {
+            fprintf(stderr, "bootstrap: the reserved table drifted\n");
+            return 1;
+        }
+    }
+    // Pool exhaustion, both walks: deleting either guard passed every real
+    // run (the pool never fills), so the guards are probed directly with a
+    // pool already at its last page.
+    {
+        struct pool dry;
+
+        memset(&dry, 0, sizeof(dry));
+        dry.next = POOL_PAGES - 1;
+        if (map_blocks(&dry, 0, 0x80000000ull, 0x80000000ull, 1, "probe") == 0 ||
+            map_framebuffer(&dry, 0, 0x1000000000ull, BLOCK_BYTES, 1) == 0) {
+            fprintf(stderr, "bootstrap: a dry pool was not refused\n");
+            return 1;
+        }
+    }
+    // decode_kernel's own guards, on synthetic bytes: through main argv the
+    // production parse refuses the same shapes first, so these clauses were
+    // unreachable from the driver and deletable without a failure.
+    {
+        uint8_t tiny[16] = {0};
+        uint8_t badlen[64] = {0};
+        uint64_t base = 0, entry = 0;
+        struct raw_segment segs[2];
+        uint32_t count = 0;
+
+        if (decode_kernel(tiny, sizeof(tiny), &base, &entry, segs, 2,
+                          &count) == 0) {
+            fprintf(stderr, "bootstrap: a 16-byte image decoded clean\n");
+            return 1;
+        }
+        store64(badlen, 0xfeedfacf); // magic, unused by the decoder
+        badlen[16] = 1;              // ncmds = 1
+        badlen[20] = 8;              // sizeofcmds = 8: one 8-byte command
+        badlen[32] = 0x19;           // LC_SEGMENT_64 with length 4 (< 72)
+        badlen[36] = 4;
+        if (decode_kernel(badlen, sizeof(badlen), &base, &entry, segs, 2,
+                          &count) == 0) {
+            fprintf(stderr, "bootstrap: a short segment command decoded clean\n");
+            return 1;
+        }
+    }
     if (argc >= 5) {
         ram_start = parse_addr(argv[3], "RAM_START");
         ram_end = parse_addr(argv[4], "RAM_END");
@@ -472,6 +540,25 @@ int main(int argc, char **argv) {
     if (pa1q_scan_adt(adt, adt_size, &declarations) != PA1Q_OK) {
         fprintf(stderr, "adt: scan error\n");
         return 1;
+    }
+    // Patterned payloads for whichever of trust/ramdisk the tree names
+    // (4096 bytes each): the layout calls below used to pass 0/0 always, so
+    // a tree naming either could never build here -- and a fixture naming
+    // both now proves the payloads land (read back after the layout).
+    uint8_t *trust_buf = 0;
+    uint8_t *ramdisk_buf = 0;
+    uint64_t trust_payload = declarations.has_trust ? 4096 : 0;
+    uint64_t ramdisk_payload = declarations.has_ramdisk ? 4096 : 0;
+
+    if (trust_payload != 0) {
+        trust_buf = malloc(4096);
+        if (trust_buf == 0) { fprintf(stderr, "no memory for the trust cache\n"); return 1; }
+        memset(trust_buf, 0x5a, 4096);
+    }
+    if (ramdisk_payload != 0) {
+        ramdisk_buf = malloc(4096);
+        if (ramdisk_buf == 0) { fprintf(stderr, "no memory for the ramdisk\n"); return 1; }
+        memset(ramdisk_buf, 0xa5, 4096);
     }
     window_size = declarations.has_window_size ? declarations.window_size
                                                : PA1Q_DEFAULT_WINDOW;
@@ -615,7 +702,8 @@ int main(int argc, char **argv) {
             uint64_t used_check = 0;
             uint64_t phys_check = 0;
 
-            if (pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+            if (pa1q_layout_check(image, image_size, adt, adt_size,
+                                  ramdisk_payload, trust_payload,
                                   window_size + PA1Q_BLOCK, chosen,
                                   &used_check, &phys_check) != PA1Q_ERR_WINDOW) {
                 fprintf(stderr, "window: oversized window not refused\n");
@@ -628,7 +716,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "no memory for the window\n");
         return 1;
     }
-    if (pa1q_layout(image, image_size, adt, adt_size, 0, 0, 0, 0, chosen, window_size,
+    if (pa1q_layout(image, image_size, adt, adt_size,
+                    ramdisk_buf, ramdisk_payload, trust_buf, trust_payload,
+                    chosen, window_size,
                     video, "-v", window, &layout) != PA1Q_OK) {
         fprintf(stderr, "window: layout error\n");
         return 1;
@@ -644,6 +734,40 @@ int main(int argc, char **argv) {
         if (memcmp(at, image + seg->file_offset, (size_t)seg->file_size) != 0) {
             fprintf(stderr, "window: segment %u bytes differ\n", index);
             return 1;
+        }
+    }
+    if (ramdisk_payload != 0) {
+        const uint8_t *at = window + (layout.ramdisk - chosen);
+
+        if (layout.ramdisk_size != ramdisk_payload) {
+            fprintf(stderr, "window: ramdisk size %llu, want %llu\n",
+                    (unsigned long long)layout.ramdisk_size,
+                    (unsigned long long)ramdisk_payload);
+            return 1;
+        }
+        for (uint64_t index = 0; index < ramdisk_payload; index++) {
+            if (at[index] != 0xa5) {
+                fprintf(stderr, "window: ramdisk byte %llu is %02x, want a5\n",
+                        (unsigned long long)index, at[index]);
+                return 1;
+            }
+        }
+    }
+    if (trust_payload != 0) {
+        const uint8_t *at = window + (layout.trust - chosen);
+
+        if (layout.trust_size != trust_payload) {
+            fprintf(stderr, "window: trust size %llu, want %llu\n",
+                    (unsigned long long)layout.trust_size,
+                    (unsigned long long)trust_payload);
+            return 1;
+        }
+        for (uint64_t index = 0; index < trust_payload; index++) {
+            if (at[index] != 0x5a) {
+                fprintf(stderr, "window: trust byte %llu is %02x, want 5a\n",
+                        (unsigned long long)index, at[index]);
+                return 1;
+            }
         }
     }
     {
@@ -716,6 +840,21 @@ int main(int argc, char **argv) {
                 (unsigned long long)build.phys_base);
         return 1;
     }
+    // The fb block's own entry, verbatim: translate() masks the flag bits
+    // away, so bits 54/53 and the 0x605 template were pinned by nothing.
+    if (fb_pa != 0 && fb_bytes > 0) {
+        uint64_t first = fb_pa & ~(BLOCK_BYTES - 1);
+        uint64_t slot = build.pool.page[0].entry[L1_INDEX(first)];
+        const struct page *l2 = &build.pool.page[(slot & TABLE_MASK) / PA1Q_PAGE];
+        uint64_t want = first | (1ull << 54) | (1ull << 53) | 0x605ull;
+
+        if ((slot & 3) != 3 || l2->entry[L2_INDEX(first)] != want) {
+            fprintf(stderr, "chosen: fb entry %llx, want %llx\n",
+                    (unsigned long long)l2->entry[L2_INDEX(first)],
+                    (unsigned long long)want);
+            return 1;
+        }
+    }
     printf("chosen: pool %d/%d pages, V=P %llu blocks, KVA %llu blocks, fb %llu blocks\n",
            build.pool.used, POOL_PAGES,
            (unsigned long long)(build.mem_size >> 21),
@@ -734,10 +873,12 @@ int main(int argc, char **argv) {
             // The production layout must accept each seen base and refuse
             // the same base a page in: the model alone never reaches the
             // layout's base guards (alignment, wrap, offset-past-window).
-            if (pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+            if (pa1q_layout_check(image, image_size, adt, adt_size,
+                                  ramdisk_payload, trust_payload,
                                   window_size, seen[index], &used_check,
                                   &phys_check) != PA1Q_OK ||
-                pa1q_layout_check(image, image_size, adt, adt_size, 0, 0,
+                pa1q_layout_check(image, image_size, adt, adt_size,
+                                  ramdisk_payload, trust_payload,
                                   window_size, seen[index] + PA1Q_PAGE,
                                   &used_check, &phys_check) != PA1Q_ERR_WINDOW) {
                 fprintf(stderr, "seen %llx: layout_check disagrees\n",
@@ -829,7 +970,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sweep: no window was checked (empty sweep)\n");
         return 1;
     }
+    // The default invocation's exact count: a doubled step or a dropped
+    // reserved entry changed how many windows were checked and nothing
+    // noticed (only >0 was asserted). A custom map sweeps its own count.
+    if (argc == 3 && checked != 20615) {
+        fprintf(stderr, "sweep: %d clear windows checked, want 20615\n", checked);
+        return 1;
+    }
     printf("sweep: %d clear windows, %d failures\n", checked, failures);
+    free(trust_buf);
+    free(ramdisk_buf);
     free(image);
     free(adt);
     if (failures != 0) {

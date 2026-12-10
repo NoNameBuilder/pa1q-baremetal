@@ -201,17 +201,29 @@ static int truncation_pass(const char *path) {
                 free(image);
                 return 1;
             }
-            for (uint32_t segment = 0; segment < full.count; segment++) {
-                uint64_t file_end = file_ends[segment];
+            {
+                // Executed-probe count, asserted below: inverting the
+                // skip guards skipped every boundary probe and still
+                // printed clean, so the count is the only witness.
+                uint64_t seg_executed = 0;
+                uint64_t seg_want = 0;
 
-                for (int step = -1; step <= 1; step++) {
-                    uint64_t n;
-                    int want;
+                for (uint32_t segment = 0; segment < full.count; segment++) {
+                    uint64_t file_end = file_ends[segment];
 
-                    if (step < 0 && file_end < (uint64_t)-step) { continue; }
-                    n = step < 0 ? file_end - (uint64_t)-step
-                                 : file_end + (uint64_t)step;
-                    if (n > size) { continue; }
+                    for (int step = -1; step <= 1; step++) {
+                        uint64_t n;
+                        int want;
+
+                        n = step < 0 ? file_end - (uint64_t)-step
+                                     : file_end + (uint64_t)step;
+                        if (!(step < 0 && file_end < (uint64_t)-step) &&
+                            !(n > size)) {
+                            seg_want++;
+                        }
+                        if (step < 0 && file_end < (uint64_t)-step) { continue; }
+                        if (n > size) { continue; }
+                        seg_executed++;
                     want = expected_prefix(n, commands_end, &full);
                     status = parse_prefix(image, n, &kernel);
                     if (status != want) {
@@ -223,6 +235,15 @@ static int truncation_pass(const char *path) {
                         free(image);
                         return 1;
                     }
+                }
+            }
+                if (seg_executed != seg_want || seg_executed == 0) {
+                    fprintf(stderr, "truncate: segment boundary probes "
+                                    "executed %llu, want %llu\n",
+                            (unsigned long long)seg_executed,
+                            (unsigned long long)seg_want);
+                    free(image);
+                    return 1;
                 }
             }
             // At the furthest segment end every file range fits exactly:
@@ -245,16 +266,35 @@ static int truncation_pass(const char *path) {
             tail[count++] = size - 1;
             tail[count++] = size / 2;
             if (size > 4096) { tail[count++] = size - 4096; }
-            for (uint64_t index = 0; index < count; index++) {
-                uint64_t n = tail[index];
-                int want;
+            {
+                uint64_t tail_executed = 0;
+                uint64_t tail_want = 0;
 
-                if (n == 0 || n >= size) { continue; }
+                for (uint64_t index = 0; index < count; index++) {
+                    if (tail[index] != 0 && tail[index] < size) {
+                        tail_want++;
+                    }
+                }
+                for (uint64_t index = 0; index < count; index++) {
+                    uint64_t n = tail[index];
+                    int want;
+
+                    if (n == 0 || n >= size) { continue; }
+                    tail_executed++;
                 want = expected_prefix(n, commands_end, &full);
                 status = parse_prefix(image, n, &kernel);
                 if (status != want) {
                     fprintf(stderr, "truncate: tail prefix %llu gave %d, want %d\n",
                             (unsigned long long)n, status, want);
+                    free(image);
+                    return 1;
+                    }
+                }
+                if (tail_executed != tail_want || tail_executed == 0) {
+                    fprintf(stderr, "truncate: tail probes executed %llu, "
+                                    "want %llu\n",
+                            (unsigned long long)tail_executed,
+                            (unsigned long long)tail_want);
                     free(image);
                     return 1;
                 }
@@ -274,6 +314,7 @@ int main(int argc, char **argv) {
     uint8_t *image;
     uint8_t *adt;
     uint8_t *trust;
+    uint8_t *ramdisk;
     uint8_t *window;
     uint64_t image_size = 0;
     uint64_t adt_size = 0;
@@ -335,15 +376,28 @@ int main(int argc, char **argv) {
         trust = malloc(4096);
         if (trust == 0) {
             fprintf(stderr, "no memory for the trust cache\n");
+            free(window);
             return 1;
         }
         memset(trust, 0x5a, 4096);
+    }
+    ramdisk = 0;
+    if (declarations.has_ramdisk) {
+        ramdisk = malloc(4096);
+        if (ramdisk == 0) {
+            fprintf(stderr, "no memory for the ramdisk\n");
+            free(window);
+            free(trust);
+            return 1;
+        }
+        memset(ramdisk, 0xa5, 4096);
     }
     if (window == 0) {
         fprintf(stderr, "no memory for the window\n");
         return 1;
     }
-    status = pa1q_layout(image, image_size, adt, adt_size, 0, 0,
+    status = pa1q_layout(image, image_size, adt, adt_size,
+                         ramdisk, ramdisk ? 4096 : 0,
                          trust, trust ? 4096 : 0, window_base, window_size, video,
                          "-v", window, &layout);
     if (status != PA1Q_OK) {
@@ -505,9 +559,30 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (ramdisk != 0) {
+        const uint8_t *at = window + (layout.ramdisk - window_base);
+
+        if (layout.ramdisk_size != 4096) {
+            fprintf(stderr, "window: ramdisk size %llu, want 4096\n",
+                    (unsigned long long)layout.ramdisk_size);
+            return 1;
+        }
+        for (uint64_t index = 0; index < layout.ramdisk_size; index++) {
+            if (at[index] != 0xa5) {
+                fprintf(stderr, "window: ramdisk byte %llu is %02x, want a5\n",
+                        (unsigned long long)index, at[index]);
+                return 1;
+            }
+        }
+    }
     if (trust != 0) {
         const uint8_t *at = window + (layout.trust - window_base);
 
+        if (layout.trust_size != 4096) {
+            fprintf(stderr, "window: trust size %llu, want 4096\n",
+                    (unsigned long long)layout.trust_size);
+            return 1;
+        }
         for (uint64_t index = 0; index < layout.trust_size; index++) {
             if (at[index] != 0x5a) {
                 fprintf(stderr, "window: trust byte %llu is %02x, want 5a\n",
@@ -552,6 +627,7 @@ int main(int argc, char **argv) {
     }
     free(window);
     free(trust);
+    free(ramdisk);
     free(image);
     free(adt);
     return 0;
