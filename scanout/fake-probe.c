@@ -140,8 +140,8 @@ int main(void)
         dumb.height = 2340;
         dumb.bpp = 32;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0 &&
-              dumb.handle == 1 && dumb.pitch == 1080u * 4u,
-              "well-formed CREATE_DUMB");
+              dumb.handle == 1 && dumb.pitch == 4352u,
+              "well-formed CREATE_DUMB (pitch aligned 4320 -> 4352)");
         memset(&map, 0, sizeof map);
         map.handle = 99;
         errno = 0;
@@ -155,6 +155,7 @@ int main(void)
         fb.height = 2340;
         fb.pitch = dumb.pitch;
         fb.bpp = 32;
+        fb.depth = 24;
         fb.handle = 2;
         errno = 0;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB, &fb) < 0,
@@ -162,6 +163,21 @@ int main(void)
         fb.handle = 1;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB, &fb) == 0 &&
               fb.fb_id == 500, "ADDFB dumb handle");
+        fb.depth = 0;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB, &fb) < 0,
+              "ADDFB depth 0 refused");
+        fb.depth = 24;
+        fb.pitch = 1080u * 4u;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB, &fb) < 0,
+              "ADDFB pitch != dumb pitch refused");
+        fb.pitch = dumb.pitch;
+        fb.bpp = 24;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB, &fb) < 0,
+              "ADDFB bpp 24 refused");
+        fb.bpp = 32;
         memset(&fb2, 0, sizeof fb2);
         fb2.width = 1080;
         fb2.height = 2340;
@@ -171,6 +187,36 @@ int main(void)
         errno = 0;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
               "ADDFB2 unknown buffer handle refused");
+        /* Field-by-field: format, flags, modifier, offset, pitch. */
+        fb2.handles[0] = 2;
+        fb2.pitches[0] = 4352;
+        fb2.flags = 2; /* DRM_MODE_FB_MODIFIERS */
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) == 0 &&
+              fb2.fb_id == 501, "ADDFB2 well-formed heap handle");
+        fb2.pixel_format = 0x34325241u; /* ARGB8888 */
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
+              "ADDFB2 ARGB8888 refused");
+        fb2.pixel_format = 0x34325258u;
+        fb2.flags = 0;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
+              "ADDFB2 without modifiers flag refused");
+        fb2.flags = 2;
+        fb2.modifier[0] = 0x0500000000000001ull;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
+              "ADDFB2 nonlinear modifier refused");
+        fb2.modifier[0] = 0;
+        fb2.offsets[0] = 4096;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
+              "ADDFB2 offset 4096 refused");
+        fb2.offsets[0] = 0;
+        fb2.pitches[0] = 1080u * 4u;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
+              "ADDFB2 unaligned pitch refused");
     }
 
     /* Replies are fully written: no stale fields survive a reused struct. */
@@ -228,6 +274,13 @@ int main(void)
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 &&
               res.count_connectors == 2 && one[0] == 68,
               "GETRESOURCES short buffer copies prefix, reports total");
+        memset(&res, 0, sizeof res);
+        res.count_connectors = 4;
+        res.connector_id_ptr = 0;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 &&
+              errno == EFAULT,
+              "GETRESOURCES count with NULL buffer EFAULT");
     }
 
     /* Heap ALLOC: NULL refuses, fd_flags honoured, PRIME needs a heap fd. */
@@ -287,6 +340,9 @@ int main(void)
 
         CHECK(pm >= 0, "open pagemap");
         CHECK(map != MAP_FAILED, "mmap card fd");
+        CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd2, 4096) ==
+                  MAP_FAILED,
+              "mmap card fd offset != 0 refused");
         if (pm >= 0 && map != MAP_FAILED) {
             at = (off_t)((uintptr_t)map / 4096u) * 8;
             CHECK(pread(pm, entries, sizeof entries, at) ==

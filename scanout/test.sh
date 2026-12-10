@@ -39,6 +39,7 @@ mkdir -p "$heaps"
 for heap in system qcom,system qcom,display qcom,camera; do
     : > "$heaps/$heap"
 done
+: > "$heaps/.hidden"
 
 # The probe sends bogus requests paqscan never sends, so a fake that
 # accepts anything cannot pass: master ownership, fb/connector/dumb
@@ -135,13 +136,15 @@ status_of()
 }
 
 echo "scanout: --- the card answers, the panel is on"
-run query FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
+status_of query FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
+check_status query 0
 check query "connector 68 DSI-1 connected mode 1080x2340@120" "query: DSI connector and mode"
 check query "connector 39 DP-1 disconnected" "query: the idle connector is reported"
 check query "panel connector 68 on crtc 203, fb 394, mode 1080x2340" "query: live crtc and fb"
 check query "dma-buf heaps:" "query: heaps are listed"
 check query "qcom,display" "query: qcom,display is listed"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
+check_absent query "SET_MASTER taken" "query: no master is taken"
 
 echo "scanout: --- the plane list is readable without master"
 status_of planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
@@ -180,8 +183,10 @@ check sdeplanes "plane 154: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
     "sdeplanes: the scanning plane and its fb"
 check sdeplanes "plane 154: type 0 (overlay)" \
     "sdeplanes: no plane is marked primary (type 0 is overlay, not unknown)"
-run sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
+status_of sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/sde.plan"
+check_status sdeplan 0
+check_absent sdeplan "SET_MASTER taken" "sdeplan: no master is taken"
 check sdeplan "primary plane 154: ok (plane 154: XRGB8888 linear)" \
     "sdeplan: the bound plane's table is checked"
 check sdeplan "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120" \
@@ -201,8 +206,10 @@ check_status sdeunboundreplay 0
 check sdeunboundreplay "painted 0000ff into fb" "sdeunboundreplay: an unknown-format plan still modesets"
 
 echo "scanout: --- a dumb buffer is linear but scattered"
-run dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
-check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4320" "dumb: painted its own buffer"
+status_of dumb FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=scattered -- --paint 0000ff
+check_status dumb 0
+check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4352" "dumb: painted its own buffer (pitch is dumb.pitch, aligned)"
+check dumb "fake-drm: SETCRTC fb 500 conn 68 conn_count 1" "dumb: SETCRTC carries fb 500, connector 68, count 1"
 check dumb "NOT contiguous" "dumb: reports the scatter"
 check dumb "not one physical run" "dumb: tells the caller XNU cannot use it"
 check dumb "pa1qscan --list-heaps" "dumb: points at the heap path"
@@ -218,10 +225,12 @@ check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 
 check heap "showing for 0 s" "heap: the timed path runs"
 check heap "the CRTC is released" "heap: says how to get the display back"
 check heap "SET_MASTER taken" "heap: master is taken before SETCRTC (fake enforces it)"
+check heap "fake-drm: SETCRTC fb 501 conn 68 conn_count 1" "heap: SETCRTC carries fb 501, connector 68, count 1"
 
 echo "scanout: --- a different base address comes back"
-run base FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0x80000000 -- \
+status_of base FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0x80000000 -- \
     --paint 0000ff --heap system --seconds 0
+check_status base 0
 check base "jump with --fb 0x80000000 --fb-row 4352" "base: the PA is the one the heap gave"
 status_of badbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=garbage -- \
     --paint 0000ff --heap system --seconds 0
@@ -281,6 +290,7 @@ echo "scanout: --- the CRTC refuses a linear primary plane"
 status_of setcrtc FAKE_DRM_MODE=setcrtc-fail FAKE_DRM_PAGES=contiguous -- --paint 0000ff
 check_status setcrtc 1
 check setcrtc "SETCRTC: Invalid argument" "setcrtc: the ioctl error is reported"
+check setcrtc "pa1qscan: the CRTC refused a linear primary plane at this mode; the screen was not changed" "setcrtc: the refusal is named exactly"
 
 echo "scanout: --- no connector, but a CRTC that is still scanning"
 status_of none FAKE_DRM_MODE=none FAKE_DRM_PAGES=contiguous --
@@ -292,6 +302,7 @@ echo "scanout: --- the connector reads unknown without master"
 status_of unknown FAKE_DRM_MODE=unknown FAKE_DRM_PAGES=contiguous --
 check_status unknown 0
 check unknown "panel connector 68 on crtc 203" "unknown: an unknown status is still tried"
+check unknown "connector 68 DSI-1 unknown mode 1080x2340@120" "unknown: the connector line reads unknown exactly"
 
 echo "scanout: --- connected but not bound to an encoder"
 status_of noenc FAKE_DRM_MODE=noenc FAKE_DRM_PAGES=contiguous --
@@ -308,7 +319,8 @@ check_status nomode 1
 check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refused"
 
 echo "scanout: --- the composer is stopped, so the CRTC is off but the panel is not"
-run crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
+status_of crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
+check_status crtcoffquery 0
 check crtcoffquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" \
     "crtcoff: the query borrows the panel's mode"
 status_of crtcoff FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
@@ -320,7 +332,8 @@ check crtcoff "painted 0000ff into fb 501" "crtcoff: the modeset went through"
 check crtcoff "(contiguous)" "crtcoff: the buffer is still usable"
 
 echo "scanout: --- the composer stopped, so the connector is unbound"
-run unboundquery FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous --
+status_of unboundquery FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous --
+check_status unboundquery 0
 check unboundquery "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" \
     "unbound: the CRTC comes from the possible-encoder mask"
 status_of unbound FAKE_DRM_MODE=unbound FAKE_DRM_PAGES=contiguous -- \
@@ -351,18 +364,21 @@ check_status noconn 1
 check noconn "no connector to attach" "noconn: refuses a modeset without a connector"
 
 echo "scanout: --- the primary plane's format table"
-run fmtok FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+status_of fmtok FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check_status fmtok 0
 check fmtok "primary plane 138: ok (plane 138: XRGB8888 linear)" \
     "fmtok: the plane's own table accepts the buffer"
 status_of nofmt FAKE_DRM_MODE=nofmt FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display
 check_status nofmt 1
 check nofmt "does not list XRGB8888" "nofmt: the format is refused before SETCRTC"
+check nofmt "primary plane 138: XRGB8888 not listed (plane 138 does not list XRGB8888)" "nofmt: the refusal line is exact"
 check nofmt "refusing the modeset" "nofmt: says why it stopped"
 status_of nomod FAKE_DRM_MODE=nomod FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display
 check_status nomod 1
 check nomod "does not list XRGB8888 linear" "nomod: the linear modifier is refused"
+check nomod "primary plane 138: linear modifier not listed (plane 138 does not list XRGB8888 linear)" "nomod: the refusal line is exact"
 status_of noblob FAKE_DRM_MODE=noblob FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status noblob 0
@@ -375,6 +391,16 @@ status_of planq FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status planq 0
 check planq "primary plane 138: ok" "plan: the live plane is checked"
 check planq "plan written to $out/plan.txt" "plan: written"
+check_absent planq "SET_MASTER taken" "planq: no master is taken"
+if grep -qxF "plane 138" "$out/plan.txt" &&
+    grep -qxF "format 0" "$out/plan.txt" &&
+    grep -qxF "detail plane 138: XRGB8888 linear" "$out/plan.txt"; then
+    echo "scanout: pass: plan: plane, format and detail round-trip in the file"
+else
+    echo "scanout: FAIL: plan: plane/format/detail not recorded verbatim" >&2
+    sed 's/^/    | /' "$out/plan.txt" >&2
+    fail=1
+fi
 status_of planpaint FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status planpaint 0
@@ -538,6 +564,84 @@ status_of junkmode FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status junkmode 1
 check junkmode "not a plan file" "junkmode: a junk hex digit in the mode is refused"
 
+echo "scanout: --- a plan with exactly one defect is refused as not a plan"
+# Each case differs from the valid plan by one clause of plan_read's final
+# gate, so deleting any one term of that gate fails exactly one case here
+# (a crtc-0 plan would otherwise die later as a stale id, exit 1 either way).
+sed '/^pa1qscan plan 1$/d' "$out/plan.txt" > "$out/noheader.txt"
+status_of noheaderplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/noheader.txt"
+check_status noheaderplan 1
+check noheaderplan "not a plan file" "noheaderplan: a missing header is refused"
+sed 's/^crtc 203$/crtc 0/' "$out/plan.txt" > "$out/crtc0.txt"
+status_of crtc0plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/crtc0.txt"
+check_status crtc0plan 1
+check crtc0plan "not a plan file" "crtc0plan: crtc 0 is refused as malformed, not stale"
+sed 's/^connector 68$/connector 0/' "$out/plan.txt" > "$out/conn0.txt"
+status_of conn0plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/conn0.txt"
+check_status conn0plan 1
+check conn0plan "not a plan file" "conn0plan: connector 0 is refused as malformed, not stale"
+{ printf 'mode zz\n'; cat "$out/plan.txt"; } > "$out/prependmode.txt"
+status_of prependplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/prependmode.txt"
+check_status prependplan 1
+check prependplan "not a plan file" "prependplan: a corrupt mode before the valid one poisons the plan"
+sed 's/^format 0$/format 1/' "$out/plan.txt" > "$out/format1.txt"
+status_of format1plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/format1.txt"
+check_status format1plan 1
+check format1plan "the plan says this modeset cannot work" "format1plan: a FORMAT_NOT_LISTED plan is not replayed"
+status_of nofmtplan FAKE_DRM_MODE=nofmt FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/nofmt.txt"
+check_status nofmtplan 0
+check nofmtplan "the modeset would be refused" "nofmtplan: --plan under nofmt records the refusal"
+
+echo "scanout: --- an implausible plan mode is refused before any surface"
+# Mode hex: "mode " then 68 bytes; hdisplay is bytes 4-5 (chars 14-17).
+awk '/^mode /{print substr($0,1,13) "0140" substr($0,18); next} {print}' \
+    "$out/plan.txt" > "$out/bigmode.txt"
+status_of bigmodeheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/bigmode.txt" --seconds 0
+check_status bigmodeheap 1
+check bigmodeheap "pa1qscan: implausible mode 16385x2340" "bigmodeheap: 16385-wide heap mode refused"
+check_absent bigmodeheap "painted" "bigmodeheap: nothing painted"
+status_of bigmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/bigmode.txt" --seconds 0
+check_status bigmodedumb 1
+check bigmodedumb "pa1qscan: implausible mode 16385x2340" "bigmodedumb: 16385-wide dumb mode refused"
+awk '/^mode /{print substr($0,1,13) "0000" substr($0,18); next} {print}' \
+    "$out/plan.txt" > "$out/zeromode.txt"
+status_of zeromodeheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/zeromode.txt" --seconds 0
+check_status zeromodeheap 1
+check zeromodeheap "pa1qscan: implausible mode 0x2340" "zeromodeheap: zero-width heap mode refused"
+status_of zeromodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/zeromode.txt" --seconds 0
+check_status zeromodedumb 1
+check zeromodedumb "pa1qscan: implausible mode 0x2340" "zeromodedumb: zero-width dumb mode refused"
+# Width 1100 aligns up to the composer geometry 1152 (1084 would align to
+# 1088, the same as 1080); the heap line must show the aligned surface even
+# though SETCRTC then rejects the mode bytes.
+awk '/^mode /{print substr($0,1,13) "4c04" substr($0,18); next} {print}' \
+    "$out/plan.txt" > "$out/wide1084.txt"
+status_of wide1084 FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/wide1084.txt" --seconds 0
+check_status wide1084 1
+check wide1084 "1152x2340 pitch 4608" "wide1084: heap geometry aligns 1100 up to 1152x2340 pitch 4608"
+# A mode name of only digits and separators adds no information: the plan
+# line must print the numbers without a parenthetical. (SETCRTC then
+# rejects the altered name; the printed line is the behaviour pinned.)
+awk '/^mode /{z=""; for (i=0;i<46;i++) z=z "0"; print substr($0,1,77) "313038307832333430" z; next} {print}' \
+    "$out/plan.txt" > "$out/numname.txt"
+status_of numname FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/numname.txt" --seconds 0
+check_status numname 1
+check numname "crtc 203, connector 68, mode 1080x2340@120" "numname: the plan line prints the mode"
+check_absent numname "(1080x2340)" "numname: a numeric-only name gets no parenthetical"
+check numname "SETCRTC: Invalid argument" "numname: the altered mode still reaches SETCRTC"
+
 echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
 # manyids mirrors the kernel: the counting call says 2/2, the filling call
 # copies 32 ids and reports the actual total, 40. Every second-call consumer
@@ -584,10 +688,17 @@ status_of listbad PA1Q_HEAP_DIR=/nonexistent-pa1q-heaps -- --list-heaps
 check_status listbad 1
 check listbad "/nonexistent-pa1q-heaps: No such file or directory" \
     "listbad: an unopenable heap dir is refused by name"
+check_absent list ".hidden" "list: dotfiles are not listed as heaps"
+mkdir -p "$out/emptyheaps"
+status_of emptylist PA1Q_HEAP_DIR="$out/emptyheaps" -- --list-heaps
+check_status emptylist 0
+check emptylist "pa1qscan: dma-buf heaps: (none)" "emptylist: an empty heap dir prints (none) and passes"
 
 echo "scanout: --- --hold keeps the buffer alive"
+mkdir -p "$out/holdbacking"
 LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
     FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+    FAKE_HEAP_BACKING_DIR="$out/holdbacking" \
     "$out/pa1qscan" --paint 0000ff --heap qcom,display --hold \
     > "$out/hold.log" 2>&1 &
 hold_pid=$!
@@ -599,6 +710,32 @@ if kill -0 "$hold_pid" 2>/dev/null; then
     echo "scanout: pass: hold: the process is still holding after 2 s"
 else
     echo "scanout: FAIL: hold: the process exited instead of holding" >&2
+    fail=1
+fi
+# The pixels themselves, read back through the fake heap backing file
+# (MAP_SHARED, so the file sees the mapping writes): /proc/<pid>/mem is
+# unreadable from a sibling under ptrace_scope=1. The printed "painted
+# 0000ff" line comes from the argument, so only the bytes prove the fill
+# loop wrote colour (first, middle and last word).
+hold_line=$(grep 'live mapping pid' "$out/hold.log" || true)
+hold_vapid=$(printf '%s\n' "$hold_line" | sed -n 's/.*live mapping pid \([0-9][0-9]*\) va \(0x[0-9a-f]*\).*/\1 \2/p' | head -1)
+hold_pid_seen=$(printf '%s' "$hold_vapid" | cut -d' ' -f1)
+hold_va=$(printf '%s' "$hold_vapid" | cut -d' ' -f2)
+hold_backing="$out/holdbacking/heapbuf-$hold_pid.bin"
+if [ -n "$hold_va" ] && [ "$hold_pid_seen" = "$hold_pid" ] && [ -s "$hold_backing" ]; then
+    for hold_off in 0 5091840 10183676; do
+        hold_skip=$(( hold_off / 4 ))
+        hold_word=$(dd if="$hold_backing" bs=4 count=1 \
+            skip="$hold_skip" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        if [ "$hold_word" = "ff000000" ]; then
+            echo "scanout: pass: hold: word at offset $hold_off is 0000ff"
+        else
+            echo "scanout: FAIL: hold: word at offset $hold_off is $hold_word, wanted ff000000" >&2
+            fail=1
+        fi
+    done
+else
+    echo "scanout: FAIL: hold: no live mapping parsed (pid seen: $hold_pid_seen)" >&2
     fail=1
 fi
 check_absent hold "done; the CRTC is released" "hold: the CRTC is not released before the kill"
@@ -621,6 +758,39 @@ status_of planfilenopaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --plan-file "$out/plan.txt"
 check_status planfilenopaint 2
 check planfilenopaint "needs --paint" "planfilenopaint: --plan-file alone is rejected"
+status_of crtcjunk FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --crtc 203x
+check_status crtcjunk 2
+check crtcjunk "takes an unsigned number" "crtcjunk: trailing junk in --crtc is refused"
+status_of crtcwrap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --crtc 4294967499
+check_status crtcwrap 2
+check crtcwrap "takes an unsigned number" "crtcwrap: a --crtc past UINT_MAX is refused, not wrapped"
+status_of paintjunk FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint zz
+check_status paintjunk 2
+check paintjunk "takes an unsigned number" "paintjunk: a non-hex --paint is refused"
+status_of secwrap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --seconds 4294967296
+check_status secwrap 2
+check secwrap "takes an unsigned number" "secwrap: --seconds past UINT_MAX is refused"
+status_of sec010 FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --seconds 010
+check_status sec010 0
+check sec010 "panel connector 68 on crtc 203" "sec010: --seconds 010 is valid base-10"
+status_of cardbad FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --card /nonexistent-pa1qscan-card
+check_status cardbad 1
+check cardbad "pa1qscan: /nonexistent-pa1qscan-card: No such file or directory" "cardbad: a missing card is named with its errno"
+status_of paintquery FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --query
+check_status paintquery 0
+check paintquery "panel connector 68 on crtc 203" "paintquery: --query cancels --paint and queries"
+check_absent paintquery "painted" "paintquery: nothing is painted"
+status_of barepaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --heap qcom,display --seconds 0 --paint
+check_status barepaint 0
+check barepaint "painted 0000ff into fb 501" "barepaint: a trailing --paint defaults to 0000ff"
+status_of querybadheaps FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+    PA1Q_HEAP_DIR=/nonexistent-pa1q-heaps --
+check_status querybadheaps 0
+check querybadheaps "panel connector 68 on crtc 203" "querybadheaps: the query still answers without heaps"
+check querybadheaps "/nonexistent-pa1q-heaps: No such file or directory" "querybadheaps: the advisory heap listing failure is reported"
 # A full device refuses the plan write (buffered, so it surfaces at close):
 # the tool must fail, not print "plan written" over a partial plan.
 if [ -w /dev/full ]; then
@@ -629,7 +799,8 @@ if [ -w /dev/full ]; then
     check_status fullplan 1
     check fullplan "write failed" "fullplan: a plan write to /dev/full is refused"
 else
-    echo "scanout: WARNING: /dev/full plan-write case skipped (not writable); a close-error mutant would slip here" >&2
+    echo "scanout: FAIL: /dev/full not writable; the plan-write case cannot be skipped silently" >&2
+    fail=1
 fi
 # A paint whose stdout cannot be flushed must fail before the hold sleep,
 # not sleep on the pinned CRTC and exit 0 with the output lost.
@@ -651,7 +822,186 @@ if [ -w /dev/full ]; then
         fail=1
     fi
 else
-    echo "scanout: WARNING: /dev/full flush case skipped (not writable); a flush-error mutant would slip here" >&2
+    echo "scanout: FAIL: /dev/full not writable; the flush case cannot be skipped silently" >&2
+    fail=1
+fi
+
+echo "scanout: --- IN_FORMATS blob guards"
+# A blob that lists only ARGB8888, or XRGB8888 under a nonlinear modifier,
+# refuses the modeset; an unreadable blob (bad version, wild offset, short)
+# is unknown and still tried; an oversized or shrinking blob is named.
+for blobmode in blobargb blobnonlinear; do
+    status_of "$blobmode" FAKE_DRM_MODE=$blobmode FAKE_DRM_PAGES=contiguous -- \
+        --paint 0000ff --heap qcom,display --seconds 0
+    check_status "$blobmode" 1
+    check "$blobmode" "primary plane 138: linear modifier not listed (plane 138 does not list XRGB8888 linear)" "$blobmode: refused before SETCRTC"
+    check_absent "$blobmode" "painted" "$blobmode: nothing painted"
+done
+for blobmode in blobbadver blobbadoff blobshort; do
+    status_of "$blobmode" FAKE_DRM_MODE=$blobmode FAKE_DRM_PAGES=contiguous -- \
+        --paint 0000ff --heap qcom,display --seconds 0
+    check_status "$blobmode" 0
+    check "$blobmode" "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "$blobmode: unreadable blob is unknown, tried anyway"
+    check "$blobmode" "painted 0000ff into fb 501" "$blobmode: the modeset goes through"
+done
+status_of blobbig FAKE_DRM_MODE=blobbig FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status blobbig 0
+check blobbig "IN_FORMATS blob is 70000 bytes" "blobbig: the oversized blob is named"
+check blobbig "painted 0000ff into fb 501" "blobbig: the modeset goes through"
+status_of blobshrink FAKE_DRM_MODE=blobshrink FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status blobshrink 0
+check blobshrink "GETPROPBLOB data came back 40 of 64 bytes" "blobshrink: the short second reply is named"
+check blobshrink "painted 0000ff into fb 501" "blobshrink: the modeset goes through"
+
+echo "scanout: --- plane selection precedence, mask and format count"
+status_of primaryfirst FAKE_DRM_MODE=primaryfirst FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status primaryfirst 1
+check primaryfirst "primary plane 138: linear modifier not listed (plane 138 does not list XRGB8888 linear)" "primaryfirst: the primary-typed plane wins over the bound one"
+check_absent primaryfirst "painted" "primaryfirst: nothing painted"
+status_of wrongmask FAKE_DRM_MODE=wrongmask FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status wrongmask 0
+check wrongmask "primary plane 0: unknown (crtc 203: no plane is marked primary and none is bound)" "wrongmask: planes possible only on another CRTC are invisible"
+check wrongmask "painted 0000ff into fb 501" "wrongmask: the modeset goes through"
+status_of manyfmts FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status manyfmts 0
+check manyfmts "plane 138 lists over 64 formats; cannot check" "manyfmts: XRGB past the buffer is unknown, not absent"
+check manyfmts "painted 0000ff into fb 501" "manyfmts: the modeset goes through"
+status_of fmt64 FAKE_DRM_MODE=fmt64 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status fmt64 1
+check fmt64 "primary plane 138: XRGB8888 not listed (plane 138 does not list XRGB8888)" "fmt64: exactly 64 formats without XRGB is a refusal"
+check_absent fmt64 "painted" "fmt64: nothing painted"
+
+echo "scanout: --- panel picking among distractors"
+for virtmode in virtfirst virtfirst2; do
+    status_of "$virtmode" FAKE_DRM_MODE=$virtmode FAKE_DRM_PAGES=contiguous --
+    check_status "$virtmode" 0
+    check "$virtmode" "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" "$virtmode: the DSI panel wins and borrows its mode"
+done
+status_of noenc2 FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous --
+check_status noenc2 0
+check noenc2 "panel connector 68 on crtc 203, fb 394, mode 1080x2340@120" "noenc2: the live CRTC is found past the idle one"
+check_absent noenc2 "(crtc off;" "noenc2: the live mode is used, not borrowed"
+status_of threemodes FAKE_DRM_MODE=threemodes FAKE_DRM_PAGES=contiguous --
+check_status threemodes 0
+check threemodes "connector 68 DSI-1 connected mode 1080x2340@120 (1080x2340x120xcmdHS) (+2)" "threemodes: two further modes are counted"
+
+echo "scanout: --- --planes per-item failures are reported, not fatal"
+status_of badcrtc FAKE_DRM_MODE=badcrtc FAKE_DRM_PAGES=contiguous -- --planes
+check_status badcrtc 0
+check badcrtc "crtc[2] 999: GETCRTC: No such file or directory" "badcrtc: a bogus CRTC id is reported in place"
+status_of badconn FAKE_DRM_MODE=badconn FAKE_DRM_PAGES=contiguous -- --planes
+check_status badconn 0
+check badconn "connector 999: GETCONNECTOR: No such file or directory" "badconn: a bogus connector id is reported in place"
+status_of badprop FAKE_DRM_MODE=badprop FAKE_DRM_PAGES=contiguous -- --planes
+check_status badprop 0
+check badprop "plane 138: type 1 (primary), IN_FORMATS 300, a property name was unreadable" "badprop: an unknown property id marks the plane"
+status_of manyprops FAKE_DRM_MODE=manyprops FAKE_DRM_PAGES=contiguous -- --planes
+check_status manyprops 0
+check manyprops "plane 138: 65 properties (cap 64)" "manyprops: the over-cap count is reported"
+status_of manyenc FAKE_DRM_MODE=manyenc FAKE_DRM_PAGES=contiguous -- --planes
+check_status manyenc 0
+check manyenc "connector 68: DSI-1, encoder 66, 8 possible encoders" "manyenc: 12 reported encoders are clamped to the 8-entry array"
+enc_lines=$(grep -c '^pa1qscan:   encoder ' "$out/manyenc.log" || true)
+if [ "$enc_lines" = 8 ]; then
+    echo "scanout: pass: manyenc: exactly 8 encoder lines printed"
+else
+    echo "scanout: FAIL: manyenc: $enc_lines encoder lines, wanted 8" >&2
+    fail=1
+fi
+
+echo "scanout: --- pagemap edges"
+status_of hugefirst FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hugefirst -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status hugefirst 0
+check hugefirst "contiguity not proven" "hugefirst: a PFN past the byte range is not a base"
+check_absent hugefirst "jump with --fb" "hugefirst: no --fb base is invented"
+status_of pagemapfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_PAGEMAP_OPEN=1 -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status pagemapfail 0
+check pagemapfail "pa1qscan: pagemap: Permission denied" "pagemapfail: the open failure is named"
+check pagemapfail "cannot read the physical address" "pagemapfail: refuses to invent an address"
+check_absent pagemapfail "jump with --fb" "pagemapfail: no --fb base is invented"
+
+echo "scanout: --- a failing surface ioctl stops before SETCRTC"
+status_of primefail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_PRIME=1 -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status primefail 1
+check primefail "PRIME_FD_TO_HANDLE: Invalid argument" "primefail: the ioctl error is reported"
+check_absent primefail "painted" "primefail: nothing painted"
+check_absent primefail "fake-drm: SETCRTC fb" "primefail: SETCRTC never reached"
+status_of dumbfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_CREATE_DUMB=1 -- \
+    --paint 0000ff --seconds 0
+check_status dumbfail 1
+check dumbfail "CREATE_DUMB: Invalid argument" "dumbfail: the ioctl error is reported"
+check_absent dumbfail "painted" "dumbfail: nothing painted"
+status_of addfb2fail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_ADDFB2=1 -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status addfb2fail 1
+check addfb2fail "ADDFB2: Invalid argument" "addfb2fail: the ioctl error is reported"
+check_absent addfb2fail "painted" "addfb2fail: nothing painted"
+status_of heapfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_HEAP_ALLOC=1 -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status heapfail 1
+check heapfail "qcom,display: alloc" "heapfail: the heap and alloc size are named"
+check heapfail "Invalid argument" "heapfail: the ioctl error is reported"
+check_absent heapfail "painted" "heapfail: nothing painted"
+
+echo "scanout: --- build.sh only builds for aarch64-android"
+mkdir -p "$out/buildtest/bin"
+cp "$here/build.sh" "$here/scanout.c" "$out/buildtest/"
+printf '#!/bin/sh\nif [ "$1" = "-dumpmachine" ]; then echo aarch64-linux-gnu; exit 0; fi\nexit 99\n' \
+    > "$out/buildtest/bin/gnucc"
+cat > "$out/buildtest/bin/androidcc" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-dumpmachine" ]; then echo aarch64-linux-android26; exit 0; fi
+printf '%s\n' "$*" > "$FAKE_CC_LOG"
+out=
+prev=
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+: > "$out"
+EOF
+chmod +x "$out/buildtest/bin/gnucc" "$out/buildtest/bin/androidcc"
+builddest=$(cd "$out/buildtest" && pwd)
+b_rc=0
+CC="$out/buildtest/bin/gnucc" sh "$out/buildtest/build.sh" \
+    > "$out/buildgnu.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 1 ] && grep -qF "does not target aarch64-android" "$out/buildgnu.log"; then
+    echo "scanout: pass: buildgnu: aarch64-linux-gnu is refused by name"
+else
+    echo "scanout: FAIL: buildgnu: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildgnu.log" >&2
+    fail=1
+fi
+b_rc=0
+CC=pa1q-no-such-cc-xyz sh "$out/buildtest/build.sh" \
+    > "$out/buildmissing.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 1 ] && grep -qF "scanout: missing pa1q-no-such-cc-xyz" "$out/buildmissing.log"; then
+    echo "scanout: pass: buildmissing: a missing compiler is refused by name"
+else
+    echo "scanout: FAIL: buildmissing: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildmissing.log" >&2
+    fail=1
+fi
+b_rc=0
+FAKE_CC_LOG="$out/buildtest/cc.log" CC="$out/buildtest/bin/androidcc" \
+    sh "$out/buildtest/build.sh" > "$out/buildandroid.log" 2>&1 || b_rc=$?
+want_cc="-Os -Wall -Wextra -Werror -s -o $builddest/pa1qscan $builddest/scanout.c"
+if [ "$b_rc" = 0 ] && grep -qxF -- "$want_cc" "$out/buildtest/cc.log"; then
+    echo "scanout: pass: buildandroid: the aarch64-android build runs with the exact flags"
+else
+    echo "scanout: FAIL: buildandroid: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildandroid.log" >&2
+    sed 's/^/    | /' "$out/buildtest/cc.log" >&2 2>/dev/null || true
+    fail=1
 fi
 
 echo "scanout: --- the same paths under ASan/UBSan"
@@ -659,6 +1009,7 @@ echo "scanout: --- the same paths under ASan/UBSan"
 # read there is a crash on the phone. Leaks are off: the fake card keeps its
 # allocations for the life of the process, which is the point of the double.
 san="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
+san_skipped=0
 asan_lib=$("$cc" -print-file-name=libasan.so 2>/dev/null || true)
 if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $san \
         -o "$out/san-probe" 2>/dev/null; then
@@ -677,10 +1028,12 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
             shift
         done
         shift
+        status=0
         # shellcheck disable=SC2086
         env LD_PRELOAD="$asan_lib:$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
             ASAN_OPTIONS=detect_leaks=0 $envs "$out/pa1qscan-san" "$@" \
-            > "$out/$name.log" 2>&1 || true
+            > "$out/$name.log" 2>&1 || status=$?
+        echo "$status" > "$out/$name.status"
     }
     san_run sanquery FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
     san_run sanplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
@@ -692,6 +1045,14 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
         --paint 0000ff --plan-file "$out/badmode.txt"
     san_run sanmany FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous --
     san_run sanplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --planes
+    san_run sanmanyenc FAKE_DRM_MODE=manyenc FAKE_DRM_PAGES=contiguous -- --planes
+    check_status sanquery 0
+    check_status sanplan 0
+    check_status sanpaint 0
+    check_status sanbad 1
+    check_status sanmany 1
+    check_status sanplanes 1
+    check_status sanmanyenc 0
     check sanquery "panel connector 68 on crtc 203" "asan: query runs clean"
     check sanplan "plan written" "asan: plan write runs clean"
     check sanpaint "painted 0000ff into fb 501" "asan: replay runs clean"
@@ -702,10 +1063,15 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
     check_absent sanmany "AddressSanitizer" "asan: no report in the oversized query"
     check_absent sanplanes "AddressSanitizer" "asan: no report in the oversized plane list"
     check_absent sanpaint "runtime error" "asan: no UBSan report in the replay"
+    check_absent sanmanyenc "AddressSanitizer" "asan: no report in the clamped-encoder plane list"
 else
-    echo "scanout: sanitizers skipped (no ASan/UBSan runtime)"
+    san_skipped=1
+    echo "scanout: SKIP: no ASan/UBSan runtime on this host; the sanitizer cases did not run" >&2
 fi
 
+if [ "$san_skipped" != 0 ]; then
+    echo "scanout: SKIP: ASan/UBSan cases unavailable on this host (surfaced, not silent)"
+fi
 if [ "$fail" -ne 0 ]; then
     echo "scanout: FAIL" >&2
     exit 1
