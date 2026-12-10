@@ -86,7 +86,6 @@ if [ "$stub_bytes" -lt 1 ] || [ "$stub_bytes" -gt 4096 ]; then
     exit 1
 fi
 
-mkdir -p "$out"
 rm -rf "$out/boot"
 mkdir -p "$out/boot"
 work=$out/boot

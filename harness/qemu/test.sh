@@ -1084,6 +1084,11 @@ case('forbidden-fipspost', 1, 'FIPSPOST_KEXT FAILED',
      dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT FAILED']))
 case('region-panic', 1, 'a panic is present in the embedded region',
      panic=b'xx panic(fake_symbol) yy\0')
+case('region-panic-print', 1, 'panic(fake_symbol) yy',
+     panic=b'xx panic(fake_symbol) yy\0')
+case('region-panic-head', 1, 'qemu-boot: panic log read back from the embedded region:',
+     panic=b'xx panic(fake_symbol) yy\0')
+case('ok-prints-log', 0, 'Darwin Kernel Version 23.0.0')
 case('funk-missing', 1, 'never read the FUNK panic region',
      dump_bytes=dump([l for l in LINES if "didn't extract" not in l]))
 case('deliberate-headless-ok', 0, 'deliberate panic text in the embedded log',
@@ -1096,6 +1101,20 @@ case('deliberate-video-12000', 0, 'deliberate panic painted the screen (12000 ba
      video_bytes=video(bands=12000), video_pa='0x50000000', nvram='0')
 case('normal-video-low', 1, 'the text console stopped painting',
      video_bytes=video(white=10), video_pa='0x50000000')
+
+# The checker's operator logs are part of its output: early.log is the log
+# segment exactly as extracted, panic.log the region text from the needle.
+early = open(root + '/ok-normal/early.log').read()
+if early != '\n'.join(LINES) + '\n':
+    print('qemu-load: FAIL: check-boot early.log is not the extracted log segment',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot writes the extracted early log')
+plog = open(root + '/region-panic/panic.log').read()
+if plog != 'panic(fake_symbol) yy':
+    print('qemu-load: FAIL: check-boot panic.log is not the region text', file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot writes the region panic log')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
@@ -1123,7 +1142,21 @@ ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "NVRAM_SIZE with ADT_FILE refused" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
 ADT_FILE="$out/virt.adt" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "ADT_FILE without PANIC_PA refused" 2 "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE"
-unset STUB_BIN ADT_FILE NVRAM_SIZE PANIC_PA
+# Missing tool/kernel/stub refuse by name before anything is prepared:
+# without these, the first cp/wc failure masks which input is absent.
+QEMU="$out/no-qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "missing qemu refused" 1 "qemu-boot: missing $out/no-qemu"
+CC="$out/no-cc" QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "missing host cc refused" 1 "qemu-boot: missing $out/no-cc"
+CROSS_CC="$out/no-cross-cc" CC="$cc" QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "missing cross cc refused" 1 "qemu-boot: missing $out/no-cross-cc"
+CROSS_LD="$out/no-cross-ld" CROSS_CC="$cross_cc" CC="$cc" QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "missing cross ld refused" 1 "qemu-boot: missing $out/no-cross-ld"
+PA1Q_KERNEL="$out/no-kernel.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "missing kernel refused" 1 "qemu-boot: missing kernel $out/no-kernel.macho"
+STUB_BIN="$out/no-stub.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "missing stub refused" 1 "qemu-boot: missing $out/no-stub.bin (run injector/build.sh)"
+unset STUB_BIN ADT_FILE NVRAM_SIZE PANIC_PA QEMU CC CROSS_CC CROSS_LD PA1Q_KERNEL
 
 # The inline ADT cpu-count check: a fixed tree naming a different cpu
 # count than ADT_CPUS fails by name after preparation, before any boot.
@@ -1138,6 +1171,32 @@ if [ "$_rc" != 1 ] || ! grep -q 'qemu-boot: FAIL: the ADT has' "$out/bootprobe.e
     exit 1
 fi
 echo "qemu-load: pass: a cpu-count mismatched ADT_FILE is refused by name"
+
+# boot.sh compiles its load/virt-dt tools with -Werror: a wrapper cc that
+# turns a warning into a failure only when -Werror reaches it pins the
+# flag; without it the warning would compile straight past the gate.
+cc_abs=$(command -v "$cc")
+cat > "$out/fake-cc" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+    if [ "\$a" = "-Werror" ] && [ -n "\${FAKE_CC_WARN:-}" ]; then
+        echo "fake-cc: synthetic warning" >&2
+        exit 1
+    fi
+done
+exec $cc_abs "\$@"
+EOF
+chmod +x "$out/fake-cc"
+_rc=0
+FAKE_CC_WARN=1 CC="$out/fake-cc" PA1Q_KERNEL="$kernel" \
+    OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "fake-cc: synthetic warning" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: a warning under -Werror gave rc=$_rc without the warning diagnostic" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: boot.sh builds its tools with -Werror"
+unset FAKE_CC_WARN
 
 # boot.sh end to end under a fake QEMU: the monitor socket serves the
 # dumps the checker expects, so argv, the VIDEO_PA=0 unset of an
@@ -1161,6 +1220,9 @@ srv.bind(mon)
 srv.listen(1)
 conn, _ = srv.accept()
 conn.sendall(b'(qemu) ')
+if os.environ.get('FAKE_QEMU_CLOSE'):
+    conn.close()
+    sys.exit(0)
 LOG = [
     '[    0.000000]: Darwin Kernel Version 23.0.0',
     "[    0.100000]: didn't extract panic log",
@@ -1242,7 +1304,11 @@ FAKEEOF
     expect_fake_boot "happy framebuffer boot" 0 "pass: text console painted"
     for want in "-kernel" "loader,file=$out/fakeboot/boot/window-prefix.bin,addr=0x60000000,force-raw=on" \
                 "loader,file=$out/fakeboot/boot/funk.bin,addr=0x51000000,force-raw=on" \
-                "-m" "1024" "-smp" "8" "-cpu" "cortex-a710"
+                "-m" "1024" "-smp" "8" "-cpu" "cortex-a710" \
+                "-nic" "none" "-serial" "file:$out/fakeboot/boot/serial.log" \
+                "-display" "none" "-no-reboot" "-accel" "tcg" \
+                "-d" "int" "-D" "$out/fakeboot/boot/trace.log" \
+                "virt,virtualization=on,secure=off,gic-version=3"
     do
         grep -qxF -- "$want" "$out/fake-argv.txt" || {
             echo "qemu-load: FAIL: fake QEMU argv lacks exact entry: $want" >&2
@@ -1257,24 +1323,109 @@ FAKEEOF
         exit 1
     fi
     echo "qemu-load: pass: fake QEMU argv pins (kernel, loaders, cpu, mem, smp)"
+    # The run's logs land in the work dir as files (prepare/load/qemu
+    # stderr), and the default KEEP=0 cleanup removes exactly the four
+    # big dumps, nothing else.
+    for f in prepare.log load.log qemu.stderr panic.bin; do
+        [ -f "$out/fakeboot/boot/$f" ] || {
+            echo "qemu-load: FAIL: fake boot left no $f in the work dir" >&2; exit 1; }
+    done
+    for f in window.bin window-prefix.bin dump.bin video.bin; do
+        [ ! -e "$out/fakeboot/boot/$f" ] || {
+            echo "qemu-load: FAIL: the default cleanup kept $f" >&2; exit 1; }
+    done
+    grep -qxF "WINDOW_SIZE=0x4000000" "$out/fakeboot/boot/layout.env" || {
+        echo "qemu-load: FAIL: the default WINDOW_SIZE is not 0x4000000 in layout.env" >&2; exit 1; }
+    echo "qemu-load: pass: default cleanup removes the dumps and keeps the logs"
+    # KEEP=1 keeps every dump and says so; the kept window carries the
+    # default CMDLINE, and the generated tree names eight CPUs (the SMP
+    # default) and the full-size NVRAM bank.
+    KEEP=1 expect_fake_boot "KEEP=1 keeps the dumps" 0 "qemu-boot: kept $out/fakeboot/boot"
+    for f in window.bin window-prefix.bin dump.bin video.bin; do
+        [ -f "$out/fakeboot/boot/$f" ] || {
+            echo "qemu-load: FAIL: KEEP=1 lost $f" >&2; exit 1; }
+    done
+    grep -a -qF -- "-v serial=0 debug=0x14e" "$out/fakeboot/boot/window.bin" || {
+        echo "qemu-load: FAIL: the default CMDLINE is not in the loaded window" >&2; exit 1; }
+    "$out/adt-check" --parse "$out/fakeboot/boot/virt.adt" >"$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: adt-check cannot parse the kept tree" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu7" "$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: the generated tree has no cpu7 (ADT_CPUS default)" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu8" "$out/keep-tree.txt" && {
+        echo "qemu-load: FAIL: the generated tree names a ninth CPU" >&2; exit 1; }
+    v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen nvram-bank-size)
+    [ "$v" = "0x2000" ] || {
+        echo "qemu-load: FAIL: the default nvram-bank-size read back '$v', want 0x2000" >&2; exit 1; }
+    echo "qemu-load: pass: KEEP=1 keeps dumps; default CMDLINE, 8-CPU tree and NVRAM bank pinned"
     VIDEO_PA=0 PA1Q_VIDEO=0x50000000 expect_fake_boot "VIDEO_PA=0 unsets inherited PA1Q_VIDEO" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     grep -q 'video.bin' "$out/fake-cmds.txt" && {
         echo "qemu-load: FAIL: a headless fake boot still dumped a video region" >&2
         exit 1
     }
     echo "qemu-load: pass: headless fake boot dumps no video region"
-    VIDEO_PA=0 NVRAM_SIZE=0 FAKE_PANIC_MODE=deliberate \
+    KEEP=1 VIDEO_PA=0 NVRAM_SIZE=0 FAKE_PANIC_MODE=deliberate \
         expect_fake_boot "deliberate headless panic" 0 "deliberate panic text in the embedded log"
+    v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen nvram-bank-size) || {
+        echo "qemu-load: FAIL: adt-check --prop failed on the deliberate tree" >&2; exit 1; }
+    [ "$v" = "0x0" ] || {
+        echo "qemu-load: FAIL: NVRAM_SIZE=0 did not reach the tree (nvram-bank-size '$v')" >&2; exit 1; }
+    echo "qemu-load: pass: NVRAM_SIZE reaches the generated tree"
     NVRAM_SIZE=0 FAKE_VIDEO_MODE=bands \
         expect_fake_boot "deliberate painted panic" 0 "deliberate panic painted the screen (12000 band words)"
     FAKE_QEMU_EXIT=3 expect_fake_boot "qemu failure propagates" 1 "qemu-boot: FAIL: qemu exited 3"
-    unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO
+    # The monitor waits BOOT_SECONDS before dumping: a 2-second run must
+    # actually take it (the real default is source-pinned below, since a
+    # behavioral pin would stall every run for the full 45 seconds).
+    rm -rf "$out/fakeboot"
+    _t0=$(date +%s)
+    _rc=0
+    BOOT_SECONDS=2 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/sleepboot.out" 2>"$out/sleepboot.err" || _rc=$?
+    _t1=$(date +%s)
+    if [ "$_rc" != 0 ] || [ $((_t1 - _t0)) -lt 2 ]; then
+        echo "qemu-load: FAIL: a BOOT_SECONDS=2 run gave rc=$_rc in $((_t1 - _t0))s" >&2
+        cat "$out/sleepboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: the monitor waits BOOT_SECONDS before dumping"
+    # A monitor socket that closes mid-conversation ends the run at once:
+    # without the EOF break the recv loop would stall to the socket
+    # timeout (30 s, source-pinned below for the same stall reason).
+    rm -rf "$out/fakeboot"
+    _rc=0
+    FAKE_QEMU_CLOSE=1 BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" timeout 20 "$here/boot.sh" \
+        >"$out/eofboot.out" 2>"$out/eofboot.err" || _rc=$?
+    if [ "$_rc" = 0 ] || [ "$_rc" = 124 ]; then
+        echo "qemu-load: FAIL: a closed monitor socket gave rc=$_rc (want a fast failure)" >&2
+        cat "$out/eofboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a closed monitor socket fails the run at once"
+    grep -qxF "sock.settimeout(30)" "$here/boot.sh" || {
+        echo "qemu-load: FAIL: the monitor socket timeout pin is gone from boot.sh" >&2; exit 1; }
+    grep -qxF 'boot_seconds=${BOOT_SECONDS:-45}' "$here/boot.sh" || {
+        echo "qemu-load: FAIL: the BOOT_SECONDS=45 default pin is gone from boot.sh" >&2; exit 1; }
+    echo "qemu-load: pass: monitor timeout and BOOT_SECONDS default pinned"
+    # OUT unset: boot.sh works in harness/qemu/out by default.
+    rm -rf "$here/out/boot"
+    _rc=0
+    env -u OUT BOOT_SECONDS=0 QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/defaultout.out" 2>"$out/defaultout.err" || _rc=$?
+    if [ "$_rc" != 0 ] || [ ! -f "$here/out/boot/prepare.log" ]; then
+        echo "qemu-load: FAIL: a default-OUT run gave rc=$_rc without harness/qemu/out/boot" >&2
+        cat "$out/defaultout.err" >&2
+        exit 1
+    fi
+    rm -rf "$here/out/boot"
+    echo "qemu-load: pass: the default OUT is harness/qemu/out"
+    unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO FAKE_QEMU_CLOSE
 
     # The PA1Q_ADT/PA1Q_PANIC_LOG combination is refused by name (rc 2)
     # before anything boots, and a PA1Q_PANIC_LOG run boots with the
     # FUNK region the generated tree names.
     _rc=0
-    PA1Q_QEMU_PROBE_DONE=1 PA1Q_ADT="$out/virt.adt" PA1Q_PANIC_LOG=0x51000000 \
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_KERNEL="$kernel" PA1Q_ADT="$out/virt.adt" PA1Q_PANIC_LOG=0x51000000 \
         "$here/test.sh" >"$out/probe-adt.out" 2>"$out/probe-adt.err" || _rc=$?
     if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_ADT and PA1Q_PANIC_LOG both set; the override tree's pram PA is not PA1Q_PANIC_LOG by construction -- drop one" "$out/probe-adt.err"; then
         echo "qemu-load: FAIL: PA1Q_ADT+PA1Q_PANIC_LOG gave rc=$_rc without the refusal line" >&2
@@ -1283,7 +1434,7 @@ FAKEEOF
     fi
     echo "qemu-load: pass: PA1Q_ADT+PA1Q_PANIC_LOG refused by name"
     _rc=0
-    PA1Q_QEMU_PROBE_DONE=1 PA1Q_PANIC_LOG=0x51000000 PA1Q_WAIT=${PA1Q_WAIT:-12} \
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_KERNEL="$kernel" PA1Q_PANIC_LOG=0x51000000 PA1Q_WAIT=${PA1Q_WAIT:-12} \
         "$here/test.sh" >"$out/probe-panic.out" 2>"$out/probe-panic.err" || _rc=$?
     if [ "$_rc" != 0 ]; then
         echo "qemu-load: FAIL: the PA1Q_PANIC_LOG run gave rc=$_rc" >&2
