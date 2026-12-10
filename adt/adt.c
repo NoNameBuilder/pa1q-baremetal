@@ -1,6 +1,8 @@
 // The flat device tree writer. See adt.h.
 #include "adt.h"
 
+#include <stddef.h>
+
 static void zero_bytes(uint8_t *at, uint64_t length) {
     for (uint64_t index = 0; index < length; index++) { at[index] = 0; }
 }
@@ -23,8 +25,8 @@ static uint32_t read_u32(const uint8_t *at) {
 
 static uint64_t align4(uint64_t value) { return (value + 3u) & ~(uint64_t)3u; }
 
-static uint32_t text_length(const char *text) {
-    uint32_t length = 0;
+static size_t text_length(const char *text) {
+    size_t length = 0;
 
     if (text == 0) { return 0; }
     while (text[length] != 0) { length++; }
@@ -186,9 +188,15 @@ int adt_u64(struct adt_builder *builder, const char *name, uint64_t value) {
 }
 
 int adt_string(struct adt_builder *builder, const char *name, const char *value) {
-    uint32_t length = text_length(value) + 1;
+    size_t length = text_length(value);
 
-    return adt_prop(builder, name, value, length);
+    // The property length is a u32 on the wire; a string at the wrap point
+    // would emit a truncated (or empty) value and report success.
+    if (length >= 0xffffffffu) {
+        builder->failed = 1;
+        return -1;
+    }
+    return adt_prop(builder, name, value, (uint32_t)(length + 1));
 }
 
 int adt_end(struct adt_builder *builder) {

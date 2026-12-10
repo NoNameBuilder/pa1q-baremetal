@@ -314,8 +314,11 @@ int pa1q_adt_build(uint8_t *buffer, uint64_t size,
     // and fits the 16-byte buffer, unlike the marketing model.
     if (padded_string(&tree, "target-type", name, 16) != 0) { return -1; }
     if (params->compatible != 0) {
+        size_t compatible_length = strlen(params->compatible);
+
+        if (compatible_length >= 0xffffffffu) { return -1; }
         if (adt_prop(&tree, "compatible", params->compatible,
-                     (uint32_t)strlen(params->compatible) + 1) != 0) { return -1; }
+                     (uint32_t)(compatible_length + 1)) != 0) { return -1; }
     } else if (adt_prop(&tree, "compatible", "samsung,pa1q\0qcom,sm8750", 25) != 0) {
         return -1;
     }
