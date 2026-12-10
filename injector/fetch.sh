@@ -180,6 +180,10 @@ if [ "$got" -ne "$want" ]; then
 fi
 rm -f "$raw"
 
-xxd -r -p "$out.hex" >"$out"
+xxd -r -p "$out.hex" >"$out" || {
+    echo "fetch: xxd failed to decode the read; output removed" >&2
+    rm -f "$out" "$out.hex"
+    exit 1
+}
 rm -f "$out.hex"
 echo "fetch: $total bytes from $address -> $out"

@@ -165,6 +165,18 @@ fi
 [ -s "$work/status.bin" ] ||
     { echo "fetch: FAIL: the inherited-status read wrote no output" >&2; exit 1; }
 
+# A failing decode (disk full) must not leave a partial output that reads
+# as this run's evidence: set -e alone exited past the cleanup below it.
+mkdir -p "$work/fakebin"
+printf '#!/bin/sh\necho partial\nexit 1\n' >"$work/fakebin/xxd"
+chmod +x "$work/fakebin/xxd"
+if PATH="$work/fakebin:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/decode.bin" >/dev/null 2>&1; then
+    echo "fetch: FAIL: a failed xxd decode was accepted" >&2
+    exit 1
+fi
+[ ! -e "$work/decode.bin" ] && [ ! -e "$work/decode.bin.hex" ] ||
+    { echo "fetch: FAIL: the failed decode left output behind" >&2; exit 1; }
+
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying"
 echo "fetch: pass"
