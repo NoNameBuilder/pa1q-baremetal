@@ -119,7 +119,10 @@ _start:
     isb
 
     mov     x4, #0
-    mov     x5, #0
+    // x5 stays the real frame size: the phone passes x4 = 0 with a nonzero
+    // x5, and a stub that ignored the cbz x4 guard would paint from 0.
+    // Passing x5 = 0 too would mask that mutant behind the cbz x9 guard.
+    ldr     x5, =FB_BYTES
 #else
     ldr     x4, =FB_VA
     ldr     x5, =FB_BYTES
@@ -140,6 +143,10 @@ _start:
     cmp     x9, x10
     b.lo    1b
     dsb     sy
+    // x2 is invalid when x3 = 0 (entry.S skips the clean on cbz x3 before
+    // touching x2); pass 0 so deleting that guard dereferences VA 0 (the
+    // Device block) instead of cleaning a stale valid window VA.
+    mov     x2, #0
     mov     x3, #0
 #else
     ldr     x3, =WINDOW_SIZE

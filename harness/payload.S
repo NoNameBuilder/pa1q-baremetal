@@ -30,6 +30,12 @@ payload_entry:
     and     x11, x9, x10
     cmp     x11, x10
     b.ne    fail_sctlr
+    // Forbidden bits must be clear, not merely absent from the subset
+    // check above: A (1), SA (3) and WXN (19) are the hazards entry.S
+    // warns about handing to the next kernel for the MMU-off window.
+    ldr     x10, =0x8000a
+    tst     x9, x10
+    b.ne    fail_sctlr
 
     // Every interrupt is masked: no exception may land on the vector table
     // Linux left behind. 0x3c0 is D, A, I and F.
@@ -167,6 +173,26 @@ tree_ok:
     ldr     x9, =FB_PA
     ldr     w10, [x9]
     ldr     w11, =PA1Q_BAR_COLOR
+    cmp     w10, w11
+    b.ne    fail_bar
+    // The bar's last pair and its midpoint, not only its first word: a
+    // stub that paints one pair and clean-skips the rest must fail here.
+    // Bar bytes are (FB_BYTES/16) rounded down to a word pair, as in entry.S.
+    ldr     x10, =(FB_BYTES / 16)
+    bic     x10, x10, #7
+    sub     x12, x10, #8
+    add     x12, x9, x12
+    ldr     w10, [x12]
+    cmp     w10, w11
+    b.ne    fail_bar
+    // (x10 holds the colour word now, so reload the bar size for the
+    // midpoint instead of reusing the register.)
+    ldr     x12, =(FB_BYTES / 16)
+    bic     x12, x12, #7
+    lsr     x12, x12, #1
+    bic     x12, x12, #7
+    add     x12, x9, x12
+    ldr     w10, [x12]
     cmp     w10, w11
     b.ne    fail_bar
     ldr     x10, =(FB_BYTES / 16)

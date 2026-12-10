@@ -28,9 +28,10 @@ out=${OUT:-"$here/out"}
 cc=${CC:-aarch64-linux-gnu-gcc}
 ld=${LD:-aarch64-linux-gnu-ld}
 objcopy=${OBJCOPY:-aarch64-linux-gnu-objcopy}
+objdump=${OBJDUMP:-aarch64-linux-gnu-objdump}
 qemu=${QEMU:-qemu-system-aarch64}
 
-for tool in "$cc" "$ld" "$objcopy" "$qemu" timeout; do
+for tool in "$cc" "$ld" "$objcopy" "$objdump" "$qemu" timeout; do
     command -v "$tool" >/dev/null 2>&1 || { echo "baremetal: missing $tool" >&2; exit 1; }
 done
 
@@ -72,6 +73,59 @@ done
 stub_bytes=$(wc -c < "$out/stub.bin")
 echo "baremetal: stub blob $stub_bytes bytes, linked"
 
+# The runs cannot observe cache/TLB/barrier semantics under TCG (stores reach
+# RAM regardless), so the stub's invisible instructions are pinned by
+# disassembly instead: the dc civac clean and its loop, both clean call
+# sites' ranges, the dsb/isb sites, ic < msr sctlr < tlbi order inside
+# pa1q_handoff, no raw .word padding, and both branches landing on
+# pa1q_clean (the zero-offset grep above misses a wrong nonzero target).
+"$objdump" -d "$out/stub.elf" > "$out/stub.dis" || {
+    echo "baremetal: FAIL: cannot disassemble the stub blob" >&2
+    exit 1
+}
+pin_fail() {
+    echo "baremetal: FAIL: $1" >&2
+    exit 1
+}
+if grep -q '\.word' "$out/stub.dis"; then
+    pin_fail "the stub blob carries raw .word data (appended words are not instructions)"
+fi
+[ "$(grep -c 'd50b7e28' "$out/stub.dis")" = 1 ] ||
+    pin_fail "dc civac (d50b7e28) count is not exactly 1 in the stub blob"
+[ "$(grep -c 'd5033f9f' "$out/stub.dis")" = 4 ] ||
+    pin_fail "dsb sy (d5033f9f) count is not exactly 4 in the stub blob"
+[ "$(grep -c 'd5033fdf' "$out/stub.dis")" = 3 ] ||
+    pin_fail "isb (d5033fdf) count is not exactly 3 in the stub blob"
+[ "$(grep -Ec 'b[[:space:]]+[0-9a-f]+ <pa1q_clean>' "$out/stub.dis")" = 2 ] ||
+    pin_fail "exactly two branches must target pa1q_clean"
+grep -Eq 'add[[:space:]]+x9, x4, x5, lsr #4' "$out/stub.dis" ||
+    pin_fail "the bar clean range add (x4 + x5/16) is missing in the stub blob"
+grep -Eq 'add[[:space:]]+x9, x2, x3' "$out/stub.dis" ||
+    pin_fail "the window clean range add (x2 + x3) is missing in the stub blob"
+grep -Eq 'bic[[:space:]]+x8, x8, x11' "$out/stub.dis" ||
+    pin_fail "the pa1q_clean line-rounding bic is missing in the stub blob"
+grep -Eq 'add[[:space:]]+x8, x8, x10' "$out/stub.dis" ||
+    pin_fail "the pa1q_clean advance add is missing in the stub blob"
+grep -Eq 'cmp[[:space:]]+x8, x9' "$out/stub.dis" ||
+    pin_fail "the pa1q_clean end compare is missing in the stub blob"
+order=$(awk '/<pa1q_handoff>:/ { inh = 1 } /<pa1q_clean>:/ { inh = 0 }
+    inh && /ic[[:space:]]+iallu/ { ic = NR }
+    inh && /msr[[:space:]]+sctlr_el1/ { msr = NR }
+    inh && /tlbi[[:space:]]+vmalle1/ { tlbi = NR }
+    END { print ic, msr, tlbi }' "$out/stub.dis")
+set -- $order
+case "$1" in *[!0-9]*|'') pin_fail "ic iallu not found inside pa1q_handoff" ;; esac
+case "$2" in *[!0-9]*|'') pin_fail "msr sctlr_el1 not found inside pa1q_handoff" ;; esac
+case "$3" in *[!0-9]*|'') pin_fail "tlbi vmalle1 not found inside pa1q_handoff" ;; esac
+{ [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ]; } ||
+    pin_fail "ic iallu / msr sctlr_el1 / tlbi vmalle1 are out of order in pa1q_handoff"
+# The blob is the .stub section alone: its size must be the section's size,
+# so dropping --only-section (whole-ELF binary) cannot pass silently.
+stub_sec=$("$objdump" -h "$out/stub.elf" | awk '$2 == ".stub" { print $3 }')
+[ -n "$stub_sec" ] || pin_fail "no .stub section found in stub.elf"
+[ "$stub_bytes" = "$((0x$stub_sec))" ] ||
+    pin_fail "stub.bin ($stub_bytes bytes) is not the .stub section ($stub_sec bytes)"
+
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.
 run_case() { # NAME, extra cppflags
@@ -89,16 +143,23 @@ run_case() { # NAME, extra cppflags
     set -e
 
     # A PASS followed by a hang (timeout 124) or a crash is not a pass: the
-    # payload switches QEMU off, so a clean run exits 0.
-    if grep -q "PA1Q PASS" "$out/serial-$name.log" && [ "$status" = 0 ]; then
+    # payload switches QEMU off, so a clean run exits 0. The PASS must be
+    # the payload's own anchored line, and no FAIL line may appear beside it.
+    if grep -q '^PA1Q PASS:' "$out/serial-$name.log" &&
+       ! grep -q '^PA1Q FAIL:' "$out/serial-$name.log" &&
+       [ "$status" = 0 ]; then
         grep "PA1Q" "$out/serial-$name.log" | sed "s/^/[$name] /"
         echo "baremetal: $name: pass (qemu exit $status)"
     else
         cat "$out/serial-$name.log"
         echo "baremetal: FAIL ($name, qemu exit $status); log in $out/serial-$name.log" >&2
-        exit 1
+        # Accumulate, do not exit here: callers ignore run_case's status, so
+        # an in-function exit was the only thing stopping later cases from
+        # masking this failure (and it hid the remaining diagnostics).
+        fail=1
     fi
 }
+fail=0
 
 # The stub's own run: blue bar, painted by the stub, cleaned by the stub.
 # The module's run: the host paints green, passes x4 = 0, and the payload wants
@@ -111,3 +172,9 @@ run_case module -DPA1Q_HOST_PAINTS -DPA1Q_BAR_COLOR=0xFF00FF00
 run_case tiny -DPA1Q_TINY_FB -DFB_BYTES=64 -DPA1Q_BAR_COLOR=0xFF0000FF
 run_case cleaned -DPA1Q_HOST_CLEANED -DPA1Q_BAR_COLOR=0xFF0000FF
 run_case unaligned -DFB_BYTES=0x10040 -DWINDOW_SIZE=0x100400 -DPA1Q_BAR_COLOR=0xFF0000FF
+
+if [ "$fail" != 0 ]; then
+    echo "baremetal: FAIL" >&2
+    exit 1
+fi
+echo "baremetal: pass"
