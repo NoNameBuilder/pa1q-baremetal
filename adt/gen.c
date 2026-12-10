@@ -78,6 +78,7 @@ int main(int argc, char **argv) {
     const char *seed_text = NULL;
     const char *model = NULL;
     const char *product = NULL;
+    int panic_log_size_given = 0;
     uint8_t seed[PA1Q_SEED_BYTES];
     struct pa1q_adt_params params;
     uint8_t *buffer;
@@ -130,6 +131,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "adtgen: bad --panic-log-size\n");
                 return 2;
             }
+            panic_log_size_given = 1;
         } else if (strcmp(argv[index], "--trust") == 0) {
             params.trust_cache = 1;
         } else if (strcmp(argv[index], "--ramdisk") == 0) {
@@ -142,7 +144,18 @@ int main(int argc, char **argv) {
         }
     }
     if (output == NULL) { usage(); return 2; }
+    // The builder refuses a size without an address (and vice versa), but
+    // generically. A lone size names half a region, and an explicit zero is
+    // not "unset": refuse both here, naming what is missing.
+    if (panic_log_size_given && !params.panic_log) {
+        fprintf(stderr, "adtgen: --panic-log-size needs --panic-log\n");
+        return 2;
+    }
     if (params.panic_log && params.panic_log_size == 0) {
+        if (panic_log_size_given) {
+            fprintf(stderr, "adtgen: --panic-log-size 0 is not a panic region\n");
+            return 2;
+        }
         params.panic_log_size = 0x40000;
     }
 

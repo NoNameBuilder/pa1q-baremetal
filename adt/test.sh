@@ -74,6 +74,29 @@ for bad in " 0x10000000" "-1" "010000000"; do
 done
 echo "adt: pass: a leading-space, negative or octal --memory is refused at the parser"
 
+# A lone --panic-log-size used to reach the builder's pair check and fail as a
+# generic rejection, and an explicit --panic-log-size 0 was silently replaced
+# by the 256 KiB default. Both are refused at the parser now, rc 2.
+if "$out/adtgen" --output "$out/lone.adt" --panic-log-size 0x80000 2>"$out/lone.err"; then
+    echo "adt: FAIL: adtgen accepted a lone --panic-log-size" >&2
+    exit 1
+else
+    rc=$?
+fi
+[ "$rc" = 2 ] || { echo "adt: FAIL: a lone --panic-log-size gave rc $rc, not 2" >&2; exit 1; }
+grep -qx "adtgen: --panic-log-size needs --panic-log" "$out/lone.err" ||
+    { echo "adt: FAIL: a lone --panic-log-size was not refused by name" >&2; exit 1; }
+if "$out/adtgen" --output "$out/zero.adt" --panic-log 0xa1b80000 --panic-log-size 0 2>"$out/zero.err"; then
+    echo "adt: FAIL: adtgen accepted an explicit --panic-log-size 0" >&2
+    exit 1
+else
+    rc=$?
+fi
+[ "$rc" = 2 ] || { echo "adt: FAIL: --panic-log-size 0 gave rc $rc, not 2" >&2; exit 1; }
+grep -qx "adtgen: --panic-log-size 0 is not a panic region" "$out/zero.err" ||
+    { echo "adt: FAIL: --panic-log-size 0 was not refused by name" >&2; exit 1; }
+echo "adt: pass: a lone or zero --panic-log-size is refused at the parser"
+
 # The phone has eight cores, so the staged tree names all eight: one running,
 # seven waiting. The module rewrites their reg values to the live MPIDRs and
 # marks the core it runs on as the boot CPU before the branch.
