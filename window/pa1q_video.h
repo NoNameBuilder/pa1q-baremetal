@@ -27,7 +27,11 @@
 
 // Sanity bounds for a frame described on the command line. The panel is
 // 1080x2340; anything past these is a bad parameter, not a bigger screen, and
-// the multiply that computes one frame's size must not wrap.
+// the multiply that computes one frame's size must not wrap. These are the
+// bar/scanout bounds only: XNU BootProgress paints a narrower subset
+// (min 18 wide, 294 high, 8192 dim, 32768 row, 64 MiB), so a frame inside
+// these bounds can still be unpaintable there; consumers warn, setup does
+// not tighten to BootProgress limits (the warn-only experiment stays legal).
 #define PA1Q_VIDEO_MAX_DIM   16384u
 #define PA1Q_VIDEO_MAX_ROW   65536u
 #define PA1Q_VIDEO_MAX_BYTES (256ull << 20)

@@ -39,8 +39,7 @@ int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video
     // stride times a height wraps 64 bits into a small "frame" that the panel
     // and the boot_args then disagree about, and XNU would map one size and
     // paint another. No real panel is anywhere near these limits.
-    if (!video->width || !video->height ||
-        video->width > PA1Q_VIDEO_MAX_DIM ||
+    if (video->width > PA1Q_VIDEO_MAX_DIM ||
         video->height > PA1Q_VIDEO_MAX_DIM ||
         video->depth != PA1Q_PANEL_DEPTH) {
         zero_video(video);
@@ -90,6 +89,9 @@ int pa1q_video_overlaps(const struct pa1q_video *video, uint64_t window_base,
     if (!video || !video->base || !video->bytes) {
         return 0;
     }
+    if (!window_size && !stack_reserve) {
+        return 0;
+    }
     // Half-open ranges: [base - reserve, base + size) is the handoff's memory.
     // Saturate each end instead of wrapping: a reserve larger than the
     // window base underflowed the low end to the top of the address space
@@ -126,11 +128,11 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
     // shortcut: a display driver that re-initializes the console after the VM
     // is up needs the address marked physical, add that when a driver exists.
     video_block[0] = video->base;
-    // Zero selects kPETextMode: PE_create_console() turns on the built-in 8x16
-    // text console, so every kprintf is painted. Non-zero selects graphics
-    // boot, which draws the logo and progress bar and, with no serial console,
+    // Word 1 stays 0 from the loop above: it selects kPETextMode, so
+    // PE_create_console() turns on the built-in 8x16 text console and
+    // every kprintf is painted. Non-zero selects graphics boot, which
+    // draws the logo and progress bar and, with no serial console,
     // turns text output off -- the panel then shows no logs at all.
-    video_block[1] = 0;
     video_block[2] = video->row_bytes;
     video_block[3] = video->width;
     video_block[4] = video->height;

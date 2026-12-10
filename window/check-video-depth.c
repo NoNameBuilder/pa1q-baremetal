@@ -105,6 +105,166 @@ int main(void)
         }
     }
 
+    // The pre-multiply bounds are the only guard against width*4 wrapping:
+    // width 2^62+1 wraps the row to 4 bytes and would sail past the row
+    // checks. Each bound clause gets a case only that clause catches.
+    base_request(&request);
+    request.depth = 32;
+    request.width = ((uint64_t)1 << 62) + 1;
+    request.height = 0;
+    request.row_bytes = 0;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a width that wraps width*4 is refused");
+    CHECK(FRAME_EMPTY(video), "a wrapping width leaves the frame fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.width = 2;
+    request.height = PA1Q_VIDEO_MAX_DIM + 1;
+    request.row_bytes = 0;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a height past the maximum dimension is refused");
+    CHECK(FRAME_EMPTY(video), "an oversized height leaves the frame fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.height = 10;
+    request.row_bytes = PA1Q_VIDEO_MAX_ROW + 4;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a row past the maximum stride is refused");
+    CHECK(FRAME_EMPTY(video), "an oversized row leaves the frame fully empty");
+
+    // One row past the 256 MiB ceiling: the refusal must zero the frame
+    // like every other refusal, not leave the poisoned fields stale.
+    base_request(&request);
+    request.depth = 32;
+    request.width = PA1Q_VIDEO_MAX_DIM;
+    request.height = PA1Q_VIDEO_MAX_BYTES / PA1Q_VIDEO_MAX_ROW + 1;
+    request.row_bytes = PA1Q_VIDEO_MAX_ROW;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a frame past the byte ceiling is refused");
+    CHECK(FRAME_EMPTY(video), "an over-ceiling frame is left fully empty");
+
+    // Row-short and region-short refusals zero every field, not only
+    // base/bytes.
+    base_request(&request);
+    request.depth = 32;
+    request.row_bytes = PA1Q_PANEL_WIDTH * 4 - 4;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a row shorter than its pixels is refused");
+    CHECK(FRAME_EMPTY(video), "a short row leaves the frame fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.region_bytes = frame_bytes - 1;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_TOO_SMALL,
+          "a frame one byte past its region is refused");
+    CHECK(FRAME_EMPTY(video), "a too-small frame is left fully empty");
+
+    // No alignment clause in setup, deliberately: handoff probes geometry
+    // with address=1 and refuses alignment itself. A tightening here
+    // would silently break that path.
+    memset(&request, 0, sizeof(request));
+    request.address = 1;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "address 1 with panel defaults is accepted");
+    CHECK(video.base == 1 && video.bytes == frame_bytes,
+          "address 1 takes the full panel frame");
+
+    // A valid frame's block[0] is the plain base: bit 0 stays clear
+    // (BootProgress refuses a low-bit base), word 1 stays 0 (text mode).
+    {
+        uint64_t block[6];
+        base_request(&request);
+        request.depth = 32;
+        CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+              "the panel frame is accepted");
+        pa1q_video_boot_args(&video, block);
+        CHECK(block[0] == 0xf0000000 && !(block[0] & 1),
+              "block[0] is the plain base with the marker bit clear");
+        CHECK(block[1] == 0 && block[2] == PA1Q_PANEL_WIDTH * 4 &&
+              block[3] == PA1Q_PANEL_WIDTH && block[4] == PA1Q_PANEL_HEIGHT &&
+              block[5] == PA1Q_PANEL_DEPTH,
+              "the rest of the video block carries the panel geometry");
+    }
+
+    // boot_args with a base-less handmade frame writes nothing past the
+    // zeroed block, even when the other fields are set.
+    {
+        struct pa1q_video handmade;
+        uint64_t block[6];
+        uint32_t i;
+        memset(&handmade, 0, sizeof(handmade));
+        handmade.bytes = 999;
+        handmade.row_bytes = PA1Q_PANEL_WIDTH * 4;
+        handmade.width = PA1Q_PANEL_WIDTH;
+        handmade.height = PA1Q_PANEL_HEIGHT;
+        handmade.depth = PA1Q_PANEL_DEPTH;
+        for (i = 0; i < 6; i++) { block[i] = 0xa5; }
+        pa1q_video_boot_args(&handmade, block);
+        for (i = 0; i < 6; i++) {
+            CHECK(block[i] == 0, "a base-less frame zeroes the whole video block");
+        }
+    }
+
+    // Overlap guards: each subclause alone decides its case.
+    {
+        struct pa1q_video handmade;
+        memset(&handmade, 0, sizeof(handmade));
+        CHECK(pa1q_video_overlaps(NULL, 0x1000, 0x10000, 0) == 0,
+              "a missing frame overlaps nothing");
+        handmade.base = 0;
+        handmade.bytes = 1000;
+        CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0) == 0,
+              "a base-less frame overlaps nothing");
+        handmade.base = 0x5000;
+        handmade.bytes = 0;
+        CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0) == 0,
+              "a zero-byte frame overlaps nothing");
+    }
+
+    // Half-open high edge: a frame starting exactly at the window end
+    // does not overlap; an empty window (no size, no reserve) overlaps
+    // nothing even when the frame spans its base.
+    {
+        struct pa1q_video handmade;
+        memset(&handmade, 0, sizeof(handmade));
+        handmade.base = 0x380000000ull;
+        handmade.bytes = 1000;
+        CHECK(pa1q_video_overlaps(&handmade, 0x370000000ull, 0x10000000, 0) == 0,
+              "a frame at the exact window end does not overlap");
+        base_request(&request);
+        request.depth = 32;
+        CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+              "the panel frame is accepted for the empty-window case");
+        CHECK(pa1q_video_overlaps(&video, 0xf0000000 + 5000, 0, 0) == 0,
+              "an empty window overlaps nothing");
+    }
+
+    // Saturating ends: a reserve past the window base, a window end past
+    // the top, and a frame end past the top must not wrap.
+    {
+        struct pa1q_video handmade;
+        memset(&handmade, 0, sizeof(handmade));
+        handmade.base = 0x1000;
+        handmade.bytes = 0x1000;
+        CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0x20000) == 1,
+              "a reserve larger than the window base still overlaps");
+        handmade.base = ~(uint64_t)0 - 100;
+        handmade.bytes = 1000;
+        CHECK(pa1q_video_overlaps(&handmade, ~(uint64_t)0 - 1000, 2000, 0) == 1,
+              "a window end past the top still overlaps");
+        handmade.base = ~(uint64_t)0 - 500;
+        CHECK(pa1q_video_overlaps(&handmade, ~(uint64_t)0 - 1000, 2000, 0) == 1,
+              "a frame end past the top still overlaps");
+    }
+
     if (failures) {
         printf("video-depth: %d failure(s)\n", failures);
         return 1;
