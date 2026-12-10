@@ -87,11 +87,16 @@ cmp -s "$work/plain.expected" "$work/plain2.out" ||
 make_region "$work/plain.bin" "$header" "$text"
 
 # The log after the header, where a real one sits: debug_log_init() starts it at
-# gPanicBase + sizeof(header), which is the same 169.
+# gPanicBase + sizeof(header), which is the same 169. The stdout is exact:
+# the printed offset must be the header field, not the header size.
 make_region "$work/gap.bin" $((header + 64)) "$text"
-got=$("$here"/panic-log.sh "$work/gap.bin")
-echo "$got" | grep -qF "$text" ||
-    { echo "panic-log: FAIL: an offset log did not print" >&2; exit 1; }
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$((header + 64))" "${#text}" "$text" >"$work/gap.expected"
+"$here"/panic-log.sh "$work/gap.bin" >"$work/gap.out" ||
+    { echo "panic-log: FAIL: an offset log was refused" >&2; exit 1; }
+cmp -s "$work/gap.expected" "$work/gap.out" ||
+    { echo "panic-log: FAIL: offset-log stdout is not exact:" >&2; cat "$work/gap.out" >&2; exit 1; }
+echo "panic-log: pass: an offset log prints its field offset exactly"
 
 # Linux pstore init on the next boot zaps the ramoops pmsg zone header
 # (sig "DBGC", start=0, size=0): the first 12 bytes lose the XNU magic and
@@ -149,6 +154,28 @@ printf 'panic-log: version 10, flags 0x00000000\npanic-log: log %s+%s, stackshot
 cmp -s "$work/ver10.expected" "$work/ver10.out" ||
     { echo "panic-log: FAIL: version-10 stdout is not exact:" >&2; cat "$work/ver10.out" >&2; exit 1; }
 echo "panic-log: pass: the version field prints decimal"
+
+# Flags print lowercase hex in both branches: the FUNK branch with letter
+# digits (0xabc), and the DBGC branch with a zero flags word (not a fixed
+# literal carried over from the 0xabc zapped fixture above).
+make_region "$work/flagsabc.bin" "$header" "$text"
+patch32 "$work/flagsabc.bin" 12 $((0xabc))
+printf 'panic-log: version 5, flags 0x00000abc\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$header" "${#text}" "$text" >"$work/flagsabc.expected"
+"$here"/panic-log.sh "$work/flagsabc.bin" >"$work/flagsabc.out" ||
+    { echo "panic-log: FAIL: a flags-0xabc dump was refused" >&2; exit 1; }
+cmp -s "$work/flagsabc.expected" "$work/flagsabc.out" ||
+    { echo "panic-log: FAIL: FUNK flags did not print lowercase:" >&2; cat "$work/flagsabc.out" >&2; exit 1; }
+make_region "$work/zapped0.bin" "$header" "$text"
+printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
+    dd of="$work/zapped0.bin" bs=1 conv=notrunc 2>/dev/null
+printf 'panic-log: version field overwritten by the pstore zap (DBGC; offset 8 holds its size), flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$header" "${#text}" "$text" >"$work/zapped0.expected"
+"$here"/panic-log.sh "$work/zapped0.bin" >"$work/zapped0.out" ||
+    { echo "panic-log: FAIL: a flags-0 DBGC dump was refused" >&2; exit 1; }
+cmp -s "$work/zapped0.expected" "$work/zapped0.out" ||
+    { echo "panic-log: FAIL: DBGC flags-0 stdout is not exact:" >&2; cat "$work/zapped0.out" >&2; exit 1; }
+echo "panic-log: pass: flags print lowercase hex, and DBGC prints its own zero flags"
 
 # Text starting with -n prints verbatim: an echo-based print would eat
 # the flag (and the newline).
@@ -276,6 +303,14 @@ expect_refusal "$work/apple.bin" 1 "text with a stray p but no panic word" \
     "panic-log: the header's text does not look like a panic"
 make_region "$work/mixed.bin" "$header" 'PaNiC: boom'
 expect_refusal "$work/mixed.bin" 1 "mixed-case panic text" \
+    "panic-log: the header's text does not look like a panic"
+# The gate words are exact: pANIC is not one of the three cases XNU prints,
+# and panini/anic/picnic fragments must not satisfy it either.
+make_region "$work/paniccase.bin" "$header" 'pANIC: boom'
+expect_refusal "$work/paniccase.bin" 1 "pANIC-case panic text" \
+    "panic-log: the header's text does not look like a panic"
+make_region "$work/fragments.bin" "$header" 'panini anic company picnic'
+expect_refusal "$work/fragments.bin" 1 "panic-word fragments" \
     "panic-log: the header's text does not look like a panic"
 
 # Too small to hold a header at all, and one byte under the boundary.
@@ -523,6 +558,68 @@ else
     fi
     rm -rf "$stage"
     echo "panic-log: pass: an unreadable dump is refused by name rc=2 as nobody (exact single line)"
+fi
+
+# A log ending in blank lines: the slice capture strips them (the printed
+# length is still the header field's, trailing newlines included), and the
+# print adds exactly one newline of its own.
+make_region "$work/trail.bin" "$header" 'panic: trail'
+printf '\n\n\n' >>"$work/trail.bin"
+le32 $((12 + 3)) | dd of="$work/trail.bin" bs=1 seek=24 conv=notrunc 2>/dev/null
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+15, stackshot 0+0, other 0+0\npanic: trail\n' \
+    "$header" >"$work/trail.expected"
+"$here"/panic-log.sh "$work/trail.bin" >"$work/trail.out" ||
+    { echo "panic-log: FAIL: a trailing-newline log was refused" >&2; exit 1; }
+cmp -s "$work/trail.expected" "$work/trail.out" ||
+    { echo "panic-log: FAIL: trailing-newline log stdout is not exact:" >&2; cat "$work/trail.out" >&2; exit 1; }
+echo "panic-log: pass: trailing newlines are stripped from the text but counted in the length"
+
+# A dump path with spaces survives every quoted use (-f/-r tests, od, dd).
+mkdir -p "$work/dir with space"
+cp "$work/plain.bin" "$work/dir with space/my dump.bin"
+"$here"/panic-log.sh "$work/dir with space/my dump.bin" >"$work/space.out" ||
+    { echo "panic-log: FAIL: a space-path dump was refused" >&2; exit 1; }
+cmp -s "$work/plain.expected" "$work/space.out" ||
+    { echo "panic-log: FAIL: space-path stdout is not exact" >&2; exit 1; }
+echo "panic-log: pass: a dump path with spaces reads exactly"
+
+# A readable but unwritable dump prints: the readability gate is -r, not
+# -w. Under root both pass, so the case runs as nobody from a staged dir.
+if [ "$(id -u)" != 0 ]; then
+    cp "$work/plain.bin" "$work/read444.bin"
+    chmod 444 "$work/read444.bin"
+    "$here"/panic-log.sh "$work/read444.bin" >"$work/read444.out" ||
+        { echo "panic-log: FAIL: a read-only dump was refused" >&2; exit 1; }
+    cmp -s "$work/plain.expected" "$work/read444.out" ||
+        { echo "panic-log: FAIL: read-only dump stdout is not exact" >&2; exit 1; }
+    echo "panic-log: pass: a read-only dump prints (the gate is -r, not -w)"
+else
+    stage=$(mktemp -d /dev/shm/pa1q-read444.XXXXXX) || { echo "panic-log: FAIL: cannot stage the read-only case" >&2; exit 1; }
+    chmod 755 "$stage"
+    cp "$here/panic-log.sh" "$stage/panic-log.sh"
+    cp "$work/plain.bin" "$stage/read444.bin"
+    chmod 755 "$stage/panic-log.sh"
+    chmod 444 "$stage/read444.bin"
+    _rc=0
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=65534 --regid=65534 --clear-groups "$stage/panic-log.sh" "$stage/read444.bin" \
+            >"$stage/read444.out" 2>"$stage/read444.err" || _rc=$?
+    elif command -v su >/dev/null 2>&1; then
+        su nobody -s /bin/sh -c "\"$stage/panic-log.sh\" \"$stage/read444.bin\"" \
+            >"$stage/read444.out" 2>"$stage/read444.err" || _rc=$?
+    else
+        echo "panic-log: FAIL: root run has no setpriv/su to drop to nobody for the read-only case" >&2
+        rm -rf "$stage"
+        exit 1
+    fi
+    if [ "$_rc" != 0 ] || ! cmp -s "$work/plain.expected" "$stage/read444.out"; then
+        echo "panic-log: FAIL: a read-only dump as nobody gave rc=$_rc" >&2
+        sed -n '1,5p' "$stage/read444.err" >&2
+        rm -rf "$stage"
+        exit 1
+    fi
+    rm -rf "$stage"
+    echo "panic-log: pass: a read-only dump prints as nobody (the gate is -r, not -w)"
 fi
 
 rm -rf "$work"
