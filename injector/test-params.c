@@ -9,6 +9,7 @@
  * so the first dry run never reached init. This runs on the host, no phone.
  */
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,11 @@ static const char *const names[] = {
     "wdt", "kln_idmap", "kln_clean", "kln_font", "kln_random",
 };
 #define NAME_COUNT (sizeof names / sizeof names[0])
+
+/* The header's own list, expanded: pinned below against the independent
+ * names[] above, so a rename in the macro cannot drift silently (it has
+ * no other consumer today; if one appears it must not trust a stale list). */
+static const char *const macro_names[] = {PA1Q_PARAM_NAMES};
 
 static int failures;
 
@@ -83,10 +89,45 @@ int main(void)
     size_t index = 0;
     int n;
 
+    /* The macro list must match the independent oracle name for name. */
+    check(sizeof macro_names / sizeof macro_names[0] == NAME_COUNT,
+          "PA1Q_PARAM_NAMES count differs from the emitted names", NULL);
+    {
+        size_t mi;
+
+        for (mi = 0; mi < NAME_COUNT &&
+             mi < sizeof macro_names / sizeof macro_names[0]; mi++) {
+            check(strcmp(macro_names[mi], names[mi]) == 0,
+                  "PA1Q_PARAM_NAMES differs from the emitted names",
+                  macro_names[mi]);
+        }
+    }
+    /* The advertised cmdline limit is a literal contract, not whatever the
+     * macro currently says: pin the absolute value. */
+    check(PA1Q_CMDLINE_BYTES == 1023, "PA1Q_CMDLINE_BYTES is not 1023", NULL);
+
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0, "formatting", NULL);
     if (n <= 0) {
         return 1;   /* params holds nothing parseable; stop before reading it */
+    }
+    check(n == (int)strlen(params),
+          "the returned length is not the string length", NULL);
+    /* Exact full string for the primary fixture: pins every field's numeric
+     * representation (hex vs decimal, width, case, padding) at once, which
+     * the base-0 numeric oracle below cannot tell apart. */
+    {
+        static const char want[] =
+            "image=0x1234 image_len=18960768 adt=0x5678 adt_len=10144 "
+            "trust=0x1111 trust_len=2222 ramdisk=0x3333 ramdisk_len=4444 "
+            "window=0x370000000 ram_end=0x380000000 fb=0x47000000 "
+            "fb_pid=4242 fb_va=0x7f0000000000 fb_row=4320 fb_width=1080 "
+            "fb_height=2340 fb_depth=32 cmdline=-v go=1 bar=0 kick=0 wdt=1 "
+            "kln_idmap=0xffff800080001000 kln_clean=0xffff800080003000 "
+            "kln_font=0xffff800080004000 kln_random=0xffff800080005000";
+
+        check(strcmp(params, want) == 0,
+              "the primary fixture is not emitted verbatim", params);
     }
     check(strchr(params, ',') == NULL, "no comma in the string", params);
     /* strtok below collapses separator runs, so doubled/leading/trailing
@@ -131,11 +172,15 @@ int main(void)
     p.cmdline = "-v pagani-ramoops=1";
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0, "formatting with a spaced cmdline", NULL);
+    check(n == (int)strlen(params),
+          "the spaced-cmdline length is not the string length", NULL);
     check(strstr(params, " cmdline=\"-v pagani-ramoops=1\" ") != NULL,
           "a spaced cmdline is not quoted", params);
     p.cmdline = "-v\nserial=0";
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0, "formatting with a newline cmdline", NULL);
+    check(n == (int)strlen(params),
+          "the newline-cmdline length is not the string length", NULL);
     check(strstr(params, " cmdline=\"-v\nserial=0\" ") != NULL,
           "a newline cmdline is not quoted", params);
     /* Every isspace the kernel splits on must quote, not only blank/newline. */
@@ -165,7 +210,37 @@ int main(void)
     p.cmdline = "a\"b";
     check(handoff_params_format(params, sizeof params, &p) < 0,
           "a quote in the cmdline is accepted", NULL);
+    /* A quote must refuse even when whitespace would take the quoted path:
+     * the quote check is not conditional on the string being unquoted. */
+    p.cmdline = "-v a\"b";
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "a quote in a spaced cmdline is accepted", NULL);
+    p.cmdline = "-v\n\"";
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "a quote in a newline cmdline is accepted", NULL);
     p.cmdline = "-v";
+
+    /* The token helper's own buffer checks, exercised directly: the format
+     * path always passes a full-size buffer, so only direct calls pin the
+     * quoted/unquoted size refusals (exact fit accepted, one short refused). */
+    {
+        char tok[8];
+
+        check(handoff_cmdline_token(tok, 0, "-v") < 0,
+              "an unquoted token fits a zero buffer", NULL);
+        check(handoff_cmdline_token(tok, 2, "-v") < 0,
+              "an unquoted token fits a one-short buffer", NULL);
+        check(handoff_cmdline_token(tok, 3, "-v") == 0 &&
+              strcmp(tok, "-v") == 0,
+              "an unquoted token does not exactly fit", NULL);
+        check(handoff_cmdline_token(tok, 0, "-v x") < 0,
+              "a quoted token fits a zero buffer", NULL);
+        check(handoff_cmdline_token(tok, 6, "-v x") < 0,
+              "a quoted token fits a one-short buffer", NULL);
+        check(handoff_cmdline_token(tok, 7, "-v x") == 0 &&
+              strcmp(tok, "\"-v x\"") == 0,
+              "a quoted token does not exactly fit", NULL);
+    }
 
     // The advertised command-line limit has to fit the whole token string.
     {
@@ -197,8 +272,40 @@ int main(void)
         p.cmdline = "-v";
     }
 
+    /* The same boundary with literal lengths, independent of the macro:
+     * 1023 chars accepted, 1024 refused, whatever the macro becomes. */
+    {
+        char lit[1025];
+        char big[sizeof params];
+
+        memset(lit, 'a', 1023);
+        lit[1023] = '\0';
+        p.cmdline = lit;
+        check(handoff_params_format(big, sizeof big, &p) > 0,
+              "a literal 1023-char cmdline is refused", NULL);
+        lit[1023] = 'a';
+        lit[1024] = '\0';
+        check(handoff_params_format(big, sizeof big, &p) < 0,
+              "a literal 1024-char cmdline is accepted", NULL);
+        p.cmdline = "-v";
+    }
+
     check(handoff_params_format(small, sizeof small, &p) < 0,
           "a buffer too small is accepted", NULL);
+
+    /* Exact-fit boundary of the outer buffer: strlen+1 fits (and returns
+     * strlen), strlen truncates by one and must refuse, 0 refuses. */
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && n == (int)strlen(params),
+          "reformat for the exact-fit cases failed", NULL);
+    if (n > 0) {
+        check(handoff_params_format(params, (size_t)n + 1, &p) == n,
+              "a buffer of exactly strlen+1 does not fit", NULL);
+        check(handoff_params_format(params, (size_t)n, &p) < 0,
+              "a buffer of strlen (one short) is accepted", NULL);
+        check(handoff_params_format(params, 0, &p) < 0,
+              "a zero-size buffer is accepted", NULL);
+    }
 
     // wdt/go/bar/kick are flags: a value past 1 used to reach the kernel's
     // uint parse (ERANGE past UINT_MAX, silently 1 below it). Every flag is
@@ -226,6 +333,47 @@ int main(void)
           "wdt=ULONG_MAX is accepted", NULL);
     p.wdt = 1;
 
+    /* Every flag refuses the whole tail past 1, not only the value 2:
+     * 3, UINT_MAX, UINT_MAX+1 (a 32-bit cast would wrap go to 0) and
+     * ULONG_MAX, per flag. */
+    {
+        static const unsigned long bad[] = {
+            3UL, (unsigned long)UINT_MAX, (unsigned long)UINT_MAX + 1UL,
+            ~0UL,
+        };
+        unsigned long *flags[] = {&p.go, &p.bar, &p.kick, &p.wdt};
+        static const char *const flag_names[] = {"go", "bar", "kick", "wdt"};
+        size_t fi, bi;
+
+        for (fi = 0; fi < sizeof flags / sizeof flags[0]; fi++) {
+            unsigned long save = *flags[fi];
+
+            for (bi = 0; bi < sizeof bad / sizeof bad[0]; bi++) {
+                char what[64];
+
+                *flags[fi] = bad[bi];
+                snprintf(what, sizeof what, "%s past 1 is accepted",
+                         flag_names[fi]);
+                check(handoff_params_format(params, sizeof params, &p) < 0,
+                      what, NULL);
+            }
+            *flags[fi] = save;
+        }
+    }
+
+    /* The legitimate flag values the primary fixture does not use:
+     * kick=1 (the loader's --kick) and wdt=0 (the QEMU harness). */
+    p.kick = 1;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " bar=0 kick=1 wdt=1 ") != NULL,
+          "kick=1 is not emitted", params);
+    p.kick = 0;
+    p.wdt = 0;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " kick=0 wdt=0 ") != NULL,
+          "wdt=0 is not emitted", params);
+    p.wdt = 1;
+
     // The second flag assignment: bar armed, go/kick not. The primary fixture
     // (go=1, bar=kick=0) cannot tell a bar/kick swap apart; this one can.
     p.go = 0;
@@ -235,6 +383,63 @@ int main(void)
           "the bar-only flag assignment is not emitted as such", params);
     p.go = 1;
     p.bar = 0;
+
+    /* Wide fixture: every address/length/geometry field past UINT_MAX.
+     * A %x/%u conversion would silently truncate these to 32 bits while
+     * the small primary fixture passes unchanged. */
+    {
+        const unsigned long wide = (unsigned long)UINT_MAX + 0x12345UL;
+
+        p.image = wide;
+        p.adt = wide + 1;
+        p.trust = wide + 2;
+        p.ramdisk = wide + 3;
+        p.fb = wide + 4;
+        p.image_len = wide + 10;
+        p.adt_len = wide + 11;
+        p.trust_len = wide + 12;
+        p.ramdisk_len = wide + 13;
+        p.fb_row = wide + 20;
+        p.fb_width = wide + 21;
+        p.fb_height = wide + 22;
+        p.fb_pid = wide + 30;
+        n = handoff_params_format(params, sizeof params, &p);
+        check(n > 0 && n == (int)strlen(params),
+              "the wide fixture does not format", params);
+        if (n > 0) {
+            char want[64];
+
+            snprintf(want, sizeof want, "image=0x%lx ", wide);
+            check(strstr(params, want) != NULL,
+                  "image past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, " fb=0x%lx ", wide + 4);
+            check(strstr(params, want) != NULL,
+                  "fb past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "image_len=%lu ", wide + 10);
+            check(strstr(params, want) != NULL,
+                  "image_len past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "fb_width=%lu ", wide + 21);
+            check(strstr(params, want) != NULL,
+                  "fb_width past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "fb_pid=%lu ", wide + 30);
+            check(strstr(params, want) != NULL,
+                  "fb_pid past UINT_MAX is truncated", params);
+        }
+    }
+    p.kln_random = 0xffff800080005000UL;
+    p.image = 0x1234;
+    p.adt = 0x5678;
+    p.trust = 0x1111;
+    p.ramdisk = 0x3333;
+    p.fb = 0x47000000;
+    p.image_len = 18960768;
+    p.adt_len = 10144;
+    p.trust_len = 2222;
+    p.ramdisk_len = 4444;
+    p.fb_row = 4320;
+    p.fb_width = 1080;
+    p.fb_height = 2340;
+    p.fb_pid = 4242;
 
     // A full-width address round-trips as unsigned hex: printed %lx and read
     // back base-0 it must come back ULONG_MAX, not a wrapped negative.
