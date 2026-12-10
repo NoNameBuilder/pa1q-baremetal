@@ -184,6 +184,20 @@ status_of octbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=010000
     --paint 0000ff --heap system --seconds 0
 check_status octbase 97
 check octbase "FAKE_DRM_PA is not a number" "octbase: a leading-zero PA is refused, not read as octal"
+# An unknown knob value used to fall through every branch and run the default
+# scenario, so a typo proved a run nobody asked for. Refuse like FAKE_DRM_PA.
+status_of badmode FAKE_DRM_MODE=typo FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap system --seconds 0
+check_status badmode 97
+check badmode "FAKE_DRM_MODE is not a known mode" "badmode: an unknown mode is refused, not served as dsi"
+status_of badpages FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=typo -- \
+    --paint 0000ff --heap system --seconds 0
+check_status badpages 97
+check badpages "FAKE_DRM_PAGES is not a known layout" "badpages: an unknown layout is refused, not served as contiguous"
+status_of badrefresh FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_REFRESH=90 -- \
+    --paint 0000ff --heap system --seconds 0
+check_status badrefresh 97
+check badrefresh "FAKE_DRM_REFRESH is not 60 or 120" "badrefresh: an unknown refresh is refused, not served as 120"
 
 echo "scanout: --- a heap that does not exist"
 status_of noheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \

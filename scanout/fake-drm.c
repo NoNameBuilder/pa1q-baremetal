@@ -16,7 +16,7 @@
  *
  *   FAKE_DRM_MODE   dsi (default) | sde | none | nodsi | nomaster | nomode |
  *                   noenc | unknown | crtc-off | unbound | setcrtc-fail |
- *                   nofmt | nomod | noblob
+ *                   nofmt | nomod | noblob | manyids | manyplanes
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden
  *   FAKE_DRM_PA     base physical address of a buffer (default 0x90000000)
  *   FAKE_DRM_REFRESH  120 (default) | 60, the panel's recorded LTPS refresh snapshots
@@ -157,9 +157,26 @@ static void resolve(void)
 
 static const char *mode_name(void)
 {
+    static const char *const modes[] = {
+        "dsi", "sde", "none", "nodsi", "nomaster", "nomode", "noenc",
+        "unknown", "crtc-off", "unbound", "setcrtc-fail", "nofmt", "nomod",
+        "noblob", "manyids", "manyplanes",
+    };
     const char *value = getenv("FAKE_DRM_MODE");
+    size_t index;
 
-    return (value && *value) ? value : "dsi";
+    if (!value || !*value) {
+        return "dsi";
+    }
+    // An unknown mode used to fall through every strcmp and run as dsi, so a
+    // typo'd test proved the default instead of the branch it named.
+    for (index = 0; index < sizeof modes / sizeof modes[0]; index++) {
+        if (strcmp(value, modes[index]) == 0) {
+            return value;
+        }
+    }
+    fprintf(stderr, "fake-drm: FAKE_DRM_MODE is not a known mode: %s\n", value);
+    _exit(97);
 }
 
 static int is_sde(void)
@@ -169,9 +186,20 @@ static int is_sde(void)
 
 static const char *pages_name(void)
 {
+    static const char *const pages[] = {"contiguous", "scattered", "hidden"};
     const char *value = getenv("FAKE_DRM_PAGES");
+    size_t index;
 
-    return (value && *value) ? value : "contiguous";
+    if (!value || !*value) {
+        return "contiguous";
+    }
+    for (index = 0; index < sizeof pages / sizeof pages[0]; index++) {
+        if (strcmp(value, pages[index]) == 0) {
+            return value;
+        }
+    }
+    fprintf(stderr, "fake-drm: FAKE_DRM_PAGES is not a known layout: %s\n", value);
+    _exit(97);
 }
 
 static uint64_t base_pa(void)
@@ -304,7 +332,14 @@ static int fake_refresh(void)
 {
     const char *value = getenv("FAKE_DRM_REFRESH");
 
-    return (value && strcmp(value, "60") == 0) ? 60 : 120;
+    if (!value || strcmp(value, "120") == 0) {
+        return 120;
+    }
+    if (strcmp(value, "60") == 0) {
+        return 60;
+    }
+    fprintf(stderr, "fake-drm: FAKE_DRM_REFRESH is not 60 or 120: %s\n", value);
+    _exit(97);
 }
 
 /*
