@@ -107,5 +107,32 @@ want='-v serial=0 cpus=8'
 got=$("$tool" "$work/literal.toml") || { echo "FAIL: literal-string array rejected" >&2; fail=1; }
 [ "$got" = "$want" ] || { echo "FAIL: literal-string array: got '$got'" >&2; fail=1; }
 
+# 10. A root (pre-table) array is tentative only: a later [payload] array
+#     overrides it instead of being shadowed by it.
+cat >"$work/rootpayload.toml" <<'EOF'
+kernel_args = ["wrong"]
+[payload]
+kernel_args = ["-v", "serial=0"]
+EOF
+want='-v serial=0'
+got=$("$tool" "$work/rootpayload.toml") || { echo "FAIL: root+payload file rejected" >&2; fail=1; }
+[ "$got" = "$want" ] || { echo "FAIL: root+payload: got '$got'" >&2; fail=1; }
+
+# 11. An unterminated value string is malformed, not a shorter list: exit 1,
+#     nothing on stdout, the refusal named on stderr.
+cat >"$work/unterminated.toml" <<'EOF'
+[payload]
+kernel_args = ["-v", "serial=0]
+EOF
+rc=0; "$tool" "$work/unterminated.toml" >"$work/unterm.out" 2>"$work/unterm.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: an unterminated value gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/unterm.out" ]; then
+    echo "FAIL: an unterminated value printed a partial list" >&2; fail=1
+fi
+grep -q "malformed kernel_args array" "$work/unterm.err" ||
+    { echo "FAIL: an unterminated value was not refused by name" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

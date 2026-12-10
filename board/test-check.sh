@@ -28,6 +28,10 @@ if [ "$rc" != 2 ]; then
 fi
 grep -q "usage:" "$work/typo.log" ||
     { echo "board-check-test: FAIL: a typoed mode was not refused by name" >&2; fail=1; }
+if grep -qF "board: pass" "$work/typo.log"; then
+    echo "board-check-test: FAIL: a typoed mode still printed the overlay pass" >&2
+    fail=1
+fi
 
 # A partition-shaped file: junk, the genuine panel DTB, then a bogus FDT
 # magic whose claimed span holds the panel string but which does not parse.
