@@ -7,6 +7,7 @@
 #   phone.bin          the position-independent code
 #   phone.elf          the same code linked at 0x100000000
 #   pa1q-test.macho    the file pa1qgo --image takes
+#   mkpayload          the host tool that wraps phone.bin as a Mach-O
 #
 # It needs an aarch64 assembler and linker. CC defaults to clang, which
 # assembles for aarch64 with --target and needs no sysroot for this file; the
