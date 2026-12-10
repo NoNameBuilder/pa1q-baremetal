@@ -17,6 +17,7 @@ injector/pa1qload
 injector/pa1qload-static
 injector/pa1qgo
 injector/pa1qgo-static
+injector/pa1qgo-gnu
 injector/*.cmd
 injector/*.mod
 injector/*.mod.c
@@ -30,4 +31,3 @@ scanout/pa1qscan
 
 # Local scratch (DT dumps, pulled images, logs); never part of a commit.
 tmp/
-injector/pa1qgo-gnu
