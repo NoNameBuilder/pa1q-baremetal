@@ -108,7 +108,7 @@ sp_ok:
     cmp     x9, x10
     b.ne    fail_video
     ldr     x9, [x20, #(BA_VIDEO + 8)]
-    cmp     x9, #1
+    cmp     x9, #0
     b.ne    fail_video
     ldr     x9, [x20, #(BA_VIDEO + 16)]
     ldr     x10, =FB_ROW_BYTES

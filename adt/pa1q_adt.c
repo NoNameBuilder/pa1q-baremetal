@@ -168,6 +168,9 @@ static int soc_valid(const struct pa1q_adt_soc *soc, uint32_t cpu_count) {
     if (soc->gicr_base < gic_end) { return -1; }
     span_end = (soc->gicr_base - soc->gic_base) + soc->gicr_size;
     if (soc->arm_io_size < soc->gic_size || soc->arm_io_size < span_end) { return -1; }
+    // The span end written into arm-io/ranges is gic_base + arm_io_size:
+    // it must not wrap past 2^64 (the gic/gicr ends above are checked).
+    if (soc->arm_io_size > ~(uint64_t)0 - soc->gic_base) { return -1; }
     if (soc->redistributor_stride) {
         if (soc->gicr_stride == 0) { return -1; }
         if ((uint64_t)cpu_count > soc->gicr_size / soc->gicr_stride) { return -1; }

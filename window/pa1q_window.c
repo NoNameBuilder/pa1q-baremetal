@@ -771,7 +771,8 @@ int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
     struct live_soc_fix fix;
     uint64_t offset = 0;
 
-    if (adt == 0 || size == 0 || pa == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
+    if (adt == 0 || size == 0 || pa == 0 || bytes == 0 ||
+        bytes > ~0ull - pa) { return PA1Q_ERR_ADT; }
     zero((uint8_t *)&fix, sizeof(fix));
     fix.pram_set = 1;
     fix.pram_set_pa = pa;
@@ -1036,8 +1037,10 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     // boot_args' DeviceTree is kernel->base + (tree - phys_base). A crafted
     // base near 2^64 wraps that VA small while every physical placement
     // above still fits the window; refuse the unrepresentable VA here so
-    // pa1q_layout and pa1q_layout_check agree.
-    if (kernel->base > ~(uint64_t)0 - (tree - phys_base)) {
+    // pa1q_layout and pa1q_layout_check agree. The end of the tree must
+    // fit too: a start that fits but a VA+adt_size that wraps would hand
+    // XNU a length running past the top of the address space.
+    if (kernel->base > ~(uint64_t)0 - (tree - phys_base) - adt_size) {
         return PA1Q_ERR_SPACE;
     }
 

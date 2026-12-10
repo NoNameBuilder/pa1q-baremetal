@@ -186,6 +186,7 @@ int main(void) {
     CHECK(pa1q_adt_cpu_count(0, size) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 8) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 0) == PA1Q_OK);
+    CHECK(pa1q_adt_set_pram(tree, size, 0xfffffffffffff000ull, 0x2000) == PA1Q_ERR_ADT);
 
     // More cpu nodes than the slot table holds must refuse, not silently
     // cap: a capped walk let set_boot_cpu overwrite slot 0's reg when the
@@ -198,6 +199,24 @@ int main(void) {
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
     params.soc = NULL;
     params.cpu_count = 8;
+
+    // An SoC whose arm-io span wraps past 2^64 must refuse at build: the
+    // written span end (gic_base + arm_io_size) wrapped while every other
+    // end check passed.
+    {
+        struct pa1q_adt_soc wrapped = *pa1q_adt_qemu_soc();
+
+        wrapped.gic_base = 0xfffffffffe000000ull;
+        wrapped.gic_size = 0x10000;
+        wrapped.gicr_base = wrapped.gic_base + 0x10000;
+        wrapped.gicr_size = 0x10000;
+        wrapped.arm_io_size = 0x300000000ull;
+        wrapped.gicr_stride = 0;
+        wrapped.redistributor_stride = 0;
+        params.soc = &wrapped;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) != 0);
+        params.soc = NULL;
+    }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);

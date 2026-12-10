@@ -47,7 +47,7 @@ _start:
     str     x1, [x0, #BA_TOP_OF_KERNEL_DATA]
     ldr     x1, =FB_PA
     str     x1, [x0, #BA_VIDEO]
-    mov     w1, #1
+    mov     w1, #0
     str     x1, [x0, #BA_VIDEO + 8]
     ldr     w1, =FB_ROW_BYTES
     str     w1, [x0, #BA_VIDEO + 16]
