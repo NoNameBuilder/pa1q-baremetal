@@ -26,7 +26,7 @@ if [ "$rc" != 2 ]; then
     echo "board-check-test: FAIL: a typoed mode gave rc $rc, not 2" >&2
     fail=1
 fi
-grep -q "usage:" "$work/typo.log" ||
+grep -qxF "board: usage: check.sh [--firmware FILE]" "$work/typo.log" ||
     { echo "board-check-test: FAIL: a typoed mode was not refused by name" >&2; fail=1; }
 if grep -qF "board: pass" "$work/typo.log"; then
     echo "board-check-test: FAIL: a typoed mode still printed the overlay pass" >&2
@@ -89,6 +89,13 @@ if ! OUT="$work/check-out" "$here/check.sh" --firmware "$work/partition.bin" \
 fi
 grep -q "carries the same panel" "$work/firmware.log" ||
     { echo "board-check-test: FAIL: firmware mode did not confirm the panel" >&2; fail=1; }
+# Exact selection line: junk 14 + bogus header 8 + bogus padding 51 puts
+# the genuine FDT at offset 73, and its size is the panel DTB's size.
+panel_bytes=$(wc -c <"$work/panel.dtb" | tr -d ' ')
+grep -qxF "board: firmware at offset 73 ($panel_bytes bytes) carries the same panel" "$work/firmware.log" ||
+    { echo "board-check-test: FAIL: firmware selection offset/size line is wrong" >&2; fail=1; }
+grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/firmware.log" ||
+    { echo "board-check-test: FAIL: the pass line text changed" >&2; fail=1; }
 
 # A wrong overlay must FAIL the needs, and a 1-arg or 3-arg call is a usage
 # error: the overlay-only pass must never mask either (check.sh argc case).
@@ -145,6 +152,9 @@ qcom,supply-min-voltage = <0x1b7740>;|qcom,supply-min-voltage = <0x1b7741>;|1.8 
 qcom,supply-min-voltage = <0xf4240>;|qcom,supply-min-voltage = <0xf4241>;|vdd 1.0 V min
 qcom,supply-max-voltage = <0x10c8e0>;|qcom,supply-max-voltage = <0x10c8e1>;|vdd 1.1 V max
 qcom,supply-min-voltage = <0x2dc6c0>;|qcom,supply-min-voltage = <0x2dc6c1>;|vci 3.0 V
+qcom,supply-max-voltage = <0x1b7740>;|qcom,supply-max-voltage = <0x1b7741>;|1.8 V rails max
+qcom,supply-max-voltage = <0x2dc6c0>;|qcom,supply-max-voltage = <0x2dc6c1>;|vci 3.0 V max
+spi-max-frequency = <0x989680>;|spi-max-frequency = <0x989681>;|touch spi frequency
 EOF
 
 # One or three arguments are usage errors, never an implicit mode.
@@ -193,7 +203,7 @@ grep -qF 'qcom,mdss-dsi-panel-width = <0x439>' "$work/panel-bad.dts" ||
 } >"$work/badgeom.bin"
 rc=0
 OUT="$work/geom-out" "$here/check.sh" --firmware "$work/badgeom.bin" >"$work/geom.log" 2>&1 || rc=$?
-if [ "$rc" = 0 ]; then
+if [ "$rc" != 1 ]; then
     echo "board-check-test: FAIL: a wrong panel geometry passed the firmware check" >&2
     fail=1
 fi
@@ -217,7 +227,7 @@ refuse_case() { # NAME, DTB, refusal text
     } >"$work/$1.bin"
     rc=0
     OUT="$work/$1-out" "$here/check.sh" --firmware "$work/$1.bin" >"$work/$1.log" 2>&1 || rc=$?
-    if [ "$rc" = 0 ]; then
+    if [ "$rc" != 1 ]; then
         echo "board-check-test: FAIL: the $1 firmware DTB passed the firmware check" >&2
         fail=1
     fi
@@ -301,6 +311,103 @@ EOF
         echo "board-check-test: FAIL: an unreadable decompiled overlay still printed the pass" >&2
         fail=1
     fi
+fi
+
+# Compile/decompile guards name their failure (rc 1, never dtc's own rc
+# or a silent exit): a syntax-broken overlay in a scratch copy, and a
+# wrapper dtc that fails only the decompile step.
+rm -rf "$work/badsyntax"
+mkdir -p "$work/badsyntax"
+cp "$here/check.sh" "$work/badsyntax/check.sh"
+cp "$here/pa1q-overlay.dts" "$work/badsyntax/pa1q-overlay.dts"
+printf '\nthis is not dts at all ;;;\n' >>"$work/badsyntax/pa1q-overlay.dts"
+rc=0
+OUT="$work/badsyntax-out" "$work/badsyntax/check.sh" >"$work/badsyntax.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: FAIL (the overlay does not compile)" "$work/badsyntax.log"; then
+    echo "board-check-test: FAIL: a syntax-broken overlay gave rc $rc without the compile refusal" >&2
+    fail=1
+fi
+real_dtc=$(command -v "$dtc") || { echo "board-check-test: FAIL: cannot resolve $dtc" >&2; exit 1; }
+cat >"$work/dtc-decfail.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-O" ] && [ "\$a" = "dts" ]; then exit 3; fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-decfail.sh"
+rc=0
+OUT="$work/decfail-out" DTC="$work/dtc-decfail.sh" "$here/check.sh" >"$work/decfail.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: FAIL (the compiled overlay does not decompile)" "$work/decfail.log"; then
+    echo "board-check-test: FAIL: a decompile failure gave rc $rc without the decompile refusal" >&2
+    fail=1
+fi
+
+# Missing dtc masks a typoed mode (rc 1 missing, not rc 2 usage): the
+# dtc check runs before the argc case, pinned so reordering is visible.
+rc=0
+OUT="$work/prec-out" DTC=dtc-missing-pa1q "$here/check.sh" --firmwere "$work/x" >"$work/prec.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: missing dtc-missing-pa1q" "$work/prec.log"; then
+    echo "board-check-test: FAIL: missing-dtc+typo gave rc $rc without the missing refusal" >&2
+    fail=1
+fi
+
+# First mismatch wins: bad-width then bad-height, no genuine tree, must
+# refuse on width (the remembered mismatch is not overwritten).
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-bad.dtb"
+    cat "$work/panel-badheight.dtb"
+} >"$work/twobad.bin"
+rc=0
+OUT="$work/twobad-out" "$here/check.sh" --firmware "$work/twobad.bin" >"$work/twobad.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "FAIL: firmware panel is not 1080 wide" "$work/twobad.log"; then
+    echo "board-check-test: FAIL: two bad candidates gave rc $rc without the width refusal" >&2
+    fail=1
+fi
+
+# Presence semantics, pinned: a candidate carrying both the right and a
+# wrong width is accepted (the check greps for the right facts; it does
+# not exclude wrong ones).
+sed 's|    panel6 { qcom,mdss-dsi-panel-framerate = <0x0a>; };|&\n    extra { qcom,mdss-dsi-panel-width = <0x439>; };|' \
+    "$work/panel.dts" >"$work/panel-bothwidth.dts"
+grep -qF 'qcom,mdss-dsi-panel-width = <0x439>' "$work/panel-bothwidth.dts" ||
+    { echo "board-check-test: FAIL: both-width fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-bothwidth.dtb" "$work/panel-bothwidth.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the both-width DTB fixture" >&2
+    exit 1
+}
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-bothwidth.dtb"
+} >"$work/bothwidth.bin"
+rc=0
+OUT="$work/bothwidth-out" "$here/check.sh" --firmware "$work/bothwidth.bin" >"$work/bothwidth.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || ! grep -q "carries the same panel" "$work/bothwidth.log"; then
+    echo "board-check-test: FAIL: a both-width candidate was not accepted (presence semantics)" >&2
+    fail=1
+fi
+
+# Root-proof cannot-count: a wrapper dtc exiting 0 without writing the
+# decompiled overlay, into a fresh OUT (no stale file to count), must
+# refuse by name even for uid 0.
+cat >"$work/dtc-nowrite.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-O" ] && [ "\$a" = "dts" ]; then exit 0; fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-nowrite.sh"
+rc=0
+OUT="$work/nowrite-out" DTC="$work/dtc-nowrite.sh" "$here/check.sh" >"$work/nowrite.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/nowrite.log" || grep -qF "board: pass" "$work/nowrite.log"; then
+    echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count refusal" >&2
+    fail=1
 fi
 
 [ "$fail" -eq 0 ] || exit 1

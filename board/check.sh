@@ -29,6 +29,7 @@ case $# in
 esac
 mkdir -p "$out"
 
+rm -f "$out/pa1q-overlay.dtb" "$out/pa1q-overlay.check.dts"
 "$dtc" -I dts -O dtb -o "$out/pa1q-overlay.dtb" "$dts" 2>"$out/dtc.log" || {
     cat "$out/dtc.log"
     echo "board: FAIL (the overlay does not compile)" >&2
@@ -94,10 +95,13 @@ need 'qcom,supply-min-voltage = <0x1b7740>;' 2 "1.8 V rails"
 need 'qcom,supply-min-voltage = <0xf4240>;' 1 "vdd 1.0 V min"
 need 'qcom,supply-max-voltage = <0x10c8e0>;' 1 "vdd 1.1 V max"
 need 'qcom,supply-min-voltage = <0x2dc6c0>;' 1 "vci 3.0 V"
+need 'qcom,supply-max-voltage = <0x1b7740>;' 2 "1.8 V rails max"
+need 'qcom,supply-max-voltage = <0x2dc6c0>;' 1 "vci 3.0 V max"
+need 'spi-max-frequency = <0x989680>;' 1 "touch spi frequency"
 
 if [ "${1:-}" = "--firmware" ]; then
     src=${2:-}
-    [ -n "$src" ] && [ -f "$src" ] || { echo "board: --firmware needs a file" >&2; exit 1; }
+    [ -f "$src" ] || { echo "board: --firmware needs a file" >&2; exit 1; }
 
     # The panel string also appears as a filename in a filesystem image inside the
     # same partition, so a string hit is not enough. Walk every FDT magic instead,
@@ -112,13 +116,16 @@ if [ "${1:-}" = "--firmware" ]; then
         [ "$size" -ge 8 ] && [ "$size" -le 50000000 ] || continue
         [ $((off + size)) -le "$srcsize" ] || continue
         dd if="$src" of="$out/pa1q-candidate.dtb" bs=1 skip="$off" count="$size" status=none
+        rm -f "$out/pa1q-candidate.dts"
         "$dtc" -I dtb -O dts -o "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dtb" 2>/dev/null || continue
         grep -q -F 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' "$out/pa1q-candidate.dts" || continue
         # Panel name alone does not accept the candidate: an earlier FDT
         # carrying the name with wrong geometry must not mask a later
-        # genuine tree. Accept only a full match (name, geometry, every
-        # refresh rate); remember the first mismatch so the refusal when
-        # no candidate fully matches still names the geometry fact.
+        # genuine tree. Accept only a candidate that carries the name,
+        # geometry and every refresh rate (presence: a tree that also
+        # names a wrong width still carries the right one); remember
+        # the first mismatch so the refusal when no candidate matches
+        # still names the geometry fact.
         cand_bad=""
         grep -q -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$out/pa1q-candidate.dts" ||
             cand_bad="FAIL: firmware panel is not 1080 wide"
@@ -150,21 +157,14 @@ if [ "${1:-}" = "--firmware" ]; then
     fi
 
     dd if="$src" of="$out/pa1q-firmware.dtb" bs=1 skip="$best" count="$bestsize" status=none
-    "$dtc" -I dtb -O dts -o "$out/pa1q-firmware.dts" "$out/pa1q-firmware.dtb" 2>/dev/null || {
-        echo "FAIL: the enclosing FDT does not parse"
-        exit 1
-    }
-    grep -q -F 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' "$out/pa1q-firmware.dts" || {
-        echo "FAIL: firmware DTB has no PA1 panel node"
-        exit 1
-    }
-    # Geometry and refresh rates were the acceptance test in the walk
-    # above; the re-extracted winner carries them by construction.
+    rm -f "$out/pa1q-firmware.dts"
+    # Same bytes, same decompile as the walk: set -e covers a failure
+    # here, and the geometry/refresh acceptance already passed above.
+    "$dtc" -I dtb -O dts -o "$out/pa1q-firmware.dts" "$out/pa1q-firmware.dtb" 2>/dev/null
     echo "board: firmware at offset $best ($bestsize bytes) carries the same panel"
 fi
 
 if [ "$fail" -ne 0 ]; then
-    echo "board: FAIL" >&2
     exit 1
 fi
 echo "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)"
