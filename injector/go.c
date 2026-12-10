@@ -126,8 +126,8 @@ static unsigned long number(const char *text)
     // negate to a huge value and " 0" would silently skip the watchdog.
     errno = 0;
     value = strtoul(text, &end, 0);
-    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
-        *end != '\0' || errno != 0) {
+    if (text[0] == '\0' || text[0] == '-' || text[0] == '+' ||
+        isspace((unsigned char)text[0]) || *end != '\0' || errno != 0) {
         fprintf(stderr, "pa1qgo: not a number: %s\n", text);
         exit(2);
     }
@@ -144,8 +144,8 @@ static unsigned long number_dec(const char *text)
 
     errno = 0;
     value = strtoul(text, &end, 10);
-    if (text[0] == '\0' || text[0] == '-' || isspace((unsigned char)text[0]) ||
-        *end != '\0' || errno != 0) {
+    if (text[0] == '\0' || text[0] == '-' || text[0] == '+' ||
+        isspace((unsigned char)text[0]) || *end != '\0' || errno != 0) {
         fprintf(stderr, "pa1qgo: not a decimal number: %s\n", text);
         exit(2);
     }
