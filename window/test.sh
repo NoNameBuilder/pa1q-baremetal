@@ -46,6 +46,16 @@ mkdir -p "$out"
 # one is worth the extra compile. Skipped only if the compiler has no runtime.
 san="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
 printf 'int main(void){return 0;}\n' >"$out/san-probe.c"
+# A probe that cannot build a plain program means the environment is broken,
+# not that the sanitizer runtime is absent: failing here keeps an unrelated
+# probe failure (disk full, bad flags) from silently skipping the sanitizer
+# pass below. Only a plain program that builds while the sanitizer one does
+# not is the documented missing-runtime skip.
+if ! "$cc" -x c "$out/san-probe.c" -o "$out/san-probe-plain" 2>/dev/null; then
+    echo "window: FAIL: $cc cannot build a plain program; the sanitizer probe cannot be trusted" >&2
+    exit 1
+fi
+rm -f "$out/san-probe-plain"
 if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"; then
     rm -f "$out/san-probe"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \

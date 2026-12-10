@@ -51,7 +51,18 @@ if command -v timeout >/dev/null 2>&1; then
         echo "bootstrap: FAIL: a RAM top at 2^64-1 was accepted or hung (rc $rc)" >&2
         exit 1
     fi
+    # Any other nonzero status (segfault 139, abort, exec failure 127) also
+    # lands here, so the refusal itself must be in the log, not just the code.
+    grep -q "past the 38-bit TTBR0 range" "$out/ramtop.log" || {
+        echo "bootstrap: FAIL: the RAM-top run gave the wrong refusal (rc $rc)" >&2
+        sed -n '1,10p' "$out/ramtop.log" >&2
+        exit 1
+    }
     echo "bootstrap: pass: a RAM top at 2^64-1 is refused"
+else
+    # Without timeout the wrap test cannot be run bounded at all; skipping it
+    # silently would let a reintroduced hang ship on such a host.
+    echo "bootstrap: WARNING: RAM-top wrap test skipped (no timeout on PATH)" >&2
 fi
 
 # FB_PA=0 skips the frame map, so a huge FB_BYTES there used to skip the
