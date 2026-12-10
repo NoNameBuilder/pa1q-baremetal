@@ -151,30 +151,43 @@ static void adt_node(struct adt_builder *b, const char *name, uint32_t propertie
     adt_prop(b, "name", name, (uint32_t)strlen(name) + 1);
 }
 
-static uint64_t build_adt(struct adt_builder *b) {
+static uint64_t build_adt_ex(struct adt_builder *b, int with_ramdisk, int with_trust,
+                             int packed, int with_dram_size) {
     uint64_t zero = 0;
     uint64_t window = PA1Q_DEFAULT_WINDOW;
     uint64_t pair[2] = {0, 0};
+    uint32_t chosen_props = with_dram_size ? 4 : 3;
+    uint32_t map_props = 1 + (with_ramdisk ? 1 : 0) + (with_trust ? 1 : 0);
 
     memset(b, 0, sizeof(*b));
 
     adt_node(b, "device-tree", 1, 1);
 
-    adt_node(b, "chosen", 4, 1);
+    adt_node(b, "chosen", chosen_props, 1);
     b->window_offset = b->used + 32 + 4;
     adt_prop(b, "darwinboot-memory-size", &window, 8);
     b->dram_base_offset = b->used + 32 + 4;
     adt_prop(b, "dram-base", &zero, 8);
-    b->dram_size_offset = b->used + 32 + 4;
-    adt_prop(b, "dram-size", &zero, 8);
+    if (with_dram_size) {
+        b->dram_size_offset = b->used + 32 + 4;
+        adt_prop(b, "dram-size", &zero, 8);
+    }
 
-    adt_node(b, "memory-map", 3, 0);
-    b->ramdisk_offset = b->used + 32 + 4;
-    adt_prop(b, "RAMDisk", &pair, 16);
-    b->trust_offset = b->used + 32 + 4;
-    adt_prop(b, "TrustCache", &pair, 16);
+    adt_node(b, "memory-map", map_props, 0);
+    if (with_ramdisk) {
+        b->ramdisk_offset = b->used + 32 + 4;
+        adt_prop(b, packed ? "PackedRAMDisk" : "RAMDisk", &pair, 16);
+    }
+    if (with_trust) {
+        b->trust_offset = b->used + 32 + 4;
+        adt_prop(b, "TrustCache", &pair, 16);
+    }
 
     return b->used;
+}
+
+static uint64_t build_adt(struct adt_builder *b) {
+    return build_adt_ex(b, 1, 1, 0, 1);
 }
 
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
@@ -205,15 +218,33 @@ static void check_window_choice(void) {
     CHECK(base == 0x350000000ull, "the window clears the top exclusion");
 
     // Two exclusions: the second one, further down, is found after stepping.
+    // Exact, not just disjoint: the first candidate clear of both sits right
+    // below the upper exclusion, and a mutant stepping past it (or stopping
+    // at the bank base) must fail here.
     exclude[1].start = 0x349000000ull;
     exclude[1].end = 0x34A000000ull;
     base = 0;
     CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 2, &base) == PA1Q_OK,
           "a window below two exclusions");
+    CHECK(base == 0x350000000ull, "the window is the first candidate clear of both exclusions");
     CHECK(base + size <= exclude[1].start || base >= exclude[1].end,
           "the window misses the lower exclusion");
     CHECK(base + size <= exclude[0].start || base >= exclude[0].end,
           "the window misses the upper exclusion");
+
+    // An empty or inverted exclusion excludes nothing, even inside the
+    // candidate: the guard at pa1q_window.c's range test must skip it.
+    exclude[0].start = 0x375000000ull;
+    exclude[0].end = 0x375000000ull; // empty, inside the top candidate
+    exclude[1].start = 0x379000000ull;
+    exclude[1].end = 0x378000000ull; // inverted
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 2, &base) == PA1Q_OK,
+          "empty and inverted exclusions do not block the top candidate");
+    CHECK(base == 0x370000000ull, "the top candidate is still chosen");
+    CHECK(pa1q_choose_window(ram_start, ram_end, size, 0, 1, &base) == PA1Q_ERR_WINDOW,
+          "a null exclusion list with a nonzero count is refused");
+    CHECK(pa1q_choose_window(ram_end, ram_start, size, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "an inverted RAM range is refused");
 
     // Every 2 MiB aligned candidate excluded: nothing fits.
     exclude[0].start = ram_start;
@@ -231,8 +262,10 @@ static void check_window_choice(void) {
           "a null output pointer is refused");
 
     // A window that starts unaligned still steps down in 2 MiB units and stays in RAM.
+    // Exact down-step: (ram_end - 4096 - size) rounded down to the block grid.
     CHECK(pa1q_choose_window(ram_start, ram_end - 4096, size, 0, 0, &base) == PA1Q_OK,
           "an unaligned top still yields a window");
+    CHECK(base == 0x36FE00000ull, "the unaligned top steps down exactly one block grid step");
     CHECK((base & (PA1Q_BLOCK - 1)) == 0, "the chosen window is 2 MiB aligned");
     CHECK(base >= ram_start && base + size <= ram_end, "the chosen window is in RAM");
 }
@@ -279,6 +312,43 @@ static void check_gaps(void) {
     CHECK(count == 2, "overlapping exclusions leave two gaps");
     CHECK(gaps[0].start == 0 && gaps[0].end == 0x4000000ull, "the first gap");
     CHECK(gaps[1].start == 0xa000000ull && gaps[1].end == 0x10000000ull, "the second gap");
+
+    // Three exclusions inserted in descending order: the insertion sort must
+    // shift by more than one (an `if` instead of the `while` would leave the
+    // first two swapped and invent a gap inside the middle exclusion).
+    exclude[0].start = 0x8000000ull;
+    exclude[0].end = 0x9000000ull;
+    exclude[1].start = 0x4000000ull;
+    exclude[1].end = 0x5000000ull;
+    exclude[2].start = 0x2000000ull;
+    exclude[2].end = 0x3000000ull;
+    count = pa1q_gaps(0, 0x10000000ull, exclude, 3, gaps, 8);
+    CHECK(count == 4, "descending exclusions leave four gaps");
+    CHECK(gaps[0].start == 0 && gaps[0].end == 0x2000000ull, "descending: first gap");
+    CHECK(gaps[1].start == 0x3000000ull && gaps[1].end == 0x4000000ull, "descending: second gap");
+    CHECK(gaps[2].start == 0x5000000ull && gaps[2].end == 0x8000000ull, "descending: third gap");
+    CHECK(gaps[3].start == 0x9000000ull && gaps[3].end == 0x10000000ull, "descending: fourth gap");
+
+    // A contained exclusion must not move the cursor backwards: the outer
+    // exclusion's end wins, and no gap is emitted inside it. (Unconditional
+    // cursor = sorted.end would re-open the outer range's tail as a gap.)
+    exclude[0].start = 0x2000000ull;
+    exclude[0].end = 0x8000000ull;
+    exclude[1].start = 0x4000000ull;
+    exclude[1].end = 0x5000000ull;
+    count = pa1q_gaps(0, 0x10000000ull, exclude, 2, gaps, 8);
+    CHECK(count == 2, "a contained exclusion leaves two gaps");
+    CHECK(gaps[0].start == 0 && gaps[0].end == 0x2000000ull, "contained: first gap");
+    CHECK(gaps[1].start == 0x8000000ull && gaps[1].end == 0x10000000ull, "contained: second gap");
+
+    // Empty and inverted exclusions are skipped, not sorted into the walk.
+    exclude[0].start = 0x4000000ull;
+    exclude[0].end = 0x4000000ull;
+    exclude[1].start = 0x6000000ull;
+    exclude[1].end = 0x5000000ull;
+    count = pa1q_gaps(0, 0x10000000ull, exclude, 2, gaps, 8);
+    CHECK(count == 1 && gaps[0].start == 0 && gaps[0].end == 0x10000000ull,
+          "empty and inverted exclusions leave the whole bank");
 
     // Exclusions outside [low, high) are clipped away, and an unaligned bank
     // is trimmed inward to whole 2 MiB blocks.
@@ -348,6 +418,10 @@ static void check_gaps(void) {
         }
         CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE, gaps, 8) == 8,
               "a full exclusion table fills the output cap");
+        CHECK(gaps[0].start == 0x40200000ull && gaps[0].end == 0x40400000ull,
+              "a full exclusion table: first gap contents");
+        CHECK(gaps[7].start == 0x41E00000ull && gaps[7].end == 0x42000000ull,
+              "a full exclusion table: eighth gap contents");
         CHECK(pa1q_gaps(0x40000000ull, high, exclude, PA1Q_MAX_EXCLUDE + 1, gaps, 8) == 0,
               "more exclusions than the table holds are refused");
     }
@@ -383,6 +457,10 @@ int main(void) {
     adt_size = build_adt(&adt);
     window = malloc(PA1Q_DEFAULT_WINDOW);
     if (window == 0) { printf("FAIL: no window\n"); return 1; }
+    // Poison the whole window: a fresh malloc is zero pages, which would let
+    // a dropped zero() (or a copy of vmsize instead of filesize) pass. Every
+    // byte the layout does not write must come back zero.
+    memset(window, 0xa5, PA1Q_DEFAULT_WINDOW);
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
                          (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
                          video, command_line, window, &layout);
@@ -426,8 +504,9 @@ int main(void) {
             CHECK(value < used + PA1Q_PAGE + PA1Q_BLOCK, "every claim is minimal");
         }
         CHECK(pa1q_window_need(~(uint64_t)0) == 0, "an unrepresentable claim is refused");
-        CHECK(pa1q_window_need(~(uint64_t)0 - PA1Q_PAGE - (PA1Q_BLOCK - 1)) != 0,
-              "the largest representable claim is accepted");
+        CHECK(pa1q_window_need(~(uint64_t)0 - PA1Q_PAGE - (PA1Q_BLOCK - 1)) ==
+                  (~(uint64_t)0 & ~(PA1Q_BLOCK - 1)),
+              "the largest representable claim is accepted and exact");
 
         // The phone's rehearsal measured `used 19988480` (0x1310000): ten
         // pageblocks are needed, and the stub lands at 0x13ff000.
@@ -466,6 +545,18 @@ int main(void) {
               "the layout check accepts the same inputs");
         CHECK(check_used == expect_used, "the layout check agrees on used");
         CHECK(check_phys == phys_base, "the layout check agrees on physBase");
+        check_used = 0;
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &check_used, 0) == PA1Q_OK &&
+              check_used == expect_used,
+              "the layout check accepts a null physBase output");
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                0, &check_phys) == PA1Q_ERR_WINDOW,
+              "the layout check refuses a null used output");
     }
     {
         // The injector calls pa1q_layout_check() with only the Mach-O header
@@ -494,6 +585,7 @@ int main(void) {
                                     window_base, &used, &phys) == PA1Q_OK,
                   "the check needs only the Mach-O header");
             CHECK(used == expect_used, "the header-only check agrees on used");
+            CHECK(phys == phys_base, "the header-only check agrees on physBase");
             munmap(guard, span + page);
         }
     }
@@ -505,6 +597,38 @@ int main(void) {
           "__TEXT copied");
     CHECK(memcmp(window + (phys_base - window_base) + (DATA_VMADDR - TEXT_VMADDR),
                  image + DATA_FILEOFF, DATA_FILESIZE) == 0, "__DATA copied");
+    // The poison pins the writes the memcmps above cannot see: the padding
+    // below physBase, both segments' BSS tails (vmsize past filesize), the
+    // fileless LINKEDIT span, and the gap between the last segment and args.
+    {
+        uint64_t bad = 0;
+        uint64_t at;
+
+        for (at = 0; at < phys_base - window_base; at++) {
+            if (window[at] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "the padding below physBase is zeroed");
+        bad = 0;
+        for (at = TEXT_FILESIZE; at < TEXT_VMSIZE; at++) {
+            if (window[(phys_base - window_base) + at] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "__TEXT BSS tail is zeroed, not copied");
+        bad = 0;
+        for (at = DATA_FILESIZE; at < DATA_VMSIZE; at++) {
+            if (window[(phys_base - window_base) + (DATA_VMADDR - TEXT_VMADDR) + at] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "__DATA BSS tail is zeroed, not copied");
+        bad = 0;
+        for (at = 0; at < LINK_VMSIZE; at++) {
+            if (window[(phys_base - window_base) + (LINK_VMADDR - TEXT_VMADDR) + at] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "the fileless LINKEDIT span is zeroed");
+        bad = 0;
+        for (at = layout.args; at < layout.args + PA1Q_PAGE; at += PA1Q_PAGE - 1) {
+            if (window[at - window_base] != 0 && at >= layout.args + 0x480) { bad++; }
+        }
+        CHECK(bad == 0, "boot_args tail past the written words is zeroed");
+    }
 
     // boot_args.
     const uint8_t *args = window + (layout.args - window_base);
@@ -514,7 +638,14 @@ int main(void) {
     CHECK(get64(args + 0x18) == PA1Q_DEFAULT_WINDOW - (TEXT_VMADDR & (PA1Q_BLOCK - 1)),
           "MemorySize starts at the kernel, not the padding");
     CHECK(get64(args + 0x20) == window_base + expect_used, "TopOfKernelData");
-    CHECK(get64(args + 0x28) == video[0] && get64(args + 0x48) == video[4], "Video copied");
+    {
+        uint32_t video_index;
+
+        for (video_index = 0; video_index < 6; video_index++) {
+            CHECK(get64(args + 0x28 + video_index * 8) == video[video_index],
+                  "every Video word is copied from its own index");
+        }
+    }
     CHECK(get64(args + 0x60) == layout.device_tree, "DeviceTree");
     CHECK(get32(args + 0x68) == adt_size, "DeviceTreeLength");
     CHECK(strcmp((const char *)args + 0x6c, command_line) == 0, "CommandLine");
@@ -544,11 +675,197 @@ int main(void) {
     build_macho(image, ENTRY_VMADDR + 1, DATA_VMADDR); // entry not 4-byte aligned
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "unaligned entry rejected");
 
+    // Header fields: each wrong word refuses by its own name.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x00, 0xfeedface);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO, "wrong magic rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x08, 1);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO, "wrong subtype rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x0c, 1);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO, "wrong filetype rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, 20, &kernel) == PA1Q_ERR_TRUNCATED, "a truncated header is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x14, IMAGE_SIZE);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "sizeofcmds past the file is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x10, 5);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+          "a trailing command past sizeofcmds is rejected");
+
+    // Command lengths: below the 8-byte header, unaligned, and past the end.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 4, 4);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS, "a short command is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 4, 73);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS, "an odd command length is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 4, 72 + 72 + 72 + 288 + 8);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS, "a command past the end is rejected");
+
+    // LC_UNIXTHREAD: wrong flavor/count, and a second one. The duplicate is
+    // __LINKEDIT rewritten as a thread command (length 288 reaches the real
+    // thread, which then reads as the duplicate).
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 248 + 8, 7);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a wrong thread flavor is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 248 + 12, 67);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a wrong thread count is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 176 + 0, 5);
+    put32(image + 176 + 4, 288);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "a duplicate thread command is rejected");
+
+    // Entry placement: segment start accepts; +2, the first BSS byte, a
+    // non-executable segment and the fileless tail all refuse.
+    build_macho(image, TEXT_VMADDR, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK && kernel.entry == TEXT_VMADDR,
+          "an entry at the segment start parses");
+    build_macho(image, TEXT_VMADDR + 2, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "an entry two bytes in is rejected");
+    build_macho(image, TEXT_VMADDR + TEXT_FILESIZE, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "an entry at the first BSS byte is rejected");
+    build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "an entry in a non-executable segment is rejected");
+    build_macho(image, LINK_VMADDR, DATA_VMADDR);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "an entry in the fileless tail is rejected");
+    // An unaligned base refuses even with the entry aligned inside one
+    // segment: shrink __TEXT by the shift so nothing overlaps.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x18, TEXT_VMADDR + 0x100);
+    put64(image + 32 + 0x20, TEXT_VMSIZE - 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "an unaligned base is rejected");
+
+    // Segment guards: size past the window cap, address+size wrap, file
+    // bytes past vmsize, file offset past the image.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x20, PA1Q_MAX_WINDOW + PA1Q_BLOCK);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "an oversize segment is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x18, ~(uint64_t)0 - 0x8000ull);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "a wrapping segment end is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x30, TEXT_VMSIZE + 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past vmsize are rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 104 + 0x28, IMAGE_SIZE + 0x1000ull);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past the image are rejected");
+
+    // __PAGEZERO (vmsize 0) is skipped, not counted: with __TEXT zeroed and
+    // __DATA made executable, the base is __DATA and the count is two.
+    build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    put64(image + 32 + 0x20, 0);
+    put32(image + 104 + 0x3c, 5);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+          kernel.count == 2 && kernel.base == DATA_VMADDR,
+          "__PAGEZERO is skipped and the base is the lowest real segment");
+
+    // Segments out of order: base is the minimum address, not segments[0].
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    {
+        uint8_t swap[72];
+
+        memcpy(swap, image + 32, 72);
+        memcpy(image + 32, image + 104, 72);
+        memcpy(image + 104, swap, 72);
+    }
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+          kernel.base == TEXT_VMADDR && kernel.end == LINK_VMADDR + LINK_VMSIZE,
+          "unsorted segments still give the true base and end");
+
+    // A zero-size segment inside __TEXT overlaps nothing.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 176 + 0x18, TEXT_VMADDR + 0x1000);
+    put64(image + 176 + 0x20, 0);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK, "a zero-size segment overlaps nothing");
+
+    // Non-adjacent overlap: __LINKEDIT contained inside __TEXT (segments 0
+    // and 2). A neighbour-only comparison would accept it.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 176 + 0x18, TEXT_VMADDR + 0x2000);
+    put64(image + 176 + 0x20, 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_OVERLAP,
+          "a segment contained in a non-neighbour is rejected");
+
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, 0, 0,
                          (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
                          video, command_line, window, &layout);
-    CHECK(status == PA1Q_ERR_ADT, "a trust cache the ADT does not name is rejected");
+    CHECK(status == PA1Q_ERR_ADT, "a ramdisk the ADT names but the caller lacks is rejected");
+    status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                         0, 0, window_base, PA1Q_DEFAULT_WINDOW,
+                         video, command_line, window, &layout);
+    CHECK(status == PA1Q_ERR_ADT, "a trust cache the ADT names but the caller lacks is rejected");
+
+    // The other direction: caller presents what the ADT does not name, a
+    // packed ramdisk, and half a DRAM pair.
+    {
+        struct adt_builder variant;
+        uint64_t variant_size;
+
+        variant_size = build_adt_ex(&variant, 0, 1, 0, 1);
+        CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                          window, &layout) == PA1Q_ERR_ADT,
+              "a ramdisk the ADT does not name is rejected");
+        variant_size = build_adt_ex(&variant, 1, 0, 0, 1);
+        CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                          window, &layout) == PA1Q_ERR_ADT,
+              "a trust cache the ADT does not name is rejected");
+        variant_size = build_adt_ex(&variant, 1, 1, 1, 1);
+        CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                          window, &layout) == PA1Q_ERR_ADT,
+              "a packed ramdisk is rejected");
+        variant_size = build_adt_ex(&variant, 1, 1, 0, 0);
+        CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                          window, &layout) == PA1Q_ERR_ADT,
+              "half a DRAM pair is rejected");
+    }
+
+    // Pointer/size agreement and null outputs: each mismatch refuses by name
+    // before any byte is copied.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, 0, sizeof(ramdisk),
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, command_line, window, &layout) == PA1Q_ERR_ADT,
+          "a ramdisk size without a pointer is rejected");
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, 0,
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, command_line, window, &layout) == PA1Q_ERR_ADT,
+          "a ramdisk pointer without a size is rejected");
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                      0, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, command_line, window, &layout) == PA1Q_ERR_ADT,
+          "a trust size without a pointer is rejected");
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, command_line, 0, &layout) == PA1Q_ERR_WINDOW,
+          "a null window is rejected");
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, command_line, window, 0) == PA1Q_ERR_WINDOW,
+          "a null layout output is rejected");
+    // A null command line is legal and writes an empty string.
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      video, 0, window, &layout) == PA1Q_OK &&
+          window[(layout.args - window_base) + 0x6c] == 0,
+          "a null command line lays out empty");
 
     // A forced window off the 2 MiB grid: the stub page, the stack reservation
     // and the framebuffer exclusion are all block-sized.
@@ -571,8 +888,79 @@ int main(void) {
                          window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "an ADT past the 32-bit DeviceTreeLength is rejected");
 
+    // More segments than the table holds refuses, not overflows.
+    {
+        uint32_t index;
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, PA1Q_MAX_SEGMENTS + 2);
+        put32(image + 0x14, (PA1Q_MAX_SEGMENTS + 1) * 72 + 288);
+        for (index = 0; index < PA1Q_MAX_SEGMENTS + 1; index++) {
+            segment(image + 32 + index * 72, "__TEXT", TEXT_VMADDR + index * 0x1000ull,
+                    0x1000, 0, 0, 5);
+        }
+        memset(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72, 0, 288);
+        put32(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72 + 0, 5);
+        put32(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72 + 4, 288);
+        put32(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72 + 8, 6);
+        put32(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72 + 12, 68);
+        put64(image + 32 + (PA1Q_MAX_SEGMENTS + 1) * 72 + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+              "more segments than the table holds are rejected");
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    }
+
+    // The used-bytes boundary is exact: a layout whose used bytes end one
+    // block below the window size accepts, one block less of window refuses.
+    // expect_used is in scope from the good layout above; pad the trust
+    // cache (a real buffer: layout copies it) to a block boundary.
+    {
+        uint64_t block_used = align_up(expect_used + PA1Q_MIN_WINDOW, PA1Q_BLOCK);
+        uint64_t trust_bytes = sizeof(trust) + (block_used - expect_used);
+        uint8_t *big_trust = malloc((size_t)trust_bytes);
+
+        CHECK(big_trust != NULL, "a boundary trust buffer");
+        if (big_trust != NULL) {
+            memset(big_trust, 0x3c, (size_t)trust_bytes);
+            CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size,
+                              (uint8_t *)ramdisk, sizeof(ramdisk), big_trust, trust_bytes,
+                              window_base, block_used + PA1Q_BLOCK, video, command_line,
+                              window, &layout) == PA1Q_OK &&
+                  layout.used == block_used,
+                  "used ending one block below the window size accepts");
+            CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size,
+                              (uint8_t *)ramdisk, sizeof(ramdisk), big_trust, trust_bytes,
+                              window_base, block_used, video, command_line,
+                              window, &layout) == PA1Q_ERR_SPACE,
+                  "used ending at the window size is rejected");
+            free(big_trust);
+        }
+    }
+
+    // A wrapping trust length refuses by the same guard as the ramdisk.
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                      sizeof(ramdisk), (uint8_t *)trust, ~(uint64_t)0 - 4095,
+                      window_base, PA1Q_DEFAULT_WINDOW, video, command_line, window,
+                      &layout) == PA1Q_ERR_SPACE,
+          "a wrapping trust length is rejected");
+
     // boot_args' commandLine holds 1023 chars plus NUL. A longer string must
     // be refused, not truncated mid-token into a boot XNU was never asked for.
+    {
+        static char max_line[1024];
+
+        memset(max_line, 'a', sizeof(max_line) - 1);
+        max_line[sizeof(max_line) - 1] = '\0';
+        CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk,
+                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust),
+                          window_base, PA1Q_DEFAULT_WINDOW, video, max_line,
+                          window, &layout) == PA1Q_OK &&
+              strcmp((const char *)window + (layout.args - window_base) + 0x6c, max_line) == 0,
+              "a command line of exactly 1023 chars is accepted whole");
+    }
     {
         static char long_line[1025];
 

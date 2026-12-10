@@ -45,7 +45,8 @@ mkdir -p "$out"
 # phone, where an out-of-bounds read is an oops, so a host build that can see
 # one is worth the extra compile. Skipped only if the compiler has no runtime.
 san="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
-if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 2>/dev/null; then
+printf 'int main(void){return 0;}\n' >"$out/san-probe.c"
+if "$cc" -x c "$out/san-probe.c" $san -o "$out/san-probe" 2>"$out/san-probe.err"; then
     rm -f "$out/san-probe"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/window-check-san" "$here/pa1q_window.c" "$here/check.c"
@@ -72,5 +73,7 @@ if printf 'int main(void){return 0;}\n' | "$cc" -x c - $san -o "$out/san-probe" 
     "$out/boot-cpu-check-san"
     echo "window: sanitizer pass clean"
 else
-    echo "window: sanitizers skipped (no ASan/UBSan runtime)"
+    # Named, not silent: a skip here means no parser overrun below would be
+    # caught, so the reason is printed instead of a bare "skipped".
+    echo "window: WARNING: sanitizer pass skipped (probe failed: $(sed -n '1p' "$out/san-probe.err"))" >&2
 fi
