@@ -7,6 +7,8 @@
 # are refused. No device, but the same shell code the phone run executes.
 #
 #   ./test-run.sh
+#
+# OUT names the build directory (default out/).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}

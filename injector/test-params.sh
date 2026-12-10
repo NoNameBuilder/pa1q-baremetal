@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host test of the module parameter string pa1qgo builds (test-params.c,
-# params.h). It needs a host C compiler only: no kernel, no NDK, no phone.
+# params.h). It needs a host C compiler (CC, defaults to cc; OUT names the
+# build directory) only: no kernel, no NDK, no phone.
 #
 #   ./test-params.sh
 set -eu

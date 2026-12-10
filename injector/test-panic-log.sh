@@ -4,6 +4,8 @@
 # rejected, and a log that is not at the header's end still prints.
 #
 #   ./test-panic-log.sh
+#
+# OUT names the build directory (default out/).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
