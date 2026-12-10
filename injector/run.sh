@@ -49,6 +49,14 @@
 #   KICK=1                                  flush the DPU after each painted
 #                       frame. --screen sets it; set it yourself when FB names
 #                       the live scanout and the paint has to be visible.
+#   WAIT 150                                seconds to wait for the reboot after
+#                       the jump, and again for the root shell after it
+#   WDT (0)                                 0 leaves the Gunyah watchdog armed;
+#                       1 passes --wdt 1 to disable it before the jump
+#   ADB, SU, CC, LOADER, KERNEL, ADT, MODULE, OUT
+#                       host-tool and staged-input overrides; defaults are
+#                       adb, su, cc, pa1qgo-static, out/kernel/pa1q-kernel.macho,
+#                       adt/out/pa1q.adt, pa1q_handoff.ko and out/phone
 #
 # H=1470 reaches the MESSAGE line (row 11/12) and the register block (rows
 # 21-24); the panic log does not overlap the frame below the pram region.
