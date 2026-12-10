@@ -8,7 +8,7 @@
 // one thing that can be printed before XNU has a console, and a vector table
 // that prints ESR/ELR/FAR if the kernel faults before it installs its own.
 //
-// BOOT_ARGS_PA and KERNEL_ENTRY_PA are supplied by load.py from pa1q_layout(),
+// BOOT_ARGS_PA and KERNEL_ENTRY_PA are supplied by test.sh from pa1q_layout(),
 // so the addresses are the ones the injector would use, not a fixed fixture.
 .section .text.boot, "ax"
 .global _start
