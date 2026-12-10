@@ -858,6 +858,10 @@ int main(void) {
           "a null window is rejected");
     CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
                       (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
+                      NULL, command_line, window, &layout) == PA1Q_ERR_WINDOW,
+          "a null video block is refused, not dereferenced after partial writes");
+    CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
+                      (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
                       video, command_line, window, 0) == PA1Q_ERR_WINDOW,
           "a null layout output is rejected");
     // A null command line is legal and writes an empty string.

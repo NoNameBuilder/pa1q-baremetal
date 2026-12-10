@@ -1072,7 +1072,7 @@ int pa1q_layout(const uint8_t *image, uint64_t image_size,
     uint8_t *tree_bytes;
     int status;
 
-    if (window == 0 || out == 0) { return PA1Q_ERR_WINDOW; }
+    if (window == 0 || out == 0 || video == 0) { return PA1Q_ERR_WINDOW; }
     if ((ramdisk != 0) != (ramdisk_size != 0)) { return PA1Q_ERR_ADT; }
     if ((trust != 0) != (trust_size != 0)) { return PA1Q_ERR_ADT; }
     // boot_args' commandLine field holds 1023 chars plus the NUL. The loader

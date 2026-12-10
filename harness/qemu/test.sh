@@ -202,6 +202,18 @@ if [ "$rc" != 1 ] || ! grep -qxF "load: the framebuffer overlaps the window" "$o
 fi
 echo "qemu-load: pass: an in-window framebuffer is refused by the loader"
 
+# A base with bits inside the first page cannot be represented in the
+# mapping boot_args builds, and BootProgress refuses low bits set: the
+# loader refuses it at the parser like the module refuses fb=.
+rc=0
+PA1Q_VIDEO=0x50000100 "$out/load" "$kernel" "${PA1Q_ADT:-$out/virt.adt}" "$out" \
+    "$window_base" "$window_size" 2>"$out/video-unaligned.log" || rc=$?
+if [ "$rc" != 2 ] || ! grep -qxF "load: bad PA1Q_VIDEO" "$out/video-unaligned.log"; then
+    echo "qemu-load: FAIL: an unaligned PA1Q_VIDEO gave rc=$rc (want 2, bad PA1Q_VIDEO)" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an unaligned framebuffer base is refused at the parser"
+
 set -a
 . "$out/layout.env"
 set +a

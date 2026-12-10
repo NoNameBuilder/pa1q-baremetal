@@ -82,6 +82,29 @@ int main(void)
           "a frame wrapping the address space is refused");
     CHECK(FRAME_EMPTY(video), "a wrapping frame is left fully empty");
 
+    // A missing request is the one refusal that used to return before
+    // zeroing: poisoned stale fields would survive into boot_args.
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(NULL, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a missing request is refused");
+    CHECK(FRAME_EMPTY(video), "a missing request leaves the frame fully empty");
+    CHECK(pa1q_video_setup(&request, NULL) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a missing output is refused");
+
+    // boot_args with no block must not dereference it, and a missing
+    // frame still zeroes the block it was given.
+    {
+        uint64_t block[6];
+        uint32_t i;
+
+        pa1q_video_boot_args(&video, NULL);
+        for (i = 0; i < 6; i++) { block[i] = 0xa5; }
+        pa1q_video_boot_args(NULL, block);
+        for (i = 0; i < 6; i++) {
+            CHECK(block[i] == 0, "a missing frame zeroes the video block");
+        }
+    }
+
     if (failures) {
         printf("video-depth: %d failure(s)\n", failures);
         return 1;

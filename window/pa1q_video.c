@@ -16,10 +16,16 @@ static void zero_video(struct pa1q_video *video)
 
 int pa1q_video_setup(const struct pa1q_video_request *request, struct pa1q_video *video)
 {
-    if (!request || !video) {
+    // Zero before the request check too: a missing request must leave the
+    // frame empty like every other refusal, not stale poison a caller
+    // could hand to pa1q_video_boot_args.
+    if (!video) {
         return PA1Q_VIDEO_BAD_GEOMETRY;
     }
     zero_video(video);
+    if (!request) {
+        return PA1Q_VIDEO_BAD_GEOMETRY;
+    }
     if (!request->address) {
         return PA1Q_VIDEO_NONE;
     }
@@ -102,6 +108,9 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
 {
     int index;
 
+    if (!video_block) {
+        return;
+    }
     for (index = 0; index < 6; index++) {
         video_block[index] = 0;
     }

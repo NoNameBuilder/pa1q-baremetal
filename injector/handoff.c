@@ -2287,13 +2287,14 @@ static int __init pa1q_handoff_init(void)
                 goto out;
             }
             // BootProgress (the early XNU screen console) refuses geometry
-            // past its own limits: width/height over 8192, pitch over 32768
-            // or a frame over 64 MiB (drivers/BootProgress geometry()).
-            // Past them the jump still works and XNU's console maps the
+            // outside its own limits: width/height over 8192, pitch over
+            // 32768, a frame over 64 MiB, or under its cell minimums
+            // (width < 18, height < 294; drivers/BootProgress geometry()).
+            // Outside them the jump still works and XNU's console maps the
             // frame, but no early text or panic screen is ever painted.
             if (fb_width > 8192 || fb_height > 8192 || fb_row > 32768 ||
-                fb_bytes > (64ull << 20)) {
-                pr_warn("pa1q: fb %lux%lux%lu (%llu bytes) exceeds the "
+                fb_bytes > (64ull << 20) || fb_width < 18 || fb_height < 294) {
+                pr_warn("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
                         "BootProgress geometry limits; early text and the "
                         "panic screen will not paint\n",
                         fb_width, fb_height, fb_row,

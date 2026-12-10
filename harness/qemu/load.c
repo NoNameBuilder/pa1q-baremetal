@@ -176,7 +176,11 @@ int main(int argc, char **argv) {
         struct pa1q_video frame;
         uint64_t video_pa;
 
-        if (parse_size(video_env, &video_pa) != 0 || video_pa == 0) {
+        // Page aligned, like the module's fb check: BootProgress refuses a
+        // base with low bits set, and a page offset cannot be represented
+        // in the mapping the kernel builds.
+        if (parse_size(video_env, &video_pa) != 0 || video_pa == 0 ||
+            (video_pa & 0xfff) != 0) {
             fprintf(stderr, "load: bad PA1Q_VIDEO\n");
             return 2;
         }
