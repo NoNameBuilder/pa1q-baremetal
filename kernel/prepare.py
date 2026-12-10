@@ -83,6 +83,11 @@ class MachO:
         offset = 32
         for _ in range(ncmds):
             cmd, length = struct.unpack_from('<II', data, offset)
+            # A zero (or undersized) length never advances the walk: with a
+            # large claimed ncmds the parser would spin on one command.
+            if length < 8:
+                raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                 f'(load command at {offset} has length {length})')
             if cmd == LC_SEGMENT_64:
                 segment = cstr(data, offset + 8, 16)
                 nsects = struct.unpack_from('<I', data, offset + 64)[0]

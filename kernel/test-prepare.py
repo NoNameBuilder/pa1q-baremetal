@@ -194,6 +194,16 @@ def main():
         expect(result.returncode != 0 and 'truncated or malformed' in result.stderr,
                'prepare must refuse a truncated image', result)
 
+        # A zero-length load command never advances the parser walk.
+        zerolen = bytearray(image)
+        struct.pack_into('<I', zerolen, 36, 0)
+        zerolen_path = os.path.join(tmp, 'zerolen.macho')
+        open(zerolen_path, 'wb').write(zerolen)
+        result = run(zerolen_path)
+        expect(result.returncode != 0 and 'truncated or malformed' in result.stderr
+               and 'Traceback' not in result.stderr,
+               'prepare must refuse a zero-length load command cleanly', result)
+
         # --output prepares the copy and leaves the input byte-identical;
         # the sidecar report lands next to the output, not the input.
         src_path = os.path.join(tmp, 'source.macho')
@@ -222,7 +232,7 @@ def main():
                and 'Traceback' not in result.stderr,
                'prepare must refuse an unwritable output cleanly', result)
 
-    print('prepare-test: pass: 3 views, seal, idempotence, --output and seven refusals')
+    print('prepare-test: pass: 3 views, seal, idempotence, --output and eight refusals')
     return 0
 
 
