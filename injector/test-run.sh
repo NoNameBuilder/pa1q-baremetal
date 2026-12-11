@@ -573,6 +573,21 @@ if ! grep -qF "pitched stride, not packed width*4" "$work/painted.log"; then
 else
     echo "run-test: pass: pitched frame keeps raw screen.bin, no packed png"
 fi
+# Round-6: the pitched-stride line is exact (stride, packed width and the
+# kept file all named), and get-state output is suppressed (no bare
+# "device" line reaches the log).
+if grep -qxF "run: FB_ROW 4096 is a pitched stride, not packed width*4 256; keeping pitched $work/run/screen.bin, no png written" "$work/painted.log"; then
+    echo "run-test: pass: the pitched-stride line is exact"
+else
+    echo "run-test: FAIL: no exact pitched-stride line in the painted log" >&2
+    fail=1
+fi
+if grep -qxF "device" "$work/painted.log"; then
+    echo "run-test: FAIL: unsuppressed get-state output reached the painted log" >&2
+    fail=1
+else
+    echo "run-test: pass: get-state output is suppressed in a painted run"
+fi
 if ! grep -qxF "run: framebuffer run: the embedded log is empty by design; the panel is the record" "$work/painted.log"; then
     echo "run-test: FAIL: a painted run did not say its embedded log is empty by design" >&2
     fail=1
@@ -607,6 +622,15 @@ if grep -qF -- "--fb" "$work/state/jump_line" 2>/dev/null; then
     fail=1
 else
     echo "run-test: pass: headless jump line carries no --fb"
+fi
+# Round-6: every insmod in the headless fetch names the pushed device
+# module path (fetch_panic must not insmod the host fixture path).
+if [ ! -s "$work/state/insmods" ] ||
+   [ "$(grep -cvx '/data/local/tmp/pa1q_handoff.ko' "$work/state/insmods")" != 0 ]; then
+    echo "run-test: FAIL: a headless fetch insmodded a non-device module path" >&2
+    fail=1
+else
+    echo "run-test: pass: the headless fetch insmods the pushed device module"
 fi
 run_headless unchanged unchanged fail "unchanged from before the jump" || fail=1
 run_headless bogus bogus fail "holds no panic" || fail=1
@@ -1999,6 +2023,116 @@ if [ "$plan_rc" -ne 0 ] || [ -z "$_base_line" ] || [ -z "$_jump_line" ] ||
     fail=1
 else
     echo "run-test: pass: the plan fetches the baseline before the jump"
+fi
+
+# Round-6 pins: the default OUT names out/phone; a non-decimal W, a
+# six-digit WAIT, a one-past-maximum dimension and a sub-baseline frame
+# refuse rc2 at their gates; SU classes keep / and .; the BootProgress
+# height boundary warns only past 8192; KLN pairs split on runs of
+# spaces; the jump line keeps token spaces after --kick and KLN; the
+# headless fetch insmods the pushed device module; the painted log
+# carries the exact pitched-stride line and no get-state chatter.
+# The mid-suite wipe above removed the board fixture and the ADT
+# generator output; the discovery pin below reads both, so restore them.
+mkdir -p "$work/device"
+printf '[payload]\nkernel_args = ["serial=0"]\n' >"$work/device/board.toml"
+cc=${CC:-cc}
+"$cc" -std=c11 -O2 -I"$here/../adt" -I"$here/../window" -o "$work/adtgen" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" "$here/../adt/gen.c" ||
+    { echo "run-test: cannot rebuild the ADT fixture generator" >&2; exit 1; }
+"$work/adtgen" --output "$work/adt.fixture" --memory 0x10000000 --cpus 8 \
+    --panic-log 0xa1b80000 --panic-log-size 0x80000 \
+    --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f ||
+    { echo "run-test: cannot rebuild the ADT fixture" >&2; exit 1; }
+plan_rc=0
+env -u OUT PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" PANIC=0xa1b80000 PANIC_SIZE=0x80000 CMDLINE=-v \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/defaultout.log" 2>&1 || plan_rc=$?
+if [ "$plan_rc" -ne 0 ] || ! grep -qF "$here/out/phone/screen.before" "$work/defaultout.log"; then
+    echo "run-test: FAIL: the default OUT is not out/phone (rc=$plan_rc)" >&2
+    sed -n '1,10p' "$work/defaultout.log" >&2
+    fail=1
+else
+    echo "run-test: pass: the default OUT is out/phone"
+fi
+
+expect_plan w1x1 2 "W must be a decimal number" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=1x1 WAIT=3 -- --plan
+expect_plan wait100000 2 "WAIT must be at most five digits" \
+    WAIT=100000 CMDLINE=-v -- --plan
+expect_plan suabs 0 "/bin/su -c" \
+    SU=/bin/su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+expect_plan sudot 0 "./su -c" \
+    SU=./su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+expect_plan w16385 2 "exceed the module maxima" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=16385 WAIT=3 -- --plan
+expect_plan h16385 2 "exceed the module maxima" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16385 W=64 WAIT=3 -- --plan
+expect_plan h8193 0 "outside the BootProgress limits" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=8193 W=64 WAIT=3 -- --plan
+expect_plan h8192 0 "screen.before" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=8192 W=64 WAIT=3 -- --plan
+if grep -qF "outside the BootProgress limits" "$work/h8192.log"; then
+    echo "run-test: FAIL: H=8192 still warns about the BootProgress limits" >&2
+    fail=1
+else
+    echo "run-test: pass: H=8192 stays inside the BootProgress limits"
+fi
+expect_plan base32764 2 "32768-byte baseline" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4 H=8191 W=1 WAIT=3 -- --plan
+expect_plan kickplan 0 "--kick --wdt 0" \
+    KICK=1 CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+expect_plan panicsize18 0 "0xa1b80000 0x8000000000000000" \
+    PANIC_SIZE=0x8000000000000000 CMDLINE=-v -- --headless --plan
+
+KLN='--kln-idmap 0x1000  --kln-clean 0x2000'
+export KLN
+expect_plan klndblspace 0 "screen.before" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+KLN='--kln-clean 0x2000'
+export KLN
+expect_plan klnplan 0 "--kln-clean 0x2000 --wdt 0" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+unset KLN
+
+# A directory at the default module path is missing, not fresh: the
+# freshness gate tests -f. (Restored immediately; the .ko is a build
+# product this suite never rebuilds.)
+_modback=""
+if [ -e "$here/pa1q_handoff.ko" ]; then
+    mv "$here/pa1q_handoff.ko" "$here/pa1q_handoff.ko.testbak"
+    _modback=1
+fi
+mkdir -p "$here/pa1q_handoff.ko"
+expect_plan moddir 1 "missing $here/pa1q_handoff.ko; build it first" \
+    MODULE= CMDLINE=-v -- --plan
+rmdir "$here/pa1q_handoff.ko"
+if [ -n "$_modback" ]; then
+    mv "$here/pa1q_handoff.ko.testbak" "$here/pa1q_handoff.ko"
+fi
+
+# The discovery branch recreates adt/out before building adt-check into
+# it: with the directory removed the plan still succeeds.
+_adtout="$here/../adt/out"
+_adtback="$work/adtout-backup"
+rm -rf "$_adtback"
+if [ -e "$_adtout" ]; then
+    mv "$_adtout" "$_adtback"
+fi
+expect_plan adtdiscover 0 "<ramoops-pa>" \
+    PANIC= ADT="$work/adt.fixture" CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --headless --plan
+if [ -d "$_adtout" ]; then
+    echo "run-test: pass: the discovery branch recreates adt/out"
+else
+    echo "run-test: FAIL: the discovery branch did not recreate adt/out" >&2
+    fail=1
+fi
+rm -rf "$_adtout"
+if [ -e "$_adtback" ]; then
+    mv "$_adtback" "$_adtout"
 fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
