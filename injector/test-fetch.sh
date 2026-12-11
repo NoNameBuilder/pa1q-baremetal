@@ -90,6 +90,10 @@ while IFS= read -r line; do
                 shortcounts:0) printf '[    0.000000] pa1q: peek a1500000+2\n[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
                 shortcounts:1) printf '[    0.000000] pa1q: peek a1500004+2\n[    0.000001] pa1q: 0: ccdd\n' >>"$ring" ;;
                 wrapaddr:0) printf '[    0.000000] pa1q: peek 100000000a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                leadzero:0) printf '[    0.000000] pa1q: peek 008000000000000101+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                hoff5:0) printf '[    0.000000] pa1q: peek a1500000+0000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                doff5:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 00000: aabbccdd\n' >>"$ring" ;;
+                dlen66:0) { printf '[    0.000000] pa1q: peek a1500000+33\n[    0.000001] pa1q: 0: '; _i=0; while [ "$_i" -lt 33 ]; do printf aa; _i=$((_i + 1)); done; printf '\n'; } >>"$ring" ;;
                 esac
                 : >"$loaded"
                 echo 1 >"$tryfile"
@@ -1442,6 +1446,51 @@ _out=$(ADB=$fake "$fetch" 0xa1500000 4 "$work/back\\t.bin" 2>"$work/back.err") |
     { echo "fetch: FAIL: the backslash-out read gave rc=$_rc out='$_out' (want the literal path)" >&2; exit 1; }
 no_tmp_leftovers "the backslash-out read"
 echo "fetch: pass: the success line prints the output path literally"
+
+# Round-10: the heads walk strips ALL leading zeros (a 17-digit
+# stripped length refuses); the wrap guard refuses the exact edge
+# ADDRESS+BYTES == 2^64; the extraction captures accept a 5-digit
+# data offset, a 66-hex-digit data line and a 7-digit header count.
+_rc=0
+_out=$(FAKE_STREAM=leadzero ADB=$fake "$fetch" 0x8000000000000101 4 "$work/leadzero.bin" 2>"$work/leadzero.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0x8000000000000101 -> $work/leadzero.bin" ] &&
+  [ "$(od -An -tx1 "$work/leadzero.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the leading-zero header read gave rc=$_rc out='$_out' err='$(cat "$work/leadzero.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the leading-zero header read"
+echo "fetch: pass: a zero-padded 64-bit header address reads"
+
+_rc=0
+_out=$("$fetch" --plan 0xffffffffffffffff 2 2>"$work/wrapplan.err") || _rc=$?
+{ [ "$_rc" -eq 2 ] && [ -z "$_out" ] &&
+  [ "$(cat "$work/wrapplan.err")" = "fetch: ADDRESS+BYTES wraps past the 64-bit address space" ]; } ||
+    { echo "fetch: FAIL: the top-of-address-space plan gave rc=$_rc out='$_out' err='$(cat "$work/wrapplan.err")' (want rc2 wrap refusal)" >&2; exit 1; }
+echo "fetch: pass: ADDRESS+BYTES reaching 2^64 is refused in the plan"
+
+_rc=0
+_out=$(FAKE_STREAM=doff5 ADB=$fake "$fetch" 0xa1500000 4 "$work/doff5.bin" 2>"$work/doff5.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/doff5.bin" ] &&
+  [ "$(od -An -tx1 "$work/doff5.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the 5-digit offset read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/doff5.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the 5-digit offset read"
+echo "fetch: pass: a 5-digit data offset still extracts"
+
+_rc=0
+_exp66=""; _i=0
+while [ "$_i" -lt 33 ]; do _exp66="${_exp66}aa"; _i=$((_i + 1)); done
+_out=$(FAKE_STREAM=dlen66 ADB=$fake "$fetch" 0xa1500000 33 "$work/dlen66.bin" 2>"$work/dlen66.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 33 bytes from 0xa1500000 -> $work/dlen66.bin" ] &&
+  [ "$(od -v -An -tx1 "$work/dlen66.bin" | tr -d ' \n')" = "$_exp66" ]; } ||
+    { echo "fetch: FAIL: the 66-digit data read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/dlen66.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the 66-digit data read"
+echo "fetch: pass: a 66-hex-digit data line still extracts"
+
+_rc=0
+_out=$(FAKE_STREAM=hoff5 ADB=$fake "$fetch" 0xa1500000 4 "$work/hoff5.bin" 2>"$work/hoff5.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/hoff5.bin" ] &&
+  [ "$(od -An -tx1 "$work/hoff5.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the 7-digit count read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/hoff5.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the 7-digit count read"
+echo "fetch: pass: a zero-padded 7-digit header count still extracts"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
