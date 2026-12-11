@@ -303,6 +303,7 @@ run_case() {
     trunc_before) : >"$work/state/trunc_before" ;;
     trunc_after) : >"$work/state/trunc_after" ;;
     boot_on3) printf '3' >"$work/state/boot_on" ;;
+    boot_on2) printf '2' >"$work/state/boot_on" ;;
     boot_on5) printf '5' >"$work/state/boot_on" ;;
     su_lag2) : >"$work/state/su_lag2" ;;
     noramoops) : >"$work/state/no_ramoops" ;;
@@ -687,6 +688,14 @@ if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 2 ]; then
 else
     echo "run-test: pass: root-wait bound refuses at exactly WAIT"
 fi
+# Same >= bound at a wider WAIT: polls at 0, 3, 6, 9, 12 s, then refuses.
+run_case sunever12 painted yes fail "no root shell within" no no su_never "WAIT=12" || fail=1
+if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 5 ]; then
+    echo "run-test: FAIL: the sunever12 case made $(cat "$work/state/su_after" 2>/dev/null) post-jump su polls (want 5)" >&2
+    fail=1
+else
+    echo "run-test: pass: root-wait bound refuses at WAIT=12 after five polls"
+fi
 run_case boot3 painted yes ok "run: done" no no boot_on3 "WAIT=9" || fail=1
 # waited advances 3 s per poll: the third poll lands at 9 s, and every
 # sleep the run asked for was 3 s (the fake sleep records them).
@@ -699,6 +708,14 @@ elif [ "$(grep -cvx '3' "$work/state/sleeps" 2>/dev/null)" != 0 ] ||
     fail=1
 else
     echo "run-test: pass: waited advances 3 s per poll with 3 s sleeps"
+fi
+# The second poll lands at 6 s: waited is 3 s per poll from the first.
+run_case boot2 painted yes ok "run: done" no no boot_on2 "WAIT=9" || fail=1
+if ! grep -qF "phone back after 6s" "$work/boot2.log"; then
+    echo "run-test: FAIL: boot2 did not report 'phone back after 6s'" >&2
+    fail=1
+else
+    echo "run-test: pass: boot2 reports phone back after 6s"
 fi
 run_headless hboot3 valid ok "panic: xnu verifier" boot_on3 "WAIT=9" || fail=1
 # The reboot-wait bound is <: with WAIT=9 and the boot id never changing
@@ -1330,6 +1347,8 @@ expect_plan discovereq 0 "<ramoops-pa> 0x80000" CMDLINE=-v PANIC= PANIC_SIZE=0x8
 KLN='--kln-font 0x10' expect_plan klnfont 0 "--kln-font 0x10" CMDLINE=-v -- --plan
 KLN='--kln-random 4096' expect_plan klndec 0 "--kln-random 4096" CMDLINE=-v -- --plan
 KLN='--kln-clean 0xABCD' expect_plan klnupper 0 "--kln-clean 0xABCD" CMDLINE=-v -- --plan
+KLN='--kln-idmap0x1' expect_plan klnnospace 2 "KLN must be" CMDLINE=-v -- --plan
+KLN='--kln-idmap 0xab' expect_plan klnidab 0 "--kln-idmap 0xab" CMDLINE=-v -- --plan
 unset KLN
 
 # CMDLINE length is the loader's 1023-byte cap: 1023 plans, 1024
@@ -1388,6 +1407,16 @@ if [ "$(cat "$work/run/screen.before" 2>/dev/null)" != keep-screen ] ||
 else
     echo "run-test: pass: --plan leaves both baselines untouched"
 fi
+# The plan scan sees every argument, not just the first: --headless
+# before --plan still leaves both baselines untouched.
+expect_plan plankeep2 0 "" CMDLINE=-v -- --headless --plan
+if [ "$(cat "$work/run/screen.before" 2>/dev/null)" != keep-screen ] ||
+   [ "$(cat "$work/run/panic.before" 2>/dev/null)" != keep-panic ]; then
+    echo "run-test: FAIL: a multi-arg plan deleted or changed a planted baseline" >&2
+    fail=1
+else
+    echo "run-test: pass: a multi-arg --plan leaves both baselines untouched"
+fi
 
 # A caller-named ADT is theirs: a stale sentinel tree survives a plan
 # byte-identical (generation never touches a named ADT).
@@ -1419,6 +1448,24 @@ if grep -qF "BootProgress limits" "$work/bpmax.log"; then
 else
     echo "run-test: pass: BootProgress edges plan without the warning"
 fi
+# One notch past the pitch edge warns by name (the plan proceeds).
+expect_plan bpwide 0 "--go" CMDLINE=-v FB_ROW=32772 -- --plan
+if ! grep -qF "BootProgress limits" "$work/bpwide.log"; then
+    echo "run-test: FAIL: FB_ROW=32772 did not warn about BootProgress limits" >&2
+    fail=1
+else
+    echo "run-test: pass: FB_ROW=32772 warns about BootProgress limits"
+fi
+# WAIT allows five digits (10000), the int64 guard's other side.
+expect_plan wait10000 0 "--go" CMDLINE=-v WAIT=10000 -- --plan
+# FB_ROW one past the module maximum refuses rc2, beside the word-size
+# checks: 65537 is five digits and whole-frame legal otherwise.
+expect_plan fbrowmax 2 "exceed the module maxima" CMDLINE=-v W=64 H=16 FB_ROW=65537 -- --plan
+# A bare SU command may carry '-' and '_' (no path, no spaces).
+expect_plan sudash 0 "--go" CMDLINE=-v SU=a-b -- --plan
+expect_plan suunder 0 "--go" CMDLINE=-v SU=a_b -- --plan
+# A caller-named ADB is used verbatim in the printed jump line.
+expect_plan adbcustom 0 "/custom/adb shell su -c" CMDLINE=-v ADB=/custom/adb FB_PID=123 FB_VA=0x100 -- --screen --plan
 
 # Board package success branch (hermetic fixture) and its cannot-read
 # refusal for a malformed array.
@@ -1426,6 +1473,22 @@ expect_plan boardcmd 0 '--cmdline "serial=0"' CMDLINE= -- --plan
 mkdir -p "$work/baddevice"
 printf '[payload]\nkernel_args = ["serial=0"\n' >"$work/baddevice/board.toml"
 expect_plan boardbad 1 "cannot read kernel_args" CMDLINE= PA1Q_DEVICE=$work/baddevice -- --plan
+# With PA1Q_DEVICE unset the default package is $HOME/pa1q-kernel-build/
+# device: a fixture there supplies the cmdline with no CMDLINE given.
+mkdir -p "$work/fakehome/pa1q-kernel-build/device"
+printf '[payload]\nkernel_args = ["serial=0"]\n' >"$work/fakehome/pa1q-kernel-build/device/board.toml"
+defdev_rc=0
+env -u PA1Q_DEVICE -u CMDLINE PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    HOME="$work/fakehome" LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 "$here/run.sh" --plan >"$work/defdev.log" 2>&1 || defdev_rc=$?
+if [ "$defdev_rc" -ne 0 ] || ! grep -qF -- '--cmdline "serial=0"' "$work/defdev.log"; then
+    echo "run-test: FAIL: the default \$HOME board package gave rc=$defdev_rc (want serial=0 cmdline)" >&2
+    sed -n '1,10p' "$work/defdev.log" >&2
+    fail=1
+else
+    echo "run-test: pass: default \$HOME board package supplies the cmdline"
+fi
 
 # Both fetch lines of a headless plan print exactly once each (a grep for
 # the size alone is satisfied by either line).
@@ -1744,6 +1807,19 @@ if [ "$adt_rc" -ne 0 ] || [ ! -f "$adt_file" ] || ! grep -qF "generated" "$work/
 else
     echo "run-test: pass: missing default ADT regenerated"
 fi
+# A second plan over the just-regenerated tree is fresh: no rebuild, no
+# "generated" line (generation is not unconditional).
+adt_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" MODULE="$work/module" \
+    OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/adt-keep.log" 2>&1 || adt_rc=$?
+if [ "$adt_rc" -ne 0 ] || grep -qF "generated" "$work/adt-keep.log"; then
+    echo "run-test: FAIL: a fresh default ADT gave rc=$adt_rc and/or regenerated" >&2
+    sed -n '1,10p' "$work/adt-keep.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a fresh default ADT is left alone"
+fi
 # The regenerated tree carries the generator's fixed sizes: pram at the
 # panic placeholder with the 0x80000 log size, and the 256 MiB window.
 cc=${CC:-cc}
@@ -1754,8 +1830,8 @@ cc=${CC:-cc}
     { echo "run-test: FAIL: cannot build adt-check for the generated-ADT pins" >&2; fail=1; }
 genreg=$("$here/../adt/out/adt-check" --reg "$adt_file" /device-tree/pram 2>/dev/null || echo FAIL)
 genmem=$("$here/../adt/out/adt-check" --prop "$adt_file" /device-tree/chosen darwinboot-memory-size 2>/dev/null || echo FAIL)
-if [ "${genreg#* }" != "0x80000" ] || [ "$genmem" != "0x10000000" ]; then
-    echo "run-test: FAIL: generated ADT pram '$genreg' memory '$genmem' (want size 0x80000, memory 0x10000000)" >&2
+if [ "${genreg%% *}" != "0xa1b80000" ] || [ "${genreg#* }" != "0x80000" ] || [ "$genmem" != "0x10000000" ]; then
+    echo "run-test: FAIL: generated ADT pram '$genreg' memory '$genmem' (want 0xa1b80000/0x80000, memory 0x10000000)" >&2
     fail=1
 else
     echo "run-test: pass: generated ADT carries the panic-log and window sizes"
@@ -1818,6 +1894,22 @@ for src in "$here/run.sh" "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" \
     fi
 done
 echo "run-test: pass: default ADT rebuilt when older than any generator source"
+# A directory at the default ADT path cannot be generated over: rc1
+# naming the generation, not a silent skip or a later parse death.
+rm -rf "$adt_file"
+mkdir "$adt_file"
+adt_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" MODULE="$work/module" \
+    OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/adt-dir.log" 2>&1 || adt_rc=$?
+if [ "$adt_rc" -ne 1 ] || ! grep -qF "cannot generate" "$work/adt-dir.log"; then
+    echo "run-test: FAIL: a directory at the default ADT gave rc=$adt_rc (want cannot generate rc1)" >&2
+    sed -n '1,10p' "$work/adt-dir.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a directory at the default ADT refuses cannot generate"
+fi
+rm -rf "$adt_file"
 if [ -n "$adt_backup" ]; then
     cp "$adt_backup" "$adt_file"
 else
