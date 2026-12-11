@@ -1148,12 +1148,13 @@ static int exclude_range(uint64_t pa, uint64_t bytes, const char *what)
         return -ENOSPC;
     }
     if (!reserved_ranges) {
-        // Two, because the jump excludes both the framebuffer and pram.
-        reserved_ranges = kvmalloc_array(2, sizeof(*reserved_ranges), GFP_KERNEL);
+        // Three: the init path excludes pram, the framebuffer and the
+        // stub's stack before the window search.
+        reserved_ranges = kvmalloc_array(3, sizeof(*reserved_ranges), GFP_KERNEL);
         if (!reserved_ranges) {
             return -ENOMEM;
         }
-        reserved_capacity = 2;
+        reserved_capacity = 3;
     }
     if (reserved_count >= reserved_capacity) {
         pr_warn("pa1q: the reserved list has no room for %s\n", what);
