@@ -181,6 +181,29 @@ go_run "$bin" --image "$image" --adt "$adt" --wdt 2
 expect_rc 2 "--wdt 2 exits 2"
 has "pa1qgo: --wdt takes 0 or 1, not 2" "--wdt 2 refusal message"
 
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --wdt 1
+expect_rc 0 "an explicit --wdt 1 loads"
+cap_has "wdt=1 " "explicit --wdt 1 wires wdt=1"
+
+# Every remaining numeric option refuses a malformed value at its own
+# parser, named as number() or number_dec() accordingly: a silently
+# zeroed address or geometry value would jump with the wrong layout.
+for spec in "--ram-end number" "--fb number" "--fb-va number" \
+            "--fb-row decimal" "--fb-width decimal" "--fb-height decimal" \
+            "--fb-depth decimal" "--kln-idmap number" "--kln-clean number" \
+            "--kln-font number" "--kln-random number" "--wdt decimal"; do
+    # Word splitting of the pair is intentional.
+    set -- $spec
+    go_run "$bin" --image "$image" --adt "$adt" "$1" 12x
+    expect_rc 2 "malformed $1 exits 2"
+    case $2 in
+        number) needle="pa1qgo: not a number: 12x" ;;
+        decimal) needle="pa1qgo: not a decimal number: 12x" ;;
+    esac
+    has "$needle" "malformed $1 is named"
+done
+
 go_run "$bin" --image "$image" --adt "$adt" --cmdline ""
 expect_rc 2 "an empty --cmdline exits 2"
 has "pa1qgo: --cmdline must not be empty" "empty --cmdline message"
@@ -275,6 +298,19 @@ go_run "$bin" --image "$image" --adt "$adt" --cmdline "$long"
 expect_rc 2 "an over-long --cmdline exits 2"
 has "pa1qgo: the parameter string does not fit" "over-long --cmdline message"
 
+# The token cap is exactly 1023 bytes: 1023 loads, 1024 refuses.
+setup_root
+long=$(head -c 1023 /dev/zero | tr '\0' 'a')
+go_run "$bin" --image "$image" --adt "$adt" --cmdline "$long"
+expect_rc 0 "a 1023-byte --cmdline loads"
+cap_has "cmdline=$long " "1023-byte --cmdline carries whole"
+
+setup_root
+long=$(head -c 1024 /dev/zero | tr '\0' 'a')
+go_run "$bin" --image "$image" --adt "$adt" --cmdline "$long"
+expect_rc 2 "a 1024-byte --cmdline exits 2"
+has "pa1qgo: the parameter string does not fit" "1024-byte --cmdline message"
+
 setup_root
 : > "$root/.module-loaded"
 go_run "$bin" --image "$image" --adt "$adt"
@@ -290,7 +326,7 @@ expect_rc 0 "a dry run loads through finit_module"
 has "pa1qgo: module loaded; see dmesg, then rmmod it" "dry-run success line"
 mmapline=$(sed -n '1p' "$work/syscalls")
 case "$mmapline" in
-    "mmap len=4000 prot=1 flags=2 fd="?*" off=0") check 0 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0" ;;
+    "mmap len=4000 prot=1 flags=2 fd="?*" off=0 addr="?*) check 0 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0" ;;
     *) check 1 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0 (line [$mmapline])" ;;
 esac
 has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "meminfo fixture line exact"
@@ -301,6 +337,16 @@ case "$line" in
     "finit accmode=0 params=image=0x"*) check 0 "finit fd is read-only and image is hex" ;;
     *) check 1 "finit fd is read-only and image is hex (line [$line])" ;;
 esac
+# The params carry the exact mmap bases, not a swapped or offset pair:
+# the fake logs each mmap result address beside its length.
+imgaddr=$(sed -n '1p' "$work/syscalls" | sed 's/.*addr=//')
+adtaddr=$(sed -n '2p' "$work/syscalls" | sed 's/.*addr=//')
+case "$line" in
+    *"image=$imgaddr image_len=4000 adt=$adtaddr adt_len=3000 "*) check 0 "image/adt params are the mmap bases" ;;
+    *) check 1 "image/adt params are the mmap bases (img=$imgaddr adt=$adtaddr)" ;;
+esac
+has "pa1qgo: pa1q_handoff, image 4000 bytes, adt 3000 bytes, dry run" "dry-run banner exact"
+has "pa1qgo: loading the module (attempt 1)" "attempt 1 line exact"
 for tok in image_len=4000 adt_len=3000 "trust=0x0 " trust_len=0 \
            "ramdisk=0x0 " ramdisk_len=0 "window=0x0 " "ram_end=0x0 " \
            "fb=0x0 " fb_pid=0 "fb_va=0x0 " fb_row=0 fb_width=0 \
@@ -464,6 +510,15 @@ expect_rc 0 "a failing drop_caches write does not stop the load"
 has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "drop_caches write failure names its errno"
 
 setup_root
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "reclaim-bytes dry run loads"
+has "pa1qgo: reclaim: drop_caches ok, compact_memory ok" "reclaim line exact"
+[ "$(od -An -tx1 "$root/proc/sys/vm/drop_caches" | tr -d ' \n')" = 330a ]
+check $? "drop_caches receives exactly 3 and a newline"
+[ "$(od -An -tx1 "$root/proc/sys/vm/compact_memory" | tr -d ' \n')" = 310a ]
+check $? "compact_memory receives exactly 1 and a newline"
+
+setup_root
 go_run FAKE_FINIT_ERR=1 "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "finit EPERM falls back to init_module"
 cap_lines 2 "finit EPERM then init_module"
@@ -473,6 +528,20 @@ case "$second" in
     "init len=$golen params=image=0x"*) check 0 "second attempt is init_module with the embedded KO, len exact" ;;
     *) check 1 "second attempt is init_module with the embedded KO, len exact (line [$second], want len $golen)" ;;
 esac
+
+# The rest of the finit fallback set lands on init_module too: EACCES,
+# ENOENT and ENOSYS each try init next, unlike any other errno.
+for err in 13 2 38; do
+    setup_root
+    go_run FAKE_FINIT_ERR=$err "$bin" --image "$image" --adt "$adt"
+    expect_rc 0 "finit errno $err falls back to init_module"
+    cap_lines 2 "finit errno $err then init_module"
+    second=$(sed -n '2p' "$capture")
+    case "$second" in
+        "init "*) check 0 "finit errno $err lands on init_module" ;;
+        *) check 1 "finit errno $err lands on init_module (line [$second])" ;;
+    esac
+done
 
 setup_root
 go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 "$bin" --image "$image" --adt "$adt"
@@ -484,6 +553,41 @@ case "$first" in "finit "*) check 0 "attempt 1 is finit" ;; *) check 1 "attempt 
 case "$second" in "init "*) check 0 "attempt 2 is init" ;; *) check 1 "attempt 2 is init" ;; esac
 case "$third" in "finit "*) check 0 "attempt 3 is the vendor finit" ;; *) check 1 "attempt 3 is the vendor finit" ;; esac
 has "pa1qgo: load failed: Operation not permitted (1); " "vendor errno travels back over the pipe, not the exit code"
+[ "$(cat "$root/proc/self/attr/current")" = "u:r:vendor_modprobe:s0" ]
+check $? "vendor child switches its label to vendor_modprobe"
+firstp=$(printf '%s' "$first" | sed 's/^[^ ]* [^ ]* //')
+thirdp=$(printf '%s' "$third" | sed 's/^[^ ]* [^ ]* //')
+[ -n "$firstp" ] && [ "$firstp" = "$thirdp" ]
+check $? "vendor attempt carries the same params as attempt 1"
+
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "init EINVAL refuses without the vendor fallback"
+cap_lines 2 "init EINVAL makes no vendor attempt"
+has "pa1qgo: load failed: Invalid argument (22); " "init EINVAL failure line"
+
+# EBUSY and ENOMEM are retryable: exactly three attempts, two compactions
+# between them, then the refusal names the errno.
+for err in 16 12; do
+    setup_root
+    go_run FAKE_FINIT_ERR=$err "$bin" --image "$image" --adt "$adt"
+    expect_rc 1 "finit errno $err retries then refuses"
+    cap_lines 3 "finit errno $err makes three attempts"
+    [ "$(grep -c 'compacting and retrying' "$log")" = 2 ]
+    check $? "finit errno $err compacts exactly twice"
+    has "pa1qgo: loading the module (attempt 3)" "finit errno $err reaches attempt 3"
+    case $err in
+        16) retryline="pa1qgo: no window (Device or resource busy), compacting and retrying"
+            failline="pa1qgo: load failed: Device or resource busy (16); " ;;
+        12) retryline="pa1qgo: no window (Cannot allocate memory), compacting and retrying"
+            failline="pa1qgo: load failed: Cannot allocate memory (12); " ;;
+    esac
+    has "$retryline" "finit errno $err retry line exact"
+    has "$failline" "finit errno $err failure line exact"
+    if [ "$(id -u)" != 0 ]; then
+        has "pa1qgo: not root; run this under su" "finit errno $err not-root line"
+    fi
+done
 
 setup_root
 printf 'keepme' > "$root/target.txt"
@@ -541,6 +645,21 @@ for cpu in 1 2 3; do
     check $? "cpu$cpu is brought back online after the refusal"
 done
 
+# A load refusal after the power-off sweep restores every CPU it took.
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a refused --go load exits 1"
+has ", ARMED" "armed banner"
+cap_lines 1 "refused --go load makes one finit attempt"
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu restored after the refused --go load"
+done
+
 setup_root
 for cpu in 1 2 3; do
     mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
@@ -553,6 +672,10 @@ affline=$(cat "$aff")
 case "$affline" in
     "affinity pid=0 size="?*" cpus=0") check 0 "affinity pins pid 0 to the primary cpu only" ;;
     *) check 1 "affinity pins pid 0 to the primary cpu only (line [$affline])" ;;
+esac
+case "$affline" in
+    *"size=128 "*) check 0 "affinity mask size is exactly 128" ;;
+    *) check 1 "affinity mask size is exactly 128 (line [$affline])" ;;
 esac
 
 setup_root
@@ -622,6 +745,23 @@ has "pa1qgo: cannot parse /sys/devices/system/cpu/online (64" "cap primary named
 cap_lines 0 "cap-primary refusal loads nothing"
 [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
 check $? "cpu1 untouched after the cap-primary refusal"
+
+# One below the cap parses and pins: with cpu63 primary the sweep finds
+# no other CPU, loads, and refuses only the returned jump.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu63"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu63/online"
+printf '63\n' > "$root/sys/devices/system/cpu/online"
+aff=$work/affinity
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a primary of 63 loads and refuses the returned jump"
+has "pa1qgo: the module returned instead of jumping" "primary 63 reaches the load"
+cap_lines 1 "primary 63 makes the load attempt"
+affline=$(tail -n 1 "$aff")
+case "$affline" in
+    "affinity pid=0 size=128 cpus=63") check 0 "affinity pins pid 0 to cpu63 at size 128" ;;
+    *) check 1 "affinity pins pid 0 to cpu63 at size 128 (line [$affline])" ;;
+esac
 
 # A CPU already off is not ours: skipped by the sweep and NOT brought
 # back online by the restore.

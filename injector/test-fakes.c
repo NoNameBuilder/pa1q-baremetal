@@ -342,11 +342,13 @@ ssize_t __wrap_read(int fd, void *buf, size_t n) {
 
 void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,
                   off_t off) {
-    char line[128];
-    snprintf(line, sizeof line, "mmap len=%zu prot=%d flags=%d fd=%d off=%ld\n",
-             len, prot, flags, fd, (long)off);
+    char line[160];
+    void *result = __real_mmap(addr, len, prot, flags, fd, off);
+    snprintf(line, sizeof line,
+             "mmap len=%zu prot=%d flags=%d fd=%d off=%ld addr=%p\n",
+             len, prot, flags, fd, (long)off, result);
     capture_write_to("FAKE_SYSCALL_FILE", line);
-    return __real_mmap(addr, len, prot, flags, fd, off);
+    return result;
 }
 
 int __wrap_sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {
