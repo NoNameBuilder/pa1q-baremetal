@@ -709,6 +709,12 @@ def main():
         struct.pack_into('<I', badmagic, 0, 0x01234567)
         expect_refusal(tmp, 'badmagic.macho', badmagic, 'not a 64-bit Mach-O')
 
+        # Round-17: the byte-swapped magic (MH_CIGAM_64) is not
+        # accepted; the tool parses little-endian only.
+        cigam = bytearray(image)
+        struct.pack_into('<I', cigam, 0, 0xcffaedfe)
+        expect_refusal(tmp, 'cigam.macho', cigam, 'not a 64-bit Mach-O')
+
         badkind = bytearray(image)
         struct.pack_into('<I', badkind, 12, 6)   # MH_DYLIB, not kind 12 or 2
         expect_refusal(tmp, 'badkind.macho', badkind, 'not a 64-bit MH_EXECUTE Mach-O')
@@ -1409,6 +1415,25 @@ def main():
             raised = str(exc)
         expect(raised == 'both.macho: no __TEXT,__text',
                'a lone __texts section must refuse as no __TEXT,__text', result)
+
+        # Round-17: text() matches the segment name exactly too, so
+        # a __TEXT_FOO __text listed first is skipped.
+        thumb.sections = {
+            ('__TEXT_FOO', '__text'): (0x1000, 0x100, 0x400, 0, 0x1000, 0x400, 0x1000),
+            ('__TEXT', '__text'): (0x2000, 0x2000, 0x800, 0, 0x2000, 0x800, 0x2000),
+        }
+        expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
+               'a __TEXT_FOO __text must not be picked as the hashed text', result)
+        thumb.sections = {
+            ('__TEXT_FOO', '__text'): (0x1000, 0x100, 0x400, 0, 0x1000, 0x400, 0x1000),
+        }
+        raised = ''
+        try:
+            prepare.MachO.text(thumb)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'both.macho: no __TEXT,__text',
+               'a lone __TEXT_FOO __text must refuse as no __TEXT,__text', result)
 
         # cstr stops at its limit even when no NUL falls inside it: a
         # name unterminated at the string-table end must not absorb the
