@@ -1749,6 +1749,14 @@ def main():
                        f'(symbol 0 name offset {strsize + 5} is past the '
                        f'{strsize}-byte string table)')
 
+        # Round-19: the refusal names the actual symbol index, so
+        # corrupting symbol 1 (second 16-byte nlist entry) says 1.
+        badmsg1 = bytearray(image)
+        struct.pack_into('<I', badmsg1, symoff + 16, strsize + 5)
+        expect_refusal(tmp, 'strxmsg1.macho', badmsg1,
+                       f'(symbol 1 name offset {strsize + 5} is past the '
+                       f'{strsize}-byte string table)')
+
         # Symbol table ending exactly at EOF is accepted (bound is >),
         # pinned on its own truncated-to-fit copy.
         exact = image[:symoff + _nsyms * 16 + strsize]
