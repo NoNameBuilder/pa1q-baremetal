@@ -111,8 +111,8 @@ has "MODULE INJECTION WORKS (finit_module, current context)" "finit success verd
 has "delete_module -> 0 OK" "module unloaded afterwards"
 cap_order "finit delete" "finit then delete, nothing else"
 first=$(sed -n '1p' "$capture")
-[ "$first" = "finit accmode=0 params=" ]
-check $? "finit fd is read-only with empty params (line [$first])"
+[ "$first" = "finit accmode=0 params= flags=0" ]
+check $? "finit fd is read-only with empty params and zero flags (line [$first])"
 second=$(sed -n '2p' "$capture")
 [ "$second" = "delete name=pa1q_el1 flags=2048" ]
 check $? "delete_module names the module nonblocking (line [$second])"
@@ -132,6 +132,12 @@ expect_rc 0 "init_module success after finit EPERM exits 0"
 has "    -> 1 EPERM (permission / DEFEX / SELinux / caps)" "step 1 EPERM golden"
 has "MODULE INJECTION WORKS (init_module, current context)" "init_module verdict"
 cap_order "finit init delete" "finit, init, delete in order"
+first=$(sed -n '1p' "$capture")
+[ "$first" = "finit accmode=0 params= flags=0" ]
+check $? "init-path finit line exact (line [$first])"
+second=$(sed -n '2p' "$capture")
+[ "$second" = "init len=$(wc -c < "$kop" | tr -d ' ') params=" ]
+check $? "init_module carries the embedded image length and empty params (line [$second])"
 
 goldens() { # <errno> <errname text>
     setup_root
@@ -162,16 +168,27 @@ has "MODULE INJECTION WORKS (finit_module as vendor_modprobe)" "vendor finit ver
 cap_order "finit init finit delete" "vendor finit is the third attempt"
 
 setup_root
-load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 "$bin"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
 expect_rc 0 "exec-insmod success exits 0"
 has "MODULE INJECTION WORKS (insmod as vendor_modprobe)" "insmod verdict"
 cap_order "finit init finit delete" "insmod success unloads by name afterwards"
+execline=$(sed -n '1p' "$work/syscalls")
+[ "$execline" = "exec path=/vendor/bin/insmod argv=/vendor/bin/insmod,$kop envp=PATH=/system/bin:/vendor/bin" ]
+check $? "execve carries the vendor insmod path, KO and PATH envp (line [$execline])"
 
 setup_root
-load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 "$bin"
+rm -f "$work/syscalls"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
 expect_rc 1 "every step refused exits 1"
 has "[4] exec insmod with exec transition" "step 4 reached"
 has "    -> failed (ENOENT)" "insmod child errno ENOENT named, not collapsed"
+pipeexecs=$(grep -c '^exec ' "$work/syscalls")
+[ "$pipeexecs" = 2 ]
+check $? "both insmod paths are attempted before the refusal (execs=$pipeexecs)"
+grep -qF "exec path=/system/bin/insmod" "$work/syscalls"
+check $? "the /system/bin insmod fallback is attempted second"
 has "MODULE INJECTION BLOCKED before init: EPERM (permission / DEFEX / SELinux / caps)" "blocked verdict names the first errno"
 cap_order "finit init finit" "blocked run never deletes"
 
@@ -202,6 +219,14 @@ check $? "write_ko symlink target is untouched"
 cap_lines 0 "write_ko refusal makes no syscall attempt"
 rm -f "$kop"
 
+setup_root
+printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
+load_run FAKE_KO_SWAP=1 "$bin"
+expect_rc 1 "a swapped reopen refuses in write_ko"
+has "cannot reopen $kop read-only as written: Input/output error" "reopen mismatch reports EIO, not stale errno"
+cap_lines 0 "reopen mismatch makes no syscall attempt"
+rm -f "$kop"
+
 # --- kernel log dump ----------------------------------------------------------
 
 setup_root
@@ -228,8 +253,11 @@ setup_root
     done
     printf 'MODULE lastline-no-newline\n'
 } > "$work/klog-want.txt"
-load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog.txt" "$bin"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog.txt" \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
 expect_rc 1 "the klog run exits 1"
+grep -qxF "syslog type=3 len=262143" "$work/syscalls"
+check $? "klog reads READ_ALL with the full ring buffer length"
 has "-- kernel log (module-related) --" "klog header"
 sed -n '/-- kernel log (module-related) --/{n;:top;p;n;/^$/q;b top}' \
     "$log" > "$work/klog-got.txt"

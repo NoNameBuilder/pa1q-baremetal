@@ -296,15 +296,27 @@ static int write_ko(void) {
     }
     close(fd);
     fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0 || fstat(fd, &after) != 0 ||
-        after.st_dev != before.st_dev || after.st_ino != before.st_ino ||
-        after.st_size != (off_t)ko_img_len) {
+    {
+        // A dev+ino+size mismatch has no errno of its own: preset EIO
+        // (like go.c's ko_read_fd) instead of printing whatever the
+        // last library call left in errno.
+        int error = EIO;
+        if (fd < 0) {
+            error = errno;
+        } else if (fstat(fd, &after) != 0) {
+            error = errno;
+        } else if (after.st_dev != before.st_dev ||
+                   after.st_ino != before.st_ino ||
+                   after.st_size != (off_t)ko_img_len) {
+            error = EIO;
+        } else {
+            return fd;
+        }
         say("cannot reopen %s read-only as written: %s\n",
-            KO_PATH, strerror(errno));
+            KO_PATH, strerror(error));
         if (fd >= 0) close(fd);
         return -1;
     }
-    return fd;
 }
 
 int main(void) {

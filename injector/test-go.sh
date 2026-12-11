@@ -52,6 +52,17 @@ setup_root() {
     : > "$root/proc/sys/vm/drop_caches"
     : > "$root/proc/sys/vm/compact_memory"
     printf '0\n' > "$root/sys/devices/system/cpu/online"
+    # Hermetic /proc fixtures: the remap sends these exact paths here, so
+    # the loaders never read the host's kallsyms/meminfo. The zero
+    # addresses are kptr_restrict=2's view of the phone: no symbols.
+    printf 'MemTotal: 16384000 kB\nMemFree: 123456 kB\n' \
+        > "$root/proc/meminfo"
+    printf 'MemAvailable: 654321 kB\nCmaFree: 7777 kB\n' >> "$root/proc/meminfo"
+    printf '0000000000000000 T trans_pgd_idmap_page\n' \
+        > "$root/proc/kallsyms"
+    printf '0000000000000000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+    printf '0000000000000000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+    printf '0000000000000000 T get_random_bytes\n' >> "$root/proc/kallsyms"
 }
 
 # go_run [NAME=value ...] -- runs $bin with the fake root; sets $rc, $log.
@@ -204,6 +215,8 @@ setup_root
 go_run "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "a dry run loads through finit_module"
 has "pa1qgo: module loaded; see dmesg, then rmmod it" "dry-run success line"
+has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "meminfo fixture line exact"
+has "pa1qgo: no symbol addresses; the module will use a kprobe" "zero kallsyms fixture yields no symbols"
 cap_lines 1 "dry run makes exactly one finit call"
 line=$(sed -n '1p' "$capture")
 case "$line" in
@@ -218,8 +231,8 @@ for tok in image_len=4000 adt_len=3000 "trust=0x0 " trust_len=0 \
     cap_has "$tok" "default params carry $tok"
 done
 case "$line" in
-    *" kln_random=0x0") check 0 "default params end with kln_random=0x0" ;;
-    *) check 1 "default params end with kln_random=0x0" ;;
+    *" kln_random=0x0 flags=0") check 0 "default params end with kln_random=0x0 flags=0" ;;
+    *) check 1 "default params end with kln_random=0x0 flags=0" ;;
 esac
 
 setup_root
@@ -242,9 +255,43 @@ for tok in trust_len=2000 ramdisk_len=1000 window=0x100000000 \
 done
 line=$(sed -n '1p' "$capture")
 case "$line" in
-    *" kln_random=0x4444") check 0 "full params end with kln_random=0x4444" ;;
-    *) check 1 "full params end with kln_random=0x4444" ;;
+    *" kln_random=0x4444 flags=0") check 0 "full params end with kln_random=0x4444 flags=0" ;;
+    *) check 1 "full params end with kln_random=0x4444 flags=0" ;;
 esac
+
+# --- kallsyms fixture: symbols, partial table, CLI wins --------------------
+
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "kallsyms fixture symbols pass to the module"
+has "pa1qgo: symbols passed in: idmap ffff000080000000 clean ffff000080001000 font ffff000080002000 random ffff000080003000" "kallsyms fixture line exact"
+cap_has "kln_idmap=0xffff000080000000 " "kallsyms idmap wired"
+cap_has "kln_clean=0xffff000080001000 " "kallsyms clean wired"
+cap_has "kln_font=0xffff000080002000 " "kallsyms font wired"
+cap_has "kln_random=0xffff000080003000 " "kallsyms random wired"
+
+setup_root
+printf 'ffff000080002000 T font_vga_8x16\n' > "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a partial kallsyms table still loads"
+has "pa1qgo: no symbol addresses; the module will use a kprobe" "partial kallsyms leaves the pair unset"
+cap_has "kln_random=0xffff000080003000 " "partial kallsyms still seeds random"
+cap_has "kln_idmap=0x0 " "partial kallsyms leaves idmap zero"
+cap_has "kln_font=0x0 " "partial kallsyms leaves font zero"
+
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt" --kln-font 0x9999
+expect_rc 0 "CLI symbol values win over kallsyms"
+has "pa1qgo: symbols passed in: idmap ffff000080000000 clean ffff000080001000 font 9999 random ffff000080003000" "CLI font wins, rest from kallsyms"
 
 setup_root
 go_run "$bin" --image "$image" --adt "$adt" --fb-pid 0100 --fb-va 0x7f000000
@@ -266,9 +313,10 @@ go_run FAKE_FINIT_ERR=1 "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "finit EPERM falls back to init_module"
 cap_lines 2 "finit EPERM then init_module"
 second=$(sed -n '2p' "$capture")
+golen=$(grep -o '0x[0-9a-f][0-9a-f]' "$here/go_img.h" | wc -l | tr -d ' ')
 case "$second" in
-    "init len="?*" params=image=0x"*) check 0 "second attempt is init_module with the image" ;;
-    *) check 1 "second attempt is init_module with the image (line [$second])" ;;
+    "init len=$golen params=image=0x"*) check 0 "second attempt is init_module with the embedded KO, len exact" ;;
+    *) check 1 "second attempt is init_module with the embedded KO, len exact (line [$second], want len $golen)" ;;
 esac
 
 setup_root
@@ -316,6 +364,34 @@ cap_has "go=1 " "--go wires go=1 into the parameters"
 for cpu in 1 2 3; do
     [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
     check $? "cpu$cpu is brought back online after the refusal"
+done
+
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+aff=$work/affinity
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "affinity-capture --go run still refuses the returned jump"
+affline=$(cat "$aff")
+case "$affline" in
+    "affinity pid=0 size="?*" cpus=0") check 0 "affinity pins pid 0 to the primary cpu only" ;;
+    *) check 1 "affinity pins pid 0 to the primary cpu only (line [$affline])" ;;
+esac
+
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_AFFINITY_ERR=1 "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an affinity failure refuses the jump"
+has "pa1qgo: cannot pin to cpu0: Operation not permitted" "affinity failure named with errno"
+cap_lines 0 "affinity failure loads nothing"
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu untouched after the affinity refusal"
 done
 
 setup_root

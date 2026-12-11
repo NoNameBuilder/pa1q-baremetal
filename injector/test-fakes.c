@@ -5,19 +5,26 @@
  * asked to load anything.
  *
  * Controlled by environment, all optional:
- *   FAKE_ROOT          redirect /sys/, /proc/sys/, /proc/self/attr/ and
- *                      /data/local/tmp/ under this directory; also holds
- *                      the .module-loaded marker stat() answers for
- *                      /sys/module/<name> and the .finit-count counter
+ *   FAKE_ROOT          redirect /sys/, /proc/sys/, /proc/self/attr/,
+ *                      /data/local/tmp/, /proc/kallsyms and /proc/meminfo
+ *                      under this directory; also holds the .module-loaded
+ *                      marker stat() answers for /sys/module/<name> and
+ *                      the .finit-count counter
  *   FAKE_CAPTURE       file receiving one line per faked module syscall
+ *   FAKE_AFFINITY_FILE file receiving sched_setaffinity captures (kept
+ *                      apart from FAKE_CAPTURE: pinning helpers read the
+ *                      first capture line, and affinity precedes loads)
+ *   FAKE_SYSCALL_FILE  file receiving execve/syslog/other-syscall captures
+ *                      (same reason; unset: those fakes capture nothing)
+ *   FAKE_AFFINITY_ERR  errno sched_setaffinity fails with
  *   FAKE_FINIT_ERR     errno the first FAKE_FINIT_FAILS finit attempts
  *                      fail with (unset: finit always succeeds; FAILS
  *                      unset: every attempt fails)
  *   FAKE_INIT_ERR      errno init_module always fails with
  *   FAKE_DELETE_ERR    errno delete_module always fails with
  *   FAKE_LIE           finit/init return success but load nothing
- *   FAKE_KO_SWAP       O_RDONLY reopen of pa1q_handoff.ko reads swap.ko
- *                      instead (ko_read_fd inode pin must refuse it)
+ *   FAKE_KO_SWAP       O_RDONLY reopen of any .ko reads swap.ko instead
+ *                      (the dev+ino+size pin must refuse it, EIO)
  *   FAKE_INSMOD_OK     execve of an insmod path loads (marker) and exits 0
  *   FAKE_SYSLOG_FILE   file served for SYS_syslog reads
  *   FAKE_SYSLOG_ERR    errno when no syslog file is set (default EPERM)
@@ -67,13 +74,18 @@ static void marker_clear(void) {
     unlink(p);
 }
 
+/* /proc/kallsyms and /proc/meminfo are exact-path remaps: a prefix rule
+ * would swallow unrelated /proc files the host tests legitimately read,
+ * and no rule at all lets the loaders read the HOST kernel's symbol
+ * table and memory figures (kptr_restrict=2 masked it until now). */
 static const char *remap(const char *path) {
     static char buf[1024];
     const char *r = root();
     if (!r) return path;
     if (!strncmp(path, "/sys/", 5) || !strncmp(path, "/proc/sys/", 10) ||
         !strncmp(path, "/proc/self/attr/", 16) ||
-        !strncmp(path, "/data/local/tmp/", 16)) {
+        !strncmp(path, "/data/local/tmp/", 16) ||
+        !strcmp(path, "/proc/kallsyms") || !strcmp(path, "/proc/meminfo")) {
         snprintf(buf, sizeof buf, "%s%s", r, path);
         return buf;
     }
@@ -87,6 +99,21 @@ static int env_int(const char *name, int dflt) {
 
 static void capture_write(const char *s) {
     const char *cap = getenv("FAKE_CAPTURE");
+    int fd;
+    size_t len = strlen(s);
+    if (!cap) return;
+    fd = __real_open(cap, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, s, len);
+        (void)w;
+        close(fd);
+    }
+}
+
+/* Same sink, caller-named file: affinity and non-module syscalls must
+ * not shift the lines the FAKE_CAPTURE pins count and order. */
+static void capture_write_to(const char *env_name, const char *s) {
+    const char *cap = getenv(env_name);
     int fd;
     size_t len = strlen(s);
     if (!cap) return;
@@ -137,7 +164,7 @@ int __wrap_open(const char *path, int flags, ...) {
     }
     p = remap(path);
     if (getenv("FAKE_KO_SWAP") && (flags & O_ACCMODE) == O_RDONLY &&
-        strstr(p, "pa1q_handoff.ko")) {
+        strstr(p, ".ko")) {
         static char swap[1024];
         snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
         p = swap;
@@ -164,16 +191,62 @@ int __wrap_stat(const char *path, struct stat *st) {
 }
 
 int __wrap_sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {
-    (void)pid; (void)size; (void)set;
+    char line[256];
+    int n = snprintf(line, sizeof line, "affinity pid=%d size=%zu cpus=",
+                     (int)pid, size);
+    size_t cpu;
+
+    for (cpu = 0; cpu < CPU_SETSIZE && n > 0 &&
+                  (size_t)n < sizeof line - 8; cpu++) {
+        if (CPU_ISSET(cpu, set)) {
+            n += snprintf(line + n, sizeof line - (size_t)n, "%s%zu",
+                          n > 0 && line[n - 1] != '=' ? "," : "", cpu);
+        }
+    }
+    if (n > 0 && (size_t)n < sizeof line - 1) {
+        line[n++] = '\n';
+        line[n] = '\0';
+    }
+    capture_write_to("FAKE_AFFINITY_FILE", line);
+    if (getenv("FAKE_AFFINITY_ERR")) {
+        errno = env_int("FAKE_AFFINITY_ERR", EPERM);
+        return -1;
+    }
     return 0;
 }
 
 int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
+    char line[1024];
+    int n = snprintf(line, sizeof line, "exec path=%s argv=", path);
+    int i;
+
+    for (i = 0; argv && argv[i] && n > 0 && (size_t)n < sizeof line - 2; i++) {
+        n += snprintf(line + n, sizeof line - (size_t)n, "%s%s",
+                      i ? "," : "", argv[i]);
+    }
+    if (n > 0 && (size_t)n < sizeof line - 8) {
+        n += snprintf(line + n, sizeof line - (size_t)n, " envp=");
+        for (i = 0; envp && envp[i] && n > 0 &&
+                    (size_t)n < sizeof line - 2; i++) {
+            n += snprintf(line + n, sizeof line - (size_t)n, "%s%s",
+                          i ? "," : "", envp[i]);
+        }
+    }
+    if (n > 0 && (size_t)n < sizeof line - 1) {
+        line[n++] = '\n';
+        line[n] = '\0';
+    }
+    capture_write_to("FAKE_SYSCALL_FILE", line);
     if (getenv("FAKE_INSMOD_OK") && strstr(path, "insmod")) {
         marker_set();
         _exit(0);
     }
-    return __real_execve(path, argv, envp);
+    /* Never fall through to the real execve: a host /vendor/bin/insmod
+     * (or any other path the loaders name) must not run. ENOENT is what
+     * a phone without that insmod reports, and load.c retries the
+     * second path on exactly that. */
+    errno = ENOENT;
+    return -1;
 }
 
 long __wrap_syscall(long n, ...) {
@@ -191,10 +264,12 @@ long __wrap_syscall(long n, ...) {
         int fl = fcntl(fd, F_GETFL);
         int acc = fl >= 0 ? (fl & O_ACCMODE) : -1;
         char head[64];
+        char tail[32];
         snprintf(head, sizeof head, "finit accmode=%d params=", acc);
         capture_write(head);
         capture_write(params ? params : "(null)");
-        capture_write("\n");
+        snprintf(tail, sizeof tail, " flags=%ld\n", a3);
+        capture_write(tail);
         if (!getenv("FAKE_LIE") && getenv("FAKE_FINIT_ERR") &&
             finit_should_fail()) {
             errno = env_int("FAKE_FINIT_ERR", EPERM);
@@ -234,6 +309,9 @@ long __wrap_syscall(long n, ...) {
         char *buf = (char *)a2;
         long len = a3;
         const char *file = getenv("FAKE_SYSLOG_FILE");
+        char line[64];
+        snprintf(line, sizeof line, "syslog type=%ld len=%ld\n", a1, len);
+        capture_write_to("FAKE_SYSCALL_FILE", line);
         if (file) {
             int fd = __real_open(file, O_RDONLY);
             ssize_t got = 0;
@@ -248,5 +326,15 @@ long __wrap_syscall(long n, ...) {
         errno = env_int("FAKE_SYSLOG_ERR", EPERM);
         return -1;
     }
-    return __real_syscall(n, a1, a2, a3);
+    /* Never fall through to the real syscall table: the loaders only
+     * issue the four numbers handled above, so anything else reaching
+     * here is a host-test bug, and ENOSYS says so without asking the
+     * host kernel to do it. */
+    {
+        char line[64];
+        snprintf(line, sizeof line, "syscall n=%ld\n", n);
+        capture_write_to("FAKE_SYSCALL_FILE", line);
+    }
+    errno = ENOSYS;
+    return -1;
 }
