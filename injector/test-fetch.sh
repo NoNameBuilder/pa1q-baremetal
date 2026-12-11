@@ -415,7 +415,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -433,6 +433,10 @@ for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id'; do
 done
 # A hyphenated module path is legitimate and must reach the plan line.
 MODULE=/custom/my-mod.ko check_plan 'insmod /custom/my-mod.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+# A bare module name (no slash) is likewise a plain path: the class
+# allows it, and only a metacharacter refuses. Requiring a slash
+# here would refuse a module the caller staged by bare name.
+MODULE=mod.ko check_plan 'insmod mod.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 # Validation precedence, dual-invalid: SU and MODULE both carrying
 # metacharacters refuse as SU (checked first), never as MODULE.
 prec_rc=0
@@ -786,6 +790,19 @@ grep -q "device line 11" "$work/dying.out" &&
 [ ! -e "$work/dying.bin.hex.raw" ] && [ ! -e "$work/dying.bin.hex.script" ] ||
     { echo "fetch: FAIL: the dead read left output behind" >&2; exit 1; }
 no_tmp_leftovers "the dead read"
+# Split streams: the refusal and the whole device tail ride stderr,
+# stdout stays empty. A tail redirected to stdout hides the evidence
+# in merged logs and breaks callers that capture stdout alone.
+dying_rc=0
+ADB=$dying "$fetch" 0xa1500000 4096 "$work/dying2.bin" \
+    >"$work/dying2.out" 2>"$work/dying2.err" || dying_rc=$?
+{ [ "$dying_rc" -eq 1 ] && [ ! -s "$work/dying2.out" ]; } ||
+    { echo "fetch: FAIL: a dead read on split streams gave rc=$dying_rc or stdout chatter" >&2; exit 1; }
+grep -qxF "fetch: device output (tail):" "$work/dying2.err" ||
+    { echo "fetch: FAIL: the device tail header is not on stderr" >&2; exit 1; }
+grep -q "failed to load" "$work/dying2.err" ||
+    { echo "fetch: FAIL: the device tail is not on stderr" >&2; exit 1; }
+no_tmp_leftovers "the split-stream dead read"
 
 # A nonzero adb exit after a COMPLETE valid stream: deleting the status
 # guard would accept the (perfect) stream, so only the guard's own refusal
@@ -806,6 +823,35 @@ esac
 # (fetch.sh:202-203), so a tail-first reorder fails here.
 exact_first_line "fetch: the device read failed (adb exit 255)" "$exit_out" "a 255-exit stream's refusal is not the exact first line"
 no_tmp_leftovers "the 255-exit stream"
+
+# Any nonzero adb exit refuses, not only exit 255: a status guard
+# weakened to `-gt 1` accepts a complete stream from an exit-1 read
+# and writes the evidence run.sh then trusts.
+exit1_rc=0
+exit1_out=$(FAKE_EXIT=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/exit1.bin" 2>&1 >/dev/null) || exit1_rc=$?
+{ [ "$exit1_rc" -eq 1 ] && [ ! -e "$work/exit1.bin" ]; } ||
+    { echo "fetch: FAIL: a 1-exit complete stream gave rc=$exit1_rc or left output" >&2; exit 1; }
+exact_first_line "fetch: the device read failed (adb exit 1)" "$exit1_out" "a 1-exit stream's refusal is not the exact first line"
+no_tmp_leftovers "the 1-exit stream"
+
+# The decode truncates its output: bytes planted at the output path
+# during the device read must not survive into the evidence. An
+# append would prepend them and shift every readback offset while
+# the success line still claims the fetched size.
+plant=$out/fake-adb-plant
+{
+    echo '#!/bin/sh'
+    echo 'if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then echo "uid=0(root) gid=0(root)"; exit 0; fi'
+    echo 'printf "XX" >> "$FAKE_PLANT_OUT"'
+    echo "exec $fake \"\$@\""
+} >"$plant"
+chmod +x "$plant"
+FAKE_PLANT_OUT="$work/plant.bin" ADB=$plant "$fetch" 0xa1500000 4 "$work/plant.bin" \
+    >"$work/plant.out" 2>"$work/plant.err" ||
+    { echo "fetch: FAIL: the planted read was refused" >&2; cat "$work/plant.err" >&2; exit 1; }
+[ "$(od -An -tx1 "$work/plant.bin" | tr -d ' \n')" = "00010203" ] ||
+    { echo "fetch: FAIL: planted bytes survived the decode: $(od -An -tx1 "$work/plant.bin" | tr -d ' \n'), want 00010203" >&2; exit 1; }
+no_tmp_leftovers "the planted read"
 
 # A phone without root (su -c id fails) must refuse at the precheck, before
 # any device script runs: the fake records whether `sh -s` was ever called.
