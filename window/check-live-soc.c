@@ -3,6 +3,7 @@
 // tree names the host's GIC, counter frequency and PSCI conduit. The test
 // reads the bytes back with its own walker, not the patcher's.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pa1q_window.h"
@@ -83,6 +84,17 @@ static uint64_t find_field_from(const uint8_t *tree, uint64_t size,
 static uint64_t find_field(const uint8_t *tree, uint64_t size,
                            const char *name, uint32_t length) {
     return find_field_from(tree, size, name, length, 0);
+}
+
+// Grow one property value from oldlen to newlen bytes (both 4-aligned, so
+// every later offset shifts by the delta), zero-filling the extension.
+static void grow_field(uint8_t *tree, uint64_t *size, uint64_t at,
+                       uint32_t oldlen, uint32_t newlen) {
+    memmove(tree + at + 36 + newlen, tree + at + 36 + oldlen,
+            *size - (at + 36 + oldlen));
+    memset(tree + at + 36 + oldlen, 0, newlen - oldlen);
+    wr32(tree + at + 32, newlen);
+    *size += newlen - oldlen;
 }
 
 // A tiny hand builder for duplicate-property trees the generator never
@@ -1105,6 +1117,297 @@ int main(void) {
               pa == 0xfffffffffffff000ull && bytes == 0xfff);
         params.panic_log = 0;
         params.panic_log_size = 0;
+    }
+
+    // Round-4 pins: an absent live timebase leaves the generated value
+    // alone (handoff contract: timebase stays zero, patcher must not zero
+    // the generated 19200000); an 8-byte root-only tree and a 43-byte tree
+    // whose first property header is cut at 35 bytes refuse/pass exactly
+    // at the walker bounds; overlong canonical lengths refuse; a stale
+    // intc reg cell 0 is rewritten to 0; a second arm-io whose ranges is
+    // not 24 must not lend its intc a valid parent; both conduit copies
+    // write all three bytes; an overlong pram reg is absent to the
+    // reader but the setter still finds a zero-cell pair; a stale model
+    // tail byte is zeroed; trailing bytes refuse before any write; the
+    // GIC and PSCI postconditions each need their own node even when the
+    // sibling postcondition cannot mask them.
+    {
+        uint8_t before[65536];
+        uint64_t pa2 = 0;
+        uint64_t bytes2 = 0;
+        uint64_t f2;
+
+        params.soc = 0;
+        params.panic_log = 0;
+        params.panic_log_size = 0;
+        params.cpu_count = 8;
+
+        // Absent live timebase: OK, generated value untouched on all cpus.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.timebase = 0;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.timebase_count == 8 && dump.timebase_mixed == 0 &&
+              dump.timebase == 19200000);
+
+        // Exactly 8 bytes: a root header with no properties parses.
+        {
+            uint8_t tiny[8];
+
+            memset(tiny, 0, sizeof(tiny));
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_set_live_soc(tiny, sizeof(tiny), &live) == PA1Q_OK);
+        }
+
+        // 43 bytes: root claims one property, 35 remain for its header.
+        // The exact-size allocation makes an overread an ASan failure.
+        {
+            uint8_t *tiny = malloc(43);
+
+            CHECK(tiny != NULL);
+            if (tiny != NULL) {
+                memset(tiny, 0, 43);
+                wr32(tiny, 1);
+                CHECK(pa1q_adt_pram(tiny, 43, &pa2, &bytes2) == PA1Q_ERR_ADT);
+                free(tiny);
+            }
+        }
+
+        // timebase-frequency grown to 8 bytes on every cpu refuses.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        {
+            uint64_t ats[8];
+            uint32_t count = 0;
+            uint64_t from = 0;
+
+            while (count < 8 &&
+                   (f2 = find_field_from(tree, size, "timebase-frequency", 4,
+                                         from)) != size) {
+                ats[count++] = f2;
+                from = f2 + 36;
+            }
+            CHECK(count == 8);
+            for (int index = 7; index >= 0; index--) {
+                grow_field(tree, &size, ats[index], 4, 8);
+            }
+        }
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.timebase = 24000000;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // intc reg grown to 36 bytes refuses under a valid live GIC.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "reg", 32);
+        CHECK(f2 != size);
+        grow_field(tree, &size, f2, 32, 36);
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // redistributor-stride grown to 12 bytes refuses.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "redistributor-stride", 8);
+        CHECK(f2 != size);
+        grow_field(tree, &size, f2, 8, 12);
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // A stale intc reg cell 0 is rewritten to the relative base 0.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "reg", 32);
+        CHECK(f2 != size);
+        wr64(tree + f2 + 36, 0xdeadbeefull);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        f2 = find_field(tree, size, "reg", 32);
+        CHECK(f2 != size && rd64(tree + f2 + 36) == 0);
+
+        // Two arm-io siblings: the second's intc counts only when the
+        // second ranges is exactly 24 (28 and 20 both refuse).
+        for (uint32_t second = 0; second < 2; second++) {
+            uint8_t zeros24[24] = { 0 };
+            uint8_t zeros28[28] = { 0 };
+            uint8_t zeros32[32] = { 0 };
+            uint8_t zeros20[20] = { 0 };
+            uint32_t second_len = second == 0 ? 28 : 20;
+            const uint8_t *second_value = second == 0 ? zeros28 : zeros20;
+            uint64_t n;
+
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("arm-io");
+            tpropb("ranges", zeros24, 24);
+            tw32b(2);
+            tw32b(1);
+            tnameb("arm-io");
+            tpropb("ranges", second_value, second_len);
+            tw32b(2);
+            tw32b(0);
+            tnameb("intc");
+            tpropb("reg", zeros32, 32);
+            n = tlen3;
+            memcpy(before, tb2, n);
+            memset(&live, 0, sizeof(live));
+            live.gic_base = 0x09000000;
+            live.gic_size = 0x00020000;
+            live.gicr_base = 0x090a0000;
+            live.gicr_size = 0x00100000;
+            live.gicr_stride = 0;
+            live.gic_present = 1;
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+            CHECK(memcmp(before, tb2, n) == 0);
+        }
+
+        // Both conduit properties take all three letters of "hvc".
+        {
+            static const char *const methods[] = { "psci-method", "method" };
+
+            for (uint32_t index = 0; index < 2; index++) {
+                CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+                f2 = find_field(tree, size, methods[index], 4);
+                CHECK(f2 != size);
+                memcpy(tree + f2 + 36, "xxx", 3);
+                memset(&live, 0, sizeof(live));
+                live.psci_hvc = 1;
+                CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+                memset(&dump, 0, sizeof(dump));
+                {
+                    uint64_t offset = 0;
+                    CHECK(walk_read(tree, size, &offset, &dump) == 0);
+                }
+                if (index == 0) {
+                    CHECK(dump.have_psci_method &&
+                          strcmp(dump.psci_method, "hvc") == 0);
+                } else {
+                    CHECK(dump.have_method &&
+                          strcmp(dump.method, "hvc") == 0);
+                }
+            }
+        }
+
+        // pram reg grown to 24 bytes is absent to the reader.
+        params.panic_log = 0xa1b80000;
+        params.panic_log_size = 0x80000;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "reg", 16);
+        CHECK(f2 != size);
+        grow_field(tree, &size, f2, 16, 24);
+        CHECK(pa1q_adt_pram(tree, size, &pa2, &bytes2) == PA1Q_ERR_ADT);
+
+        // A zero-cell pram pair is still found by the setter.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "reg", 16);
+        CHECK(f2 != size);
+        wr64(tree + f2 + 36, 0);
+        CHECK(pa1q_adt_set_pram(tree, size, 0x90000000ull, 0x1000) == PA1Q_OK);
+        CHECK(pa1q_adt_pram(tree, size, &pa2, &bytes2) == PA1Q_OK &&
+              pa2 == 0x90000000ull && bytes2 == 0x1000);
+        params.panic_log = 0;
+        params.panic_log_size = 0;
+
+        // A stale byte at model[31] is zeroed by a short live model.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "model", 32);
+        CHECK(f2 != size);
+        tree[f2 + 36 + 31] = 'X';
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.model = "Tiny";
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+        memset(&dump, 0, sizeof(dump));
+        {
+            uint64_t offset = 0;
+            CHECK(walk_read(tree, size, &offset, &dump) == 0);
+        }
+        CHECK(dump.have_model && strcmp(dump.model, "Tiny") == 0 &&
+              dump.model[31] == 0);
+
+        // Trailing bytes past the tree refuse before any byte is written.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        memset(tree + size, 0, 64);
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.gic_present = 1;
+        live.timebase = 19200000;
+        live.psci_hvc = 1;
+        CHECK(pa1q_adt_set_live_soc(tree, size + 16, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // Renamed intc with a zero live stride: the stride postcondition
+        // cannot mask a missing intc.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(tree, size, &at, "name", "intc", "intx"));
+        }
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // Renamed psci node under an explicit smc conduit (psci_hvc 0)
+        // refuses: the node postcondition is not hvc-only.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(tree, size, &at, "name", "psci", "pscx"));
+        }
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = 0;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
     }
 
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
