@@ -177,6 +177,11 @@ check_fail "empty macho" "$out/empty.macho" "$out/phone.bin" "the Mach-O reads"
 head -c 20 "$out/pa1q-test.macho" >"$out/trunc.macho"
 check_fail "truncated macho" "$out/trunc.macho" "$out/phone.bin" "the Mach-O parses"
 
+# Round-6: a 1-byte Mach-O reads (ftell 1 is not empty) and refuses at
+# the parse, not the read.
+head -c 1 "$out/pa1q-test.macho" >"$out/one.macho"
+check_fail "one-byte macho" "$out/one.macho" "$out/phone.bin" "the Mach-O parses"
+
 _rc=0
 "$out/check" "$out/pa1q-test.macho" >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
 [ "$_rc" = 2 ] && [ ! -s "$out/cf.log" ] &&
@@ -208,6 +213,17 @@ dd if=/dev/zero of="$out/p65536.bin" bs=65536 count=1 2>/dev/null
 check_pass "65536-byte payload" "$out/p65536.macho" "$out/p65536.bin" \
     "payload: pass (65536 bytes, args at +65536)"
 
+# Round-6: a payload past 2^24 needs put32's top byte when the layout
+# writes the args fields; a >>16 truncation there refuses the layout.
+cp "$out/pa1q-test.macho" "$out/pbig.macho"
+truncate -s 16777216 "$out/pbig.macho"
+patch64 "$out/pbig.macho" 64 16760832
+patch64 "$out/pbig.macho" 80 16760832
+cp "$out/phone.bin" "$out/pbig.bin"
+truncate -s 16760832 "$out/pbig.bin"
+check_pass "16760832-byte payload" "$out/pbig.macho" "$out/pbig.bin" \
+    "payload: pass (16760832 bytes, args at +16760832)"
+
 cat >"$out/nullmalloc-check.c" <<'EOF'
 #include <stddef.h>
 #include <stdlib.h>
@@ -228,6 +244,18 @@ PA1Q_FAIL_MALLOC_SIZE=$_msize LD_PRELOAD="$out/nullmalloc-check.so" \
 [ "$_rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$out/cf.log" &&
     [ ! -s "$out/cf.err" ] || {
     echo "payload: FAIL: a failed Mach-O malloc gave rc $_rc (want 1, reads line)" >&2
+    exit 1
+}
+# Round-6: the window allocation is the full default window
+# (PA1Q_DEFAULT_WINDOW = 268435456): failing exactly that size refuses
+# by name, so a halved allocation cannot pass unnoticed.
+_rc=0
+PA1Q_FAIL_MALLOC_SIZE=268435456 LD_PRELOAD="$out/nullmalloc-check.so" \
+    "$out/check" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+[ "$_rc" = 1 ] && grep -qxF "FAIL: a window" "$out/cf.log" &&
+    [ ! -s "$out/cf.err" ] || {
+    echo "payload: FAIL: a failed window malloc gave rc $_rc (want 1, window line)" >&2
     exit 1
 }
 echo "payload: pass: check binary pins (usage, channels, crafted inputs)"
