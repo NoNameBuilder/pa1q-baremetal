@@ -40,6 +40,12 @@
  *   FAKE_READ_FAULT    same grammar for reads: partial (1 byte per
  *                      read), eintr<N>, fail (EIO), zero (return 0,
  *                      i.e. immediate EOF). Unset: reads pass through.
+ *   FAKE_UID/FAKE_EUID getuid/geteuid return these (go link only):
+ *                      distinct values separate a swapped print.
+ *   FAKE_CLOSEFAIL_SUB first close of an fd opened on a path holding
+ *                      this substring fails EIO (write_text probe).
+ *   FAKE_PIPE_READ_EINTR first N reads from a FIFO fail EINTR
+ *                      (the vendor child's error pipe).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -64,6 +70,8 @@ extern void *__real_mmap(void *addr, size_t len, int prot, int flags,
 extern ssize_t __real_read(int fd, void *buf, size_t n);
 extern ssize_t __real_write(int fd, const void *buf, size_t n);
 extern long __real_syscall(long n, ...);
+extern uid_t __real_getuid(void);
+extern uid_t __real_geteuid(void);
 extern int __real_execve(const char *path, char *const argv[], char *const envp[]);
 
 static const char *root(void) { return getenv("FAKE_ROOT"); }
@@ -80,6 +88,10 @@ static int fault_budget;
 static int rfault_fd = -1;
 static char rfault_mode[16];
 static int rfault_budget;
+
+/* FAKE_CLOSEFAIL_SUB target, recorded by __wrap_open. */
+static int closefail_fd = -1;
+static int pipe_read_budget = -1;
 
 static void fault_arm(const char *env, int fd, const char *p,
                       int *slot_fd, char *mode_buf, int *budget) {
@@ -237,8 +249,11 @@ int __wrap_open(const char *path, int flags, ...) {
             }
         }
         if (fd >= 0) {
+            const char *cfsub = getenv("FAKE_CLOSEFAIL_SUB");
+
             fault_arm("FAKE_WRITE_FAULT", fd, p, &fault_fd, fault_mode, &fault_budget);
             fault_arm("FAKE_READ_FAULT", fd, p, &rfault_fd, rfault_mode, &rfault_budget);
+            if (cfsub && strstr(p, cfsub)) closefail_fd = fd;
         }
         return fd;
     }
@@ -290,12 +305,29 @@ int __wrap_close(int fd) {
         errno = EIO;
         return -1;
     }
+    if (fd == closefail_fd && closefail_fd >= 0) {
+        closefail_fd = -1;
+        errno = EIO;
+        return -1;
+    }
     {
         int rc = __real_close(fd);
         if (rc == 0 && fd == fault_fd) fault_fd = -1;
         if (rc == 0 && fd == rfault_fd) rfault_fd = -1;
         return rc;
     }
+}
+
+uid_t __wrap_getuid(void) {
+    const char *v = getenv("FAKE_UID");
+
+    return v ? (uid_t)atoi(v) : __real_getuid();
+}
+
+uid_t __wrap_geteuid(void) {
+    const char *v = getenv("FAKE_EUID");
+
+    return v ? (uid_t)atoi(v) : __real_geteuid();
 }
 
 ssize_t __wrap_write(int fd, const void *buf, size_t n) {
@@ -320,6 +352,19 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
 }
 
 ssize_t __wrap_read(int fd, void *buf, size_t n) {
+    if (getenv("FAKE_PIPE_READ_EINTR")) {
+        struct stat st;
+
+        if (pipe_read_budget < 0) {
+            pipe_read_budget = env_int("FAKE_PIPE_READ_EINTR", 0);
+        }
+        if (pipe_read_budget > 0 && __real_fstat(fd, &st) == 0 &&
+            S_ISFIFO(st.st_mode)) {
+            pipe_read_budget--;
+            errno = EINTR;
+            return -1;
+        }
+    }
     if (fd == rfault_fd && rfault_fd >= 0) {
         if (!strcmp(rfault_mode, "partial")) {
             return __real_read(fd, buf, n ? 1 : 0);

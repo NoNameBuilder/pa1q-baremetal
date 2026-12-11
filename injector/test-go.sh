@@ -22,7 +22,8 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap,--wrap=write,--wrap=read 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write,--wrap=read,--wrap=getuid,--wrap=geteuid \
+    2> "$work/build.log"; then
     echo "go: FAIL: host build of go.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -465,6 +466,10 @@ rm -f "$root/proc/self/attr/current" "$root/proc/sys/kernel/modules_disabled"
 go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
 has "ctx=? modules_disabled=?" "missing ctx/modules_disabled read as ?"
 
+setup_root
+go_run FAKE_UID=1000 FAKE_EUID=2000 FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+has "uid=1000 euid=2000 ctx=" "uid and euid print in their own slots"
+
 # --- read/write loop faults ---------------------------------------------------
 
 setup_root
@@ -508,6 +513,11 @@ setup_root
 go_run FAKE_WRITE_FAULT="drop_caches:fail" "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "a failing drop_caches write does not stop the load"
 has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "drop_caches write failure names its errno"
+
+setup_root
+go_run FAKE_CLOSEFAIL_SUB="drop_caches" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a failing drop_caches close does not stop the load"
+has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "drop_caches close failure names its errno"
 
 setup_root
 go_run "$bin" --image "$image" --adt "$adt"
@@ -559,6 +569,23 @@ firstp=$(printf '%s' "$first" | sed 's/^[^ ]* [^ ]* //')
 thirdp=$(printf '%s' "$third" | sed 's/^[^ ]* [^ ]* //')
 [ -n "$firstp" ] && [ "$firstp" = "$thirdp" ]
 check $? "vendor attempt carries the same params as attempt 1"
+
+
+# The pipe read EINTRs once before the child's EIO arrives: the retry
+# must still deliver the child's errno (5), not collapse to EPERM.
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 FAKE_WRITE_FAULT="attr/current:fail" \
+    FAKE_PIPE_READ_EINTR=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "vendor child setup failure after a pipe-read EINTR"
+has "pa1qgo: load failed: Input/output error (5); " "vendor child errno survives a pipe-read EINTR"
+
+# The vendor child cannot write the module image: that EIO travels
+# back over the pipe, not a silent fall-through to finit.
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 FAKE_WRITE_FAULT="pa1q_handoff.ko:fail" \
+    "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "vendor child KO write failure reaches the fallback refusal"
+has "pa1qgo: load failed: Input/output error (5); " "vendor child KO write failure travels back over the pipe"
 
 setup_root
 go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=22 "$bin" --image "$image" --adt "$adt"
