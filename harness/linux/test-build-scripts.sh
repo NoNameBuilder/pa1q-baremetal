@@ -475,8 +475,9 @@ printf 'SYMVERS=%s\n' "${SYMVERS:-}"
 printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
-head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"
-head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"
+if [ "${FAKE_BUILD_EMPTY:-}" = handoff ]; then : > "$here/pa1q_handoff.ko"; else head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = full ]; then : > "$here/pa1q_handoff.full.ko"; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
+[ -z "${FAKE_BUILD_FAIL_AFTER:-}" ] || exit 1
 EOF
 chmod +x "$mroot/injector/build.sh"
 printf 'x\n' > "$mroot/window/w"
@@ -586,8 +587,14 @@ cat > "$fcp3/cp" <<'EOF'
 #!/bin/sh
 if [ $# -eq 2 ]; then
     case "$2" in
-    *.full.ko) [ "${FAKE_TRUNC:-}" = full ] && { head -c 10 "$1" > "$2"; exit 0; } ;;
-    *.ko) [ "${FAKE_TRUNC:-}" = handoff ] && { head -c 10 "$1" > "$2"; exit 0; } ;;
+    *.full.ko)
+        [ "${FAKE_TRUNC:-}" = full ] && { head -c 10 "$1" > "$2"; exit 0; }
+        [ "${FAKE_TRUNC:-}" = full-empty ] && { : > "$2"; exit 0; }
+        [ "${FAKE_APPEND:-}" = full ] && { /bin/cp "$1" "$2" && printf '\0' >> "$2"; exit 0; } ;;
+    *.ko)
+        [ "${FAKE_TRUNC:-}" = handoff ] && { head -c 10 "$1" > "$2"; exit 0; }
+        [ "${FAKE_TRUNC:-}" = ko-empty ] && { : > "$2"; exit 0; }
+        [ "${FAKE_APPEND:-}" = handoff ] && { /bin/cp "$1" "$2" && printf '\0' >> "$2"; exit 0; } ;;
     esac
 fi
 exec /bin/cp "$@"
@@ -704,6 +711,149 @@ rc=0
     "$mroot/harness/linux/build-module.sh" >"$work/m19.log" 2>&1 ) || rc=$?
 [ "$rc" = 0 ] || { bad "M19 relative NDK rc=$rc"; cat "$work/m19.log" >&2; }
 note "M19 done"
+
+# M20 the window/stub trees are really copied into the scratch tree
+# (injector/build.sh reads both from there): seed contents survive
+out=$work/mout20
+rc=0; run_module "$out" >"$work/m20.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M20 rc=$rc"; cat "$work/m20.log" >&2; }
+[ "$(cat "$out/module/window/w")" = x ] || bad "M20 window/w not copied into the scratch tree"
+[ "$(cat "$out/module/stub/s")" = x ] || bad "M20 stub/s not copied into the scratch tree"
+grep -qxF "build-module: $out/pa1q_handoff.ko (5000 bytes)" "$work/m20.log" || bad "M20 success line wrong"
+note "M20 done"
+
+# M21 a build that writes valid outputs and then fails still fails
+# the run (set -e; the build call carries no ||true): nothing lands
+out=$work/mout21
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_FAIL_AFTER=1 \
+    "$mroot/harness/linux/build-module.sh" >"$work/m21.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "M21 fail-after-output build rc=0"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M21 outputs landed after a failed build"
+note "M21 done rc=$rc"
+
+# M22 empty scratch outputs refuse by each output's own name (-s, not -e)
+out=$work/mout22
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_EMPTY=handoff \
+    "$mroot/harness/linux/build-module.sh" >"$work/m22a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M22a empty handoff rc=$rc want 1"
+grep -qxF "build-module: build left no pa1q_handoff.ko" "$work/m22a.log" || { bad "M22a wrong refusal"; cat "$work/m22a.log" >&2; }
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_EMPTY=full \
+    "$mroot/harness/linux/build-module.sh" >"$work/m22b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M22b empty full rc=$rc want 1"
+grep -qxF "build-module: build left no pa1q_handoff.full.ko" "$work/m22b.log" || { bad "M22b wrong refusal"; cat "$work/m22b.log" >&2; }
+note "M22 done"
+
+# M23 empty copies refuse at the copied-pair guard (its own message,
+# not the truncated-copy branch) and remove both outputs
+out=$work/mout23
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_TRUNC=ko-empty PATH="$fcp3:$PATH" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m23a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M23a empty ko copy rc=$rc want 1"
+grep -qxF "build-module: a copied .ko is missing or empty in $out" "$work/m23a.log" || { bad "M23a wrong refusal"; cat "$work/m23a.log" >&2; }
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M23a left a copy behind"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_TRUNC=full-empty PATH="$fcp3:$PATH" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m23b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M23b empty full copy rc=$rc want 1"
+grep -qxF "build-module: a copied .ko is missing or empty in $out" "$work/m23b.log" || { bad "M23b wrong refusal"; cat "$work/m23b.log" >&2; }
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M23b left a copy behind"
+# An appended byte (same magic, larger size) refuses in the size
+# branch: the check is -ne, not -lt.
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_APPEND=handoff PATH="$fcp3:$PATH" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m23c.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M23c appended-byte copy rc=$rc want 1"
+grep -qxF "build-module: copied $out/pa1q_handoff.ko is 5001 bytes, expected 5000; refusing a truncated copy" "$work/m23c.log" || { bad "M23c wrong refusal"; cat "$work/m23c.log" >&2; }
+note "M23 done"
+
+# M24 a tool that exists but is not executable refuses by name (-x)
+ndkx=$work/ndknx; rm -rf "$ndkx"; cp -a "$ndk" "$ndkx"; chmod 644 "$ndkx/clang"
+rc=0
+env OUT="$work/mout24" KERNEL_BUILD="$kbuild" NDK_BIN="$ndkx" "$mroot/harness/linux/build-module.sh" >"$work/m24.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M24 non-executable clang rc=$rc want 1"
+grep -qxF "build-module: missing $ndkx/clang" "$work/m24.log" || { bad "M24 wrong refusal"; cat "$work/m24.log" >&2; }
+note "M24 done"
+
+# M25 both prepared-tree inputs bad: symvers refuses first, by name,
+# and the scratch is untouched
+printf '' > "$kbuild/Module.symvers"
+printf '' > "$kbuild/include/generated/autoconf.h"
+out=$work/mout25; mkdir -p "$out/module"; printf 'valuable\n' > "$out/module/valuable.txt"
+rc=0; run_module "$out" >"$work/m25.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M25 both-bad rc=$rc want 1"
+grep -q "Module.symvers (missing or empty)" "$work/m25.log" || { bad "M25 wrong refusal"; cat "$work/m25.log" >&2; }
+grep -q "autoconf.h missing or empty" "$work/m25.log" && bad "M25 autoconf refused before symvers"
+[ "$(cat "$out/module/valuable.txt")" = valuable ] || bad "M25 scratch wiped on a refused run"
+printf 'symvers\n' > "$kbuild/Module.symvers"
+printf 'autoconf\n' > "$kbuild/include/generated/autoconf.h"
+note "M25 done"
+
+# M26 default OUT (unset and empty) on the copied script, and empty
+# KERNEL_BUILD defaulting to $OUT/kernel
+dout=$mroot/harness/linux/out
+mkdir -p "$dout/kernel/include/generated"
+printf 'symvers\n' > "$dout/kernel/Module.symvers"
+printf 'autoconf\n' > "$dout/kernel/include/generated/autoconf.h"
+rc=0
+env -u OUT -u KERNEL_BUILD NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m26a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M26a unset OUT rc=$rc"; cat "$work/m26a.log" >&2; }
+[ -s "$dout/pa1q_handoff.ko" ] || bad "M26a default-OUT .ko missing at the documented path"
+rc=0
+env OUT= KERNEL_BUILD= NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m26b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M26b empty OUT/KERNEL_BUILD rc=$rc"; cat "$work/m26b.log" >&2; }
+[ -s "$dout/pa1q_handoff.ko" ] || bad "M26b empty OUT is not the default"
+if [ ! -x "$default_ndk/clang" ]; then
+    rc=0
+    env OUT="$work/mout26" KERNEL_BUILD="$kbuild" NDK_BIN= "$mroot/harness/linux/build-module.sh" >"$work/m26c.log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || bad "M26c empty NDK_BIN rc=$rc want 1"
+    grep -qxF "build-module: missing $default_ndk/clang" "$work/m26c.log" || bad "M26c empty NDK_BIN is not the default"
+fi
+note "M26 done"
+
+# M27 KERNEL_BUILD equal to the scratch tree itself refuses (the
+# trailing-slash containment catches equality, not just nesting)
+out=$work/mout27; kb=$out/module
+mkdir -p "$kb/include/generated"
+printf 'symvers\n' > "$kb/Module.symvers"
+printf 'autoconf\n' > "$kb/include/generated/autoconf.h"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kb" NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m27.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M27 KERNEL_BUILD==scratch rc=$rc want 1"
+grep -q "refusing to delete the kernel tree" "$work/m27.log" || { bad "M27 wrong refusal"; cat "$work/m27.log" >&2; }
+[ "$(cat "$kb/Module.symvers")" = symvers ] || bad "M27 kernel tree destroyed"
+# The same tree spelled $OUT/. still builds (M16's -ef same-file case)
+rc=0
+env OUT="$kb2" KERNEL_BUILD="$kb2/." NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m27b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M27b KERNEL_BUILD=OUT/. rc=$rc"; cat "$work/m27b.log" >&2; }
+[ "$(cat "$kb2/Module.symvers")" = symvers ] || bad "M27b symvers clobbered"
+note "M27 done"
+
+# M28 KERNEL_BUILD reaching the scratch tree through a symlink refuses
+out=$work/mout28; kb=$out/module/kernel
+mkdir -p "$kb/include/generated"
+printf 'symvers\n' > "$kb/Module.symvers"
+printf 'autoconf\n' > "$kb/include/generated/autoconf.h"
+ln -s "$kb" "$work/kblink"
+rc=0
+env OUT="$out" KERNEL_BUILD="$work/kblink" NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m28.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M28 symlinked containment rc=$rc want 1"
+grep -q "refusing to delete the kernel tree" "$work/m28.log" || { bad "M28 wrong refusal"; cat "$work/m28.log" >&2; }
+[ "$(cat "$kb/Module.symvers")" = symvers ] || bad "M28 kernel tree destroyed"
+note "M28 done"
+
+# M29 a relative NDK_BIN hands injector/build.sh the absolutized path
+rm -f "$work/m29.log"
+rc=0
+( cd "$work/relcwd" && env OUT="$work/mout29" KERNEL_BUILD="$kbuild" NDK_BIN=relnk \
+    FAKE_BUILD_ENV_LOG="$work/m29.log" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m29run.log" 2>&1 ) || rc=$?
+[ "$rc" = 0 ] || { bad "M29 relative NDK rc=$rc"; cat "$work/m29run.log" >&2; }
+grep -qxF "PATH0=$work/relcwd/relnk" "$work/m29.log" || bad "M29 PATH0 is not the absolutized NDK"
+note "M29 done"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi
