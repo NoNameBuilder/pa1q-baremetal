@@ -1113,5 +1113,227 @@ if [ "$rc" != 0 ] || [ -e "$work/fwreuse-out/pa1q-firmware.dts" ]; then
     fail=1
 fi
 
+# --- Round-5 pins: path quoting, PATH lookup, exact walk counts,
+# need order, loud decompile text, stale-file removal, size guards.
+# A spaced script path resolves its overlay (quoted dirname).
+mkdir -p "$work/spaced dir"
+cp "$here/check.sh" "$here/pa1q-overlay.dts" "$work/spaced dir/"
+rc=0
+OUT="$work/spaced-out" "$work/spaced dir/check.sh" >"$work/spaced.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/spaced.log"; then
+    echo "board-check-test: FAIL: a spaced-path copy gave rc $rc without the pass line" >&2
+    fail=1
+fi
+
+# dtc lookup needs no which binary: the builtin command -v suffices.
+mkdir -p "$work/farm"
+for t in dirname mkdir rm cat grep awk cut wc tr od dd; do
+    ln -sf "$(command -v "$t")" "$work/farm/$t" ||
+        { echo "board-check-test: FAIL: cannot farm $t" >&2; exit 1; }
+done
+ln -sf "$real_dtc" "$work/farm/dtc"
+rc=0
+PATH="$work/farm" OUT="$work/farm-out" "$here/check.sh" >"$work/farm.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || grep -qF "board: missing" "$work/farm.log" ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/farm.log"; then
+    echo "board-check-test: FAIL: a PATH without which gave rc $rc (want the pass)" >&2
+    fail=1
+fi
+
+# A read-only (444) firmware file is readable enough: the refusal is
+# on unreadability, not writability. Non-root only: uid 0 writes anyway.
+if [ "$(id -u)" != 0 ]; then
+    cp "$work/panel.dtb" "$work/fw444.bin"
+    chmod 444 "$work/fw444.bin"
+    rc=0
+    OUT="$work/fw444-out" "$here/check.sh" --firmware "$work/fw444.bin" \
+        >"$work/fw444.log" 2>&1 || rc=$?
+    chmod 644 "$work/fw444.bin"
+    if [ "$rc" != 0 ] ||
+        ! grep -qxF "board: firmware at offset 0 ($panel_bytes bytes) carries the same panel" "$work/fw444.log"; then
+        echo "board-check-test: FAIL: a chmod-444 firmware gave rc $rc (want the offset-0 carries line)" >&2
+        fail=1
+    fi
+fi
+
+# Need order is pinned: on the two-defect overlay the width FAIL
+# precedes the height FAIL (the block order in check.sh).
+wn=$(grep -n -F "FAIL: panel width 1080:" "$work/twodefect.log" | cut -d: -f1)
+hn=$(grep -n -F "FAIL: panel height 2340:" "$work/twodefect.log" | cut -d: -f1)
+if [ -z "$wn" ] || [ -z "$hn" ] || [ "$wn" -ge "$hn" ]; then
+    echo "board-check-test: FAIL: the two-defect FAILs are not in width-before-height order" >&2
+    fail=1
+fi
+
+# A loud decompile failure puts the dtc text on stdout and the FAIL
+# line on stderr (the cat of dtc-check.log), never a silent refusal.
+cat >"$work/dtc-declloud.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *pa1q-overlay.check.dts) echo "Error: decompile-boom" >&2; exit 1 ;; esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-declloud.sh"
+rc=0
+OUT="$work/declloud-out" DTC="$work/dtc-declloud.sh" "$here/check.sh" \
+    >"$work/declloud.out" 2>"$work/declloud.err" || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "Error: decompile-boom" "$work/declloud.out" ||
+    ! grep -qxF "board: FAIL (the compiled overlay does not decompile)" "$work/declloud.err" ||
+    grep -qF "board: pass" "$work/declloud.out"; then
+    echo "board-check-test: FAIL: a loud decompile gave rc $rc without its text on stdout" >&2
+    fail=1
+fi
+
+# The stale check.dts is removed before decompiling: a pre-seeded
+# STALE line never reaches stdout, and a no-write decompile refuses
+# cannot-count instead of counting the stale file.
+mkdir -p "$work/stale-out"
+printf 'STALE-CHECK-LINE\n' >"$work/stale-out/pa1q-overlay.check.dts"
+rc=0
+OUT="$work/stale-out" DTC="$work/dtc-checknowrite.sh" "$here/check.sh" \
+    >"$work/stale.out" 2>"$work/stale.err" || rc=$?
+if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/stale.out" ||
+    grep -qF "STALE-CHECK-LINE" "$work/stale.out"; then
+    echo "board-check-test: FAIL: a stale check.dts survived or leaked (rc $rc)" >&2
+    fail=1
+fi
+
+# Exact walk counts on the existing fixtures (a bare substring left
+# the parenthesised counts free to drift).
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 7 (1 incomplete)" "$work/tcheight.log"; then
+    echo "board-check-test: FAIL: the tcheight timing line is not exactly found 7 (1 incomplete)" >&2
+    fail=1
+fi
+if ! grep -qxF "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found 4 (2 mismatched)" "$work/supplyswap.log"; then
+    echo "board-check-test: FAIL: the supplyswap supply line is not exactly found 4 (2 mismatched)" >&2
+    fail=1
+fi
+
+# Supply max clearing (the tvddmin shape for smx): tvdd moved after
+# vddio, its max line deleted, the correct max compensated onto the
+# container (count preserved). An unclear-at-open walk lends tvdd
+# vddio's max and passes it.
+mk_scratch tvddmax
+awk -v out="$work/tvddentrymax.txt" 'BEGIN { inb = 0 }
+    { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) inb = 1
+      if (inb == 1) { print > out; if ($0 ~ /\};[ \t]*$/) inb = 2 } }' \
+    "$work/tvddmax-src/pa1q-overlay.dts"
+awk -v ent="$work/tvddentrymax.txt" 'BEGIN { inb = 0; zero = 0; n = 0
+        while ((getline l < ent) > 0) lines[++n] = l
+        close(ent) }
+    { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) { inb = 1; next }
+      if (inb == 1 && $0 ~ /\};[ \t]*$/) { inb = 2; next }
+      if (inb == 1) next
+      if (!zero && index($0, "qcom,panel-supply-entry@0 {")) zero = 1
+      print
+      if (zero == 1 && $0 ~ /\};[ \t]*$/) {
+          for (i = 1; i <= n; i++) print lines[i]
+          zero = 2 } }' "$work/tvddmax-src/pa1q-overlay.dts" >"$work/tvddmax-src/tmp.dts"
+mv "$work/tvddmax-src/tmp.dts" "$work/tvddmax-src/pa1q-overlay.dts"
+awk 'BEGIN { d = 0 }
+    { if (index($0, "qcom,supply-max-voltage = <0x1b7740>;")) { d++; if (d == 2) next } print }' \
+    "$work/tvddmax-src/pa1q-overlay.dts" >"$work/tvddmax-src/tmp.dts"
+awk '{ print; if (!n && index($0, "dsi_panel_pwr_supply {")) {
+          print "\t\t\t\tqcom,supply-max-voltage = <0x1b7740>;"; n = 1 } }' \
+    "$work/tvddmax-src/tmp.dts" >"$work/tvddmax-src/tmp2.dts"
+mv "$work/tvddmax-src/tmp2.dts" "$work/tvddmax-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,supply-max-voltage = <0x1b7740>;' "$work/tvddmax-src/pa1q-overlay.dts")" = 2 ] ||
+    { echo "board-check-test: FAIL: tvddmax fixture lost the max count" >&2; exit 1; }
+scratch_refuse tvddmax "FAIL: supply entries:"
+if ! grep -qxF "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found 4 (1 mismatched)" "$work/tvddmax.log"; then
+    echo "board-check-test: FAIL: the tvddmax supply line is not exactly found 4 (1 mismatched)" >&2
+    fail=1
+fi
+
+# Width clearing: the SECOND timing block's width deleted, the
+# correct width compensated onto the panel parent (count preserved).
+# An unclear-at-open walk inherits the first block's width, counts
+# the block, and passes it.
+mk_scratch widthclear
+awk 'BEGIN { d = 0 }
+    { if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { d++; if (d == 2) next } print }' \
+    "$work/widthclear-src/pa1q-overlay.dts" >"$work/widthclear-src/tmp.dts"
+awk '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) {
+          print "\t\t\t\t\t\tqcom,mdss-dsi-panel-width = <0x438>;"; n = 1 } }' \
+    "$work/widthclear-src/tmp.dts" >"$work/widthclear-src/tmp2.dts"
+mv "$work/widthclear-src/tmp2.dts" "$work/widthclear-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/widthclear-src/pa1q-overlay.dts")" = 7 ] ||
+    { echo "board-check-test: FAIL: widthclear fixture lost the width count" >&2; exit 1; }
+scratch_refuse widthclear "FAIL: timing blocks:"
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 6 (0 incomplete)" "$work/widthclear.log"; then
+    echo "board-check-test: FAIL: the widthclear timing line is not exactly found 6 (0 incomplete)" >&2
+    fail=1
+fi
+
+# A truncated size field (magic at EOF) is one quiet FAIL line:
+# stdout carries only the refusal, stderr stays empty.
+{
+    printf 'junk-junk-junk'
+    printf '\320\015\376\355'
+} >"$work/trunc.bin"
+rc=0
+OUT="$work/trunc-out" "$here/check.sh" --firmware "$work/trunc.bin" \
+    >"$work/trunc.out" 2>"$work/trunc.err" || rc=$?
+if [ "$rc" != 1 ] || [ -s "$work/trunc.err" ] ||
+    [ "$(wc -l <"$work/trunc.out" | tr -d ' ')" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/trunc.out"; then
+    echo "board-check-test: FAIL: a truncated magic gave rc $rc without the single quiet FAIL line" >&2
+    fail=1
+fi
+
+# A genuine ~6 MB DTB is under the 50 MB candidate cap and accepted
+# at its offset (a lowered cap would skip it and refuse no-FDT).
+head -c 6000000 /dev/zero | tr '\000' 'a' >"$work/padchars.txt"
+{ printf '\tpad = "'; cat "$work/padchars.txt"; printf '";\n'; } >"$work/padline.txt"
+awk -v pad="$work/padline.txt" '{ print; if (!d && $0 ~ /^\/ \{/) {
+         while ((getline l < pad) > 0) print l; d = 1 } }' \
+    "$work/panel.dts" >"$work/panel-big.dts"
+grep -qF 'pad = "' "$work/panel-big.dts" ||
+    { echo "board-check-test: FAIL: big-DTB fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-big.dtb" "$work/panel-big.dts" 2>/dev/null ||
+    { echo "board-check-test: FAIL: cannot build the big DTB fixture" >&2; exit 1; }
+big_bytes=$(wc -c <"$work/panel-big.dtb" | tr -d ' ')
+[ "$big_bytes" -gt 5000000 ] ||
+    { echo "board-check-test: FAIL: big DTB fixture is only $big_bytes bytes" >&2; exit 1; }
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-big.dtb"
+} >"$work/bigfw.bin"
+rc=0
+OUT="$work/bigfw-out" "$here/check.sh" --firmware "$work/bigfw.bin" \
+    >"$work/bigfw.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: firmware at offset 14 ($big_bytes bytes) carries the same panel" "$work/bigfw.log"; then
+    echo "board-check-test: FAIL: a ~6 MB genuine DTB gave rc $rc without the offset-14 carries line" >&2
+    fail=1
+fi
+
+# A claimed 60 MB candidate over the cap is skipped before any dd:
+# the refusal leaves no candidate.dtb behind.
+truncate -s 61M "$work/sparse.bin"
+printf '\320\015\376\355\003\223\207\000' | dd of="$work/sparse.bin" bs=1 conv=notrunc status=none
+rc=0
+OUT="$work/sparse-out" "$here/check.sh" --firmware "$work/sparse.bin" \
+    >"$work/sparse.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/sparse.log" ||
+    [ -e "$work/sparse-out/pa1q-candidate.dtb" ]; then
+    echo "board-check-test: FAIL: a 60 MB claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
+# The extracted firmware DTB is exactly the panel DTB bytes (not the
+# whole file from the winning offset): cmp on the two-genuine run.
+if ! cmp -s "$work/twogenuine-out/pa1q-firmware.dtb" "$work/panel.dtb"; then
+    echo "board-check-test: FAIL: the extracted firmware DTB differs from the panel DTB" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"
