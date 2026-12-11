@@ -272,6 +272,37 @@ s/        psci {/        interrupt-controller@17101000 {\n            compatible
 variant duppsci '/method = "smc";/d
 s/        qcom,gh-watchdog {/        psci@1 {\n            compatible = "arm,psci-1.0";\n            method = "smc";\n        };\n        qcom,gh-watchdog {/'
 variant pscirootnomethod 's/    soc {/    psci {\n    };\n    soc {/'
+# Round-3 pins: the first-node-per-compatible guards for arm,psci-0.2
+# and arm,psci (the 1.0 spelling is duppsci above); candidate order at
+# the head of the handoff's source list (root /psci, then 1.0, then
+# 0.2); a two-cell GIC compose only the full x2^32 multiplier refuses;
+# and a timer-shaped root model (its clock-frequency is not a timer's).
+variant duppsci02 '/method = "smc";/d
+s/compatible = "arm,psci-1.0"/compatible = "arm,psci-0.2"/
+s/        qcom,gh-watchdog {/        psci@1 {\n            compatible = "arm,psci-0.2";\n            method = "smc";\n        };\n        qcom,gh-watchdog {/'
+variant duppscibare '/method = "smc";/d
+s/compatible = "arm,psci-1.0"/compatible = "arm,psci"/
+s/        qcom,gh-watchdog {/        psci@1 {\n            compatible = "arm,psci";\n            method = "smc";\n        };\n        qcom,gh-watchdog {/'
+variant rootpsciplus 's/    soc {/    psci {\n        method = "hvc";\n    };\n    soc {/'
+variant twopsci 's/        qcom,gh-watchdog {/        psci@1 {\n            compatible = "arm,psci-0.2";\n            method = "hvc";\n        };\n        qcom,gh-watchdog {/'
+variant gicmult 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x1 0x0 0x10000 0x1 0xffff 0x200000>/'
+variant timermodel 's/        timebase-frequency = <0x124f800>;//
+s/model = "Test | SoC";/model = "arm,armv8-timer";\n    clock-frequency = <0x124f800>;/' 
+# A labelled tree, like the phone's real one: dtc -@ keeps the labels in
+# the dtb symbols, so the checker's decompile shows them (variant()
+# compiles without -@ and would drop them).
+sed 's/        interrupt-controller@17100000 {/        intc: interrupt-controller@17100000 {/
+s/        qcom,gh-watchdog {/        wdt: qcom,gh-watchdog {/' \
+    "$work/tree.dts" >"$work/labelled.dts"
+if cmp -s "$work/labelled.dts" "$work/tree.dts"; then
+    echo "live-dt-test: FAIL: labelled variant did not change the tree" >&2
+    exit 1
+fi
+"$dtc" -@ -I dts -O dtb -o "$work/labelled.dtb" "$work/labelled.dts" 2>/dev/null ||
+    { echo "live-dt-test: FAIL: labelled variant does not compile" >&2; exit 1; }
+[ -s "$work/labelled.dtb" ] ||
+    { echo "live-dt-test: FAIL: labelled variant produced no dtb" >&2; exit 1; }
 
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
@@ -373,6 +404,17 @@ grep -qxF "live-dt: pass" "$work/good.log" ||
     { echo "live-dt-test: FAIL: the good tree did not end in the pass verdict" >&2; fail=1; }
 grep -qxF "live-dt: FAIL" "$work/bad.log" ||
     { echo "live-dt-test: FAIL: the bad tree did not end in the FAIL verdict" >&2; fail=1; }
+# A section's pass suppresses its no-source note: the good tree carries
+# none of the three absence notes its passes replace.
+if grep -qF "no arm,gic-v3 node" "$work/good.log"; then
+    echo "live-dt-test: FAIL: the good tree carries a spurious no-GIC note" >&2; fail=1
+fi
+if grep -qF "no memory node" "$work/good.log"; then
+    echo "live-dt-test: FAIL: the good tree carries a spurious no-memory note" >&2; fail=1
+fi
+if grep -qF "another source carries it" "$work/good.log"; then
+    echo "live-dt-test: FAIL: the good tree carries a spurious carried-timebase note" >&2; fail=1
+fi
 accepted giclist
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/giclist.log" ||
     { echo "live-dt-test: FAIL: a list GIC compatible was not seen" >&2; fail=1; }
@@ -432,6 +474,9 @@ grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/gicabsent.log" ||
     { echo "live-dt-test: FAIL: the default-width GIC reg was not passed" >&2; fail=1; }
 refused gicsc0 "has no usable address/size windows"
 refused gicnoreg "has no reg"
+if grep -qF "has no usable" "$work/gicnoreg.log" || grep -qF "redistributor-stride" "$work/gicnoreg.log"; then
+    echo "live-dt-test: FAIL: a regless GIC also printed usable-window or stride lines" >&2; fail=1
+fi
 refused giczeroaddr1 "has no usable address/size windows"
 accepted gicadjacent
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/gicadjacent.log" ||
@@ -457,6 +502,9 @@ refused stridehi "is not a usable value"
 accepted memnoreg
 grep -qF "has no reg; the iomem fallback carries memory" "$work/memnoreg.log" ||
     { echo "live-dt-test: FAIL: a regless memory node was not noted as iomem fallback" >&2; fail=1; }
+if grep -qF "is a placeholder" "$work/memnoreg.log"; then
+    echo "live-dt-test: FAIL: a regless memory node also printed the placeholder note" >&2; fail=1
+fi
 accepted memparent
 grep -qF "pass: /memory@80000000 reg" "$work/memparent.log" ||
     { echo "live-dt-test: FAIL: the parent-width memory reg was a placeholder" >&2; fail=1; }
@@ -536,6 +584,35 @@ grep -qF "no usable PSCI method; the generated conduit is kept" "$work/duppsci.l
 accepted pscirootnomethod
 grep -qF 'pass: /soc/psci method "smc"' "$work/pscirootnomethod.log" ||
     { echo "live-dt-test: FAIL: a methodless /psci did not fall through to the compatible source" >&2; fail=1; }
+# Round-3 pins (see the variant definitions): a duplicate node's method
+# is credited under no compatible spelling, /psci beats arm,psci-1.0,
+# arm,psci-1.0 beats arm,psci-0.2, and two usable sources still print
+# exactly one method line (the first in handoff order).
+accepted duppsci02
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/duppsci02.log" ||
+    { echo "live-dt-test: FAIL: a duplicate arm,psci-0.2 node's method was credited" >&2; fail=1; }
+accepted duppscibare
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/duppscibare.log" ||
+    { echo "live-dt-test: FAIL: a duplicate arm,psci node's method was credited" >&2; fail=1; }
+accepted rootpsciplus
+grep -qF 'pass: /psci method "hvc"' "$work/rootpsciplus.log" ||
+    { echo "live-dt-test: FAIL: /psci did not win over the compatible source" >&2; fail=1; }
+accepted twopsci
+grep -qF 'pass: /soc/psci method "smc"' "$work/twopsci.log" ||
+    { echo "live-dt-test: FAIL: arm,psci-1.0 did not win over arm,psci-0.2" >&2; fail=1; }
+[ "$(grep -cF 'method "' "$work/twopsci.log" || true)" = 1 ] ||
+    { echo "live-dt-test: FAIL: two usable PSCI sources printed other than one method line" >&2; fail=1; }
+refused gicmult "windows are not distributor-then-redistributor"
+accepted timermodel
+grep -qF "note: no timebase source; CNTFRQ_EL0 carries it" "$work/timermodel.log" ||
+    { echo "live-dt-test: FAIL: a timer-shaped root model counted as a timer source" >&2; fail=1; }
+# Labels are not path components: the watchdog is found by node name
+# and the GIC path carries no label (the handoff reads both that way).
+accepted labelled
+grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/labelled.log" ||
+    { echo "live-dt-test: FAIL: a labelled watchdog node was missed by name" >&2; fail=1; }
+grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/labelled.log" ||
+    { echo "live-dt-test: FAIL: a labelled GIC node kept its label in the path" >&2; fail=1; }
 # Argument count is exact: an explicit empty path is an error (2), not the
 # no-tree skip, and a second argument is never silently ignored.
 rc=0; OUT="$work" "$here/check-live-dt.sh" "" >"$work/argcempty.log" 2>&1 || rc=$?
@@ -618,6 +695,7 @@ if [ "$rc" != 1 ] || [ -s "$work/nodtc.out" ] ||
 fi
 rc=0; OUT="$work" "$here/check-live-dt.sh" "$work/tree.dts" >"$work/garbage.out" 2>"$work/garbage.err" || rc=$?
 if [ "$rc" != 2 ] || [ -s "$work/garbage.out" ] ||
+   [ "$(awk 'END{print NR+0}' "$work/garbage.err")" != 1 ] ||
    ! grep -qxF "live-dt: cannot decompile $work/tree.dts" "$work/garbage.err"; then
     echo "live-dt-test: FAIL: an undecompilable refusal leaked dtc output (rc $rc)" >&2; fail=1
 fi
