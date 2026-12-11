@@ -306,6 +306,33 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
+    if (getenv("FAKE_INSMOD_FAILS") && strstr(path, "insmod")) {
+        /* Failing prefix across the child's execve attempts (file-backed
+         * like .finit-count): FAKE_INSMOD_ERRNO says with what. */
+        char p[1024];
+        char buf[32] = {0};
+        int count = 0;
+        int fd;
+        if (root()) {
+            snprintf(p, sizeof p, "%s/.insmod-count", root());
+            fd = __real_open(p, O_RDWR | O_CREAT, 0644);
+            if (fd >= 0) {
+                ssize_t got = read(fd, buf, sizeof buf - 1);
+                char out[32];
+                int n;
+                if (got > 0) count = atoi(buf);
+                count++;
+                n = snprintf(out, sizeof out, "%d\n", count);
+                (void)!lseek(fd, 0, SEEK_SET);
+                if (write(fd, out, (size_t)n) < 0) { /* best effort */ }
+                close(fd);
+            }
+        }
+        if (count <= env_int("FAKE_INSMOD_FAILS", 0)) {
+            errno = env_int("FAKE_INSMOD_ERRNO", ENOENT);
+            return -1;
+        }
+    }
     if (getenv("FAKE_INSMOD_OK") && strstr(path, "insmod")) {
         marker_set();
         _exit(0);

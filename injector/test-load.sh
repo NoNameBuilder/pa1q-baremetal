@@ -180,6 +180,29 @@ check $? "execve carries the vendor insmod path, KO and PATH envp (line [$execli
 
 setup_root
 rm -f "$work/syscalls"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 FAKE_INSMOD_FAILS=1 \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
+expect_rc 0 "exec-insmod succeeds on the /system/bin retry after ENOENT"
+has "MODULE INJECTION WORKS (insmod as vendor_modprobe)" "insmod retry verdict"
+pipeexecs=$(grep -c '^exec ' "$work/syscalls")
+[ "$pipeexecs" = 2 ]
+check $? "ENOENT on the vendor insmod retries exactly once (execs=$pipeexecs)"
+execline=$(sed -n '2p' "$work/syscalls")
+[ "$execline" = "exec path=/system/bin/insmod argv=/system/bin/insmod,$kop envp=PATH=/system/bin:/vendor/bin" ]
+check $? "the retry uses the /system/bin insmod (line [$execline])"
+
+setup_root
+rm -f "$work/syscalls"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 FAKE_INSMOD_FAILS=1 \
+    FAKE_INSMOD_ERRNO=13 FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
+expect_rc 1 "a non-ENOENT exec failure does not retry"
+has "    exec /vendor/bin/insmod: Permission denied" "non-ENOENT exec failure is named on the vendor path"
+pipeexecs=$(grep -c '^exec ' "$work/syscalls")
+[ "$pipeexecs" = 1 ]
+check $? "EACCES on the vendor insmod makes no second attempt (execs=$pipeexecs)"
+
+setup_root
+rm -f "$work/syscalls"
 load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 \
     FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
 expect_rc 1 "every step refused exits 1"
