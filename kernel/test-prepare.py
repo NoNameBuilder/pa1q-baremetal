@@ -1690,6 +1690,205 @@ def main():
                'the POST line must name the computed HMAC, not the stored one',
                result)
 
+        # Round-9 pins: each pin sits on a bound the earlier rounds
+        # left one step loose, so weakening exactly that bound
+        # changes the outcome by name.
+        expect(f'prepare: wrote {out375} (' in result.stdout,
+               'the wrote line must name the output path', result)
+
+        symoff9, _nsyms9, _stroff9, _strsize9 = struct.unpack_from(
+            '<4I', image, 504)
+
+        # Declared strsize of 1: symbol 0's name offset (1) is already
+        # past the table, and the refusal names both numbers.
+        img14 = bytearray(image)
+        struct.pack_into('<I', img14, 504 + 12, 1)
+        expect_refusal(tmp, 'strsize1.macho', img14,
+                       '(symbol 0 name offset 1 is past the 1-byte string table)')
+
+        # A bootstrap name filling its declared strsize exactly (no
+        # NUL inside the declared bytes: XY pushed past the cut) must
+        # still read whole: the symbol-name read is bounded by
+        # strsize - strx, and one byte wider absorbs the X.
+        img15 = bytearray(image)
+        img15[_stroff9 + 31:_stroff9 + 31] = b'XY'
+        struct.pack_into('<I', img15, 504 + 12, 31)
+        for index15 in range(1, _nsyms9):
+            struct.pack_into('<I', img15, symoff9 + index15 * 16, 1)
+        path15 = os.path.join(tmp, 'strlim.macho')
+        open(path15, 'wb').write(bytes(img15))
+        result = run(path15)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout
+               and open(path15, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'a name filling its declared strsize must read whole', result)
+
+        # The seal field relocated onto the header at fileoff 0x100:
+        # parse containment admits it (inside the segment), so only
+        # the acted-on header bound can refuse it.
+        secbase9 = bytes(image).find(b'__fips_hmacs')
+        expect(secbase9 > 0, 'fixture carries the seal section record', result)
+        img17 = bytearray(image)
+        struct.pack_into('<I', img17, secbase9 + 48, 0x100)
+        expect_refusal(tmp, 'hmacheader.macho', img17,
+                       '(__TEXT,__fips_hmacs overlaps the Mach-O header)')
+
+        # A zerofill seal field whose segment file range ends at its
+        # fileoff, and one ending one byte short of its last byte:
+        # both refuse as acted-on bytes outside the segment file
+        # range, named exactly.
+        for tag9, filesize9 in (('zfrange.macho', hmac_off),
+                                ('zfrange31.macho', hmac_off + 31)):
+            imgzf9 = bytearray(image)
+            struct.pack_into('<I', imgzf9, secbase9 + 64, 0x1)
+            struct.pack_into('<Q', imgzf9, 80, filesize9)
+            expect_refusal(tmp, tag9, imgzf9,
+                           '(__TEXT,__fips_hmacs lies outside its segment file range)')
+
+        # Renaming __text refuses under the exact no-text name.
+        img23 = bytearray(image)
+        img23[104:120] = b'__texx' + b'\0' * 10
+        expect_refusal(tmp, 'notext9.macho', img23, ': no __TEXT,__text')
+
+        # A symbol kind carrying only bit 0x10 is outside the 0x0e
+        # view mask and must not count.
+        expect(prepare.view_count(FakeSymbols(
+            {'a': {(0x1000, 0x10)}}), 0x1000, 0x100) == 0,
+            'view_count must ignore a kind with only bit 0x10 set', result)
+
+        # Straddle guard at a 171-byte section: the scan position at
+        # +128 has its flag word at +168, ending one byte past the
+        # section (128+40+4 > 171), so it must be skipped unread.
+        class FakeMachO9:
+            symbols = {'_v0': {(0x1000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 171, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake9 = bytearray(2000)
+        struct.pack_into('<I', fake9, 40, viewflags)
+        struct.pack_into('<I', fake9, 168, viewflags)
+        struct.pack_into('<I', fake9, 1000 + 72, viewflags)
+        views, changed, raised = -1, -1, ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeMachO9(), fake9, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and views == 2 and changed == 2
+               and struct.unpack_from('<I', fake9, 168)[0] == viewflags,
+               'the stride scan must skip a flag word straddling a 171-byte section',
+               result)
+
+        # Half-open address ranges: a var ending exactly where the
+        # type begins (0x4fb0+80 == 0x5000) does not overlap it.
+        class FakeMachO31:
+            symbols = {'_v0': {(0x5000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x4fb0, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake31 = bytearray(2000)
+        struct.pack_into('<I', fake31, 40, viewflags)
+        struct.pack_into('<I', fake31, 1000 + 72, viewflags)
+        views, changed, raised = -1, -1, ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeMachO31(), fake31, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and views == 2 and changed == 2,
+               'a var ending exactly at the type start must not overlap by address',
+               result)
+
+        # A var starting one byte before the seal field's address
+        # end overlaps it by address.
+        expect(kov_raised(FakeKov((0x301f, 80, 0x3000)))
+               == '__kalloc_var overlaps __fips_hmacs by address',
+               'a var starting inside the seal field by address must refuse', result)
+
+        # The seal field overlapping the hashed text by one byte, by
+        # file offset and by address: fix_seal's own interval checks
+        # refuse both, after the kalloc overlap pass admits them.
+        class FakeSeal9:
+            def __init__(self, hmac_ext):
+                self.path = 'fake9.macho'
+                self.symtab = (0, 1, 0, 0)
+                self.symbols = {'_source_corecrypto14_bootstrap': {(0x1000, 0x0e)}}
+                self._ext = {
+                    ('__TEXT', '__fips_hmacs'): hmac_ext,
+                    ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x2000),
+                    ('__DATA_CONST', '__kalloc_var'): (0x6000, 80, 0x3000),
+                }
+
+            def has_symbol(self, name):
+                return any(kind & 0x0e == 0x0e
+                           for _, kind in self.symbols.get(name, ()))
+
+            def text(self):
+                return (0x1000, 0x100, 0x400)
+
+            def section(self, segment, name):
+                return self._ext[(segment, name)]
+
+        def seal9_raised(hmac_ext):
+            try:
+                prepare.fix_seal(FakeSeal9(hmac_ext), bytearray(0x5000), False)
+            except SystemExit as exc:
+                return str(exc)
+            return ''
+
+        expect(seal9_raised((0x9000, 32, 0x3e1))
+               == '__fips_hmacs overlaps the hashed text',
+               'a seal field overlapping the text by one file byte must refuse', result)
+        expect(seal9_raised((0xfe1, 32, 0x600))
+               == '__fips_hmacs overlaps the hashed text by address',
+               'a seal field overlapping the text by one address byte must refuse',
+               result)
+
+        # A 10-byte file fails on the 28-byte header read, named with
+        # the exact struct.error text.
+        expect_refusal(tmp, 'tiny10.macho', bytes(10),
+                       '(unpack_from requires a buffer of at least 28 bytes for '
+                       'unpacking 28 bytes at offset 0 (actual buffer size is 10))')
+
+        # An in-place run prints the POST line with the computed HMAC.
+        path43 = os.path.join(tmp, 'inplace9.macho')
+        open(path43, 'wb').write(image)
+        result = run(path43)
+        expect(result.returncode == 0
+               and f'prepare: POST HMAC matches ({want.hex()})' in result.stdout,
+               'an in-place run must print the POST line with the computed HMAC',
+               result)
+
+        # A view flag word carrying only KT_DATA_ONLY is not a parsed
+        # view: both CHANGED bits are required, named by index.
+        img48 = bytearray(image)
+        struct.pack_into('<I', img48, data_off + 40, KT_DATA_ONLY)
+        expect_refusal(tmp, 'flags8.macho', img48,
+                       '__kalloc_type[0]: flags 0x8 are not a parsed kalloc_type_view; '
+                       'the portable builtins fallback changed shape')
+
+        # The static_if initializer refuses with the pointer to the
+        # dedicated sealing tool.
+        img49, _text49 = build(with_static_if=True)
+        expect_refusal(tmp, 'staticif.macho', img49,
+                       'Use scripts/seal-source-crypto-kernel.py, which models those sites, '
+                       'instead of this tool')
+
+        # A declared-empty symbol table cannot prove the seal is
+        # unneeded: refuse under the stripped-image name.
+        img50 = bytearray(image)
+        struct.pack_into('<I', img50, 504 + 4, 0)
+        expect_refusal(tmp, 'nsyms0.macho', img50,
+                       'no symbol table; cannot tell whether the POST seal is needed '
+                       '(stripped image?)')
+
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
 
