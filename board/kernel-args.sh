@@ -12,7 +12,8 @@
 # of copying it here, so the two cannot drift.
 #
 # Exit status: 0 with a non-empty line, 1 when the file has no kernel_args array,
-# the array is empty, or the array is malformed, 2 on a usage or file error.
+# the array is empty, the array is malformed, or the joined list exceeds the
+# loader's 1023-byte boot-args cap, 2 on a usage or file error.
 set -eu
 
 usage() {
@@ -90,7 +91,7 @@ line=$(awk '
         gsub(/"/, "", key)
         gsub(sprintf("%c", 39), "", key)
         gsub(/[[:space:]]/, "", key)
-        if (!inside && key == "payload.kernel_args" && !done_payload) {
+        if (!inside && key == "payload.kernel_args" && !any_table && !done_payload) {
             inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
         } else if (!inside && key == "kernel_args" && !any_table && !done_root) {
             inside = 1; opening = 1; opened = 0; after_value = 0; mode = "root"; entry = NR
@@ -103,7 +104,10 @@ line=$(awk '
         # On the entry line only the text after '=' is array content: a
         # quoted key ("kernel_args") is not a value.
         if (entry == NR) s = substr(s, index(s, "=") + 1)
-        if (index(s, "\"\"\"") > 0 || index(s, sprintf("%c%c%c", 39, 39, 39)) > 0) bad = 1
+        # No triple-quote scan: a triple-quoted empty string outside a
+        # value still yields an empty-string match below, which the
+        # empty-value check refuses. Scanning the whole line would also
+        # refuse triple quotes inside a trailing comment.
         # A '#' outside a value starts a TOML comment: nothing after it on
         # the line is array content, quoted or not, ']' included. Keep the
         # pre-'#' remainder so a ']' before the comment still closes here.
@@ -195,6 +199,17 @@ line=$(awk '
         }
         if (inside) {
             print "kernel-args: malformed kernel_args array (unterminated array) in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        # The loader boot-args token caps the joined line at 1023 bytes
+        # (injector/params.h PA1Q_CMDLINE_BYTES); refuse here, where the
+        # metacharacter alphabet is already refused, not at jump time.
+        if (done_payload && length(payload_out) > 1023) {
+            print "kernel-args: malformed kernel_args array in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        if (!done_payload && done_root && !payload_table && length(root_out) > 1023) {
+            print "kernel-args: malformed kernel_args array in " FILENAME > "/dev/stderr"
             exit 1
         }
         if (done_payload) print payload_out

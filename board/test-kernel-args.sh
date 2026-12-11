@@ -630,5 +630,218 @@ expect_ok trailcomma '-v' 'trailing comma' <<'EOF'
 kernel_args=["-v",]
 EOF
 
+# Round-2 audit pins: every rejected metacharacter on its own (a combined
+# fixture cannot kill single-char mutants of the L137 alphabet).
+expect_rc metadollar 1 'dollar value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a$b","-v"]
+EOF
+
+expect_rc metapipe 1 'pipe value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a|b","-v"]
+EOF
+
+expect_rc metaamp 1 'ampersand value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a&b","-v"]
+EOF
+
+expect_rc metaless 1 'less-than value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a<b","-v"]
+EOF
+
+expect_rc metagreater 1 'greater-than value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a>b","-v"]
+EOF
+
+expect_rc metaparenopen 1 'open-paren value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a(b","-v"]
+EOF
+
+expect_rc metaparenclose 1 'close-paren value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a)b","-v"]
+EOF
+
+expect_rc metabacktick 1 'backtick value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["a`b","-v"]
+EOF
+
+expect_ok sqkey '-v' 'single-quoted literal key' <<'EOF'
+[payload]
+'kernel_args'=["-v"]
+EOF
+
+expect_ok dottedspaced '-v' 'spaced dotted key' <<'EOF'
+payload . kernel_args=["-v"]
+EOF
+
+expect_rc spacedbarekey 1 'spaced bare key' 'has no kernel_args array' <<'EOF'
+kernel_ args=["-v"]
+EOF
+
+expect_ok indhdrroot '-v' 'indented payload header overrides root' <<'EOF'
+kernel_args=["root"]
+  [payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc dottedinside 1 'dotted key inside an open array' 'malformed kernel_args array' <<'EOF'
+payload.kernel_args=["-v",
+payload.kernel_args=["wrong"]
+EOF
+
+expect_rc rootinside 1 'bare key inside an open root array' 'malformed kernel_args array' <<'EOF'
+kernel_args=["-v",
+kernel_args=["wrong"]
+EOF
+
+expect_ok dotteddup '-v' 'duplicate dotted key keeps the first' <<'EOF'
+payload.kernel_args=["-v"]
+payload.kernel_args=["wrong"]
+EOF
+
+expect_ok dottedbare '-v' 'dotted key then bare payload header' <<'EOF'
+payload.kernel_args=["-v"]
+[payload]
+EOF
+
+expect_ok quoteddottedkey '-v' 'quoted dotted key' <<'EOF'
+"payload"."kernel_args"=["-v"]
+EOF
+
+expect_ok quotedpayloadkey '-v' 'quoted key under payload header' <<'EOF'
+[payload]
+"kernel_args"=["-v"]
+EOF
+
+expect_rc noopennext 1 'quoted value then bracket on next line' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args="-v"
+["x"]
+EOF
+
+expect_rc segjunk 1 'junk before first value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=[junk"-v"]
+EOF
+
+expect_rc segcomma 1 'comma before first value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=[,"-v"]
+EOF
+
+expect_rc splitdoublecomma 1 'double comma across lines' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",
+,"x"]
+EOF
+
+expect_rc onlycomma 1 'lone comma array' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=[,]
+EOF
+
+expect_rc doubletrailcomma 1 'double trailing comma' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",,]
+EOF
+
+expect_rc afterjunk 1 'bare junk after the closing bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v"] junk
+EOF
+
+expect_rc contjunk 1 'bare word on a continuation line' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",
+junk
+"x"]
+EOF
+
+expect_rc commaline 1 'comma alone on a continuation line' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",
+,
+"x"]
+EOF
+
+expect_rc splitcommas 1 'split double comma' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v"
+,,
+,"x"]
+EOF
+
+expect_rc bracketeq 1 'bracket before equals' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=]=
+["-v"]
+EOF
+
+expect_rc junkbeforeopen 1 'junk before the opening bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=
+junk
+["-v"]
+EOF
+
+expect_ok triplecomment '-v' 'triple quotes in a trailing comment' <<'EOF'
+[payload]
+kernel_args=["-v"] # """
+EOF
+
+expect_ok triplesqcomment '-v' 'triple single quotes in a trailing comment' <<'EOF'
+[payload]
+kernel_args=["-v"] # '''
+EOF
+
+expect_ok dottedshadow '-v' 'dotted key under another table is ignored' <<'EOF'
+[other]
+payload.kernel_args=["wrong"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok dottednested '-v' 'dotted key nested under payload is ignored' <<'EOF'
+[payload]
+payload.kernel_args=["wrong"]
+kernel_args=["-v"]
+EOF
+
+# printf-built fixtures: control char, BOM-root, CRLF continuation, length cap.
+printf '[payload]\nkernel_args=["a\001b"]\n' >"$work/cntrl.toml"
+rc=0; "$tool" "$work/cntrl.toml" >"$work/cntrl.out" 2>"$work/cntrl.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: control-char value gave rc $rc, not 1" >&2; fail=1; }
+[ -s "$work/cntrl.out" ] && { echo "FAIL: control-char value printed a list" >&2; fail=1; }
+grep -q "malformed kernel_args array" "$work/cntrl.err" ||
+    { echo "FAIL: control-char value was not refused by name" >&2; fail=1; }
+
+printf '\357\273\277kernel_args=["-v"]\n' >"$work/bomroot.toml"
+got=$("$tool" "$work/bomroot.toml") || { echo "FAIL: BOM root-only file rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: BOM root-only: got '$got'" >&2; fail=1; }
+
+printf '[payload]\r\nkernel_args=["-v",\r\n"x"]\r\n' >"$work/crlfmod.toml"
+got=$("$tool" "$work/crlfmod.toml") || { echo "FAIL: CRLF continuation file rejected" >&2; fail=1; }
+[ "$got" = '-v x' ] || { echo "FAIL: CRLF continuation: got '$got'" >&2; fail=1; }
+
+longval=$(head -c 1024 /dev/zero | tr '\0' 'a')
+printf '[payload]\nkernel_args=["%s"]\n' "$longval" >"$work/toolong.toml"
+rc=0; "$tool" "$work/toolong.toml" >"$work/toolong.out" 2>"$work/toolong.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: 1024-byte joined list gave rc $rc, not 1" >&2; fail=1; }
+[ -s "$work/toolong.out" ] && { echo "FAIL: 1024-byte joined list printed" >&2; fail=1; }
+grep -q "malformed kernel_args array" "$work/toolong.err" ||
+    { echo "FAIL: 1024-byte joined list was not refused by name" >&2; fail=1; }
+
+longval=$(head -c 1023 /dev/zero | tr '\0' 'a')
+printf '[payload]\nkernel_args=["%s"]\n' "$longval" >"$work/longok.toml"
+got=$("$tool" "$work/longok.toml") || { echo "FAIL: 1023-byte joined list rejected" >&2; fail=1; }
+[ "$got" = "$longval" ] || { echo "FAIL: 1023-byte joined list: length ${#got}" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
