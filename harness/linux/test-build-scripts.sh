@@ -19,6 +19,7 @@ mkdir -p "$src/scripts"
 cat > "$src/scripts/config" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${FAKE_CONFIG_LOG:-/dev/null}"
+[ -z "${FAKE_CONFIG_FAIL:-}" ] || exit 1
 exit 0
 EOF
 chmod +x "$src/scripts/config"
@@ -37,14 +38,20 @@ done
 cat > "$ndk/make" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${FAKE_MAKE_LOG:-/dev/null}"
+if [ -n "${FAKE_PATH_LOG:-}" ]; then
+    _p0=$(printf '%s' "$PATH" | cut -d: -f1)
+    if [ -x "$_p0/clang" ]; then echo yes >> "$FAKE_PATH_LOG"; else echo no >> "$FAKE_PATH_LOG"; fi
+fi
 dir=
 for a in "$@"; do case $prev in -C) dir=$a;; esac; prev=$a; done
 case " $* " in *" Image "*) ;;
 *) exit 0;; esac
+[ -n "${FAKE_MAKE_NOIMAGE:-}" ] && exit 0
 [ -n "${FAKE_MAKE_FAIL:-}" ] && exit 3
 mkdir -p "$dir/arch/arm64/boot"
 dd if=/dev/zero of="$dir/arch/arm64/boot/Image" bs=1 count="${FAKE_IMAGE_BYTES:-1049600}" 2>/dev/null
 [ -n "${FAKE_IMAGE_BADMAGIC:-}" ] || printf 'ARMd' | dd of="$dir/arch/arm64/boot/Image" bs=1 seek=56 conv=notrunc 2>/dev/null
+[ -n "${FAKE_MAKE_FAIL_AFTER:-}" ] && exit 3
 exit 0
 EOF
 chmod +x "$ndk/make"
@@ -120,6 +127,7 @@ out=$work/out7; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
 rc=0; run_kernel "$out" env >"$work/k7.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K7 dirty rc=$rc want 1"
 grep -q "dirty tracked edits" "$work/k7.log" || { bad "K7 wrong refusal"; cat "$work/k7.log" >&2; }
+grep -q "README" "$work/k7.log" || bad "K7 dirty list does not name the file"
 [ "$(cat "$out/Image")" = "old image" ] || bad "K7 previous Image deleted on refusal"
 git -C "$src" checkout -- README
 note "K7 done rc=$rc"
@@ -180,6 +188,12 @@ for flag in MODULE_SIG_PROTECT MODULE_SIG_ALL SYSTEM_TRUSTED_KEYRING SYSTEM_REVO
     grep -qF -- "-d $flag" "$work/config.log" || bad "K11 config lacks -d $flag"
 done
 grep -qF -- "--set-str UNUSED_KSYMS_WHITELIST" "$work/config.log" || bad "K11 config lacks the whitelist set-str"
+# Exact argv lines, not substrings: `-d MODULE_SIG` hides inside
+# `-d MODULE_SIG_ALL`, and a dropped -C/LLVM=1/--file passes every
+# substring grep above while building the wrong tree.
+[ "$(sed -n '1p' "$work/make.log")" = "-C $out/kernel ARCH=arm64 LLVM=1 olddefconfig" ] || bad "K11 make line 1 is not exact"
+[ "$(sed -n '2p' "$work/make.log")" = "-C $out/kernel ARCH=arm64 LLVM=1 -j2 Image modules" ] || bad "K11 make line 2 is not exact"
+grep -qxF -- "--file $out/kernel/.config -d MODULE_SIG_PROTECT -d MODULE_SIG -d MODULE_SIG_ALL -d SYSTEM_TRUSTED_KEYRING -d SYSTEM_REVOCATION_LIST -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST " "$work/config.log" || bad "K11 config argv line is not exact"
 grep -q "CONFIG_FAKE=y" "$out/kernel/.config" || bad "K11 .config was not copied into the build tree"
 note "K11 done"
 
@@ -196,8 +210,12 @@ mkdir -p "$work/relcwd"
 cp -a "$ndk" "$work/relcwd/relnk"
 rc=0
 ( cd "$work/relcwd" && env PA1Q_KERNEL_SRC="$src" OUT=relout NDK_BIN=relnk JOBS=2 \
+    FAKE_PATH_LOG="$work/k13paths.log" \
     "$root/harness/linux/build-kernel.sh" >"$work/k13.log" 2>&1 ) || rc=$?
 [ "$rc" = 0 ] || { bad "K13 relative rc=$rc"; cat "$work/k13.log" >&2; }
+# The NDK on make's PATH must resolve under make -C's cwd (the build
+# tree), so every recorded PATH0 must hold an executable clang there.
+[ -s "$work/k13paths.log" ] && ! grep -qx "no" "$work/k13paths.log" || bad "K13 relative NDK does not resolve inside make"
 [ -s "$work/relcwd/relout/Image" ] || bad "K13 relative OUT Image missing"
 [ ! -e "$src/relout" ] || bad "K13 relative OUT landed inside the source tree"
 note "K13 done rc=$rc"
@@ -265,6 +283,183 @@ if [ ! -x "$default_ndk/clang" ]; then
 else
     note "K19 skipped: the default NDK exists on this machine"
 fi
+
+# K20 a failing config/make/cp stops the build: no downstream step
+# runs and no Image lands (set -e and no ||true on any of the three)
+rm -f "$work/k20make.log"
+out=$work/out20
+rc=0; run_kernel "$out" env FAKE_CONFIG_FAIL=1 FAKE_MAKE_LOG="$work/k20make.log" >"$work/k20a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K20a config-fail rc=$rc want 1"
+[ ! -s "$work/k20make.log" ] || bad "K20a make ran after a failed config"
+[ ! -e "$out/Image" ] || bad "K20a Image landed after a failed config"
+rc=0; run_kernel "$out" env FAKE_MAKE_FAIL_AFTER=1 >"$work/k20b.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "K20b fail-after-Image make rc=0"
+[ ! -e "$out/Image" ] || bad "K20b Image landed after a failed make"
+kcpf=$work/kcpf; mkdir -p "$kcpf"
+cat > "$kcpf/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*.config) exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$kcpf/cp"
+rc=0; PATH="$kcpf:$PATH" run_kernel "$out" env >"$work/k20c.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "K20c failing .config copy rc=0"
+[ ! -e "$out/Image" ] || bad "K20c Image landed after a failed copy"
+note "K20 done"
+
+# K21 src refusals by exact name: unset, empty and missing
+rc=0
+env -u PA1Q_KERNEL_SRC OUT="$work/out21" NDK_BIN="$ndk" "$root/harness/linux/build-kernel.sh" >"$work/k21a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K21a unset src rc=$rc want 1"
+grep -qxF "build-kernel: set PA1Q_KERNEL_SRC to the android15-6.6 tree" "$work/k21a.log" || { bad "K21a wrong refusal"; cat "$work/k21a.log" >&2; }
+rc=0; run_kernel "$work/out21" env PA1Q_KERNEL_SRC= >"$work/k21b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K21b empty src rc=$rc want 1"
+grep -qxF "build-kernel: set PA1Q_KERNEL_SRC to the android15-6.6 tree" "$work/k21b.log" || bad "K21b wrong refusal"
+rc=0
+env PA1Q_KERNEL_SRC="$work/no-such-src" OUT="$work/out21" NDK_BIN="$ndk" "$root/harness/linux/build-kernel.sh" >"$work/k21c.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K21c missing src rc=$rc want 1"
+grep -qxF "build-kernel: missing $work/no-such-src" "$work/k21c.log" || { bad "K21c wrong refusal"; cat "$work/k21c.log" >&2; }
+note "K21 done"
+
+# K22 empty-string defaults behave like unset (`:-`, not `-`): JOBS,
+# NDK_BIN, and OUT (the last on a copied script so the default lands
+# in scratch, asserted at the documented consumer path)
+rm -f "$work/k22.log"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out22" NDK_BIN="$ndk" JOBS= FAKE_MAKE_LOG="$work/k22.log" \
+    "$root/harness/linux/build-kernel.sh" >"$work/k22a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K22a empty JOBS rc=$rc"; cat "$work/k22a.log" >&2; }
+grep -qF -- "-j10 Image" "$work/k22.log" || bad "K22a empty JOBS is not -j10"
+if [ ! -x "$default_ndk/clang" ]; then
+    rc=0
+    env PA1Q_KERNEL_SRC="$src" OUT="$work/out22" NDK_BIN= "$root/harness/linux/build-kernel.sh" >"$work/k22b.log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || bad "K22b empty NDK_BIN rc=$rc want 1"
+    grep -qxF "build-kernel: missing $default_ndk/clang" "$work/k22b.log" || bad "K22b empty NDK_BIN is not the default"
+fi
+kroot=$work/kroot; mkdir -p "$kroot/harness/linux"
+cp "$root/harness/linux/build-kernel.sh" "$kroot/harness/linux/build-kernel.sh"
+rc=0
+env -u OUT PA1Q_KERNEL_SRC="$src" NDK_BIN="$ndk" "$kroot/harness/linux/build-kernel.sh" >"$work/k22c.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K22c unset OUT rc=$rc"; cat "$work/k22c.log" >&2; }
+[ -s "$kroot/harness/linux/out/Image" ] || bad "K22c default OUT Image missing at the documented path"
+rc=0
+env OUT= PA1Q_KERNEL_SRC="$src" NDK_BIN="$ndk" "$kroot/harness/linux/build-kernel.sh" >"$work/k22d.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K22d empty OUT rc=$rc"; cat "$work/k22d.log" >&2; }
+[ -s "$kroot/harness/linux/out/Image" ] || bad "K22d empty OUT is not the default"
+note "K22 done"
+
+# K23 a tool that exists but is not executable refuses by name (-x, not -e)
+ndkx=$work/ndknx; rm -rf "$ndkx"; cp -a "$ndk" "$ndkx"; chmod 644 "$ndkx/clang"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out23" NDK_BIN="$ndkx" "$root/harness/linux/build-kernel.sh" >"$work/k23.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K23 non-executable clang rc=$rc want 1"
+grep -qxF "build-kernel: missing $ndkx/clang" "$work/k23.log" || { bad "K23 wrong refusal"; cat "$work/k23.log" >&2; }
+note "K23 done"
+
+# K24 make rc0 with no Image, and 1048575 bytes, refuse by exact name
+out=$work/out24
+rc=0; run_kernel "$out" env FAKE_MAKE_NOIMAGE=1 >"$work/k24a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K24a no-Image rc=$rc want 1"
+grep -qxF "build-kernel: make left no Image at $out/kernel/arch/arm64/boot/Image" "$work/k24a.log" || { bad "K24a wrong refusal"; cat "$work/k24a.log" >&2; }
+rc=0; run_kernel "$out" env FAKE_IMAGE_BYTES=1048575 >"$work/k24b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K24b 1048575-byte rc=$rc want 1"
+grep -qxF "build-kernel: $out/kernel/arch/arm64/boot/Image is only 1048575 bytes; refusing a truncated Image" "$work/k24b.log" || { bad "K24b wrong refusal"; cat "$work/k24b.log" >&2; }
+note "K24 done"
+
+# K25 copy checks: an appended byte (same magic, larger size) and a
+# same-size magic corruption both refuse and remove the copy
+kcp2=$work/kcp2; mkdir -p "$kcp2"
+cat > "$kcp2/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*/Image)
+    /bin/cp "$1" "$2" || exit 1
+    if [ -n "${FAKE_CP_APPEND:-}" ]; then printf '\0' >> "$2"; exit 0; fi
+    if [ -n "${FAKE_CP_BADMAGIC:-}" ]; then printf 'XXXX' | dd of="$2" bs=1 seek=56 conv=notrunc 2>/dev/null; exit 0; fi
+    ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$kcp2/cp"
+out=$work/out25
+rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_APPEND=1 >"$work/k25a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K25a appended-byte copy rc=$rc want 1"
+grep -q "refusing a truncated copy" "$work/k25a.log" || { bad "K25a wrong refusal"; cat "$work/k25a.log" >&2; }
+[ ! -e "$out/Image" ] || bad "K25a appended copy left behind"
+rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_BADMAGIC=1 >"$work/k25b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K25b magic-corrupt copy rc=$rc want 1"
+grep -qxF "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" "$work/k25b.log" || { bad "K25b wrong refusal"; cat "$work/k25b.log" >&2; }
+[ ! -e "$out/Image" ] || bad "K25b corrupt copy left behind"
+note "K25 done"
+
+# K26 build-path types: a regular file refuses with the Image kept; a
+# symlink is unlinked as a link and its target is never entered
+out=$work/out26; mkdir -p "$out"; printf 'valuable\n' > "$out/kernel"
+printf 'old image\n' > "$out/Image"
+rc=0; run_kernel "$out" env >"$work/k26a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K26a file-at-build rc=$rc want 1"
+grep -q "exists and is neither an empty directory nor a worktree of" "$work/k26a.log" || { bad "K26a wrong refusal"; cat "$work/k26a.log" >&2; }
+[ "$(cat "$out/kernel")" = valuable ] || bad "K26a build-path file destroyed"
+[ -s "$out/Image" ] || bad "K26a previous Image deleted on refusal"
+rm -f "$out/kernel"
+mkdir -p "$work/elsewhere"; printf 'valuable\n' > "$work/elsewhere/valuable.txt"
+ln -s "$work/elsewhere" "$out/kernel"
+rc=0; run_kernel "$out" env >"$work/k26b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K26b symlink-at-build rc=$rc"; cat "$work/k26b.log" >&2; }
+[ "$(cat "$work/elsewhere/valuable.txt")" = valuable ] || bad "K26b symlink target was entered or deleted"
+note "K26 done"
+
+# K27 containment spellings: a sibling sharing the src prefix string
+# builds; the same tree through a symlinked spelling refuses
+out=$work/src-evil
+rc=0; run_kernel "$out" env >"$work/k27a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K27a sibling OUT rc=$rc"; cat "$work/k27a.log" >&2; }
+[ -s "$out/Image" ] || bad "K27a sibling Image missing"
+ln -s "$src" "$work/srclink"
+rc=0; run_kernel "$work/srclink/evil3" env >"$work/k27b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K27b symlinked containment rc=$rc want 1"
+grep -q "inside the source tree" "$work/k27b.log" || { bad "K27b wrong refusal"; cat "$work/k27b.log" >&2; }
+[ ! -e "$src/evil3" ] || bad "K27b created a tree inside the source"
+note "K27 done"
+
+# K28 exact success lines with byte counts, and a bracketed OUT path
+# whose rerun must match its worktree literally (grep -qxF)
+out=$work/out28
+rc=0; run_kernel "$out" env >"$work/k28.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K28 rc=$rc"; cat "$work/k28.log" >&2; }
+grep -qxF "build-kernel: $out/Image (1049600 bytes)" "$work/k28.log" || bad "K28 Image success line wrong"
+grep -qxF "build-kernel: module tree $out/kernel" "$work/k28.log" || bad "K28 module-tree line wrong"
+out="$work/out[br]"
+rc=0; run_kernel "$out" env >"$work/k28a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K28a bracketed OUT rc=$rc"; cat "$work/k28a.log" >&2; }
+rc=0; run_kernel "$out" env >"$work/k28b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K28b bracketed rerun rc=$rc"; cat "$work/k28b.log" >&2; }
+note "K28 done"
+
+# K29 git read failures refuse by the name of the read that failed;
+# a non-git src with a .config refuses as not a git tree
+real_git=$(command -v git)
+fakeg=$work/fakegit; mkdir -p "$fakeg"
+cat > "$fakeg/git" <<EOF
+#!/bin/sh
+case "\$*" in *"\${FAKE_GIT_FAIL:-__never__}"*) exit 1;; esac
+exec $real_git "\$@"
+EOF
+chmod +x "$fakeg/git"
+rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out29" env FAKE_GIT_FAIL='status --porcelain' >"$work/k29a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K29a status-fail rc=$rc want 1"
+grep -qxF "build-kernel: cannot read the status of $src" "$work/k29a.log" || { bad "K29a wrong refusal"; cat "$work/k29a.log" >&2; }
+# (a real non-git dir under $work would discover the enclosing repo
+# instead, so the rev-parse refusal is driven through the fake git)
+rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out29b" env FAKE_GIT_FAIL='rev-parse' >"$work/k29b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K29b rev-parse rc=$rc want 1"
+grep -qxF "build-kernel: $src is not a git tree" "$work/k29b.log" || { bad "K29b wrong refusal"; cat "$work/k29b.log" >&2; }
+rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out1" env FAKE_GIT_FAIL='worktree list' >"$work/k29c.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K29c worktree-list rc=$rc want 1"
+grep -qxF "build-kernel: cannot list worktrees of $src" "$work/k29c.log" || { bad "K29c wrong refusal"; cat "$work/k29c.log" >&2; }
+note "K29 done"
 
 # --- module script under a fake root ---
 mroot=$work/mroot
