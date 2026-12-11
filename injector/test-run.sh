@@ -1338,6 +1338,19 @@ expect_plan hmax 2 "exceed the module maxima" CMDLINE=-v H=20000 -- --plan
 expect_plan rowmax 2 "exceed the module maxima" CMDLINE=-v FB_ROW=70000 -- --plan
 expect_plan framecap 2 "256 MiB frame cap" CMDLINE=-v W=1088 H=16384 FB_ROW=20000 -- --plan
 expect_plan bpwarn 0 "outside the BootProgress limits" CMDLINE=-v W=9000 FB_ROW=36000 -- --plan
+# Round-11: the warning goes to stderr only, not the plan on stdout.
+_bp_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 W=9000 FB_ROW=36000 "$here/run.sh" --plan \
+    >"$work/bpsep.out" 2>"$work/bpsep.err" || _bp_rc=$?
+if [ "$_bp_rc" != 0 ] || ! grep -qF "outside the BootProgress limits" "$work/bpsep.err" ||
+   grep -qF "outside the BootProgress limits" "$work/bpsep.out"; then
+    echo "run-test: FAIL: BootProgress warning is not on stderr only (rc $_bp_rc)" >&2
+    fail=1
+else
+    echo "run-test: pass: BootProgress warning is on stderr only"
+fi
 
 # Scanout guards: a readback of the live scanout has no address to peek,
 # PID/VA are a pair, and the zero-padded spare window is still the spare.
@@ -1395,6 +1408,8 @@ KLN='--kln-font 0x10' expect_plan klnfont 0 "--kln-font 0x10" CMDLINE=-v -- --pl
 KLN='--kln-random 4096' expect_plan klndec 0 "--kln-random 4096" CMDLINE=-v -- --plan
 KLN='--kln-clean 0xABCD' expect_plan klnupper 0 "--kln-clean 0xABCD" CMDLINE=-v -- --plan
 KLN='--kln-idmap0x1' expect_plan klnnospace 2 "KLN must be" CMDLINE=-v -- --plan
+# Round-11: glued pairs (no space before the next --kln-) refuse too.
+KLN='--kln-idmap 0x1--kln-clean 0x2' expect_plan klnglued 2 "KLN must be '--kln-NAME ADDRESS' pairs" CMDLINE=-v -- --plan
 KLN='--kln-idmap 0xab' expect_plan klnidab 0 "--kln-idmap 0xab" CMDLINE=-v -- --plan
 unset KLN
 
@@ -1432,6 +1447,27 @@ if grep -qF -- "--kick" "$work/kick0.log"; then
     fail=1
 else
     echo "run-test: pass: KICK=0 plans without --kick"
+fi
+
+# Round-11: KICK=2 is not "1" either; the gate is equality, not nonzero.
+expect_plan kick2 0 "--go" CMDLINE=-v KICK=2 -- --plan
+if grep -qF -- "--kick" "$work/kick2.log"; then
+    echo "run-test: FAIL: KICK=2 added --kick to the jump" >&2
+    fail=1
+else
+    echo "run-test: pass: KICK=2 plans without --kick"
+fi
+
+# Round-11: a --screen --plan prints the jump exactly once and no
+# readback fetches (the block exits after printing the plan).
+expect_plan watchplanexact 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --screen --plan
+if [ "$(grep -cF -- "--go" "$work/watchplanexact.log")" != 1 ] ||
+   grep -qF "fetch.sh" "$work/watchplanexact.log" ||
+   grep -qF "screen.before" "$work/watchplanexact.log"; then
+    echo "run-test: FAIL: watch plan is not exactly one jump with no readback" >&2
+    fail=1
+else
+    echo "run-test: pass: watch plan jump is exactly once, no readback fetches"
 fi
 
 # The DT gate guards plans too: a headless plan over a kernel without
