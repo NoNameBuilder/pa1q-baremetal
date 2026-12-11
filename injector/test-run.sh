@@ -1218,6 +1218,31 @@ else
     echo "run-test: pass: stale adt-check rebuilt, not trusted"
 fi
 
+# The module's exclusion list must hold every range the jump adds to the
+# tree's reserved list: pram, the framebuffer and the stub's stack.
+# collect_reserved sizes both the allocation and the bound for three
+# spares (a size of two silently dropped the stack exclusion whenever
+# the tree's list was empty or full), and module init excludes all
+# three before the window search. handoff.c is kernel-only and never
+# runs here, so pin the exact lines.
+_capfail=0
+for pin in \
+    'if (count > PA1Q_RESERVED_MAX - 3) {' \
+    'ranges = kvmalloc_array(count + 3, sizeof(*ranges), GFP_KERNEL);' \
+    'reserved_capacity = (int)count + 3;' \
+    'exclude_range(pram_start, pram_bytes, "pram")' \
+    'exclude_range(fb_pa, fb_bytes, "framebuffer")' \
+    'exclude_range(stack_pa, PA1Q_STACK_BYTES, "stub stack")'; do
+    if ! grep -qF "$pin" "$here/handoff.c"; then
+        echo "run-test: FAIL: handoff.c lost: $pin" >&2
+        _capfail=1
+        fail=1
+    fi
+done
+if [ "$_capfail" -eq 0 ]; then
+    echo "run-test: pass: exclusion list sized for pram + framebuffer + stub stack"
+fi
+
 # The default module and loader are build products. run.sh cannot rebuild
 # them (build.sh needs the phone kernel tree), but it must refuse to push
 # ones that are missing or older than their sources instead of jumping with

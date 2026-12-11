@@ -1092,18 +1092,20 @@ static int collect_reserved(void)
             count++;
         }
     }
-    // Two slots belong to the live framebuffer and the panic region, which are
-    // ordinary RAM and not in this list. Without room for both the search runs
-    // unexcluded and the overlap guards refuse afterwards, so say so here.
-    if (count > PA1Q_RESERVED_MAX - 2) {
-        pr_err("pa1q: %u reserved regions, more than the %d that leave room for the framebuffer and pram\n",
-               count, PA1Q_RESERVED_MAX - 2);
+    // Three slots belong to the live framebuffer, the panic region and the
+    // stub's stack, which are ordinary RAM and not in this list. Without
+    // room for all three the search runs unexcluded and the overlap
+    // guards refuse afterwards, so say so here.
+    if (count > PA1Q_RESERVED_MAX - 3) {
+        pr_err("pa1q: %u reserved regions, more than the %d that leave room for the framebuffer, pram and stub stack\n",
+               count, PA1Q_RESERVED_MAX - 3);
         of_node_put(parent);
         return -ENOSPC;
     }
-    // Two spare slots: the jump also excludes the live framebuffer and the
-    // panic region, which are ordinary RAM and not in this list.
-    ranges = kvmalloc_array(count + 2, sizeof(*ranges), GFP_KERNEL);
+    // Three spare slots: the jump also excludes the live framebuffer, the
+    // panic region and the stub's stack, which are ordinary RAM and not
+    // in this list.
+    ranges = kvmalloc_array(count + 3, sizeof(*ranges), GFP_KERNEL);
     if (!ranges) {
         of_node_put(parent);
         return -ENOMEM;
@@ -1129,7 +1131,7 @@ static int collect_reserved(void)
     of_node_put(parent);
     reserved_ranges = ranges;
     reserved_count = index;
-    reserved_capacity = (int)count + 2;
+    reserved_capacity = (int)count + 3;
     pr_info("pa1q: %u reserved regions from the live tree\n", reserved_count);
     return 0;
 }
