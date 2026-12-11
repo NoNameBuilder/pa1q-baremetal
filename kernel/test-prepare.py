@@ -47,7 +47,8 @@ def segment(name, vmaddr, vmsize, fileoff, filesize, sections, maxprot=7, initpr
                        fileoff, filesize, maxprot, initprot, len(sections), 0) + body
 
 
-def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_exec=False):
+def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_exec=False,
+          bootstrap_last=False, drop_bootstrap=False, strtab_first=False, strsize_cut=0):
     """A Mach-O with __TEXT (__text, __fips_hmacs) and __DATA_CONST (views)."""
     text = bytes((index * 7 + 3) & 0xff for index in range(TEXT_SIZE))
     hmac_field = bytes(32)                       # the placeholder
@@ -64,7 +65,7 @@ def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_
     data_off = (hmac_off + 32 + 0xf) & ~0xf
     var_off = data_off + len(fixed)
 
-    symbols = [(1, '_source_corecrypto14_bootstrap', TEXT_VA)]
+    symbols = [] if drop_bootstrap else [(1, '_source_corecrypto14_bootstrap', TEXT_VA)]
     for index in range(KALLOC_FIXED):
         if drop_view and index == 1:
             continue
@@ -73,6 +74,8 @@ def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_
         symbols.append((2, '_var_%d' % index, DATA_VA + 0x80 + index * 80))
     if with_static_if:
         symbols.append((1, '_static_if_tests_setup', TEXT_VA + 4))
+    if bootstrap_last and not drop_bootstrap:
+        symbols.append(symbols.pop(0))
 
     if text_exec:
         # __text in its own __TEXT_EXEC segment (as the real kernel carries
@@ -112,8 +115,14 @@ def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_
         entries.append(struct.pack('<IBBHQ', strx, 0x0e | (1 if sect == 1 else 0), sect, 0, value))
     symoff = var_off + len(var)
     symtab_size = 16 * len(entries)
-    stroff = symoff + symtab_size
-    symtab = struct.pack('<IIII', symoff, len(entries), stroff, len(strtab))
+    if strtab_first:
+        stroff = symoff
+        entry_off = stroff + len(strtab)
+    else:
+        stroff = symoff + symtab_size
+        entry_off = symoff
+    symtab = struct.pack('<IIII', entry_off, len(entries), stroff,
+                         len(strtab) - strsize_cut)
 
     cmds = b''.join(text_cmds) + struct.pack('<II', 0x2, 24) + symtab
     if dup_symtab:
@@ -129,7 +138,7 @@ def build(with_static_if=False, kind=2, drop_view=False, dup_symtab=False, text_
     image[data_off:data_off + len(fixed)] = fixed
     image[var_off:var_off + len(var)] = var
     image += b'\0' * (symoff - len(image))
-    image += b''.join(entries) + strtab
+    image += (strtab + b''.join(entries)) if strtab_first else (b''.join(entries) + strtab)
     return bytes(image), text
 
 
@@ -346,6 +355,11 @@ def main():
                and out_sidecar['fips_seal']['matched'] is True
                and out_sidecar['fips_seal']['hmac_sha256'] == want.hex(),
                '--output sidecar must describe the prepared bytes and seal', result)
+        # The sidecar bytes are part of the report format: indent-2 JSON
+        # with exactly one trailing newline.
+        sidecar_text = open(out_path + '.prepare.json').read()
+        expect(sidecar_text.endswith('}\n') and '\n  "' in sidecar_text,
+               'the sidecar must be indent-2 JSON ending in a newline', result)
 
         # A missing input is refused by name, not as a traceback.
         result = run(os.path.join(tmp, 'absent.macho'))
@@ -358,6 +372,117 @@ def main():
         expect(result.returncode != 0 and 'cannot write kernel image' in result.stderr
                and 'Traceback' not in result.stderr,
                'prepare must refuse an unwritable output cleanly', result)
+
+        # A directory is not a readable image nor a writable output:
+        # both refuse by name, never as a traceback.
+        result = run(tmp)
+        expect(result.returncode != 0 and 'cannot read kernel image' in result.stderr
+               and 'Traceback' not in result.stderr,
+               'prepare must refuse a directory image cleanly', result)
+        result = run(src_path, '--output', tmp)
+        expect(result.returncode != 0 and 'cannot write kernel image' in result.stderr
+               and 'Traceback' not in result.stderr,
+               'prepare must refuse a directory output cleanly', result)
+
+        # --output '' falls back to in-place (the `or` in main), exactly
+        # like no --output at all; and --output naming the input itself
+        # writes in place without the 'wrote' line (path == kernel).
+        empty_out = os.path.join(tmp, 'empty-out.macho')
+        open(empty_out, 'wb').write(image)
+        result = run(empty_out, '--output', '')
+        expect(result.returncode == 0 and open(empty_out, 'rb').read() == fixed,
+               "--output '' must prepare in place", result)
+        same_out = os.path.join(tmp, 'same-out.macho')
+        open(same_out, 'wb').write(image)
+        result = run(same_out, '--output', same_out)
+        expect(result.returncode == 0 and 'wrote' not in result.stdout
+               and open(same_out, 'rb').read() == fixed,
+               '--output naming the input must write quietly in place', result)
+
+        # A segment flags word (segflags=4, as the real kernel's
+        # __PRELINK_TEXT carries) is not part of nsects: the segment
+        # still parses by its sections and seals.
+        segflags_img = bytearray(image)
+        struct.pack_into('<I', segflags_img, 32 + 68, 4)
+        segflags_path = os.path.join(tmp, 'segflags.macho')
+        open(segflags_path, 'wb').write(segflags_img)
+        result = run(segflags_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a segment with nonzero segflags must seal', result)
+
+        # A view flag word with the top bit set round-trips unsigned:
+        # clearing KT_DATA_ONLY keeps bit 31 (a signed read would go
+        # negative and fail the '<I' pack as a traceback).
+        hi_img = bytearray(image)
+        hi_data_off = (0x400 + TEXT_SIZE + 32 + 15) & ~15
+        hi_var_off = hi_data_off + KALLOC_FIXED * 64
+        for flag_off in (hi_data_off + 40, hi_data_off + 64 + 40, hi_var_off + 72):
+            word = struct.unpack_from('<I', hi_img, flag_off)[0] | 0x80000000
+            struct.pack_into('<I', hi_img, flag_off, word)
+        hi_path = os.path.join(tmp, 'hi-flag.macho')
+        open(hi_path, 'wb').write(hi_img)
+        result = run(hi_path)
+        hi_done = open(hi_path, 'rb').read()
+        expect(result.returncode == 0 and all(
+            struct.unpack_from('<I', hi_done, off)[0] ==
+            (0x80000000 | KT_CHANGED | KT_CHANGED2)
+            for off in (hi_data_off + 40, hi_data_off + 64 + 40, hi_var_off + 72)),
+            'a high-bit view flag word must round-trip with DATA_ONLY cleared',
+            result)
+
+        # The declared string-table size bounds every name read: a
+        # bootstrap name cut mid-name by the declared size (its bytes
+        # physically continue past it) is truncated, so the image takes
+        # the no-bootstrap path and the seal field stays zero.
+        cut_img, _ = build(bootstrap_last=True, strsize_cut=5)
+        cut_path = os.path.join(tmp, 'strcut.macho')
+        open(cut_path, 'wb').write(cut_img)
+        result = run(cut_path)
+        expect(result.returncode == 0 and 'POST seal not needed' in result.stdout
+               and cut_img[0x400 + TEXT_SIZE:0x400 + TEXT_SIZE + 32] == bytes(32)
+               and open(cut_path, 'rb').read()[0x400 + TEXT_SIZE:
+                                                0x400 + TEXT_SIZE + 32] == bytes(32),
+               'a name truncated at the declared strsize must not seal', result)
+
+        # Symbol entries ending exactly at EOF parse (the strtab sits
+        # before them): only a run strictly past the file refuses.
+        eof_img, _ = build(strtab_first=True)
+        eof_path = os.path.join(tmp, 'entries-eof.macho')
+        open(eof_path, 'wb').write(eof_img)
+        result = run(eof_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'entries ending exactly at EOF must parse and seal', result)
+
+        # A zero symbol count does not skip the table bounds check: an
+        # out-of-file strtab still refuses as a malformed table, not as
+        # a stripped image.
+        nsyms_img = bytearray(image)
+        at = 32
+        while struct.unpack_from('<I', nsyms_img, at)[0] != 0x2:
+            at += struct.unpack_from('<I', nsyms_img, at + 4)[0]
+        struct.pack_into('<I', nsyms_img, at + 8 + 4, 0)
+        struct.pack_into('<I', nsyms_img, at + 8 + 8, 0x7fffff00)
+        expect_refusal(tmp, 'nsyms0.macho', bytes(nsyms_img),
+                       'symbol table runs past the file')
+
+        # No bootstrap symbol takes the no-seal path even when the
+        # static_if initializer is present: the static_if refusal is
+        # behind the bootstrap guard, not beside it.
+        noboot_static, _ = build(with_static_if=True, drop_bootstrap=True)
+        noboot_path = os.path.join(tmp, 'noboot-static.macho')
+        open(noboot_path, 'wb').write(noboot_static)
+        result = run(noboot_path)
+        expect(result.returncode == 0 and 'POST seal not needed' in result.stdout,
+               'a no-bootstrap image with static_if must pass unsealed', result)
+
+        # Name reads keep all 16 bytes: a 16-char segment and section
+        # name appear whole in the duplicate-section refusal.
+        long_img = bytearray(bytes(image)
+                             .replace(b'__DATA_CONST\0\0\0\0', b'__DATA_CONST_123')
+                             .replace(b'__kalloc_type\0\0\0', b'__kalloc_type_12')
+                             .replace(b'__kalloc_var\0\0\0\0', b'__kalloc_type_12'))
+        expect_refusal(tmp, 'longnames.macho', bytes(long_img),
+                       'duplicate section __DATA_CONST_123,__kalloc_type_12')
 
         # Only one of two views carries a symbol: the inferred stride would
         # double and skip the second view. Refuse on the skipped view shape.
@@ -1127,6 +1252,11 @@ def main():
                'var address end == text address must not refuse', result)
         expect(kov_raised(FakeKov((0x2fc0, 0x40, 0xa00))) == '',
                'var address end == seal-field address must not refuse', result)
+        # The first clause of the seal-field address check is strict
+        # too: a kalloc section starting exactly at hmac_addr+32 does
+        # not overlap the field.
+        expect(kov_raised(FakeKov((0x3020, 0x40, 0xa00))) == '',
+               'var address == seal-field address end must not refuse', result)
 
         # The seal field itself may end exactly where the text begins,
         # by file offset or by address: fix_seal's adjacency checks
