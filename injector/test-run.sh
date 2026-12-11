@@ -44,6 +44,7 @@ fi
 [ "$1" = push ] && {
     [ -f "$state/fail_push" ] && exit 1
     printf '%s\n' "$3" >>"$state/pushed"
+    printf '%s %s\n' "$2" "$3" >>"$state/pushed_src"
     # Pushing the loader resets its mode on the phone: a chmod done
     # before this push does not survive it, so clear the mark.
     case $3 in
@@ -81,6 +82,16 @@ case $2 in
     fi
     exit 0 ;;
 "su -c id")
+    # Post-jump polls are counted so the root-wait loop's bounds are
+    # pinned by call count, not by wall time (sleep is faked below).
+    if [ -f "$state/jumped" ]; then
+        c=$(cat "$state/su_after" 2>/dev/null || echo 0)
+        c=$((c + 1))
+        printf '%s' "$c" >"$state/su_after"
+        if [ -f "$state/su_lag2" ] && [ "$c" -le 2 ]; then
+            exit 1
+        fi
+    fi
     if [ -f "$state/su_pre_fail" ]; then
         exit 1
     fi
@@ -122,13 +133,16 @@ su\ -c\ \'sh\ -s\')
     while IFS= read -r line; do
         case $line in
         insmod\ *)
-            at=; n=
+            at=; n=; _mod=; _i=0
             for word in $line; do
+                _i=$((_i + 1))
+                [ "$_i" = 2 ] && _mod=$word
                 case $word in
                 peek=*) at=${word#peek=} ;;
                 peek_bytes=*) n=${word#peek_bytes=} ;;
                 esac
             done
+            printf '%s\n' "$_mod" >>"$state/insmods"
             [ -n "$at" ] && [ -n "$n" ] || continue
             if [ $((at)) -ge "$panic" ] && [ $((at)) -lt $((panic + panic_size)) ]; then
                 file=$state/panic_$which
@@ -185,6 +199,15 @@ esac
 exit 0
 EOF
 chmod +x "$fake"
+
+# A fake sleep: records each requested duration and returns at once, so
+# the wait loops are pinned by poll/sleep counts instead of wall time
+# (and the default WAIT=150 case does not take 150 s).
+cat >"$work/fakebin/sleep" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${1:-}" >>"${FAKE_STATE:?}/sleeps"
+EOF
+chmod +x "$work/fakebin/sleep"
 
 # The script checks its inputs exist; these are never read by the fake.
 for f in loader adt module; do
@@ -271,10 +294,18 @@ run_case() {
     trunc_before) : >"$work/state/trunc_before" ;;
     trunc_after) : >"$work/state/trunc_after" ;;
     boot_on3) printf '3' >"$work/state/boot_on" ;;
+    boot_on5) printf '5' >"$work/state/boot_on" ;;
+    su_lag2) : >"$work/state/su_lag2" ;;
+    noramoops) : >"$work/state/no_ramoops" ;;
     bothbar) printf '\126\064\022\377' | dd of="$work/state/frame_before" conv=notrunc 2>/dev/null ;;
     bootcr) : >"$work/state/boot_cr" ;;
     dup_after) : >"$work/state/dup_after" ;;
     esac
+
+    # WAIT=3 unless the case says otherwise: $extra tokens follow, and a
+    # waitunset flag drops the assignment entirely (default-WAIT pin).
+    waitenv="WAIT=3"
+    [ "$flag" = waitunset ] && waitenv=""
 
     rc=0
     env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
@@ -282,7 +313,7 @@ run_case() {
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-        FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 $extra \
+        FB=0xa1500000 FB_ROW=4096 H=16 W=64 $waitenv $extra \
         "$here/run.sh" >"$work/$name.log" 2>&1 || rc=$?
 
     check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
@@ -390,8 +421,11 @@ check() {
         sed -n '1,20p' "$work/$name.log" >&2
         return 1
     fi
-    if [ "$expect" = fail ] && [ "$rc" -eq 0 ]; then
-        echo "run-test: FAIL: $name exited 0 (want a refusal)" >&2
+    if [ "$expect" = fail ] && [ "$rc" -ne 1 ]; then
+        # Every post-plan refusal in run.sh exits 1 by contract; pinning
+        # the exact code keeps a stray exit 2 (a validator leaking past
+        # the plan gate) from passing as a refusal.
+        echo "run-test: FAIL: $name exited $rc (want a refusal rc1)" >&2
         return 1
     fi
     if ! grep -qF -- "$want" "$work/$name.log"; then
@@ -420,6 +454,7 @@ run_watch() {
     return0) : >"$work/state/jump_return0" ;;
     exit42) : >"$work/state/jump_exit42" ;;
     fail_jump) : >"$work/state/fail_jump" ;;
+    emptyboot) : >"$work/state/empty_boot_before" ;;
     esac
     rc=0
     env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
@@ -465,6 +500,30 @@ expect_plan() {
 
 fail=0
 run_case painted painted yes ok "run: done" || fail=1
+# Each push pairs its own source with its destination: swapping the
+# module/kernel sources still pushes both destinations, so the pairing
+# is asserted by name here (the fake records both words now).
+for pair in "$work/loader /data/local/tmp/pa1qgo" \
+            "$work/module /data/local/tmp/pa1q_handoff.ko" \
+            "$work/kernel /data/local/tmp/pa1q-kernel.macho" \
+            "$work/adt /data/local/tmp/pa1q.adt"; do
+    if ! grep -qxF "$pair" "$work/state/pushed_src" 2>/dev/null; then
+        echo "run-test: FAIL: push pairing missing: $pair" >&2
+        fail=1
+    fi
+done
+echo "run-test: pass: every push pairs its source with its destination"
+# Every peek insmods the pushed device copy: run_case exports MODULE as
+# the host fixture path, so an unprefixed fetch would insmod that path
+# on the phone and die there — the recorded words must all be the
+# device path.
+if [ ! -s "$work/state/insmods" ] ||
+   [ "$(grep -cvx '/data/local/tmp/pa1q_handoff.ko' "$work/state/insmods")" != 0 ]; then
+    echo "run-test: FAIL: a peek insmodded a non-device module path" >&2
+    fail=1
+else
+    echo "run-test: pass: every peek insmods the pushed device module"
+fi
 # The recorded jump line pins every argument the loader receives, not just
 # the presence of a --go substring: fb spelling, geometry, wdt, the board
 # fixture's cmdline and the --go terminator.
@@ -560,14 +619,66 @@ run_watch watch-ok ok ok "panic is on the panel" || fail=1
 run_watch watch-return return0 fail "the loader returned" || fail=1
 run_watch watch-42 exit42 fail "before the branch" || fail=1
 run_watch watch-jumpfail fail_jump fail "before the branch" || fail=1
+# A watch run never reads the baseline boot id: with the gate widened to
+# always, an empty boot_before would refuse a screen run that must jump.
+run_watch watch-emptyboot emptyboot ok "panic is on the panel" || fail=1
 
 # Device polling: each stage's refusal is fatal by name, and the boot-id
 # wait loops until the id actually changes (3rd poll here, WAIT=9).
 run_case getstate-fail painted yes fail "no device on adb" no no fail_getstate || fail=1
 run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empty_boot || fail=1
 run_case sunever painted yes fail "no root shell within" no no su_never || fail=1
+# The root-wait bound is >=: with WAIT=3 the loop polls twice after the
+# jump (root_wait 0, then 3) and refuses; a > bound polls a third time.
+if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 2 ]; then
+    echo "run-test: FAIL: the su_never case made $(cat "$work/state/su_after" 2>/dev/null) post-jump su polls (want 2)" >&2
+    fail=1
+else
+    echo "run-test: pass: root-wait bound refuses at exactly WAIT"
+fi
 run_case boot3 painted yes ok "run: done" no no boot_on3 "WAIT=9" || fail=1
+# waited advances 3 s per poll: the third poll lands at 9 s, and every
+# sleep the run asked for was 3 s (the fake sleep records them).
+if ! grep -qF "phone back after 9s" "$work/boot3.log"; then
+    echo "run-test: FAIL: boot3 did not report 'phone back after 9s'" >&2
+    fail=1
+elif [ "$(grep -cvx '3' "$work/state/sleeps" 2>/dev/null)" != 0 ] ||
+     [ "$(grep -c . "$work/state/sleeps" 2>/dev/null)" != 4 ]; then
+    echo "run-test: FAIL: boot3 sleeps were not four 3-second waits" >&2
+    fail=1
+else
+    echo "run-test: pass: waited advances 3 s per poll with 3 s sleeps"
+fi
 run_headless hboot3 valid ok "panic: xnu verifier" boot_on3 "WAIT=9" || fail=1
+# The reboot-wait bound is <: with WAIT=9 and the boot id never changing
+# in range, exactly three polls happen (at 3, 6, 9 s); a <= bound polls
+# a fourth time past the deadline.
+run_case bootlimit painted yes fail "did not reboot" no no boot_on5 "WAIT=9" || fail=1
+if [ "$(cat "$work/state/boot_polls" 2>/dev/null)" != 3 ]; then
+    echo "run-test: FAIL: the bootlimit case made $(cat "$work/state/boot_polls" 2>/dev/null) boot polls (want 3)" >&2
+    fail=1
+else
+    echo "run-test: pass: reboot-wait bound polls exactly up to WAIT"
+fi
+# The default WAIT is 150 s: fifty 3 s polls, named in the refusal.
+run_case waitdefault painted no fail "did not reboot within 150s" no no waitunset || fail=1
+if [ "$(grep -c . "$work/state/sleeps" 2>/dev/null)" != 50 ]; then
+    echo "run-test: FAIL: the default-WAIT case slept $(grep -c . "$work/state/sleeps" 2>/dev/null) times (want 50)" >&2
+    fail=1
+else
+    echo "run-test: pass: default WAIT is 150 s of 3 s polls"
+fi
+# A root shell appearing only at the WAIT boundary still refuses: the
+# bound is checked before the sleep that would reach it, so two failed
+# polls with WAIT=3 end the run (su_after stays 2; see sunever above).
+run_case rootlag2 painted yes fail "no root shell within 3s" no no su_lag2 || fail=1
+if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 2 ]; then
+    echo "run-test: FAIL: the rootlag2 case made $(cat "$work/state/su_after" 2>/dev/null) post-jump su polls (want 2)" >&2
+    fail=1
+fi
+# A painted run never insmods for discovery: with no ramoops line on
+# offer it still jumps (the discovery gate is headless-only).
+run_case paintednoram painted yes ok "run: done" no no noramoops || fail=1
 
 # A root shell that is absent before the jump stops the run at the
 # pre-jump check, by name, and nothing is jumped.
@@ -580,6 +691,9 @@ else
 fi
 # Leading-zero WAIT is decimal-stripped before the reboot-wait loop.
 run_case waitlead painted yes ok "run: done" no no "" "WAIT=03" || fail=1
+# WAIT=08 is decimal 8, not an octal error: without the strip the loop
+# test errors on 08, no poll runs, and the refusal names 08s.
+run_case waitdec painted no fail "did not reboot within 8s" no no "" "WAIT=08" || fail=1
 # Headless ignores geometry depth (no frame), FB_VA (no readback guard),
 # and an unnamed FB (ramoops is the channel): each exemption by name.
 run_headless hdepth valid ok "panic: xnu verifier" "" "DEPTH=16" || fail=1
@@ -1112,7 +1226,125 @@ else
     echo "run-test: pass: post-jump discovered fetch line printed exactly once"
 fi
 expect_plan barepanic 2 "PANIC_SIZE must be decimal or 0x hex" CMDLINE=-v PANIC_SIZE=abcdef -- --plan
-expect_plan bigpanic 2 "PANIC_SIZE is too large" CMDLINE=-v PANIC_SIZE=1000000000000000000 -- --plan
+expect_plan bigpanic 2 "too large for a 64-bit address" CMDLINE=-v PANIC_SIZE=1000000000000000000 -- --plan
+
+# Zero names no byte: PANIC, PANIC_SIZE and FB refuse it in the
+# validators instead of reaching fetch.sh's ADDRESS 0 refusal after
+# the push.
+expect_plan panic0 2 "PANIC must not be zero" CMDLINE=-v PANIC=0x0 -- --plan
+expect_plan psz0 2 "PANIC_SIZE must not be zero" CMDLINE=-v PANIC_SIZE=0 -- --plan
+expect_plan fb0 2 "fb must not be zero" CMDLINE=-v FB=0x0000 -- --plan
+# More than 16 significant hex digits cannot fit in 64 bits: the
+# loader's strtoul would wrap a 17-digit FB onto the default slice.
+expect_plan bigdigit 2 "too large for a 64-bit address" CMDLINE=-v FB=0x11111111111111111 -- --plan
+expect_plan fbalias 2 "too large for a 64-bit address" CMDLINE=-v FB=0x100000000a1500000 -- --screen --plan
+
+# Geometry maxima are inclusive: exactly 16384 wide, exactly 65536
+# pitch and a frame of exactly the 256 MiB cap all plan; a frame under
+# the 32768-byte baseline head refuses by name.
+expect_plan wmaxok 0 "--fb-width 16384" CMDLINE=-v W=16384 H=16 FB_ROW=65536 -- --plan
+expect_plan rowmaxok 0 "--fb-row 65536" CMDLINE=-v W=64 H=16 FB_ROW=65536 -- --plan
+expect_plan frameexact 0 "--fb-width 4096" CMDLINE=-v W=4096 H=16384 FB_ROW=16384 -- --plan
+expect_plan subbase 2 "32768-byte baseline" CMDLINE=-v W=100 H=100 FB_ROW=200 -- --plan
+
+# A PANIC_SIZE exactly the tree pram size is accepted for discovery
+# (the refusal is strictly smaller).
+expect_plan discovereq 0 "<ramoops-pa> 0x80000" CMDLINE=-v PANIC= PANIC_SIZE=0x80000 ADT=$work/adt.fixture -- --headless --plan
+
+# Every KLN word and address form the regex names: font, random, a
+# decimal address and uppercase hex each ride into the jump line.
+KLN='--kln-font 0x10' expect_plan klnfont 0 "--kln-font 0x10" CMDLINE=-v -- --plan
+KLN='--kln-random 4096' expect_plan klndec 0 "--kln-random 4096" CMDLINE=-v -- --plan
+KLN='--kln-clean 0xABCD' expect_plan klnupper 0 "--kln-clean 0xABCD" CMDLINE=-v -- --plan
+unset KLN
+
+# CMDLINE length is the loader's 1023-byte cap: 1023 plans, 1024
+# refuses before the push, and a blank CMDLINE refuses by name.
+export CMDLINE=$(printf 'a%.0s' $(seq 1023))
+expect_plan cmlexact 0 "--go" -- --plan
+export CMDLINE=$(printf 'a%.0s' $(seq 1024))
+expect_plan cmlover 2 "longer than 1023 bytes" -- --plan
+export CMDLINE=' '
+expect_plan cmdblank 2 "CMDLINE must not be blank" -- --plan
+unset CMDLINE
+
+# Each named-missing staged input refuses in plan mode by name.
+expect_plan modmissing 1 "run: missing $work/nope-module" CMDLINE=-v MODULE=$work/nope-module -- --plan
+expect_plan kernmissing 1 "run: missing $work/nope-kernel" CMDLINE=-v KERNEL=$work/nope-kernel -- --plan
+expect_plan adtmissing 1 "run: missing $work/nope-adt" CMDLINE=-v ADT=$work/nope-adt -- --plan
+
+# The plan names the adb run.sh would drive: a custom ADB appears in
+# push and shell lines instead of a literal adb a replay would miss.
+expect_plan planadb 0 "/custom/adb push $work/loader /data/local/tmp/pa1qgo" CMDLINE=-v ADB=/custom/adb -- --plan
+if ! grep -qF "/custom/adb shell su -c" "$work/planadb.log"; then
+    echo "run-test: FAIL: the plan's shell line did not name the custom adb" >&2
+    fail=1
+fi
+if grep -qxF "adb push $work/loader /data/local/tmp/pa1qgo" "$work/planadb.log"; then
+    echo "run-test: FAIL: the plan printed a literal adb line under ADB=/custom/adb" >&2
+    fail=1
+fi
+
+# KICK=0 leaves --kick out of the jump (the gate is exactly "1").
+expect_plan kick0 0 "--go" CMDLINE=-v KICK=0 -- --plan
+if grep -qF -- "--kick" "$work/kick0.log"; then
+    echo "run-test: FAIL: KICK=0 added --kick to the jump" >&2
+    fail=1
+else
+    echo "run-test: pass: KICK=0 plans without --kick"
+fi
+
+# The DT gate guards plans too: a headless plan over a kernel without
+# the string refuses, a painted one proceeds (its record is the panel).
+printf 'embedded-panic-log' >"$work/kernel-partial"
+printf 'no dt string here' >"$work/kernel-nodt"
+expect_plan dtpartial 1 "has no DT panic region" CMDLINE=-v KERNEL=$work/kernel-partial -- --headless --plan
+expect_plan paintednodt 0 "--go" CMDLINE=-v KERNEL=$work/kernel-nodt -- --plan
+
+# --plan touches neither baseline: planted .before files survive a plan
+# intact (the EXIT-trap cleanup is plan-exempt).
+mkdir -p "$work/run"
+printf 'keep-screen' >"$work/run/screen.before"
+printf 'keep-panic' >"$work/run/panic.before"
+expect_plan plankeep 0 "--go" CMDLINE=-v -- --plan
+if [ "$(cat "$work/run/screen.before" 2>/dev/null)" != keep-screen ] ||
+   [ "$(cat "$work/run/panic.before" 2>/dev/null)" != keep-panic ]; then
+    echo "run-test: FAIL: --plan deleted or changed a planted baseline" >&2
+    fail=1
+else
+    echo "run-test: pass: --plan leaves both baselines untouched"
+fi
+
+# A caller-named ADT is theirs: a stale sentinel tree survives a plan
+# byte-identical (generation never touches a named ADT).
+printf 'sentinel-adt' >"$work/adt-sentinel"
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt-sentinel" \
+    MODULE="$work/module" OUT="$work/run" \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 CMDLINE=-v \
+    "$here/run.sh" --plan >"$work/adtsentinel.log" 2>&1 || true
+if [ "$(cat "$work/adt-sentinel")" != sentinel-adt ]; then
+    echo "run-test: FAIL: a named ADT was regenerated over by a plan run" >&2
+    fail=1
+else
+    echo "run-test: pass: a named ADT survives a plan byte-identical"
+fi
+
+# BootProgress limits are exclusive: geometry exactly at the lower
+# bounds (W=18, H=294) and exactly at the upper bounds (W=8192,
+# FB_ROW=32768, frame = 64 MiB) plans without the warning.
+expect_plan bpmin 0 "--go" CMDLINE=-v FB=0xa1600000 W=18 H=294 FB_ROW=72 -- --screen --plan
+if grep -qF "BootProgress limits" "$work/bpmin.log"; then
+    echo "run-test: FAIL: W=18 H=294 warned about BootProgress limits" >&2
+    fail=1
+fi
+expect_plan bpmax 0 "--go" CMDLINE=-v W=8192 H=2048 FB_ROW=32768 -- --plan
+if grep -qF "BootProgress limits" "$work/bpmax.log"; then
+    echo "run-test: FAIL: W=8192 FB_ROW=32768 frame=64MiB warned about BootProgress limits" >&2
+    fail=1
+else
+    echo "run-test: pass: BootProgress edges plan without the warning"
+fi
 
 # Board package success branch (hermetic fixture) and its cannot-read
 # refusal for a malformed array.
@@ -1124,8 +1356,8 @@ expect_plan boardbad 1 "cannot read kernel_args" CMDLINE= PA1Q_DEVICE=$work/badd
 # Both fetch lines of a headless plan print exactly once each (a grep for
 # the size alone is satisfied by either line).
 expect_plan fetchlines 0 "" CMDLINE=-v -- --headless --plan
-if [ "$(grep -cF "$here/fetch.sh 0xa1b80000 0x80000 $work/run/panic.before" "$work/fetchlines.log")" != 1 ] ||
-   [ "$(grep -cF "$here/fetch.sh 0xa1b80000 0x80000 $work/run/panic.bin" "$work/fetchlines.log")" != 1 ]; then
+if [ "$(grep -cF "MODULE=/data/local/tmp/pa1q_handoff.ko $here/fetch.sh 0xa1b80000 0x80000 $work/run/panic.before" "$work/fetchlines.log")" != 1 ] ||
+   [ "$(grep -cF "MODULE=/data/local/tmp/pa1q_handoff.ko $here/fetch.sh 0xa1b80000 0x80000 $work/run/panic.bin" "$work/fetchlines.log")" != 1 ]; then
     echo "run-test: FAIL: a headless plan fetch line is missing or duplicated" >&2
     fail=1
 else
@@ -1140,7 +1372,9 @@ for pline in "adb push $work/loader /data/local/tmp/pa1qgo" \
              "adb push $work/module /data/local/tmp/pa1q_handoff.ko" \
              "adb push $work/kernel /data/local/tmp/pa1q-kernel.macho" \
              "adb push $work/adt /data/local/tmp/pa1q.adt" \
-             "$here/fetch.sh 0xa1500000 32768 $work/run/screen.before" \
+             "MODULE=/data/local/tmp/pa1q_handoff.ko $here/fetch.sh 0xa1500000 32768 $work/run/screen.before" \
+             "MODULE=/data/local/tmp/pa1q_handoff.ko $here/fetch.sh 0xa1500000 6397440 $work/run/screen.bin" \
+             "dd if=$work/run/screen.bin bs=32768 count=1 | cmp - $work/run/screen.before" \
              "# the frame must also differ from the stub's bar (56 34 12 ff)" \
              "magick -size 1088x1470 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png"; do
     if [ "$(grep -cF -- "$pline" "$work/plangolden.log")" != 1 ]; then
@@ -1156,7 +1390,7 @@ else
     echo "run-test: pass: headless plan panic-log line printed exactly once"
 fi
 if [ "$(grep -cF "insmod /data/local/tmp/pa1q_handoff.ko; dmesg" "$work/discovergrow.log")" != 1 ] ||
-   [ "$(grep -cF "$here/fetch.sh <ramoops-pa> 0x80000 $work/run/panic.before" "$work/discovergrow.log")" != 1 ]; then
+   [ "$(grep -cF "MODULE=/data/local/tmp/pa1q_handoff.ko $here/fetch.sh <ramoops-pa> 0x80000 $work/run/panic.before" "$work/discovergrow.log")" != 1 ]; then
     echo "run-test: FAIL: discovery plan insmod/baseline lines missing or duplicated" >&2
     fail=1
 else
@@ -1391,6 +1625,22 @@ if [ "$adt_rc" -ne 0 ] || [ ! -f "$adt_file" ] || ! grep -qF "generated" "$work/
     fail=1
 else
     echo "run-test: pass: missing default ADT regenerated"
+fi
+# The regenerated tree carries the generator's fixed sizes: pram at the
+# panic placeholder with the 0x80000 log size, and the 256 MiB window.
+cc=${CC:-cc}
+"$cc" -std=c11 -O2 -I"$here/../adt" -I"$here/../window" \
+    -o "$here/../adt/out/adt-check" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" "$here/../adt/check.c" \
+    "$here/../window/pa1q_window.c" ||
+    { echo "run-test: FAIL: cannot build adt-check for the generated-ADT pins" >&2; fail=1; }
+genreg=$("$here/../adt/out/adt-check" --reg "$adt_file" /device-tree/pram 2>/dev/null || echo FAIL)
+genmem=$("$here/../adt/out/adt-check" --prop "$adt_file" /device-tree/chosen darwinboot-memory-size 2>/dev/null || echo FAIL)
+if [ "${genreg#* }" != "0x80000" ] || [ "$genmem" != "0x10000000" ]; then
+    echo "run-test: FAIL: generated ADT pram '$genreg' memory '$genmem' (want size 0x80000, memory 0x10000000)" >&2
+    fail=1
+else
+    echo "run-test: pass: generated ADT carries the panic-log and window sizes"
 fi
 for src in "$here/run.sh" "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" \
            "$here/../adt/gen.c" "$here"/../adt/*.h \

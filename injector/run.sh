@@ -84,7 +84,11 @@ out=${OUT:-$here/out/phone}
 # unknown argument): a refusal must not leave the old evidence — or a
 # leftover baseline — readable as this run's. --plan touches neither.
 mkdir -p "$out"
-cleanup() { rm -f "$out/panic.before" "$out/screen.before"; }
+cleanup() {
+    # A plan touches neither baseline (see the comment above): the EXIT
+    # trap must not delete what the plan run never consumed.
+    [ "${is_plan:-}" = 1 ] || rm -f "$out/panic.before" "$out/screen.before"
+}
 trap cleanup EXIT
 is_plan=0
 for _arg in "$@"; do
@@ -279,6 +283,18 @@ address() {
     case "$hex" in
     ''|*[!0-9a-fA-F]*) echo "run: $1 must be a hex address: $2" >&2; exit 2 ;;
     esac
+    # Significant digits decide: leading zeros are spelling, not size.
+    # More than 16 cannot fit in 64 bits — fetch.sh bounds the same way
+    # and the loader's strtoul would wrap silently, aliasing a long FB
+    # onto the default slice. Zero names no byte: fetch.sh refuses
+    # ADDRESS 0, so refuse it here instead of failing after the push.
+    while [ "${#hex}" -gt 1 ]; do
+        case $hex in 0*) hex=${hex#0} ;; *) break ;; esac
+    done
+    [ "${#hex}" -le 16 ] ||
+        { echo "run: $1 is too large for a 64-bit address: $2" >&2; exit 2; }
+    [ "$hex" != 0 ] ||
+        { echo "run: $1 must not be zero: $2" >&2; exit 2; }
 }
 address fb "$fb"
 # The loader reads --fb with strtoul base 0, where bare a1500000 stops at
@@ -373,6 +389,18 @@ esac
 # would ride through quoting into one boot-args token no consumer matches.
 if printf '%s' "$cmdline" | grep -aq "$(printf '[\v\f\r]')"; then
     echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2
+fi
+# The loader's parameter string holds at most 1023 bytes (params.h,
+# PA1Q_CMDLINE_BYTES): a longer CMDLINE plans fine here and refuses only
+# on the phone, after the push. The board path is already capped by
+# kernel-args.sh; a caller CMDLINE is not.
+[ "${#cmdline}" -le 1023 ] ||
+    { echo "run: CMDLINE is longer than 1023 bytes: ${#cmdline}" >&2; exit 2; }
+# A blank CMDLINE reaches the jump as an empty quoted token: no boot
+# args at all, which neither the board package nor a deliberate -v asks
+# for by spelling it with spaces.
+if [ -z "$(printf '%s' "$cmdline" | tr -d ' ')" ]; then
+    echo "run: CMDLINE must not be blank" >&2; exit 2
 fi
 if [ -n "${KLN:-}" ]; then
     # grep checks one line at a time: a KLN whose first line matches but
@@ -545,12 +573,15 @@ fi
 jump="$device/pa1qgo --image $device/pa1q-kernel.macho --adt $device/pa1q.adt \
 ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"$cmdline\" --go"
 
-fetch_panic() { "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
-fetch_screen() { "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
+# fetch.sh insmods $MODULE on the phone, so it must name the pushed
+# device copy — never the caller's ambient MODULE, which here is the
+# host path this script stages from.
+fetch_panic() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
+fetch_screen() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
 # A painted run has no log, so its proof is the frame: one chunk before the
 # jump must differ afterwards. The stub writes its bar over the first 1/16, so
 # a frame that still starts with it means the stub ran and XNU never painted.
-fetch_screen_head() { "$here/fetch.sh" "$fb" 32768 "$out/screen.before"; }
+fetch_screen_head() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$fb" 32768 "$out/screen.before"; }
 screen_unchanged() {
     dd if="$out/screen.bin" bs=32768 count=1 2>/dev/null | cmp -s - "$out/screen.before"
 }
@@ -563,37 +594,48 @@ screen_is_stub_bar() {
 for file in "$loader" "$module" "$kernel" "$adt"; do
     [ -f "$file" ] || { echo "run: missing $file" >&2; exit 1; }
 done
+
+# A headless run's only record is the embedded panic log, and XNU writes it
+# only when the DT panic region path is compiled in (check_for_panic_log's
+# "embedded-panic-log-size" lookup; pa1q_defconfig sets
+# CONFIG_XNU_DT_PANIC_REGION=y for exactly this). Without the string the
+# jump would panic into a mailbox nothing fills. Refuse here, before the
+# plan prints a run that cannot happen and before anything is pushed.
+if [ "$headless" = 1 ]; then
+    grep -a -q 'embedded-panic-log-size' "$kernel" ||
+        { echo "run: $kernel has no DT panic region (embedded-panic-log-size); rebuild it with CONFIG_XNU_DT_PANIC_REGION=y" >&2; exit 1; }
+fi
 mkdir -p "$out"
 
-if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
-    echo "adb push $module $device/pa1q_handoff.ko"
-    echo "adb push $kernel $device/pa1q-kernel.macho"
-    echo "adb push $adt $device/pa1q.adt"
+if [ "$plan" = 1 ]; then    echo "$adb push $loader $device/pa1qgo"
+    echo "$adb push $module $device/pa1q_handoff.ko"
+    echo "$adb push $kernel $device/pa1q-kernel.macho"
+    echo "$adb push $adt $device/pa1q.adt"
     if [ "$watch" = 1 ]; then
-        echo "adb shell $su -c '$jump'"
+        echo "$adb shell $su -c '$jump'"
         echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
         exit 0
     fi
     if [ "$headless" = 1 ]; then
         if [ "$panic_discover" = 1 ]; then
-            echo "adb shell $su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'  # read the 'pa1q: ramoops <pa>+<bytes>' line"
-            echo "$here/fetch.sh <ramoops-pa> $panic_size $out/panic.before"
+            echo "$adb shell $su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'  # read the 'pa1q: ramoops <pa>+<bytes>' line"
+            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh <ramoops-pa> $panic_size $out/panic.before"
         else
-            echo "$here/fetch.sh $panic $panic_size $out/panic.before"
+            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $panic $panic_size $out/panic.before"
         fi
     else
-        echo "$here/fetch.sh $fb 32768 $out/screen.before"
+        echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $fb 32768 $out/screen.before"
     fi
-    echo "adb shell $su -c '$jump'"
+    echo "$adb shell $su -c '$jump'"
     if [ "$headless" = 1 ]; then
         if [ "$panic_discover" = 1 ]; then
-            echo "$here/fetch.sh <ramoops-pa> $panic_size $out/panic.bin"
+            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh <ramoops-pa> $panic_size $out/panic.bin"
         else
-            echo "$here/fetch.sh $panic $panic_size $out/panic.bin"
+            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $panic $panic_size $out/panic.bin"
         fi
         echo "$here/panic-log.sh $out/panic.bin"
     else
-        echo "$here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
+        echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
         echo "dd if=$out/screen.bin bs=32768 count=1 | cmp - $out/screen.before"
         echo "# the frame must also differ from the stub's bar (56 34 12 ff)"
         if [ "$fb_row" -eq $((width * 4)) ]; then
@@ -605,15 +647,6 @@ if [ "$plan" = 1 ]; then    echo "adb push $loader $device/pa1qgo"
     exit 0
 fi
 
-# A headless run's only record is the embedded panic log, and XNU writes it
-# only when the DT panic region path is compiled in (check_for_panic_log's
-# "embedded-panic-log-size" lookup; pa1q_defconfig sets
-# CONFIG_XNU_DT_PANIC_REGION=y for exactly this). Without the string the
-# jump would panic into a mailbox nothing fills. Refuse before pushing.
-if [ "$headless" = 1 ]; then
-    grep -a -q 'embedded-panic-log-size' "$kernel" ||
-        { echo "run: $kernel has no DT panic region (embedded-panic-log-size); rebuild it with CONFIG_XNU_DT_PANIC_REGION=y" >&2; exit 1; }
-fi
 mkdir -p "$out"
 
 "$adb" get-state >/dev/null 2>&1 ||
@@ -663,7 +696,7 @@ if [ "$watch" = 0 ]; then
         { echo "run: cannot read the phone's boot id" >&2; exit 1; }
     # Only the headless channel uses the region, so only it needs a baseline.
     if [ "$headless" = 1 ]; then
-        "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
+        MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.before" ||
             { echo "run: cannot read the panic region before the jump" >&2; exit 1; }
     else
         fetch_screen_head ||
