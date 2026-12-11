@@ -199,6 +199,12 @@ int main(void)
                   "a whitespace cmdline is not quoted whole", params);
         }
     }
+    /* A whitespace-only cmdline is quoted whole like any other spaced
+     * value: only the truly empty string refuses (next block). */
+    p.cmdline = "   ";
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " cmdline=\"   \" ") != NULL,
+          "a whitespace-only cmdline is not quoted whole", params);
     /* NULL must refuse, not crash in strlen; empty would emit "cmdline= "
      * and the kernel would take it as the whole boot-args. */
     p.cmdline = NULL;

@@ -108,6 +108,46 @@ grep -Eq 'add[[:space:]]+x8, x8, x10' "$out/stub.dis" ||
     pin_fail "the pa1q_clean advance add is missing in the stub blob"
 grep -Eq 'cmp[[:space:]]+x8, x9' "$out/stub.dis" ||
     pin_fail "the pa1q_clean end compare is missing in the stub blob"
+# Each clean call site loads its own range base into x8 (bar: x4, the
+# framebuffer; window: x2) and returns to its own continuation: a
+# swapped source or a return target landing past the second clean
+# cleans the wrong range to PoC while the range adds above still pass.
+grep -Eq 'mov[[:space:]]+x8, x4' "$out/stub.dis" ||
+    pin_fail "the bar clean base load (mov x8, x4) is missing in the stub blob"
+grep -Eq 'mov[[:space:]]+x8, x2' "$out/stub.dis" ||
+    pin_fail "the window clean base load (mov x8, x2) is missing in the stub blob"
+grep -Eq 'adr[[:space:]]+x30, 3c <' "$out/stub.dis" ||
+    pin_fail "the bar clean return (adr x30 to the window clean) is missing"
+grep -Eq 'adr[[:space:]]+x30, 50 <' "$out/stub.dis" ||
+    pin_fail "the window clean return (adr x30 past both cleans) is missing"
+grep -Eq 'cbz[[:space:]]+x4, 3c <' "$out/stub.dis" ||
+    pin_fail "the no-framebuffer skip (cbz x4 to the window clean) is missing"
+grep -Eq 'cbz[[:space:]]+x3, 50 <' "$out/stub.dis" ||
+    pin_fail "the already-clean skip (cbz x3 past the window clean) is missing"
+# The clean loop must iterate while the cursor is below the end
+# (b.cc/b.lo), not exit after the first line.
+grep -Eq 'b\.cc[[:space:]]+98 <' "$out/stub.dis" ||
+    pin_fail "the pa1q_clean loop branch (b.cc) is missing in the stub blob"
+# The SCTLR value is the kexec INIT_SCTLR_EL1_MMU_OFF constant, both
+# halves; and DminLine comes from CTR_EL0 bits 19:16 (IminLine is 3:0).
+grep -Eq 'mov[[:space:]]+x9, #0x800' "$out/stub.dis" ||
+    pin_fail "the SCTLR low half (movz #0x800) is missing in the stub blob"
+grep -Eq 'movk[[:space:]]+x9, #0x3050, lsl #16' "$out/stub.dis" ||
+    pin_fail "the SCTLR high half (movk #0x3050) is missing in the stub blob"
+grep -Eq 'ubfx[[:space:]]+x10, x10, #16, #4' "$out/stub.dis" ||
+    pin_fail "the DminLine extraction (ubfx #16, #4) is missing in the stub blob"
+# The production bar colour (injector/build.sh) is what run.sh's
+# stub-bar check reads back: both halves must disassemble as written.
+# The default-colour blob above cannot see a mask slip (0xffff vs 0xff
+# coincide at 0xFF0000FF), so compile the production colour separately.
+"$cc" $flags -DPA1Q_BAR_COLOR=0xFF123456 -o "$out/entry-colour.o" "$here/stub/entry.S" ||
+    pin_fail "the production-colour entry.o does not compile"
+"$objdump" -d "$out/entry-colour.o" > "$out/stub-colour.dis" ||
+    pin_fail "cannot disassemble the production-colour entry.o"
+grep -Eq 'mov[[:space:]]+w10, #0x3456' "$out/stub-colour.dis" ||
+    pin_fail "the production bar colour low half (#0x3456) is missing"
+grep -Eq 'movk[[:space:]]+w10, #0xff12, lsl #16' "$out/stub-colour.dis" ||
+    pin_fail "the production bar colour high half (#0xff12) is missing"
 order=$(awk '/<pa1q_handoff>:/ { inh = 1 } /<pa1q_clean>:/ { inh = 0 }
     inh && /ic[[:space:]]+iallu/ { ic = NR }
     inh && /msr[[:space:]]+sctlr_el1/ { msr = NR }
