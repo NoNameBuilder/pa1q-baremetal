@@ -601,6 +601,27 @@ expect_rc 1 "SYMVERS is a directory"
 expect_err "build.sh: SYMVERS $kdir is missing or empty" "SYMVERS directory guard"
 note "a directory as SYMVERS refuses by name"
 
+# injector/Makefile never runs here (make is faked above and no
+# kernel tree is present), so a changed object list, a dropped
+# -std=gnu11, a renamed CFLAGS_<obj> or a lost header dependency
+# would only surface as a stale or broken module on the phone.
+# Pin its exact lines: both obj-m entries, the flag and frame-size
+# lines, the full handoff object list, and every dep edge.
+for _line in \
+    'obj-m := pa1q_el1.o' \
+    'obj-m += pa1q_handoff.o' \
+    'ccflags-y += -std=gnu11' \
+    'pa1q_handoff-y := handoff.o window_kernel.o video_kernel.o screen_kernel.o dpu_kick.o enter.o' \
+    'CFLAGS_window_kernel.o := -Wframe-larger-than=4096' \
+    '$(obj)/window_kernel.o: $(src)/../window/pa1q_window.c $(src)/../window/pa1q_window.h' \
+    '$(obj)/handoff.o: $(src)/stub_img.h $(src)/compat.h $(src)/dpu_kick.h $(src)/../window/pa1q_video.h $(src)/../window/pa1q_screen.h $(src)/../window/pa1q_window.h' \
+    '$(obj)/dpu_kick.o: $(src)/dpu_kick.h'
+do
+    grep -qxF -- "$_line" "$here/Makefile" ||
+        bad "Makefile lost its exact line: $_line"
+done
+note "Makefile object, flags and dependency lines pinned"
+
 if [ "$fail" = 0 ]; then
     echo "build: pass"
 else

@@ -259,6 +259,18 @@ do
         pin_fail "$_name drifted in handoff.inc (want $_val)"
 done
 
+# The blob linker script's two ASSERTs are the only guard that the
+# module jumps to pa1q_handoff at blob offset 0 and that the section
+# is non-empty; deleting one still links and extracts the same blob
+# here, so pin both lines exactly.
+for _line in \
+    'ASSERT(pa1q_handoff == 0, "pa1q_handoff is not at stub blob offset 0")' \
+    'ASSERT(SIZEOF(.stub) > 0, "the stub section is empty")'
+do
+    grep -qxF -- "$_line" "$here/stub/blob.ld" ||
+        pin_fail "blob.ld lost its exact line: $_line"
+done
+
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.
 run_case() { # NAME, extra cppflags
