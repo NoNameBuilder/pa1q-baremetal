@@ -1349,6 +1349,36 @@ static int soc_build_fails(struct pa1q_adt_soc *soc, uint32_t cpu_count) {
     return pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0;
 }
 
+// Round-6: the duplicate scan advances by each property's stored
+// length read back through read_u32: a property past 64 KiB (byte 2
+// of the length set) and one past 16 MiB (byte 3 set) still scan to
+// the repeated name and refuse, poisoning the tree.
+static void check_huge_duplicate(uint32_t value_length) {
+    uint8_t *huge_buffer = malloc((size_t)value_length + 8192);
+    uint8_t *huge_value = malloc(value_length);
+    struct adt_builder huge_builder;
+
+    CHECK(huge_buffer != NULL && huge_value != NULL, "huge duplicate buffers");
+    if (huge_buffer == NULL || huge_value == NULL) {
+        free(huge_buffer);
+        free(huge_value);
+        return;
+    }
+    memset(huge_value, 0x5a, value_length);
+    adt_init(&huge_builder, huge_buffer, (size_t)value_length + 8192);
+    CHECK(adt_begin(&huge_builder, "r") == 0, "open a node for the huge scan");
+    CHECK(adt_prop(&huge_builder, "big", huge_value, value_length) == 0,
+          "a huge property");
+    CHECK(adt_prop(&huge_builder, "x", "v", 1) == 0,
+          "a property after the huge one");
+    CHECK(adt_prop(&huge_builder, "x", "w", 1) == -1,
+          "a duplicate after a huge property is refused");
+    CHECK(adt_end(&huge_builder) == -1, "a huge duplicate poisons the end");
+    CHECK(adt_size(&huge_builder) == 0, "a huge duplicate reports no size");
+    free(huge_buffer);
+    free(huge_value);
+}
+
 static void check_rejections(void) {
     uint8_t buffer[65536];
     uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
@@ -1805,6 +1835,8 @@ static void check_rejections(void) {
         CHECK(adt_prop(&builder, "x", "w", 1) != 0,
               "a duplicate after a 300-byte property is refused");
     }
+    check_huge_duplicate(70000);
+    check_huge_duplicate(16777216u);
 
     // A 32-byte property name fills name[32] without its NUL: refused like
     // a 32-byte node name, while 31 bytes (plus the NUL) still fit.
@@ -1834,6 +1866,18 @@ static void check_rejections(void) {
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_string(&builder, "x", NULL) != 0, "a NULL string value is refused");
+
+    // text_length counts bytes, not signed chars: a UTF-8 string (0xc3
+    // 0xa9, both negative as signed char) still measures 2, so the
+    // property carries 3 bytes ending in the NUL.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_string(&builder, "x", "\xc3\xa9") == 0, "a non-ASCII string value");
+    CHECK(adt_end(&builder) == 0, "close the node");
+    // The "name" property (36 + align4(12)) precedes "x" at offset 56.
+    CHECK(rd32(buffer + 56 + 32) == 3, "a non-ASCII string measures its bytes");
+    CHECK(memcmp(buffer + 56 + 36, "\xc3\xa9\0", 3) == 0,
+          "the string bytes and NUL land intact");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, NULL) != 0, "a NULL node name is refused");
