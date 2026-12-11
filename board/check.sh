@@ -105,21 +105,32 @@ need 'spi-max-frequency = <0x989680>;' 1 "touch spi frequency"
 # Count-greps cannot see which node a fact belongs to: swapping the
 # vdd/vci voltage pairs, or moving one timing width onto the parent
 # panel node, keeps every count above. Walk the decompiled tree by
-# brace depth instead: each block carrying a panel width must also
-# carry its own height/rate/DSC facts, and each block carrying a
-# supply name must carry that rail's own min/max pair.
+# brace depth instead, anchored to the container nodes: only direct
+# children of qcom,mdss-dsi-display-timings count as timing blocks
+# (each must carry width plus its own height/rate/DSC facts), and
+# only direct children of dsi_panel_pwr_supply count as supply
+# entries (each must carry its rail's own name/min/max pair). An
+# unanchored walk counted a complete block anywhere in the tree, so
+# facts moved onto the panel parent, into a timing child, or an
+# entry moved to the root all passed.
 assoc=$(awk '
     function clear(dd) {
         w[dd] = h[dd] = f[dd] = sw[dd] = sh[dd] = lm[dd] = en[dd] = 0
-        sn[dd] = ""; smn[dd] = ""; smx[dd] = ""
+        sn[dd] = ""; smn[dd] = ""; smx[dd] = ""; nm[dd] = ""
+    }
+    function nodename(line,  parts, n) {
+        sub(/[ \t]*\{[ \t]*$/, "", line)
+        sub(/^[ \t]+/, "", line)
+        n = split(line, parts, /[ \t]+/)
+        return parts[n]
     }
     function closeblk(  ok) {
-        if (w[d]) {
+        if (nm[d - 1] == "qcom,mdss-dsi-display-timings" && w[d]) {
             tnb++
             ok = h[d] && f[d] && sw[d] && sh[d] && lm[d] && en[d]
             if (!ok) tbad++
         }
-        if (sn[d] != "") {
+        if (nm[d - 1] == "dsi_panel_pwr_supply" && sn[d] != "") {
             snb++
             if (sn[d] == "\"vddio\"" || sn[d] == "\"tvdd\"")
                 ok = (smn[d] == "<0x1b7740>" && smx[d] == "<0x1b7740>")
@@ -134,7 +145,7 @@ assoc=$(awk '
     }
     BEGIN { d = 0; tnb = 0; tbad = 0; snb = 0; sbad = 0 }
     {
-        if ($0 ~ /\{[ \t]*$/) { d++; clear(d); next }
+        if ($0 ~ /\{[ \t]*$/) { d++; clear(d); nm[d] = nodename($0); next }
         if ($0 ~ /\};[ \t]*$/) { if (d > 0) closeblk(); next }
         if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) w[d] = 1
         if (index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) h[d] = 1

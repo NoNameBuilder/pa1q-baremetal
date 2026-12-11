@@ -717,5 +717,278 @@ if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/reuse2.log" ||
     fail=1
 fi
 
+# --- Round-3 pins: the walk must stay anchored to its containers.
+# A complete block anywhere in the tree must not count: facts moved
+# onto the panel parent (O1), into a child of a timing node (O2), or
+# a supply entry moved to the root (O3) all kept every count and
+# passed the depth-anonymous walk.
+scratch_refuse() { # NAME, refusal substring
+    rc=0
+    OUT="$work/$1-out" "$work/$1-src/check.sh" >"$work/$1.log" 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -qF "$2" "$work/$1.log" ||
+        grep -qF "board: pass" "$work/$1.log"; then
+        echo "board-check-test: FAIL: $1 gave rc $rc without '$2'" >&2
+        sed -n '1,12p' "$work/$1.log" >&2
+        fail=1
+    fi
+}
+
+# O1: the seven walker facts of fhd120hs moved onto the panel
+# parent (only those: the block's other properties already exist
+# on the parent and would duplicate).
+mk_scratch fhdmove
+awk -v out="$work/fhdprops.txt" 'BEGIN { inb = 0 }
+    function fact(s) {
+        return index(s, "qcom,mdss-dsi-panel-width = <0x438>;") ||
+               index(s, "qcom,mdss-dsi-panel-height = <0x924>;") ||
+               index(s, "qcom,mdss-dsi-panel-framerate = <") ||
+               index(s, "qcom,mdss-dsc-slice-width = <0x21c>;") ||
+               index(s, "qcom,mdss-dsc-slice-height = <0x3c>;") ||
+               index(s, "qcom,lm-split = <0x21c 0x21c>;") ||
+               index(s, "qcom,mdss-dsc-encoders = <0x02>;") }
+    { if (!inb && index($0, "fhd120hs {")) { inb = 1; next }
+      if (inb == 1 && $0 ~ /\};[ \t]*$/) { inb = 2; next }
+      if (inb == 1 && fact($0)) print > out }' "$work/fhdmove-src/pa1q-overlay.dts"
+awk -v props="$work/fhdprops.txt" 'BEGIN { inb = 0; ins = 0; n = 0
+        while ((getline l < props) > 0) lines[++n] = l
+        close(props) }
+    function fact(s) {
+        return index(s, "qcom,mdss-dsi-panel-width = <0x438>;") ||
+               index(s, "qcom,mdss-dsi-panel-height = <0x924>;") ||
+               index(s, "qcom,mdss-dsi-panel-framerate = <") ||
+               index(s, "qcom,mdss-dsc-slice-width = <0x21c>;") ||
+               index(s, "qcom,mdss-dsc-slice-height = <0x3c>;") ||
+               index(s, "qcom,lm-split = <0x21c 0x21c>;") ||
+               index(s, "qcom,mdss-dsc-encoders = <0x02>;") }
+    { if (!inb && index($0, "fhd120hs {")) inb = 1
+      else if (inb == 1 && $0 ~ /\};[ \t]*$/) inb = 2
+      if (inb == 1 && fact($0)) next
+      print
+      if (!ins && index($0, "qcom,mdss-dsi-panel-name")) {
+          for (i = 1; i <= n; i++) print lines[i]
+          ins = 1 } }' "$work/fhdmove-src/pa1q-overlay.dts" >"$work/fhdmove-src/tmp.dts"
+mv "$work/fhdmove-src/tmp.dts" "$work/fhdmove-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/fhdmove-src/pa1q-overlay.dts")" = 7 ] ||
+    { echo "board-check-test: FAIL: O1 fixture lost the width count" >&2; exit 1; }
+scratch_refuse fhdmove "FAIL: timing blocks:"
+
+# O2: every fhd120hs fact wrapped in a child node inside it.
+mk_scratch fhdchild
+awk 'BEGIN { inb = 0 }
+    { if (!inb && index($0, "fhd120hs {")) { print; print "\t\t\t\t\t\tinner-timings {"; inb = 1; next }
+      if (inb == 1 && $0 ~ /\};[ \t]*$/) { print "\t\t\t\t\t\t};"; print; inb = 2; next }
+      print }' "$work/fhdchild-src/pa1q-overlay.dts" >"$work/fhdchild-src/tmp.dts"
+mv "$work/fhdchild-src/tmp.dts" "$work/fhdchild-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/fhdchild-src/pa1q-overlay.dts")" = 7 ] ||
+    { echo "board-check-test: FAIL: O2 fixture lost the width count" >&2; exit 1; }
+scratch_refuse fhdchild "FAIL: timing blocks:"
+
+# O3: the whole vdd supply entry moved to the root node.
+mk_scratch entryroot
+awk -v out="$work/entry1.txt" 'BEGIN { inb = 0 }
+    { if (!inb && index($0, "qcom,panel-supply-entry@1 {")) inb = 1
+      if (inb == 1) { print > out; if ($0 ~ /\};[ \t]*$/) inb = 2 } }' \
+    "$work/entryroot-src/pa1q-overlay.dts"
+awk 'BEGIN { inb = 0 }
+    { if (!inb && index($0, "qcom,panel-supply-entry@1 {")) { inb = 1; next }
+      if (inb == 1 && $0 ~ /\};[ \t]*$/) { inb = 2; next }
+      if (inb == 1) next
+      print }' "$work/entryroot-src/pa1q-overlay.dts" >"$work/entryroot-src/tmp.dts"
+# Reinsert as the root node's last child (props must precede
+# subnodes, so not right after the root opening line).
+head -n -1 "$work/entryroot-src/tmp.dts" >"$work/entryroot-src/tmp2.dts"
+cat "$work/entry1.txt" >>"$work/entryroot-src/tmp2.dts"
+printf '};\n' >>"$work/entryroot-src/tmp2.dts"
+mv "$work/entryroot-src/tmp2.dts" "$work/entryroot-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,supply-name = "vdd";' "$work/entryroot-src/pa1q-overlay.dts")" = 1 ] ||
+    { echo "board-check-test: FAIL: O3 fixture lost the vdd entry" >&2; exit 1; }
+scratch_refuse entryroot "FAIL: supply entries:"
+
+# Per-fact compensation (the timecomp shape for every other fact):
+# corrupt the first timing block's fact, move the correct line onto
+# the panel parent. The global count is preserved; only the
+# per-block walk can refuse. Dropping any one conjunct of the walk
+# lets that block pass.
+timing_comp() { # NAME PATTERN BAD GOOD INSERTLINE WANTCOUNT
+    mk_scratch "tc$1"
+    awk -v pat="$2" -v bad="$3" -v gud="$4" 'BEGIN { d = 0 }
+        { if (!d && index($0, pat)) { sub(bad, gud); d = 1 } print }' \
+        "$work/tc$1-src/pa1q-overlay.dts" >"$work/tc$1-src/tmp.dts"
+    awk -v ins="$5" '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) { print ins; n = 1 } }' \
+        "$work/tc$1-src/tmp.dts" >"$work/tc$1-src/tmp2.dts"
+    mv "$work/tc$1-src/tmp2.dts" "$work/tc$1-src/pa1q-overlay.dts"
+    [ "$(grep -c -F "$2" "$work/tc$1-src/pa1q-overlay.dts")" = "$6" ] ||
+        { echo "board-check-test: FAIL: tc$1 fixture lost the count" >&2; exit 1; }
+    scratch_refuse "tc$1" "FAIL: timing blocks:"
+}
+timing_comp height 'qcom,mdss-dsi-panel-height = <0x924>;' '<0x924>' '<0x925>' \
+    '						qcom,mdss-dsi-panel-height = <0x924>;' 7
+# The framerate case deletes the line instead of corrupting its
+# value: the walk flags any framerate value, so only absence from
+# the block (with the correct line compensated onto the parent,
+# keeping the exact-value count at 1) isolates the conjunct.
+mk_scratch tcrate
+awk 'BEGIN { d = 0 }
+    { if (!d && index($0, "qcom,mdss-dsi-panel-framerate = <0x78>;")) { d = 1; next } print }' \
+    "$work/tcrate-src/pa1q-overlay.dts" >"$work/tcrate-src/tmp.dts"
+awk '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) {
+          print "\t\t\t\t\t\tqcom,mdss-dsi-panel-framerate = <0x78>;"; n = 1 } }' \
+    "$work/tcrate-src/tmp.dts" >"$work/tcrate-src/tmp2.dts"
+mv "$work/tcrate-src/tmp2.dts" "$work/tcrate-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-framerate = <0x78>;' "$work/tcrate-src/pa1q-overlay.dts")" = 1 ] ||
+    { echo "board-check-test: FAIL: tcrate fixture lost the 0x78 count" >&2; exit 1; }
+scratch_refuse tcrate "FAIL: timing blocks:"
+timing_comp swidth 'qcom,mdss-dsc-slice-width = <0x21c>;' '<0x21c>' '<0x21d>' \
+    '						qcom,mdss-dsc-slice-width = <0x21c>;' 7
+timing_comp sheight 'qcom,mdss-dsc-slice-height = <0x3c>;' '<0x3c>' '<0x3d>' \
+    '						qcom,mdss-dsc-slice-height = <0x3c>;' 7
+timing_comp lmsplit 'qcom,lm-split = <0x21c 0x21c>;' '<0x21c 0x21c>' '<0x21c 0x21d>' \
+    '						qcom,lm-split = <0x21c 0x21c>;' 7
+timing_comp encoders 'qcom,mdss-dsc-encoders = <0x02>;' '<0x02>' '<0x03>' \
+    '						qcom,mdss-dsc-encoders = <0x02>;' 7
+
+# Clearing on open: deleting the height from the SECOND timing block
+# must refuse (a walk that never clears inherits the first block's
+# height and passes the second block).
+mk_scratch secondheight
+awk 'BEGIN { d = 0 }
+    { if (index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) { d++; if (d == 2) next } print }' \
+    "$work/secondheight-src/pa1q-overlay.dts" >"$work/secondheight-src/tmp.dts"
+mv "$work/secondheight-src/tmp.dts" "$work/secondheight-src/pa1q-overlay.dts"
+scratch_refuse secondheight "FAIL: timing blocks:"
+
+# Supply clearing: tvdd's min line deleted, the correct min moved
+# onto the supply container (count preserved). First move the tvdd
+# entry to sit right after vddio (their mins are both 1.8 V): an
+# unclear-at-open walk then lends tvdd vddio's min and passes it,
+# while the clearing walk sees tvdd's own empty min and refuses.
+mk_scratch tvddmin
+awk -v out="$work/tvddentry.txt" 'BEGIN { inb = 0 }
+    { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) inb = 1
+      if (inb == 1) { print > out; if ($0 ~ /\};[ \t]*$/) inb = 2 } }' \
+    "$work/tvddmin-src/pa1q-overlay.dts"
+awk -v ent="$work/tvddentry.txt" 'BEGIN { inb = 0; zero = 0; n = 0
+        while ((getline l < ent) > 0) lines[++n] = l
+        close(ent) }
+    { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) { inb = 1; next }
+      if (inb == 1 && $0 ~ /\};[ \t]*$/) { inb = 2; next }
+      if (inb == 1) next
+      if (!zero && index($0, "qcom,panel-supply-entry@0 {")) zero = 1
+      print
+      if (zero == 1 && $0 ~ /\};[ \t]*$/) {
+          for (i = 1; i <= n; i++) print lines[i]
+          zero = 2 } }' "$work/tvddmin-src/pa1q-overlay.dts" >"$work/tvddmin-src/tmp.dts"
+mv "$work/tvddmin-src/tmp.dts" "$work/tvddmin-src/pa1q-overlay.dts"
+awk 'BEGIN { d = 0 }
+    { if (index($0, "qcom,supply-min-voltage = <0x1b7740>;")) { d++; if (d == 2) next } print }' \
+    "$work/tvddmin-src/pa1q-overlay.dts" >"$work/tvddmin-src/tmp.dts"
+awk '{ print; if (!n && index($0, "dsi_panel_pwr_supply {")) {
+          print "\t\t\t\tqcom,supply-min-voltage = <0x1b7740>;"; n = 1 } }' \
+    "$work/tvddmin-src/tmp.dts" >"$work/tvddmin-src/tmp2.dts"
+mv "$work/tvddmin-src/tmp2.dts" "$work/tvddmin-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,supply-min-voltage = <0x1b7740>;' "$work/tvddmin-src/pa1q-overlay.dts")" = 2 ] ||
+    { echo "board-check-test: FAIL: tvddmin fixture lost the min count" >&2; exit 1; }
+scratch_refuse tvddmin "FAIL: supply entries:"
+
+# Single-field swaps: only the mins (or only the maxes) of vdd/vci
+# trade places. Every global count survives; each entry then carries
+# a min/max pair that is not its own.
+mk_scratch minswap
+sed -i \
+    -e 's/qcom,supply-min-voltage = <0xf4240>;/qcom,supply-min-voltage = <0xaaaaa0>;/' \
+    -e 's/qcom,supply-min-voltage = <0x2dc6c0>;/qcom,supply-min-voltage = <0xf4240>;/' \
+    -e 's/qcom,supply-min-voltage = <0xaaaaa0>;/qcom,supply-min-voltage = <0x2dc6c0>;/' \
+    "$work/minswap-src/pa1q-overlay.dts"
+scratch_refuse minswap "FAIL: supply entries:"
+mk_scratch maxswap
+sed -i \
+    -e 's/qcom,supply-max-voltage = <0x10c8e0>;/qcom,supply-max-voltage = <0xaaaaa0>;/' \
+    -e 's/qcom,supply-max-voltage = <0x2dc6c0>;/qcom,supply-max-voltage = <0x10c8e0>;/' \
+    -e 's/qcom,supply-max-voltage = <0xaaaaa0>;/qcom,supply-max-voltage = <0x2dc6c0>;/' \
+    "$work/maxswap-src/pa1q-overlay.dts"
+scratch_refuse maxswap "FAIL: supply entries:"
+
+# Candidate decompile gate: a dtc that writes a panel-carrying
+# candidate.dts but exits 1 must have the candidate skipped (the
+# walk refuses no-FDT), and its stderr stays suppressed.
+cat >"$work/dtc-candfail.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in
+        *pa1q-candidate.dts) cp "$work/panel.dts" "\$a"; echo "Error: bogus candidate" >&2; exit 1 ;;
+        esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-candfail.sh"
+rc=0
+OUT="$work/candfail-out" DTC="$work/dtc-candfail.sh" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/candfail.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/candfail.log" ||
+    grep -qF "carries the same panel" "$work/candfail.log" ||
+    grep -qF "Error" "$work/candfail.log"; then
+    echo "board-check-test: FAIL: a failed candidate decompile gave rc $rc (want the no-FDT refusal, quiet)" >&2
+    fail=1
+fi
+
+# The stale candidate is removed before each decompile: a reused OUT
+# whose dtc exits 0 without writing must refuse, not count the stale
+# genuine candidate.dts from the previous run.
+OUT="$work/candreuse-out" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/candreuse1.log" 2>&1 ||
+    { echo "board-check-test: FAIL: the candidate-reuse first run was refused" >&2; fail=1; }
+cat >"$work/dtc-candnowrite.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *pa1q-candidate.dts) exit 0 ;; esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-candnowrite.sh"
+rc=0
+OUT="$work/candreuse-out" DTC="$work/dtc-candnowrite.sh" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/candreuse2.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/candreuse2.log" ||
+    grep -qF "carries the same panel" "$work/candreuse2.log"; then
+    echo "board-check-test: FAIL: a stale candidate.dts was counted (rc $rc)" >&2
+    fail=1
+fi
+
+# The final firmware decompile stays quiet: a loud dtc failure there
+# aborts rc3 with nothing on the log (stderr suppressed).
+cat >"$work/dtc-fwfail-loud.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in
+        *pa1q-firmware.dts) echo "FATAL ERROR: boom" >&2; exit 3 ;;
+        esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-fwfail-loud.sh"
+rc=0
+OUT="$work/fwfailloud-out" DTC="$work/dtc-fwfail-loud.sh" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/fwfailloud.log" 2>&1 || rc=$?
+if [ "$rc" != 3 ] ||
+    grep -qF "carries the same panel" "$work/fwfailloud.log" ||
+    grep -qF "FATAL" "$work/fwfailloud.log"; then
+    echo "board-check-test: FAIL: a loud firmware decompile gave rc $rc (want 3, clean log)" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"
