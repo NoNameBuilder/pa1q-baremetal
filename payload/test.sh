@@ -1385,3 +1385,14 @@ grep -qxF -- '            put32(copy + 20, past);' "$here/check.c" &&
 grep -qxF -- '    static const char segment_name[16] = "__TEXT";' "$here/macho.c" ||
     { echo "payload: FAIL: a round-19 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-19 pins present"
+
+# Round-20: source pins for five currently-equivalent lines (segment
+# clauses pinned by earlier checks, past-file cmdlen preempted by the
+# sizeofcmds bound, redundant copy memset, fseek return contract).
+grep -qxF -- '    CHECK(kernel.segments[0].address == 0x100000000ull &&' "$here/check.c" &&
+grep -qxF -- '          kernel.segments[0].size == align_up64(code_size, PA1Q_PAGE),' "$here/check.c" &&
+grep -qxF -- '            put32(copy + 392 + 4, 32 + past - 392);' "$here/check.c" &&
+[ "$(grep -cF '        memset(copy + 392, 0, 72);' "$here/check.c")" = 4 ] &&
+grep -qxF -- '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-20 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-20 pins present"
