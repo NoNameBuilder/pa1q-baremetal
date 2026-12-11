@@ -109,6 +109,15 @@ case $2 in
         printf 'boot-a\r\n'
         exit 0
     fi
+    if [ "$which" = after ] && [ -f "$state/boot_cr_after" ]; then
+        printf 'boot-a\r\n'
+        exit 0
+    fi
+    if [ "$which" = after ] && [ -f "$state/empty_boot_after" ]; then
+        c=$(cat "$state/boot_polls" 2>/dev/null || echo 0)
+        printf '%s' $((c + 1)) >"$state/boot_polls"
+        exit 0
+    fi
     if [ "$which" = before ] && [ -f "$state/empty_boot_before" ]; then
         exit 0
     fi
@@ -299,6 +308,8 @@ run_case() {
     noramoops) : >"$work/state/no_ramoops" ;;
     bothbar) printf '\126\064\022\377' | dd of="$work/state/frame_before" conv=notrunc 2>/dev/null ;;
     bootcr) : >"$work/state/boot_cr" ;;
+    bootcr_after) : >"$work/state/boot_cr_after" ;;
+    empty_boot_after) : >"$work/state/empty_boot_after" ;;
     dup_after) : >"$work/state/dup_after" ;;
     esac
 
@@ -400,6 +411,7 @@ run_headless_ramoops() {
     double) printf '[    0.000002] pa1q: ramoops 88000000+200000\n[    0.000003] pa1q: ramoops 880b02000+200000\n' >"$work/state/ramoops_lines" ;;
     none) : >"$work/state/no_ramoops" ;;
     small) ram_size=0x1000 ;;
+    exact) ram_size=0x80000 ;;
     esac
 
     rc=0
@@ -500,6 +512,21 @@ expect_plan() {
 
 fail=0
 run_case painted painted yes ok "run: done" || fail=1
+# Round-4 run pins: the closing line is exact (not a substring), and the
+# jump names the pushed device paths for image and ADT (go.c loads both
+# by name; a machX/pa1q.adt mixup jumps with the wrong file on the phone).
+if grep -qxF "run: done" "$work/painted.log"; then
+    echo "run-test: pass: the closing line is exactly 'run: done'"
+else
+    echo "run-test: FAIL: no exact 'run: done' line in the painted log" >&2
+    fail=1
+fi
+if grep -qF -- '--image /data/local/tmp/pa1q-kernel.macho --adt /data/local/tmp/pa1q.adt' "$work/state/jump_line" 2>/dev/null; then
+    echo "run-test: pass: the jump line names the pushed image and ADT paths"
+else
+    echo "run-test: FAIL: the jump line image/ADT paths are wrong: $(cat "$work/state/jump_line" 2>/dev/null)" >&2
+    fail=1
+fi
 # Each push pairs its own source with its destination: swapping the
 # module/kernel sources still pushes both destinations, so the pairing
 # is asserted by name here (the fake records both words now).
@@ -705,6 +732,8 @@ run_headless hnofb valid ok "panic: xnu verifier" "" "FB=" || fail=1
 run_headless_ramoops ramoops2 valid ok "panic: xnu verifier" double || fail=1
 run_headless_ramoops ramoopsnone valid fail "named no ramoops region" none || fail=1
 run_headless_ramoops ramoopssmall valid fail "smaller than the tree pram size" small || fail=1
+# A slice exactly the tree pram size fits (>=, not >).
+run_headless_ramoops ramoopsexact valid ok "panic: xnu verifier" exact || fail=1
 
 # Baseline compare semantics: the painted proof compares only the first
 # 32768 bytes (paint past the head still reads unchanged), the panic proof
@@ -739,6 +768,18 @@ run_case dupchunk painted yes fail "wrong chunk addresses" no no dup_after || fa
 # sides, so an unchanged id still reads unchanged and a changed one reads new.
 run_case bootcr painted yes ok "run: done" no no bootcr || fail=1
 run_case bootcrnoreb painted no fail "did not reboot" no no bootcr || fail=1
+# The CR must be stripped on the after side too: an unchanged id with a
+# CR still reads unchanged (no false reboot proof).
+run_case bootcrafter painted no fail "did not reboot" no no bootcr_after || fail=1
+# An empty post-jump answer is not a new boot id: the loop keeps polling
+# for the full WAIT (3 polls at WAIT=9) instead of breaking at once.
+run_case emptyafter painted yes ok "phone back after 9s" no no empty_boot_after "WAIT=9" || fail=1
+if [ "$(cat "$work/state/boot_polls" 2>/dev/null)" != 3 ]; then
+    echo "run-test: FAIL: an empty boot_after broke the wait early (polls=$(cat "$work/state/boot_polls" 2>/dev/null), want 3)" >&2
+    fail=1
+else
+    echo "run-test: pass: an empty boot_after polls for the full WAIT"
+fi
 
 # chmod is a staged-input gate of its own: without +x the loader cannot run.
 run_case noperm painted yes fail "cannot make /data/local/tmp/pa1qgo executable" no no fail_chmod || fail=1
@@ -759,6 +800,15 @@ fi
 if command -v magick >/dev/null 2>&1; then
     if [ -s "$work/run/screen.png" ]; then
         echo "run-test: pass: packed frame wrote screen.png"
+        # The PNG is W x H, not transposed: IHDR width/height are
+        # big-endian u32 at offset 16 (64 x 128 in the packed case).
+        _dims=$(od -An -tx1 -j 16 -N 8 "$work/run/screen.png" | tr -d ' \n')
+        if [ "$_dims" != "0000004000000080" ]; then
+            echo "run-test: FAIL: screen.png IHDR dims are $_dims (want 00000040 00000080)" >&2
+            fail=1
+        else
+            echo "run-test: pass: screen.png IHDR dims are 64x128 (not transposed)"
+        fi
     else
         echo "run-test: FAIL: packed frame wrote no screen.png" >&2
         fail=1
@@ -1642,6 +1692,47 @@ if [ "${genreg#* }" != "0x80000" ] || [ "$genmem" != "0x10000000" ]; then
 else
     echo "run-test: pass: generated ADT carries the panic-log and window sizes"
 fi
+# The regenerated tree carries all 8 cpus and the fixed seed byte for
+# byte (the jump's SMP count and the canary seed both come from here).
+if "$here/../adt/out/adt-check" --parse "$adt_file" 2>/dev/null | grep -qxF "/device-tree/cpus/cpu7" &&
+   ! "$here/../adt/out/adt-check" --parse "$adt_file" 2>/dev/null | grep -qxF "/device-tree/cpus/cpu8"; then
+    echo "run-test: pass: generated ADT carries cpu0..cpu7 and no cpu8"
+else
+    echo "run-test: FAIL: generated ADT cpu set is not exactly cpu0..cpu7" >&2
+    fail=1
+fi
+if python3 - "$adt_file" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+sys.exit(0 if data.find(bytes(range(64))) >= 0 else 1)
+PY
+then
+    echo "run-test: pass: generated ADT carries the fixed seed bytes"
+else
+    echo "run-test: FAIL: generated ADT does not carry the fixed seed" >&2
+    fail=1
+fi
+# From a tree with no adt/out at all, generation recreates the directory
+# and the generated line goes to stdout, not stderr.
+rm -rf "$work/adt-out-backup"
+cp -a "$here/../adt/out" "$work/adt-out-backup"
+rm -rf "$here/../adt/out"
+adt_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" MODULE="$work/module" \
+    OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/adt-fresh.out" 2>"$work/adt-fresh.err" || adt_rc=$?
+if [ "$adt_rc" -ne 0 ] || [ ! -x "$here/../adt/out/adtgen" ]; then
+    echo "run-test: FAIL: generation from no adt/out gave rc=$adt_rc (want rebuilt adtgen)" >&2
+    fail=1
+elif grep -qF "generated" "$work/adt-fresh.out" && ! grep -qF "generated" "$work/adt-fresh.err"; then
+    echo "run-test: pass: generation recreates adt/out and reports on stdout"
+else
+    echo "run-test: FAIL: the generated line is not on stdout only" >&2
+    fail=1
+fi
+rm -rf "$here/../adt/out"
+mkdir -p "$here/../adt/out"
+cp -a "$work/adt-out-backup/." "$here/../adt/out/"
 for src in "$here/run.sh" "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" \
            "$here/../adt/gen.c" "$here"/../adt/*.h \
            "$here/../window/pa1q_window.c" "$here/../window/pa1q_window.h"; do
@@ -1865,6 +1956,49 @@ if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "has no DT panic regio
     fail=1
 else
     echo "run-test: pass: a DT-kernel refusal drops the previous evidence"
+fi
+
+# Round-4 pins: a directory named board.toml is not a board package; a
+# width one past the BootProgress limit warns by name; a bare 0x KLN
+# address refuses at the host parser; the plan fetches the baseline
+# before it jumps.
+mkdir -p "$work/boarddir/board.toml"
+boarddir_rc=0
+env -u CMDLINE PA1Q_DEVICE="$work/boarddir" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/boarddir.log" 2>&1 || boarddir_rc=$?
+if [ "$boarddir_rc" -ne 1 ] || ! grep -qF "no board package" "$work/boarddir.log"; then
+    echo "run-test: FAIL: a directory board.toml gave rc=$boarddir_rc (want no board package)" >&2
+    sed -n '1,10p' "$work/boarddir.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a directory named board.toml is refused as no board package"
+fi
+
+expect_plan width8193 0 "outside the BootProgress limits" \
+    CMDLINE=-v FB=0xa1500000 FB_ROW=32772 H=300 W=8193 -- --plan
+
+KLN='--kln-idmap 0x'
+export KLN
+expect_plan klnbare0x 2 "KLN must be" CMDLINE=-v -- --plan
+unset KLN
+
+plan_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" --plan >"$work/planorder.log" 2>&1 || plan_rc=$?
+_base_line=$(grep -nF "screen.before" "$work/planorder.log" | head -n 1 | cut -d: -f1)
+_jump_line=$(grep -nF -- "--go" "$work/planorder.log" | head -n 1 | cut -d: -f1)
+if [ "$plan_rc" -ne 0 ] || [ -z "$_base_line" ] || [ -z "$_jump_line" ] ||
+   [ "$_base_line" -ge "$_jump_line" ]; then
+    echo "run-test: FAIL: the plan baseline/jump order is $_base_line/$_jump_line (want baseline first)" >&2
+    sed -n '1,20p' "$work/planorder.log" >&2
+    fail=1
+else
+    echo "run-test: pass: the plan fetches the baseline before the jump"
 fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
