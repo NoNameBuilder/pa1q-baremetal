@@ -65,6 +65,26 @@ fi
 grep -q "has no kernel_args array" "$work/empty.err" ||
     { echo "FAIL: an empty kernel_args array was not refused by name" >&2; fail=1; }
 
+# 4b. Malformed key/header names match nothing (has-no, rc1, empty
+# stdout): an unterminated quoted key, a space-separated dotless key,
+# and a mixed-quote header. Accepting any of them would boot -v alone.
+for spec in badquote dotless badhdr; do
+    case $spec in
+        badquote) printf '%s\n' '"kernel_args=["-v"]' >"$work/$spec.toml" ;;
+        dotless) printf '%s\n' 'payload kernel_args=["-v"]' >"$work/$spec.toml" ;;
+        badhdr) printf '%s\n' '["payload'"'"']' 'kernel_args=["-v"]' >"$work/$spec.toml" ;;
+    esac
+    rc=0; "$tool" "$work/$spec.toml" >"$work/$spec.out" 2>"$work/$spec.err" || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo "FAIL: $spec gave rc $rc, not 1" >&2; fail=1
+    fi
+    if [ -s "$work/$spec.out" ]; then
+        echo "FAIL: $spec printed a list" >&2; fail=1
+    fi
+    grep -q "has no kernel_args array" "$work/$spec.err" ||
+        { echo "FAIL: $spec was not refused by name" >&2; fail=1; }
+done
+
 # 5. A comment inside the array ends the line's content: a ']' in the comment
 #    must not close the array early, and a quoted word in it is not a value.
 cat >"$work/comment.toml" <<'EOF'
