@@ -1735,6 +1735,135 @@ case('video-row400-exact-index', 0, 'through row 400',
 case('video-no-white', 1, '(0 white glyph words on 20000 background '
      'words, last row -1)',
      video_bytes=painted(range(0), 20000), video_pa='0x50000000')
+
+# --- Round-4 pins: timestamp regex shapes, verdict channels, clause
+# order between FUNK/required/forbidden/region, nvram spellings the
+# numeric parse accepts, and the exact band/white word values.
+
+# The bracket and the dot are literal: bracketless lines and a
+# letter where the decimal point belongs start no log line at all.
+case('badts-nobracket', 1, 'no kernel early log in the dump',
+     dump_bytes=dump([l[1:] for l in LINES]))
+case('badts-letterdot', 1, 'no kernel early log in the dump',
+     dump_bytes=dump([l.replace('0.', '0x', 1) for l in LINES]))
+# The space run after '[' is unbounded: five spaces still timestamps.
+case('ts-5space', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump([l.replace('[    ', '[     ', 1) for l in LINES]))
+
+# A region panic: header and text on stdout, verdict exact on stderr.
+_r = raw_run(os.path.join(root, 'region-panic'))
+chan_fail('region-channels', _r.returncode == 1 and
+          'qemu-boot: panic log read back from the embedded region:' in _r.stdout and
+          'panic(fake_symbol) yy' in _r.stdout and
+          _r.stderr == 'qemu-boot: FAIL: a panic is present in the '
+                       'embedded region (see panic log read back above)\n',
+          f'rc={_r.returncode} stdout={_r.stdout[-120:]!r} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot region panic channels are exact')
+# 'FAILED' alone in the region is not a region needle.
+case('region-failed-only', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     panic=b'xx FAILED only\0')
+# The FUNK refusal names its why, exactly.
+_r = raw_run(os.path.join(root, 'funk-missing'))
+chan_fail('funk-why-text', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: the kernel never read the FUNK '
+                       'panic region (no previous-panic warning in the '
+                       'early log)\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot FUNK refusal text is exact')
+# The warning needle is "didn't extract", not any "extract panic log":
+# "couldn't extract panic log" does not prove the FUNK read.
+case('funk-couldnt', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l.replace("didn't extract panic log",
+                                 "couldn't extract panic log")
+                      for l in LINES]))
+# FUNK is judged before the region verdict, but the region text was
+# already read back: header on stdout, panic.log written.
+case('funk-before-region', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l for l in LINES if "didn't extract" not in l]),
+     panic=b'panic(regtext)\0')
+_r = raw_run(os.path.join(root, 'funk-before-region'))
+chan_fail('funk-before-region-channels', _r.returncode == 1 and
+          'qemu-boot: panic log read back from the embedded region:' in _r.stdout and
+          'panic(regtext)' in _r.stdout,
+          f'stdout tail={_r.stdout[-120:]!r}')
+if open(root + '/funk-before-region/panic.log').read() != 'panic(regtext)':
+    print('qemu-load: FAIL: check-boot panic.log missing on the FUNK-fail path',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot FUNK verdict follows the region readback')
+
+# nvram parses as a number: -1 is not the deliberate panic (normal
+# run passes), and 0x00/0X0 spell zero like 0x0 does.
+case('nvram-neg1-normal', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     nvram='-1')
+case('deliberate-headless-0x00', 0, 'deliberate panic text in the embedded log',
+     panic=b'log NVRAM size is 0 bytes, possibly due to bad config\0',
+     nvram='0x00')
+case('deliberate-headless-0X0', 0, 'deliberate panic text in the embedded log',
+     panic=b'log NVRAM size is 0 bytes, possibly due to bad config\0',
+     nvram='0X0')
+# Deliberate passes keep stderr empty (headless and video channels).
+_r = raw_run(os.path.join(root, 'deliberate-headless-ok'), nvram='0')
+chan_fail('headless-pass-channels', _r.returncode == 0 and _r.stderr == '' and
+          'deliberate panic text in the embedded log' in _r.stdout,
+          f'rc={_r.returncode} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot headless deliberate pass keeps stderr empty')
+_r = raw_run(os.path.join(root, 'video-boundary-pass'), video_pa='0x50000000')
+chan_fail('video-pass-channels', _r.returncode == 0 and _r.stderr == '' and
+          'pass: text console painted 1000 white glyph words' in _r.stdout,
+          f'rc={_r.returncode} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot video pass keeps stderr empty')
+# Black background words are not deliberate-panic band colors.
+case('deliberate-video-black', 1, 'did not paint the screen (0 band words)',
+     video_bytes=solid(0xff000000, 12000), video_pa='0x50000000', nvram='0')
+
+# Required refusals: exact why for corecrypto, Darwin judged first.
+_r = raw_run(os.path.join(root, 'missing-corecrypto'))
+chan_fail('corecrypto-why-text', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'corecrypto_kext_start "
+                       "completed successfully' (the source corecrypto "
+                       "bootstrap finished)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot corecrypto refusal text is exact')
+case('required-swap-darwin-corecrypto', 1, "missing 'Darwin Kernel Version'",
+     dump_bytes=dump([l for l in LINES
+                      if 'Darwin Kernel Version' not in l and
+                      'corecrypto_kext_start' not in l]))
+_r = raw_run(os.path.join(root, 'required-swap-darwin-corecrypto'))
+chan_fail('required-swap-channels', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'Darwin Kernel Version' "
+                       "(the kernel printed its banner)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot Darwin is judged before corecrypto')
+
+# Forbidden log lines are judged before the region verdict.
+case('forbidden-before-region', 1, 'panic(cpu 0): synth',
+     dump_bytes=dump(LINES + ['[    0.600000]: panic(cpu 0): synth']),
+     panic=b'panic(regtext)\0')
+_r = raw_run(os.path.join(root, 'forbidden-before-region'))
+chan_fail('forbidden-before-region-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: [    0.600000]: panic(cpu 0): synth\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot forbidden lines beat the region verdict')
+
+# The last video word counts: 999 whites plus the decisive final word
+# (index 433000 of 433001, row 400 on its own) reaches both edges.
+case('video-final-word', 0, 'pass: text console painted 1000 white glyph '
+     'words on 10000 background words, through row 400',
+     video_bytes=painted(list(range(431001, 432000)) + [433000], 10000,
+                         total=433001),
+     video_pa='0x50000000')
+# Only exact 0xffffffff is white: near-white at row 400 does not count.
+_words = array.array('I', bytes(600000 * 4))
+for _i in range(10000):
+    _words[_i] = 0xff000000
+for _i in range(431000, 431500):
+    _words[_i] = 0xffffffff
+for _i in range(432000, 432500):
+    _words[_i] = 0xfffffffe
+case('video-nearwhite', 1, '(500 white glyph words on 10000 background '
+     'words, last row 399)',
+     video_bytes=_words.tobytes(), video_pa='0x50000000')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
@@ -2107,12 +2236,15 @@ FAKEEOF
     # default) and the full-size NVRAM bank.
     KEEP=1 expect_fake_boot "KEEP=1 keeps the dumps" 0 "qemu-boot: kept $out/fakeboot/boot"
     unset KEEP
-    # The kept kernel is prepare.py's output, not the input copy: the
-    # seal/refill step really ran (its log is kept and nonempty).
-    cmp -s "$out/fakeboot/boot/kernel.macho" "$kernel" && {
-        echo "qemu-load: FAIL: the booted kernel is the unprepared input copy" >&2; exit 1; }
-    [ -s "$out/fakeboot/boot/prepare.log" ] || {
-        echo "qemu-load: FAIL: prepare.log is empty (prepare.py did not run)" >&2; exit 1; }
+    # The seal/refill step really ran: its log is kept, nonempty and
+    # ends in the HMAC verdict, and its sidecar sits beside the kept
+    # kernel. (Byte-identity against the input copy cannot prove
+    # this: prepare.py is idempotent, so an already-sealed input
+    # legitimately copies byte for byte.)
+    grep -q "POST HMAC matches" "$out/fakeboot/boot/prepare.log" || {
+        echo "qemu-load: FAIL: prepare.log has no HMAC verdict (prepare.py did not run)" >&2; exit 1; }
+    [ -s "$out/fakeboot/boot/kernel.macho.prepare.json" ] || {
+        echo "qemu-load: FAIL: the prepare sidecar is missing (prepare.py did not run)" >&2; exit 1; }
     echo "qemu-load: pass: the booted kernel is prepare.py output with its log kept"
     for f in window.bin window-prefix.bin dump.bin video.bin; do
         [ -f "$out/fakeboot/boot/$f" ] || {
