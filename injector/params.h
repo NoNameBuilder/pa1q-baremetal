@@ -111,7 +111,7 @@ static int handoff_params_format(char *out, size_t size, const struct handoff_pa
     char cmdline[PA1Q_CMDLINE_BYTES + 3];
     int n;
 
-    if (handoff_cmdline_token(cmdline, sizeof cmdline, p->cmdline) != 0) {
+    if (p == NULL || handoff_cmdline_token(cmdline, sizeof cmdline, p->cmdline) != 0) {
         return -1;
     }
     /* wdt/go/bar/kick are kernel `uint` flags; the loader documents wdt as

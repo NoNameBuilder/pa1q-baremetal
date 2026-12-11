@@ -492,6 +492,30 @@ int main(void)
             snprintf(want, sizeof want, "fb_pid=%lu ", wide + 30);
             check(strstr(params, want) != NULL,
                   "fb_pid past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "adt=0x%lx ", wide + 1);
+            check(strstr(params, want) != NULL,
+                  "adt past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "adt_len=%lu ", wide + 11);
+            check(strstr(params, want) != NULL,
+                  "adt_len past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "trust=0x%lx ", wide + 2);
+            check(strstr(params, want) != NULL,
+                  "trust past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "trust_len=%lu ", wide + 12);
+            check(strstr(params, want) != NULL,
+                  "trust_len past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "ramdisk=0x%lx ", wide + 3);
+            check(strstr(params, want) != NULL,
+                  "ramdisk past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "ramdisk_len=%lu ", wide + 13);
+            check(strstr(params, want) != NULL,
+                  "ramdisk_len past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "fb_row=%lu ", wide + 20);
+            check(strstr(params, want) != NULL,
+                  "fb_row past UINT_MAX is truncated", params);
+            snprintf(want, sizeof want, "fb_height=%lu ", wide + 22);
+            check(strstr(params, want) != NULL,
+                  "fb_height past UINT_MAX is truncated", params);
         }
     }
     p.kln_random = 0xffff800080005000UL;
@@ -680,6 +704,18 @@ int main(void)
     check(n > 0 && strstr(params, " adt_len=5 ") != NULL,
           "a one-digit adt_len is not emitted unpadded", params);
     p.adt_len = 10144;
+    p.trust_len = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " trust_len=5 ") != NULL,
+          "a one-digit trust_len is not emitted unpadded", params);
+    p.trust_len = 2222;
+    p.ram_end = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " ram_end=0x5 ") != NULL,
+          "a one-digit ram_end is not emitted unpadded", params);
+    p.ram_end = 0x380000000UL;
+    check(handoff_params_format(params, sizeof params, NULL) < 0,
+          "a NULL params struct must refuse, not crash", params);
 
     if (failures) {
         return 1;
