@@ -1373,3 +1373,15 @@ grep -qxF -- '    put32(command + 68, 0);                 // flags' "$here/macho
 grep -qxF -- '    if (out != NULL && fclose(out) != 0) {' "$here/macho.c" ||
     { echo "payload: FAIL: a round-18 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-18 pins present"
+
+# Round-19: source pins for seven currently-equivalent lines
+# (fabrication values, exact +8 entry asserts, zero-padded segname).
+grep -qxF -- '        put32(copy + 32 + 64, 1);' "$here/check.c" &&
+grep -qxF -- '        put64(copy + 104 + 272, kernel.base + 2);' "$here/check.c" &&
+grep -qxF -- '        CHECK(mutated.entry == kernel.base + 8, "the entry offset is preserved");' "$here/check.c" &&
+grep -qxF -- '        CHECK(mutated_layout.entry == mutated_layout.phys_base + 8,' "$here/check.c" &&
+grep -qxF -- '        put64(copy + 392 + 24, 0x100000000ull);' "$here/check.c" &&
+grep -qxF -- '            put32(copy + 20, past);' "$here/check.c" &&
+grep -qxF -- '    static const char segment_name[16] = "__TEXT";' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-19 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-19 pins present"
