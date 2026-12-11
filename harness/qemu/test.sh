@@ -1434,7 +1434,8 @@ print('qemu-load: pass: check-boot panic.log keeps the full region text')
 _work = os.path.join(root, 'region-long-print')
 _run = subprocess.run([sys.executable, checker, _work, '0', ''],
                       capture_output=True, text=True)
-if 'y' * 4500 in _run.stdout or 'panic(long) ' + 'y' * 3988 not in _run.stdout:
+_printed = _run.stdout[_run.stdout.index('panic(long) '):]
+if _printed[:4000] != 'panic(long) ' + 'y' * 3988 or _printed[4000] == 'y':
     print('qemu-load: FAIL: check-boot printed region text is not capped at 4000',
           file=sys.stderr)
     sys.exit(1)
@@ -1451,6 +1452,176 @@ if _run.returncode != 1 or 'panic.bin' not in _run.stderr:
     print(_run.stdout + _run.stderr, file=sys.stderr)
     sys.exit(1)
 print('qemu-load: pass: check-boot refuses a missing panic.bin by name')
+
+# --- Round-3 pins: regex shape, channels, region text, clause order,
+# video thresholds at their exact edges. Direct runs assert the channel
+# (stdout vs stderr) too, which the merged case() check cannot see.
+
+def raw_run(work, video_pa='0', nvram=''):
+    return subprocess.run([sys.executable, checker, work, video_pa, nvram],
+                          capture_output=True, text=True)
+
+def chan_fail(name, cond, why):
+    if not cond:
+        print(f'qemu-load: FAIL: check-boot {name}: {why}', file=sys.stderr)
+        sys.exit(1)
+
+# Timestamp regex: exactly six fraction digits, a space after '[', at
+# least one integer digit, a space before the text. Each shape refuses
+# (single-line dumps give zero matches); a two-digit integer accepts.
+case('badts-7digit', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[    0.5000000]: Darwin Kernel Version 23.0.0']))
+case('badts-tab', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[\t0.500000]: Darwin Kernel Version 23.0.0']))
+case('badts-nospace-after-colon', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[    0.500000]:Darwin Kernel Version 23.0.0']))
+case('ts-2digit-int', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump([l.replace('[    0.', '[ 12.', 1) for l in LINES]))
+
+# No-log refusal: exact stderr line, stdout empty.
+_r = raw_run(os.path.join(root, 'no-log'))
+chan_fail('nolog-prefix', _r.returncode == 1 and _r.stdout == '' and
+          _r.stderr == 'qemu-boot: FAIL: no kernel early log in the dump\n',
+          f'rc={_r.returncode} stdout={_r.stdout!r} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot no-log refusal is exact stderr')
+
+# Clean run: the extracted log and the pass line are on stdout, stderr
+# empty, and the log print carries its own trailing newline.
+_r = raw_run(os.path.join(root, 'ok-normal'))
+_log = '\n'.join(LINES) + '\n'
+chan_fail('printlog-channels', _r.returncode == 0 and _r.stderr == '' and
+          _r.stdout.startswith(_log + '\n') and
+          'pass: kalloc, FIPS POST and BSD autoconf reached' in _r.stdout,
+          f'rc={_r.returncode} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot log and pass lines stay on stdout')
+
+# The log prints before the FUNK verdict: a FUNK refusal still shows it.
+_r = raw_run(os.path.join(root, 'funk-missing'))
+chan_fail('printlog-after-funk', _r.returncode == 1 and
+          'Darwin Kernel Version 23.0.0' in _r.stdout and
+          'never read the FUNK panic region' in _r.stderr,
+          f'rc={_r.returncode} stdout={_r.stdout[:80]!r} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot prints the log before the FUNK verdict')
+
+# Region needles are exact: truncated or lengthened sightings are not
+# a region panic; a no-colon 'Assertion failed' is.
+case('region-assert-trunc', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     panic=b'xx Assertion faile\0')
+case('region-assert-nocolon', 1, 'a panic is present in the embedded region',
+     panic=b'xx Assertion failed\0')
+case('region-panic-word', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     panic=b'xx panic word\0')
+# The region text starts at the FIRST needle occurrence and runs to the
+# NUL (or EOF): both occurrences stay, and a missing NUL keeps the
+# last character.
+case('region-two-panics', 1, 'a panic is present in the embedded region',
+     panic=b'panic(first) mid panic(second)\0')
+if open(root + '/region-two-panics/panic.log').read() != 'panic(first) mid panic(second)':
+    print('qemu-load: FAIL: check-boot panic.log is not from the first needle',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log starts at the first needle')
+case('region-no-nul', 1, 'a panic is present in the embedded region',
+     panic=b'xx panic(forever)')
+if open(root + '/region-no-nul/panic.log').read() != 'panic(forever)':
+    print('qemu-load: FAIL: check-boot panic.log dropped a character without NUL',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log keeps the last byte without NUL')
+case('region-latin1', 1, 'a panic is present in the embedded region',
+     panic=b'panic(caf\xe9)\0')
+if open(root + '/region-latin1/panic.log').read() != 'panic(caf\xe9)':
+    print('qemu-load: FAIL: check-boot panic.log mangled the latin1 byte',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log decodes latin1')
+
+# The FUNK warning must be inside a timestamped line, not raw junk.
+case('funk-junk-only', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l for l in LINES if "didn't extract" not in l]) +
+                b"didn't extract panic log\n")
+# Deliberate bands count only the three colors: white glyph words do
+# not paint the screen, however many there are.
+case('deliberate-video-white', 1, 'did not paint the screen (0 band words)',
+     video_bytes=solid(0xffffffff, 12000), video_pa='0x50000000', nvram='0')
+# The headless deliberate needle is 'NVRAM size is 0 bytes' exactly:
+# truncated refuses, and no trailing comma is required.
+case('deliberate-headless-trunc', 1, 'did not reach the embedded log',
+     panic=b'log NVRAM size is 0 byte\0', nvram='0')
+case('deliberate-headless-nocomma', 0, 'deliberate panic text in the embedded log',
+     panic=b'log NVRAM size is 0 bytes', nvram='0')
+
+# Required needles are checked in the timestamped log, in order, and
+# the refusal names the needle and its why.
+case('required-darwin-junk', 1, "missing 'Darwin Kernel Version'",
+     dump_bytes=dump([l for l in LINES if 'Darwin' not in l]) +
+                b'Darwin Kernel Version junk\n')
+case('required-order', 1, "missing 'Darwin Kernel Version'",
+     dump_bytes=dump([l for l in LINES
+                      if 'Darwin' not in l and 'bsd_autoconf' not in l]))
+_r = raw_run(os.path.join(root, 'required-order'))
+chan_fail('required-order-channels', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'Darwin Kernel Version' "
+                       "(the kernel printed its banner)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot required refusals are ordered and exact')
+
+# Forbidden needles: per-line, exact substrings, FIPSPOST needs FAILED
+# on the same segment. Needle order beats line order on stderr.
+case('forbidden-fipspost-fail-word', 0,
+     'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT FAIL']))
+case('forbidden-failed-separate-line', 0,
+     'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT ok',
+                              '[    0.700000]: FAILED separately']))
+case('forbidden-assert-trunc-line', 0,
+     'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: Assertion faile: x']))
+case('forbidden-panic-symbol', 1, 'panic(fake_symbol)',
+     dump_bytes=dump(LINES + ['[    0.600000]: panic(fake_symbol)']))
+case('forbidden-fipspost-nel', 0,
+     'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT \x85FAILED']))
+case('forbidden-order', 1, 'Assertion failed: earlier needle',
+     dump_bytes=dump(LINES + ['[    0.600000]: panic(cpu 0): first line',
+                              '[    0.700000]: Assertion failed: earlier needle']))
+_r = raw_run(os.path.join(root, 'forbidden-order'))
+chan_fail('forbidden-order-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: [    0.700000]: '
+                       'Assertion failed: earlier needle\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot forbidden refusal is the exact line')
+
+# Required checks run before forbidden and region verdicts.
+case('required-before-forbidden', 1, "missing 'all tests PASSED'",
+     dump_bytes=dump([l for l in LINES if 'all tests PASSED' not in l] +
+                     ['[    0.600000]: panic(cpu 0): synthetic']))
+case('required-before-region', 1, "missing 'all tests PASSED'",
+     dump_bytes=dump([l for l in LINES if 'all tests PASSED' not in l]),
+     panic=b'panic(fake_symbol)\0')
+
+# Normal-video thresholds at their exact edges, with the counts named:
+# 999 white / 9999 black / last row 399 each refuse; row 400 passes
+# from max index 432000 (432000//1080), and zero white reports row -1.
+case('video-white-999', 1, '(999 white glyph words on 20000 background '
+     'words, last row 400)',
+     video_bytes=painted(range(432000, 432999), 20000),
+     video_pa='0x50000000')
+case('video-black-9999', 1, '(2000 white glyph words on 9999 background '
+     'words, last row 400)',
+     video_bytes=painted(range(431000, 433000), 9999),
+     video_pa='0x50000000')
+case('video-row-399', 1, '(1000 white glyph words on 20000 background '
+     'words, last row 399)',
+     video_bytes=painted(range(431000, 432000), 20000),
+     video_pa='0x50000000')
+case('video-row400-exact-index', 0, 'through row 400',
+     video_bytes=painted(range(431001, 432001), 10000),
+     video_pa='0x50000000')
+case('video-no-white', 1, '(0 white glyph words on 20000 background '
+     'words, last row -1)',
+     video_bytes=painted(range(0), 20000), video_pa='0x50000000')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
