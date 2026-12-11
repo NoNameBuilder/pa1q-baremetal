@@ -2414,6 +2414,9 @@ while True:
             if os.environ.get('FAKE_VIDEO_MODE') == 'bands':
                 for i in range(12000):
                     words[i] = 0xffff4040
+            elif os.environ.get('FAKE_VIDEO_MODE') == 'blank':
+                for i in range(len(words)):
+                    words[i] = 0xff000000
             else:
                 for i in range(len(words)):
                     words[i] = 0xff000000
@@ -2522,6 +2525,20 @@ FAKEEOF
     grep -qxF "WINDOW_SIZE=0x4000000" "$out/fakeboot/boot/layout.env" || {
         echo "qemu-load: FAIL: the default WINDOW_SIZE is not 0x4000000 in layout.env" >&2; exit 1; }
     echo "qemu-load: pass: default cleanup removes the dumps and keeps the logs"
+    # Round-5: a check-boot refusal propagates as boot.sh's rc1 (the
+    # restored set -e after wait is the only propagation path): a blank
+    # frame fails the checker and must fail the boot by name. (Placed
+    # after the cleanup asserts: the failed run keeps its dumps.)
+    _rc=0
+    FAKE_VIDEO_MODE=blank BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" \
+        >"$out/blankboot.out" 2>"$out/blankboot.err" || _rc=$?
+    if [ "$_rc" != 1 ] || ! grep -qF -- "qemu-boot: FAIL: the text console stopped painting (0 white glyph words" "$out/blankboot.err"; then
+        echo "qemu-load: FAIL: a blank frame gave rc=$_rc (want rc1 checker refusal)" >&2
+        cat "$out/blankboot.out" "$out/blankboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a check-boot refusal fails the boot rc1"
     # KEEP is the exact string "1": KEEP=01 cleans up like the default.
     KEEP=01 expect_fake_boot "KEEP=01 cleans up like the default" 0 "pass: text console painted"
     for f in window.bin dump.bin video.bin; do
@@ -2896,6 +2913,20 @@ FAKEEOF
     fi
     rm -rf "$here/out/boot"
     echo "qemu-load: pass: the default OUT is harness/qemu/out"
+    # Round-5: OUT set-empty counts as unset (:-, not -): the run works
+    # in the default out dir instead of a root-level /boot.
+    rm -rf "$here/out/boot"
+    _rc=0
+    env OUT= BOOT_SECONDS=0 QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/emptyout.out" 2>"$out/emptyout.err" || _rc=$?
+    if [ "$_rc" != 0 ] || ! grep -qF "pass: text console painted" "$out/emptyout.out" \
+            || [ ! -f "$here/out/boot/prepare.log" ]; then
+        echo "qemu-load: FAIL: an empty-OUT run gave rc=$_rc without harness/qemu/out/boot" >&2
+        cat "$out/emptyout.err" >&2
+        exit 1
+    fi
+    rm -rf "$here/out/boot"
+    echo "qemu-load: pass: an empty OUT is the default OUT"
     unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO FAKE_QEMU_CLOSE
     # load's diagnostics keep their channel: stdout goes to load.log,
     # stderr stays on boot.sh's stderr (an in-window VIDEO_PA makes
