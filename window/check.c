@@ -245,6 +245,8 @@ static void check_window_choice(void) {
           "a null exclusion list with a nonzero count is refused");
     CHECK(pa1q_choose_window(ram_end, ram_start, size, 0, 0, &base) == PA1Q_ERR_WINDOW,
           "an inverted RAM range is refused");
+    CHECK(pa1q_choose_window(ram_start, ram_start, size, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "an empty RAM range is refused");
 
     // Every 2 MiB aligned candidate excluded: nothing fits.
     exclude[0].start = ram_start;
@@ -608,6 +610,8 @@ int main(void) {
     CHECK(layout.ramdisk == expect_ramdisk, "the ramdisk is page aligned after the tree");
     CHECK(layout.ramdisk_size == expect_ramdisk_bytes, "the ramdisk is page padded");
     CHECK(layout.trust == expect_trust, "the trust cache follows the ramdisk");
+    CHECK(layout.trust_size == sizeof(trust),
+          "the trust size stays raw, not the ramdisk size");
     CHECK(layout.used == expect_used, "used is 16 KiB aligned");
     {
         uint64_t check_used = 0;
@@ -632,6 +636,12 @@ int main(void) {
                                 PA1Q_DEFAULT_WINDOW, window_base,
                                 0, &check_phys) == PA1Q_ERR_WINDOW,
               "the layout check refuses a null used output");
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                0, window_base,
+                                &check_used, &check_phys) == PA1Q_OK &&
+              check_used == expect_used && check_phys == phys_base,
+              "a zero window size substitutes the declared window");
     }
     {
         // The injector calls pa1q_layout_check() with only the Mach-O header
@@ -709,6 +719,11 @@ int main(void) {
             if (window[at - window_base] != 0) { bad++; }
         }
         CHECK(bad == 0, "boot_args tail past the written words is zeroed");
+        bad = 0;
+        for (at = expect_trust + sizeof(trust); at < window_base + expect_used; at++) {
+            if (window[at - window_base] != 0) { bad++; }
+        }
+        CHECK(bad == 0, "the last used page past the trust cache is zeroed");
     }
 
     // boot_args.
@@ -1977,6 +1992,9 @@ int main(void) {
                         }
                     }
                     CHECK(padding_zero, "ramdisk padding past the source stays zero");
+                    CHECK(get64(window + (layout.tree - window_base) +
+                                adt.ramdisk_offset + 8) == 4096,
+                          "the tree RAMDisk length is the padded size, not the raw size");
                 }
                 free(rd);
             }
