@@ -678,6 +678,14 @@ run_watch watch-emptyboot emptyboot ok "panic is on the panel" || fail=1
 # Device polling: each stage's refusal is fatal by name, and the boot-id
 # wait loops until the id actually changes (3rd poll here, WAIT=9).
 run_case getstate-fail painted yes fail "no device on adb" no no fail_getstate || fail=1
+# The preflight precedes every push: a device that never answers must
+# not have received the loader, module, kernel or ADT first.
+if [ -e "$work/state/pushed" ] || [ -e "$work/state/chmod_done" ]; then
+    echo "run-test: FAIL: the getstate-fail case pushed files before the preflight" >&2
+    fail=1
+else
+    echo "run-test: pass: a failed get-state preflight pushes nothing"
+fi
 run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empty_boot || fail=1
 run_case sunever painted yes fail "no root shell within" no no su_never || fail=1
 # The root-wait bound is >=: with WAIT=3 the loop polls twice after the
@@ -747,10 +755,20 @@ fi
 # A painted run never insmods for discovery: with no ramoops line on
 # offer it still jumps (the discovery gate is headless-only).
 run_case paintednoram painted yes ok "run: done" no no noramoops || fail=1
+# Round-10: the same with no PANIC preset, so discovery would fire if
+# its headless gate were dropped -- a painted run has no ramoops line
+# to discover from and must still jump.
+run_case painteddisc painted yes ok "run: done" no no noramoops "PANIC= PANIC_SIZE= ADT=$work/adt.fixture" || fail=1
 
 # A root shell that is absent before the jump stops the run at the
 # pre-jump check, by name, and nothing is jumped.
 run_case supre painted yes fail "no root shell; boot the phone" no no su_pre_fail || fail=1
+if [ -e "$work/state/pushed" ] || [ -e "$work/state/chmod_done" ]; then
+    echo "run-test: FAIL: the su_pre_fail case pushed files before the preflight" >&2
+    fail=1
+else
+    echo "run-test: pass: a missing pre-jump root shell pushes nothing"
+fi
 if [ -e "$work/state/jumped" ]; then
     echo "run-test: FAIL: the su_pre_fail case jumped anyway" >&2
     fail=1
@@ -856,6 +874,28 @@ if command -v magick >/dev/null 2>&1; then
     fi
 fi
 
+# Round-10: without magick anywhere on PATH a packed frame keeps the
+# raw frame and prints the decode hint; taking the magick branch
+# unconditionally would die 127 under set -e after a successful run.
+# The farm mirrors the host PATH minus magick, fakebin stays first.
+mkdir -p "$work/nomagbin"
+for _dir in /usr/bin /bin /usr/local/bin /usr/sbin /sbin; do
+    [ -d "$_dir" ] || continue
+    for _tool in "$_dir"/*; do
+        [ -e "$_tool" ] || continue
+        [ "${_tool##*/}" = magick ] && continue
+        ln -sf "$_tool" "$work/nomagbin/${_tool##*/}" 2>/dev/null || true
+    done
+done
+run_case packednomag painted yes ok "run: done" no no "" "PATH=$work/fakebin:$work/nomagbin FB_ROW=256 H=128" || fail=1
+if grep -qF "no magick" "$work/packednomag.log" && [ ! -e "$work/run/screen.png" ]; then
+    echo "run-test: pass: a packed frame without magick keeps the raw frame"
+else
+    echo "run-test: FAIL: a packed frame without magick did not take the no-magick branch" >&2
+    sed -n '1,10p' "$work/packednomag.log" >&2
+    fail=1
+fi
+
 # A frame whose size is not a whole number of 32768-byte chunks fetches
 # exactly H*FB_ROW bytes (65600 here, past the fake's usual 65536 frame).
 saved_frame=$frame
@@ -898,7 +938,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     MODULE="$work/module" OUT="$work/run" PANIC_SIZE=0x40000 \
     FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
     "$here/run.sh" --headless >"$work/smallpanic.log" 2>&1 || small_rc=$?
-if [ "$small_rc" -eq 0 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic.log"; then
+if [ "$small_rc" -ne 1 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic.log"; then
     echo "run-test: FAIL: PANIC_SIZE below the tree pram size gave rc=$small_rc (want refusal)" >&2
     sed -n '1,10p' "$work/smallpanic.log" >&2
     fail=1
@@ -916,7 +956,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     MODULE="$work/module" OUT="$work/run" PANIC_SIZE=080000 \
     FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
     "$here/run.sh" --headless >"$work/smallpanic0.log" 2>&1 || small_rc=$?
-if [ "$small_rc" -eq 0 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic0.log"; then
+if [ "$small_rc" -ne 1 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic0.log"; then
     echo "run-test: FAIL: PANIC_SIZE=080000 gave rc=$small_rc (want the smaller-than-tree refusal)" >&2
     sed -n '1,10p' "$work/smallpanic0.log" >&2
     fail=1
@@ -1173,6 +1213,13 @@ done
 # must be decimal-stripped before arithmetic or the loader sees it.
 expect_plan su-meta 2 "SU must be a bare command" CMDLINE=-v 'SU=x;y' -- --plan
 expect_plan module-meta 2 "MODULE must be a plain path" CMDLINE=-v 'MODULE=x;y' -- --plan
+# Round-10: '.' and '_' are inside the MODULE charset (the default
+# pa1q_handoff.ko name needs both); dropping either refuses every
+# default run while the plain-name cases above still pass.
+: >"$work/mo_dule"
+: >"$work/mod.ule"
+expect_plan moduleus 0 "--go" CMDLINE=-v MODULE=$work/mo_dule -- --plan
+expect_plan moduledot 0 "--go" CMDLINE=-v MODULE=$work/mod.ule -- --plan
 expect_plan wdt-meta 2 "WDT must be a decimal number" CMDLINE=-v 'WDT=8;x' -- --plan
 expect_plan declead 0 "--fb-pid 123 --fb-va 0x0100 --fb-row 4352 --fb-width 64 --fb-height 16 --fb-depth 32 --kick" CMDLINE=-v FB_PID=0123 FB_VA=0100 W=0064 H=0016 FB_ROW=04352 -- --screen --plan
 
@@ -2116,6 +2163,53 @@ if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "has no DT panic regio
     fail=1
 else
     echo "run-test: pass: a DT-kernel refusal drops the previous evidence"
+fi
+
+# Round-10: the evidence drop also precedes the ADT build and the
+# freshness refusals. A stale default module and an unbuildable
+# adtgen both refuse before the jump and neither may leave the old
+# evidence readable as this run's.
+plant_evidence
+made_dummy=0
+if [ ! -f "$module_default" ]; then
+    : >"$module_default"; made_dummy=1
+fi
+touch -r "$here/handoff.c" "$work/ref"
+touch -d 'next hour' "$here/handoff.c"
+stale_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" >"$work/stale-module.log" 2>&1 || stale_rc=$?
+touch -r "$work/ref" "$here/handoff.c"
+[ "$made_dummy" = 0 ] || rm -f "$module_default"
+if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "pa1q_handoff.ko is older than" "$work/stale-module.log"; then
+    echo "run-test: FAIL: a stale-module refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-module.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a stale-module refusal drops the previous evidence"
+fi
+plant_evidence
+cc2_adt_file="$here/../adt/out/pa1q.adt"
+cc2_backup=""
+if [ -f "$cc2_adt_file" ]; then
+    cc2_backup=$work/cc2-adt.bak
+    cp "$cc2_adt_file" "$cc2_backup"
+    rm -f "$cc2_adt_file"
+fi
+stale_rc=0
+CC=false CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    "$here/run.sh" >"$work/stale-adtgen.log" 2>&1 || stale_rc=$?
+if [ -n "$cc2_backup" ]; then cp "$cc2_backup" "$cc2_adt_file"; else rm -f "$cc2_adt_file"; fi
+if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "run: cannot build adtgen" "$work/stale-adtgen.log"; then
+    echo "run-test: FAIL: an adtgen-build refusal left stale evidence (rc=$stale_rc)" >&2
+    sed -n '1,10p' "$work/stale-adtgen.log" >&2
+    fail=1
+else
+    echo "run-test: pass: an adtgen-build refusal drops the previous evidence"
 fi
 
 # Round-4 pins: a directory named board.toml is not a board package; a
