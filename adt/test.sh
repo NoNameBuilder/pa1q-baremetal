@@ -283,6 +283,16 @@ expect_gen_refusal() {
     fi
     echo "adt: pass: $_name is refused (rc $_want_rc)"
 }
+# Round-adtgen: --product as the final argv pair still builds (the
+# index+1 < argc guard must admit the last pair, not just earlier ones).
+"$out/adtgen" --output "$out/prodfinal.adt" --seed "$seed128" --product ProdY >/dev/null ||
+    { echo "adt: FAIL: --product as final pair did not build rc0" >&2; exit 1; }
+python3 - "$out/prodfinal.adt" <<'PYEOF' ||
+import sys
+sys.exit(0 if b"ProdY\0" in open(sys.argv[1], "rb").read() else 1)
+PYEOF
+    { echo "adt: FAIL: final-pair --product ProdY did not land" >&2; exit 1; }
+echo "adt: pass: --product as the final pair builds and lands"
 expect_gen_refusal cpus0 2 "adtgen: bad --cpus" --cpus 0
 expect_gen_refusal cpus65 2 "adtgen: bad --cpus" --cpus 65
 # 64 is gen.c's exact ceiling: it builds under the qemu soc (whose stride
@@ -958,5 +968,10 @@ echo "adt: pass: a short urandom read is refused rc1"
 grep -qxF '    memset(&params, 0, sizeof(params));' "$here/gen.c" ||
     { echo "adt: FAIL: gen.c lost its exact memset line" >&2; exit 1; }
 echo "adt: pass: gen.c zeroes the whole params struct"
+# Round-adtgen: the build-capacity source pin (behaviorally the cap is
+# unreachable from the CLI; the exact line is the contract).
+grep -qxF '    if (pa1q_adt_build(buffer, 65536, &params, &size) != 0) {' "$here/gen.c" ||
+    { echo "adt: FAIL: gen.c lost its exact 65536 build cap" >&2; exit 1; }
+echo "adt: pass: gen.c builds into the exact 65536 buffer"
 
 echo "adt: pass"

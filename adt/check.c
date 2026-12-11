@@ -1913,6 +1913,18 @@ static void check_rejections(void) {
     CHECK(adt_end(&builder) != 0, "ending a failed node is refused");
     CHECK(adt_size(&builder) == 0, "a failed node reports no size");
 
+    // Round-adtgen: the property header zeroing covers byte 31 of
+    // the name field even in a dirty buffer, so a 31-byte name's
+    // duplicate check still sees its terminator.
+    memset(buffer, 0xff, sizeof(buffer));
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "r") == 0, "open a node in a dirty buffer");
+    CHECK(adt_u32(&builder, "abcdefghijklmnopqrstuvwxyz01234", 1) == 0,
+          "31-byte name into dirty buffer");
+    CHECK(buffer[79] == 0, "name field byte 31 is zeroed");
+    CHECK(adt_u32(&builder, "abcdefghijklmnopqrstuvwxyz01234", 2) != 0,
+          "duplicate 31-byte name refused with dirty buffer");
+
     // A failed reserve poisons the builder across calls: with 16 bytes the
     // node header fits but its name property does not, and ending the
     // half-open node must refuse instead of reporting the header size.
