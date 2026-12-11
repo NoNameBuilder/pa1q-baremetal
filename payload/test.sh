@@ -73,6 +73,16 @@ check_fail "header flags" "$out/patched.macho" "$out/phone.bin" \
     "the header flags word is zero"
 
 cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 28 1
+check_fail "header reserved" "$out/patched.macho" "$out/phone.bin" \
+    "the header reserved word is zero"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 120 1
+check_fail "register byte 120" "$out/patched.macho" "$out/phone.bin" \
+    "the thread registers and CPSR are zero except pc"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
 patch8 "$out/patched.macho" 375 1
 check_fail "register byte 375" "$out/patched.macho" "$out/phone.bin" \
     "the thread registers and CPSR are zero except pc"
@@ -83,8 +93,18 @@ check_fail "CPSR byte 391" "$out/patched.macho" "$out/phone.bin" \
     "the thread registers and CPSR are zero except pc"
 
 cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 384 1
+check_fail "CPSR byte 384" "$out/patched.macho" "$out/phone.bin" \
+    "the thread registers and CPSR are zero except pc"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
 patch8 "$out/patched.macho" 16383 1
 check_fail "padding byte 16383" "$out/patched.macho" "$out/phone.bin" \
+    "the header padding to the file offset is zero"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 392 1
+check_fail "padding byte 392" "$out/patched.macho" "$out/phone.bin" \
     "the header padding to the file offset is zero"
 
 cp "$out/pa1q-test.macho" "$out/patched.macho"
@@ -165,6 +185,14 @@ _rc=0
     exit 1
 }
 
+_rc=0
+"$out/check" "$out/pa1q-test.macho" "$out/phone.bin" extra >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+[ "$_rc" = 2 ] && [ ! -s "$out/cf.log" ] &&
+    grep -qxF "usage: $out/check MACHO PAYLOAD.BIN" "$out/cf.err" || {
+    echo "payload: FAIL: extra-argc gave rc $_rc (want 2, usage on stderr only)" >&2
+    exit 1
+}
+
 check_pass "happy line" "$out/pa1q-test.macho" "$out/phone.bin" \
     "payload: pass (228 bytes, args at +16384)"
 
@@ -203,6 +231,26 @@ PA1Q_FAIL_MALLOC_SIZE=$_msize LD_PRELOAD="$out/nullmalloc-check.so" \
     exit 1
 }
 echo "payload: pass: check binary pins (usage, channels, crafted inputs)"
+
+# Round-5 source pins: check.c lines whose mutants are self-consistent
+# on the happy fixture (the video array is both layout input and
+# expectation; rev and version are both 2; a skipped last video word
+# only shows on a tampered window). Only the exact line distinguishes
+# them, so pin the line itself, as with boot.sh's env defaults. The
+# mutated-copy expectations (misaligned 73, entry+code_size, initprot
+# 1) likewise only fail against a window variant, so pin them here.
+for _line in \
+    '    uint64_t video[6] = {0x50000000ull, 0, 4320, 1080, 2400, 32};' \
+    '        CHECK(rd16(args + 0x00) == 2 && rd16(args + 0x02) == 2,' \
+    '        for (video_index = 0; video_index < 6; video_index++) {' \
+    '        put32(copy + 20, 72 + 288 + 73);' \
+    '        put64(copy + 104 + 272, kernel.base + code_size);' \
+    '        put32(copy + 32 + 60, 1);'
+do
+    grep -qxF -- "$_line" "$here/check.c" || {
+        echo "payload: FAIL: check.c lost its exact line: $_line" >&2; exit 1; }
+done
+echo "payload: pass: check.c fixture and mutated-copy lines pinned"
 
 # mkpayload must refuse a short write by name, not report success with a
 # truncated Mach-O (same /dev/full regression as adtgen and qemu-load).
@@ -358,6 +406,29 @@ OBJCOPY="$fakebin/objcopy-branch" OUT="$fakebin/out-branchstdout" "$here/build.s
 [ "$rc" = 1 ] && [ ! -s "$fakebin/branch.stdout" ] &&
     grep -qxF "payload: FAIL: the payload has an unresolved branch" "$fakebin/branch.stderr" || {
     echo "payload: FAIL: branch refusal gave rc $rc or polluted stdout" >&2; exit 1; }
+# The linkaddr refusal is quiet too: its grep must stay -q, or the
+# matched hex line leaks to stdout (merged-stream cases cannot see it).
+rm -rf "$fakebin/out-linkstdout"
+rc=0
+OBJCOPY="$fakebin/objcopy-linkaddr" OUT="$fakebin/out-linkstdout" "$here/build.sh" \
+    >"$fakebin/link.stdout" 2>"$fakebin/link.stderr" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$fakebin/link.stdout" ] &&
+    grep -qxF "payload: FAIL: the payload holds its link address" "$fakebin/link.stderr" || {
+    echo "payload: FAIL: linkaddr refusal gave rc $rc or polluted stdout" >&2; exit 1; }
+# phone.hex is truncated each build: a refused first build leaves the
+# linkaddr hex behind, and a clean rebuild in the same OUT must not
+# read the stale hex back as its own payload.
+rm -rf "$fakebin/out-twice"
+rc=0
+OBJCOPY="$fakebin/objcopy-linkaddr" OUT="$fakebin/out-twice" "$here/build.sh" \
+    >"$fakebin/twice1.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ -e "$fakebin/out-twice/phone.hex" ] || {
+    echo "payload: FAIL: the refused first build left no phone.hex (rc $rc)" >&2; exit 1; }
+rc=0
+OUT="$fakebin/out-twice" "$here/build.sh" >"$fakebin/twice2.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ -s "$fakebin/out-twice/pa1q-test.macho" ] || {
+    echo "payload: FAIL: the clean rebuild over a stale phone.hex gave rc $rc" >&2; exit 1; }
+echo "payload: pass: linkaddr refusal is stdout-quiet and phone.hex truncates"
 
 # Stateful PATH fakes for od/tr/grep, which build.sh calls by bare name.
 # $1 dir, $2 tool, $3 fail-on-call (0 = always fail)
@@ -396,6 +467,20 @@ make_path_fake grep1 grep 1 2
 path_case grep1 grep1 "payload: FAIL: cannot check the payload (grep exit 2)"
 make_path_fake grep2 grep 2 2
 path_case grep2 grep2 "payload: FAIL: cannot check the payload (grep exit 2)"
+# Exit 3 on the FIRST grep only, real grep after: the branch-check
+# case's catch-all must refuse there. An always-exit-3 fake is masked
+# by the identical second refusal at the linkaddr grep.
+mkdir -p "$fakebin/grepfirst3"
+rm -f "$fakebin/grepfirst3.n"
+{
+    echo '#!/bin/sh'
+    echo "n=\$(cat \"$fakebin/grepfirst3.n\" 2>/dev/null || echo 0)"
+    echo 'n=$((n + 1)); echo $n > "'"$fakebin/grepfirst3.n"'"'
+    echo 'if [ "$n" = 1 ]; then exit 3; fi'
+    echo "exec $real_grep \"\$@\""
+} > "$fakebin/grepfirst3/grep"
+chmod +x "$fakebin/grepfirst3/grep"
+path_case grepfirst3 grepfirst3 "payload: FAIL: cannot check the payload (grep exit 3)"
 echo "payload: pass: build.sh guards refuse by name under fake tools"
 
 # Round-2 pins: the rest of the tool loop by name, exact tool argv via
@@ -526,6 +611,20 @@ PATH="$farm" CC="$clang_abs" OUT="$fakebin/out-hostcc" \
     echo "payload: FAIL: the HOSTCC default with an absolute CC and no bare clang gave rc $rc" >&2
     sed -n '1,3p' "$fakebin/hostcc.log" >&2; exit 1; }
 echo "payload: pass: HOSTCC defaults to cc beside an absolute-path CC"
+
+# Empty tool vars default too (`:-`, not `-`): CC=, LD= and OBJCOPY=
+# each fall back to their tool, or the tool check refuses the empty
+# name as missing.
+for _var in CC LD OBJCOPY; do
+    rm -rf "$fakebin/out-empty-$_var"
+    rc=0
+    env "$_var=" OUT="$fakebin/out-empty-$_var" "$here/build.sh" \
+        >"$fakebin/empty-$_var.log" 2>&1 || rc=$?
+    [ "$rc" = 0 ] && [ -s "$fakebin/out-empty-$_var/pa1q-test.macho" ] || {
+        echo "payload: FAIL: empty $_var gave rc $rc (want 0 and a Mach-O)" >&2
+        sed -n '1,3p' "$fakebin/empty-$_var.log" >&2; exit 1; }
+done
+echo "payload: pass: empty CC, LD and OBJCOPY default to their tools"
 
 # --- mkpayload pins ---------------------------------------------------------
 mk="$out/mkpayload"
