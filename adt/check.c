@@ -500,6 +500,28 @@ static void check_tree(void) {
               "4 KiB bank count/current follow size");
     }
 
+    // A 5872-byte bank: its free segment (3776 bytes, 236 units) makes the
+    // header byte sum fold twice, landing on exactly 256 before the last
+    // fold to 1. A fold that stops at 256 stores 0 instead; every smaller
+    // bank's sum stops at or below 255 either way, so only this size sees it.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.nvram_size = 5872;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a 5872-byte nvram bank builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the 5872-byte tree parses back");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 5872 &&
+              nvram_ok(prop->value, prop->length) &&
+              prop->value[2096 + 1] == 1,
+              "the 5872-byte free header checksum folds to 1");
+    }
+
     // DRAM cells above 4 GiB: the u64 high half is the part every sub-4 GiB
     // fixture left unexercised, and 8 GiB is the builder's exact ceiling.
     {
@@ -708,6 +730,12 @@ static void check_tree(void) {
         // is off, so intc must not name one.
         CHECK(property(&tree, ROOT "/arm-io/intc", "redistributor-stride") == NULL,
               "qemu intc names no redistributor-stride");
+        // Both PSCI readers must see this SoC's own conduit, "smc": a qemu
+        // psci_hvc flip silently boots secondaries down the wrong conduit.
+        CHECK(string_is(property(&tree, ROOT "/psci", "method"), "smc"),
+              "qemu psci method is smc");
+        CHECK(string_is(property(&tree, ROOT "/chosen", "psci-method"), "smc"),
+              "qemu chosen psci-method is smc");
     }
 
     // The hvc conduit: both readers must see "hvc", never one each.
@@ -865,6 +893,10 @@ static void tpairprop(const char *name, uint64_t first, uint64_t second) {
 // 14 dram-base on memory-map                  15 dram-size on root
 // 16 PackedRAMDisk on root and chosen         17 node named chosenX
 // 18 darwinboot-memory-sizeX property         19 PackedRAMDisk in memory-map
+// 20 duplicate darwinboot-memory-size          21 duplicate dram-base
+// 22 duplicate dram-size                       23 duplicate RAMDisk
+// 24 duplicate TrustCache                      25 node named chosenZ (no NUL)
+// 26 memory-map under a non-chosen parent
 static uint64_t build_scan_tree(int variant) {
     uint64_t root;
     uint64_t chosen;
@@ -873,6 +905,7 @@ static uint64_t build_scan_tree(int variant) {
     uint32_t chosen_props = 0;
     uint32_t memmap_props = 0;
     uint32_t chosen_children = 1;
+    uint32_t root_children = 1;
 
     tlen2 = 0;
     root = tbegin();
@@ -884,7 +917,13 @@ static uint64_t build_scan_tree(int variant) {
     if (variant == 16) { tpairprop("PackedRAMDisk", 0, 0); root_props++; }
 
     chosen = tbegin();
-    tname(variant == 17 ? "chosenX" : "chosen");
+    // Variant 25's name value is "chosenZ" with no NUL terminator (7 bytes):
+    // a name_is that stops one byte early reads it as "chosen".
+    if (variant == 25) {
+        tprop("name", "chosenZ", 7);
+    } else {
+        tname(variant == 17 ? "chosenX" : "chosen");
+    }
     chosen_props++;
     if (variant == 5) {
         uint8_t bytes[4];
@@ -900,6 +939,10 @@ static uint64_t build_scan_tree(int variant) {
         tu64prop("darwinboot-memory-sizeX", 0x10000000);
         chosen_props++;
     }
+    if (variant == 20) {
+        tu64prop("darwinboot-memory-size", 0x10000000);
+        chosen_props++;
+    }
     if (variant == 6) {
         uint8_t bytes[4];
 
@@ -910,6 +953,10 @@ static uint64_t build_scan_tree(int variant) {
         tu64prop("dram-base", 0x80000000);
         chosen_props++;
     }
+    if (variant == 21) {
+        tu64prop("dram-base", 0x80000000);
+        chosen_props++;
+    }
     if (variant == 7) {
         uint8_t bytes[4];
 
@@ -917,6 +964,10 @@ static uint64_t build_scan_tree(int variant) {
         tprop("dram-size", bytes, 4);
         chosen_props++;
     } else if (variant != 15) {
+        tu64prop("dram-size", 0x20000000);
+        chosen_props++;
+    }
+    if (variant == 22) {
         tu64prop("dram-size", 0x20000000);
         chosen_props++;
     }
@@ -949,6 +1000,18 @@ static uint64_t build_scan_tree(int variant) {
     } else if (variant == 10) {
         tpairprop("TrustCache", 0, 0);
         memmap_props++;
+    } else if (variant == 23) {
+        tpairprop("RAMDisk", 0, 0);
+        memmap_props++;
+        tpairprop("RAMDisk", 0, 0);
+        memmap_props++;
+    } else if (variant == 24) {
+        tpairprop("TrustCache", 0, 0);
+        memmap_props++;
+        tpairprop("TrustCache", 0, 0);
+        memmap_props++;
+    } else if (variant == 26) {
+        // Name only here: variant 26's pair lives under the wrong parent.
     } else if (variant != 9) {
         tpairprop("RAMDisk", 0, 0);
         memmap_props++;
@@ -975,8 +1038,21 @@ static uint64_t build_scan_tree(int variant) {
         tend(second, second_props, 0);
         chosen_children = 2;
     }
+    if (variant == 26) {
+        uint64_t other = tbegin();
+        uint64_t wrong;
+
+        tname("other");
+        wrong = tbegin();
+        tname("memory-map");
+        tpairprop("RAMDisk", 0, 0);
+        tpairprop("TrustCache", 0, 0);
+        tend(wrong, 3, 0);
+        tend(other, 1, 1);
+        root_children = 2;
+    }
     tend(chosen, chosen_props, chosen_children);
-    tend(root, root_props, 1);
+    tend(root, root_props, root_children);
     return tlen2;
 }
 
@@ -1048,6 +1124,12 @@ static void check_scan(void) {
               hand.has_ramdisk && hand.has_trust &&
               hand.has_dram_base && hand.has_dram_size && !hand.packed,
               "the hand-built base tree scans with every placeholder");
+        // One byte past the tree: the walk ends inside the buffer, which
+        // is not the tree's end. A scanner that forgets its final offset
+        // check records the placeholders and reports success.
+        tb[variant_size] = 0xaa;
+        CHECK(pa1q_scan_adt(tb, variant_size + 1, &hand) == PA1Q_ERR_ADT,
+              "scan refuses a trailing byte past the tree");
         CHECK(pa1q_scan_adt(NULL, variant_size, &hand) == PA1Q_ERR_ADT,
               "scan refuses a NULL tree");
         CHECK(pa1q_scan_adt(tb, variant_size, NULL) == PA1Q_ERR_ADT,
@@ -1079,17 +1161,46 @@ static void check_scan(void) {
               !hand.has_trust && hand.has_ramdisk,
               "a TrustCache outside memory-map is not recorded");
 
+        variant_size = build_scan_tree(26);
+        CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_OK &&
+              !hand.has_ramdisk && !hand.has_trust && hand.has_window_size,
+              "a memory-map outside chosen records no placeholders");
+
         // Each of these is refused by exactly one clause: a duplicate root
         // name, one wrong property length at a time (RAMDisk, TrustCache,
         // memory, dram-base, dram-size, packed), a second memory-map
         // recording the same placeholder, a memory property outside
-        // chosen, a second packed marker, or a chosenX node name.
-        static const int refused[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17 };
+        // chosen, a second packed marker, a chosenX node name, a
+        // same-node duplicate of each recorded property, or a chosen
+        // name whose last byte is not the NUL its length promises.
+        static const int refused[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17,
+                                       20, 21, 22, 23, 24, 25 };
 
         for (uint32_t index = 0; index < sizeof(refused) / sizeof(refused[0]); index++) {
             variant_size = build_scan_tree(refused[index]);
             CHECK(pa1q_scan_adt(tb, variant_size, &hand) == PA1Q_ERR_ADT,
                   "a hand-built tree breaking one scanner clause is refused");
+        }
+
+        // Depth boundary: 65 nested nodes put the deepest at depth 64,
+        // which the limit admits; the 66th is depth 65 and refuses. A
+        // >= in place of > refuses the admitted chain.
+        {
+            uint8_t deep[8 * 72];
+
+            for (uint32_t nodes = 65; nodes <= 66; nodes++) {
+                uint64_t deep_size = 0;
+
+                memset(deep, 0, sizeof(deep));
+                for (uint32_t index = 0; index + 1 < nodes; index++) {
+                    wr32(deep + deep_size + 4, 1);
+                    deep_size += 8;
+                }
+                deep_size += 8;
+                CHECK(pa1q_scan_adt(deep, deep_size, &hand) ==
+                          (nodes == 65 ? PA1Q_OK : PA1Q_ERR_ADT),
+                      "scan admits depth 64 and refuses depth 65");
+            }
         }
 
         // Nesting past the depth limit: 70 single-child nodes, no props.
@@ -1246,6 +1357,33 @@ static void check_rejections(void) {
               "soc with stride off and a zero stride builds");
         soc = *pa1q_adt_default_soc();
         CHECK(soc_build_fails(&soc, 9), "nine CPUs past the redistributor frames");
+        // The zero-size clause unmasked: with the stride gate off, a zero
+        // redistributor size is refused by the size clause alone (with the
+        // gate on, cpu 1 already fails the frame count).
+        soc = *pa1q_adt_default_soc();
+        soc.gicr_size = 0;
+        soc.redistributor_stride = 0;
+        CHECK(soc_build_fails(&soc, 1),
+              "soc with stride off and a zero redistributor size");
+        // The redistributor-end wrap unmasked: gicr_base+gicr_size wraps to
+        // 0x1000 and the span computes to 0, so every later clause passes;
+        // only the wrap clause refuses it.
+        soc = *pa1q_adt_default_soc();
+        soc.gic_base = 0x1000ull;
+        soc.gic_size = 0x1000ull;
+        soc.gicr_base = ~0ull - 0x1000ull + 1;
+        soc.gicr_size = 0x2000ull;
+        soc.arm_io_size = 0x10000ull;
+        soc.redistributor_stride = 0;
+        CHECK(soc_build_fails(&soc, 1),
+              "soc whose redistributor end wraps with stride off");
+        // A zero cpu_count falls back to one boot CPU: a redistributor
+        // smaller than one frame refuses it (with no fallback, 0 CPUs fit
+        // any size, including none).
+        soc = *pa1q_adt_default_soc();
+        soc.gicr_size = 0x10000ull;
+        CHECK(soc_build_fails(&soc, 0),
+              "soc with no frame for the fallback boot CPU");
 
 #undef SOC_MUTANT
     }
@@ -1265,6 +1403,27 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
     CHECK(adt_u32(&builder, "value", 2) != 0, "duplicate property");
+
+    // A failed property poisons the node: ending it refuses too, instead
+    // of emitting a half-written node with a success size.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
+    CHECK(adt_u32(&builder, "value", 2) != 0, "duplicate property");
+    CHECK(adt_end(&builder) != 0, "ending a failed node is refused");
+    CHECK(adt_size(&builder) == 0, "a failed node reports no size");
+
+    // A 32-byte property name fills name[32] without its NUL: refused like
+    // a 32-byte node name, while 31 bytes (plus the NUL) still fit.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "abcdefghijklmnopqrstuvwxyz012345", 1) != 0,
+          "a 32-byte property name is too long");
+
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_u32(&builder, "abcdefghijklmnopqrstuvwxyz01234", 1) == 0,
+          "a 31-byte property name fits");
 
     // A shorter name that is a prefix of an existing property is a
     // different property, not a duplicate: the header field past the

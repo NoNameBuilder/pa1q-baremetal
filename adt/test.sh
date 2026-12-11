@@ -277,6 +277,14 @@ expect_gen_refusal() {
 }
 expect_gen_refusal cpus0 2 "adtgen: bad --cpus" --cpus 0
 expect_gen_refusal cpus65 2 "adtgen: bad --cpus" --cpus 65
+# 64 is gen.c's exact ceiling: it builds under the qemu soc (whose stride
+# gate is off; the phone GICR frames cap at 8). The decoder's 32-node
+# fixture cap cannot read a 64-CPU tree back, so the summary line pins it.
+"$out/adtgen" --output "$out/cpus64.adt" --cpus 64 --soc qemu --seed "$seed128" >"$out/cpus64.out"
+cpus64_size=$(wc -c <"$out/cpus64.adt" | tr -d ' ')
+grep -qxF "adtgen: $cpus64_size bytes, 256 MiB window, 64 cpus, seed 00010203..., no trust cache, no ramdisk" "$out/cpus64.out" ||
+    { echo "adt: FAIL: --cpus 64 summary drifted" >&2; exit 1; }
+echo "adt: pass: --cpus 64 builds at the gen.c ceiling"
 expect_gen_refusal trailgarbage 2 "adtgen: bad --memory" --memory 0x10000000g
 expect_gen_refusal overflow 2 "adtgen: bad --memory" --memory 0xfffffffffffffffff
 expect_gen_refusal socbogus 2 "adtgen: bad --soc" --soc bogus
@@ -316,6 +324,22 @@ rc=0
 grep -qxF "adtgen: --seed needs 128 hex digits" "$out/cli-seednonhex.err" ||
     { echo "adt: FAIL: a non-hex --seed was not refused by name" >&2; exit 1; }
 echo "adt: pass: short and non-hex seeds are refused by name"
+
+# One bad digit per nibble position: an all-bad seed is refused by either
+# half's check alone, so the positions are broken one at a time here.
+seedrest=${seed128#?}
+for badseed in "g$seedrest" "0g${seedrest#?}"; do
+    rm -f "$out/cli-seednib.adt"
+    rc=0
+    "$out/adtgen" --output "$out/cli-seednib.adt" --seed "$badseed" \
+        2>"$out/cli-seednib.err" || rc=$?
+    [ "$rc" = 2 ] || { echo "adt: FAIL: a seed with one bad nibble gave rc $rc, not 2" >&2; exit 1; }
+    grep -qxF "adtgen: --seed needs 128 hex digits" "$out/cli-seednib.err" ||
+        { echo "adt: FAIL: a seed with one bad nibble was not refused by name" >&2; exit 1; }
+    [ ! -e "$out/cli-seednib.adt" ] ||
+        { echo "adt: FAIL: a seed with one bad nibble left a tree" >&2; exit 1; }
+done
+echo "adt: pass: a bad seed digit in either nibble position is refused"
 
 # An uppercase 128-digit seed is the same seed: bytes must come back.
 "$out/adtgen" --output "$out/upper.adt" --memory 0x10000000 \
@@ -467,6 +491,15 @@ fi
 [ "$v" = "0x10000000" ] || { echo "adt: FAIL: the default --memory read back '$v', want 0x10000000" >&2; exit 1; }
 echo "adt: pass: 0X memory parses and the default memory is 256 MiB in the tree"
 
+# A decimal --memory above the leading-zero trap is decimal, not refused
+# for its second digit: 268435456 must land as 0x10000000 in the tree.
+"$out/adtgen" --output "$out/memdec.adt" --memory 268435456 --seed "$seed128" >/dev/null
+if ! v=$("$out/adt-check" --prop "$out/memdec.adt" /device-tree/chosen darwinboot-memory-size); then
+    echo "adt: FAIL: adt-check --prop failed on the decimal tree" >&2; exit 1
+fi
+[ "$v" = "0x10000000" ] || { echo "adt: FAIL: --memory 268435456 read back '$v'" >&2; exit 1; }
+echo "adt: pass: a decimal --memory parses as decimal"
+
 # --soc pa1q is the phone SoC explicitly: byte-identical to the default tree
 # built with the same options and seed.
 "$out/adtgen" --output "$out/pa1q-soc.adt" --memory 0x10000000 --cpus 8 --soc pa1q \
@@ -546,6 +579,21 @@ grep -q "^usage:" "$out/check-bogus.err" ||
     { echo "adt: FAIL: adt-check --bogus printed no usage line" >&2; exit 1; }
 echo "adt: pass: adt-check --bogus is refused with usage rc2"
 
+# An extra argument keeps every mode's argc exact: a >= match would run
+# the mode and ignore the trailing word.
+expect_check_usage() {
+    _label=$1; shift
+    rc=0
+    "$out/adt-check" "$@" 2>"$out/$_label.err" || rc=$?
+    [ "$rc" = 2 ] || { echo "adt: FAIL: $_label gave rc $rc, not 2" >&2; exit 1; }
+    grep -qxF "usage: $out/adt-check [--parse FILE] [--truncate FILE] [--scan-truncate FILE] [--reg FILE NODE] [--prop FILE NODE NAME]" "$out/$_label.err" ||
+        { echo "adt: FAIL: $_label was not refused with the usage line" >&2; exit 1; }
+    echo "adt: pass: $_label is refused with usage rc2"
+}
+expect_check_usage parseextra --parse "$out/pa1q.adt" extra
+expect_check_usage regextra --reg "$out/pa1q.adt" /device-tree/pram extra
+expect_check_usage propextra --prop "$out/pa1q.adt" /device-tree/chosen darwinboot-memory-size extra
+
 # A check binary with one forced failure must exit 1, not pass: the
 # failures counter is the only thing between a red check and rc0.
 sed -e 's/^    check_tree();/    failures = 1;\n    check_tree();/' \
@@ -585,7 +633,21 @@ files = {
     'deep40.adt': chain(40),
     'deep70.adt': chain(70),
     'reg12.adt': node(b'device-tree\0', [], node(b'pram\0', [prop(b'reg', bytes(12))]), 1),
-    'proplen0.adt': node(b'r\0', [prop(b'x', b'')]),
+    'proplen0.adt': node(b'device-tree\0', [prop(b'x', b'')]),
+    'reglen0.adt': node(b'device-tree\0', [], node(b'pram\0', [prop(b'reg', b'')]), 1),
+    'prop6.adt': node(b'device-tree\0', [prop(b'x', bytes([1, 2, 3, 4, 5, 6]))]),
+    # Second-property decoder edges: an empty or unterminated name field on
+    # the first property refuses at the props[0] name check either way, so
+    # these sit behind a good first property to reach the clause they name.
+    'secondemptyname.adt': (struct.pack('<II', 2, 0) + prop(b'name', b'x\0')
+                            + prop(b'', b'v\0')),
+    'secondname32.adt': (struct.pack('<II', 2, 0) + prop(b'name', b'x\0')
+                         + prop(b'x' * 32, b'v\0')),
+    'props25.adt': (struct.pack('<II', 25, 0) + prop(b'name', b'x\0')
+                    + b''.join(prop(b'p%d' % i, b'v\0') for i in range(24))),
+    'firstlen0.adt': (struct.pack('<II', 1, 0) + b'name'.ljust(32, b'\0')
+                      + struct.pack('<I', 0)),
+    'chain33.adt': chain(33),
 }
 for name, data in files.items():
     open(os.path.join(out, name), 'wb').write(data)
@@ -605,12 +667,27 @@ expect_parse_refusal firstnotname firstnotname.adt --parse
 expect_parse_refusal namenonul namenonul.adt --parse
 expect_parse_refusal align47 align47.adt --parse
 expect_parse_refusal deep40 deep40.adt --parse
+expect_parse_refusal secondemptyname secondemptyname.adt --parse
+expect_parse_refusal secondname32 secondname32.adt --parse
+expect_parse_refusal props25 props25.adt --parse
+expect_parse_refusal firstlen0 firstlen0.adt --parse
+expect_parse_refusal chain33 chain33.adt --parse
 rc=0
 "$out/adt-check" --reg "$out/reg12.adt" /device-tree/pram >"$out/reg12.out" 2>"$out/reg12.err" || rc=$?
 [ "$rc" = 1 ] || { echo "adt: FAIL: a 12-byte reg gave rc $rc, not 1" >&2; exit 1; }
 rc=0
 "$out/adt-check" --prop "$out/proplen0.adt" /device-tree x >"$out/proplen0.out" 2>"$out/proplen0.err" || rc=$?
 [ "$rc" = 1 ] || { echo "adt: FAIL: a zero-length prop gave rc $rc, not 1" >&2; exit 1; }
+rc=0
+"$out/adt-check" --reg "$out/reglen0.adt" /device-tree/pram >"$out/reglen0.out" 2>"$out/reglen0.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a zero-length reg gave rc $rc, not 1" >&2; exit 1; }
+# A 6-byte property is not whole cells: --prop refuses it by name instead
+# of printing the whole 4-byte cells it happens to contain.
+rc=0
+"$out/adt-check" --prop "$out/prop6.adt" /device-tree x >"$out/prop6.out" 2>"$out/prop6.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a 6-byte prop gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "$out/prop6.adt: /device-tree x is 6 bytes, not whole cells" "$out/prop6.err" ||
+    { echo "adt: FAIL: a 6-byte prop was not refused by name" >&2; exit 1; }
 cp "$out/pa1q.adt" "$out/trailing.adt"
 printf '\0' >>"$out/trailing.adt"
 expect_parse_refusal trailing trailing.adt --parse
