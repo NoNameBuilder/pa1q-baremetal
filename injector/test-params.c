@@ -247,6 +247,24 @@ int main(void)
               strcmp(tok, "\"-v x\"") == 0,
               "a quoted token does not exactly fit", NULL);
     }
+    /* A one-byte cmdline is valid (only empty is refused): the token
+     * helper and the full format both accept it. */
+    {
+        char one[4];
+
+        check(handoff_cmdline_token(one, sizeof one, "x") == 0 && strcmp(one, "x") == 0,
+              "a one-byte cmdline token is refused", NULL);
+    }
+    /* The quoted write is bounded by the caller's size, not only by
+     * its return check: bytes past size stay untouched on refusal. */
+    {
+        char guard[32];
+
+        memset(guard, 'A', sizeof guard);
+        check(handoff_cmdline_token(guard, 8, "-v x y z") < 0 &&
+              guard[7] == '\0' && guard[8] == 'A' && guard[31] == 'A',
+              "a quoted token overflowing its buffer is not refused cleanly", NULL);
+    }
 
     // The advertised command-line limit has to fit the whole token string.
     {
@@ -305,8 +323,10 @@ int main(void)
     check(n > 0 && n == (int)strlen(params),
           "reformat for the exact-fit cases failed", NULL);
     if (n > 0) {
-        check(handoff_params_format(params, (size_t)n + 1, &p) == n,
-              "a buffer of exactly strlen+1 does not fit", NULL);
+        memcpy(copy, params, (size_t)n + 1);
+        check(handoff_params_format(params, (size_t)n + 1, &p) == n &&
+              strcmp(params, copy) == 0,
+              "a buffer of exactly strlen+1 truncates the string", params);
         check(handoff_params_format(params, (size_t)n, &p) < 0,
               "a buffer of strlen (one short) is accepted", NULL);
         check(handoff_params_format(params, 0, &p) < 0,
@@ -453,6 +473,15 @@ int main(void)
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0 && strstr(params, "kln_random=0xffffffffffffffff") != NULL,
           "ULONG_MAX is not emitted as unsigned hex", params);
+
+    /* The decimal geometry fields are unsigned too: %ld would print
+     * -1 for ULONG_MAX where the wide fixture (past UINT_MAX only)
+     * cannot tell %lu from %ld apart. */
+    p.fb_width = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_width=18446744073709551615 ") != NULL,
+          "fb_width=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.fb_width = 1080;
 
     if (failures) {
         return 1;

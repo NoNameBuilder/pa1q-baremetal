@@ -136,6 +136,24 @@ grep -Eq 'movk[[:space:]]+x9, #0x3050, lsl #16' "$out/stub.dis" ||
     pin_fail "the SCTLR high half (movk #0x3050) is missing in the stub blob"
 grep -Eq 'ubfx[[:space:]]+x10, x10, #16, #4' "$out/stub.dis" ||
     pin_fail "the DminLine extraction (ubfx #16, #4) is missing in the stub blob"
+# The bar pair count rounds down to a whole pair (bic #7, rendered as
+# and ~7): a #15 mask paints one pair short on panel sizes the
+# harness geometries cannot tell apart.
+grep -Eq 'and[[:space:]]+x9, x9, #0xfffffffffffffff8' "$out/stub.dis" ||
+    pin_fail "the bar pair rounding (bic #7) is missing in the stub blob"
+# The paint pointer is the full 64-bit fb_va (mov x11, x4, not w11),
+# both pixels of a pair are the colour word (stp w10, w10), the clean
+# step base is 4 (mov x11, #4, so 4<<n never skips a line), and the
+# step is 4<<n (lsl x10, x11, x10) — swapped operands agree only
+# when DminLine is 4 (the QEMU fixture).
+grep -Eq 'mov[[:space:]]+x11, x4' "$out/stub.dis" ||
+    pin_fail "the paint pointer load (mov x11, x4) is missing in the stub blob"
+grep -Eq 'stp[[:space:]]+w10, w10, \[x11\], #8' "$out/stub.dis" ||
+    pin_fail "the colour pair store (stp w10, w10) is missing in the stub blob"
+grep -Eq 'mov[[:space:]]+x11, #0x4' "$out/stub.dis" ||
+    pin_fail "the DminLine step base (mov x11, #4) is missing in the stub blob"
+grep -Eq 'lsl[[:space:]]+x10, x11, x10' "$out/stub.dis" ||
+    pin_fail "the DminLine step (lsl x10, x11, x10) is missing in the stub blob"
 # The production bar colour (injector/build.sh) is what run.sh's
 # stub-bar check reads back: both halves must disassemble as written.
 # The default-colour blob above cannot see a mask slip (0xffff vs 0xff
