@@ -60,7 +60,7 @@ check_fail() { # $1 label $2 macho $3 payload $4 exact FAIL line (no prefix)
 check_pass() { # $1 label $2 macho $3 payload $4 exact pass line
     _rc=0
     "$out/check" "$2" "$3" >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
-    if [ "$_rc" != 0 ] || ! grep -qxF "$4" "$out/cf.log" || [ -s "$out/cf.err" ]; then
+    if [ "$_rc" != 0 ] || [ "$(wc -l <"$out/cf.log")" != 1 ] || ! grep -qxF "$4" "$out/cf.log" || [ -s "$out/cf.err" ]; then
         echo "payload: FAIL: $1 gave rc $_rc (want 0, $4, stderr empty)" >&2
         sed -n '1,3p' "$out/cf.log" >&2
         sed -n '1,3p' "$out/cf.err" >&2
@@ -981,6 +981,28 @@ rc=0; "$fakebin/check-asan" "$out/pa1q-test.macho" "$out/flipped.bin" \
     echo "payload: FAIL: the ASan check on a flipped payload gave rc $rc or stray output" >&2
     sed -n '1,3p' "$fakebin/cfasan2.err" >&2; exit 1; }
 echo "payload: pass: check frees the window on a post-allocation CHECK failure (ASan clean)"
+
+# Round-14: the fail label also frees copy. A 1-byte payload fails
+# inside the copy block (entry+8 past the 1-byte filesize), with
+# copy allocated; the ASan build must exit 1 with only the FAIL line.
+printf x >"$fakebin/one.bin"
+"$mk" "$fakebin/one.bin" "$fakebin/one.macho" >/dev/null 2>&1 || {
+    echo "payload: FAIL: mkpayload refused a 1-byte payload" >&2; exit 1; }
+rc=0; "$fakebin/check-asan" "$fakebin/one.macho" "$fakebin/one.bin" \
+    >"$fakebin/cfasan3.out" 2>"$fakebin/cfasan3.err" || rc=$?
+[ "$rc" = 1 ] && grep -qxF "FAIL: an entry eight bytes in parses" "$fakebin/cfasan3.out" &&
+    [ ! -s "$fakebin/cfasan3.err" ] || {
+    echo "payload: FAIL: the ASan check on a 1-byte payload gave rc $rc or stray output" >&2
+    sed -n '1,3p' "$fakebin/cfasan3.err" >&2; exit 1; }
+echo "payload: pass: check frees the copy on a CHECK failure inside the copy block (ASan clean)"
+
+# Round-14 source pins: no crafted input separates these lines from
+# neighbouring logic, so pin the exact lines (round-5 precedent).
+grep -qF 'for (i = 384; i < 392 && i < image_size; i++) {' "$here/check.c" || {
+    echo "payload: FAIL: check.c lost its exact cpsr scan start line" >&2; exit 1; }
+grep -qF 'CHECK(rd32(args + 0x68) == adt_size, "boot_args DeviceTreeLength is the ADT length");' "$here/check.c" || {
+    echo "payload: FAIL: check.c lost its exact DeviceTreeLength check line" >&2; exit 1; }
+echo "payload: pass: check.c keeps the cpsr scan start and DeviceTreeLength check"
 
 # --- Round-8/9 macho pins and round-6 check pins ---------------------------
 # macho.c: the header memset covers the whole 16 KiB header buffer.
