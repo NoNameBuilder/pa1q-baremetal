@@ -55,6 +55,7 @@ case " $* " in *" Image "*) ;;
 mkdir -p "$dir/arch/arm64/boot"
 dd if=/dev/zero of="$dir/arch/arm64/boot/Image" bs=1 count="${FAKE_IMAGE_BYTES:-1049600}" 2>/dev/null
 [ -n "${FAKE_IMAGE_BADMAGIC:-}" ] || printf 'ARMd' | dd of="$dir/arch/arm64/boot/Image" bs=1 seek=56 conv=notrunc 2>/dev/null
+[ -n "${FAKE_IMAGE_CHMOD0:-}" ] && chmod 000 "$dir/arch/arm64/boot/Image"
 [ -n "${FAKE_MAKE_FAIL_AFTER:-}" ] && exit 3
 exit 0
 EOF
@@ -520,6 +521,208 @@ rc=0; run_kernel "$out" env FAKE_IMAGE_BYTES=0 FAKE_IMAGE_BADMAGIC=1 >"$work/k34
 [ "$rc" = 1 ] || bad "K34 empty Image rc=$rc want 1"
 grep -qxF "build-kernel: make left no Image at $out/kernel/arch/arm64/boot/Image" "$work/k34.log" || { bad "K34 wrong refusal"; cat "$work/k34.log" >&2; }
 note "K34 done rc=$rc"
+
+# K35 round-5: a spaced OUT builds and reports the spaced paths
+out="$work/out with space"
+rc=0; run_kernel "$out" env >"$work/k35.out" 2>"$work/k35.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K35 spaced OUT rc=$rc"; cat "$work/k35.out" "$work/k35.err" >&2; }
+[ "$(sed -n '2p' "$work/k35.out")" = "build-kernel: $out/Image (1049600 bytes)" ] || bad "K35 stdout line 2 wrong"
+[ "$(sed -n '3p' "$work/k35.out")" = "build-kernel: module tree $out/kernel" ] || bad "K35 stdout line 3 wrong"
+[ -s "$out/Image" ] || bad "K35 Image missing"
+note "K35 done"
+
+# K36 round-5: a spaced source tree builds
+cp -a "$src" "$work/src space"
+rc=0
+env PA1Q_KERNEL_SRC="$work/src space" OUT="$work/out36" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k36.out" 2>"$work/k36.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K36 spaced SRC rc=$rc"; cat "$work/k36.out" "$work/k36.err" >&2; }
+[ -s "$work/out36/Image" ] || bad "K36 Image missing"
+note "K36 done"
+
+# K37 round-5: a spaced NDK_BIN builds
+cp -a "$ndk" "$work/ndk space"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out37" NDK_BIN="$work/ndk space" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k37.out" 2>"$work/k37.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K37 spaced NDK rc=$rc"; cat "$work/k37.out" "$work/k37.err" >&2; }
+[ -s "$work/out37/Image" ] || bad "K37 Image missing"
+note "K37 done"
+
+# K38 round-5: the script itself living under a spaced directory builds
+mkdir -p "$work/script dir"
+cp "$root/harness/linux/build-kernel.sh" "$work/script dir/build-kernel.sh"
+chmod +x "$work/script dir/build-kernel.sh"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out38" NDK_BIN="$ndk" JOBS=2 \
+    "$work/script dir/build-kernel.sh" >"$work/k38.out" 2>"$work/k38.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K38 spaced script dir rc=$rc"; cat "$work/k38.out" "$work/k38.err" >&2; }
+[ -s "$work/out38/Image" ] || bad "K38 Image missing"
+note "K38 done"
+
+# K39 round-5: the default OUT follows the logical (symlinked) script
+# directory, so stdout names the link path, not the physical one
+mkdir -p "$work/real39"
+cp "$root/harness/linux/build-kernel.sh" "$work/real39/build-kernel.sh"
+chmod +x "$work/real39/build-kernel.sh"
+ln -s "$work/real39" "$work/link39"
+rc=0
+env -u OUT PA1Q_KERNEL_SRC="$src" NDK_BIN="$ndk" JOBS=2 \
+    "$work/link39/build-kernel.sh" >"$work/k39.out" 2>"$work/k39.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K39 symlinked script dir rc=$rc"; cat "$work/k39.out" "$work/k39.err" >&2; }
+[ "$(sed -n '2p' "$work/k39.out")" = "build-kernel: $work/link39/out/Image (1049600 bytes)" ] || bad "K39 stdout line 2 is not the symlinked default OUT"
+[ "$(sed -n '3p' "$work/k39.out")" = "build-kernel: module tree $work/link39/out/kernel" ] || bad "K39 stdout line 3 is not the symlinked default OUT"
+note "K39 done"
+
+# K40 round-5: a regular file as the source refuses by the missing
+# name, alone on stderr, nothing on stdout
+printf 'x\n' > "$work/srcfile"
+rc=0
+env PA1Q_KERNEL_SRC="$work/srcfile" OUT="$work/out40" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k40.out" 2>"$work/k40.err" || rc=$?
+[ "$rc" = 1 ] || bad "K40 file-as-src rc=$rc want 1"
+printf '%s\n' "build-kernel: missing $work/srcfile" > "$work/k40want"
+cmp -s "$work/k40want" "$work/k40.err" || { bad "K40 stderr is not exactly the missing line"; cat "$work/k40.err" >&2; }
+[ ! -s "$work/k40.out" ] || bad "K40 wrote to stdout"
+note "K40 done rc=$rc"
+
+# K41 round-5: an unreadable Image refuses as bad magic with no dd
+# noise leaking onto stderr (check_image silences dd)
+out=$work/out41
+rc=0; run_kernel "$out" env FAKE_IMAGE_CHMOD0=1 >"$work/k41.out" 2>"$work/k41.err" || rc=$?
+[ "$rc" = 1 ] || bad "K41 unreadable Image rc=$rc want 1"
+[ "$(wc -l <"$work/k41.err" | tr -d ' ')" = 2 ] || { bad "K41 stderr is not exactly two lines"; cat "$work/k41.err" >&2; }
+[ "$(sed -n '2p' "$work/k41.err")" = "build-kernel: $out/kernel/arch/arm64/boot/Image is not an arm64 Image (bad magic at offset 56)" ] || bad "K41 refusal line wrong"
+grep -q '^dd:' "$work/k41.err" && bad "K41 leaked dd diagnostics"
+grep -q '^HEAD is now at ' "$work/k41.out" || bad "K41 stdout lacks the worktree line"
+note "K41 done rc=$rc"
+
+# K42 round-5: an OUT under a regular file dies at mkdir naming the
+# file, creates nothing, writes nothing to stdout
+printf 'x\n' > "$work/afile42"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/afile42/sub" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k42.out" 2>"$work/k42.err" || rc=$?
+[ "$rc" = 1 ] || bad "K42 ancestor-file OUT rc=$rc want 1"
+grep -qF "mkdir: cannot create directory" "$work/k42.err" || { bad "K42 refusal is not the mkdir failure"; cat "$work/k42.err" >&2; }
+grep -qF "$work/afile42" "$work/k42.err" || bad "K42 mkdir did not name the ancestor file"
+grep -qF "Not a directory" "$work/k42.err" || bad "K42 mkdir failure is not ENOTDIR"
+[ ! -s "$work/k42.out" ] || bad "K42 wrote to stdout"
+note "K42 done rc=$rc"
+
+# K43 round-5: a deep OUT inside the source refuses by the exact
+# containment line without creating the first missing component
+srcabs=$(cd "$src" && pwd -P)
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$src/a/b/c" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k43.out" 2>"$work/k43.err" || rc=$?
+[ "$rc" = 1 ] || bad "K43 deep-inside OUT rc=$rc want 1"
+printf '%s\n' "build-kernel: build tree $srcabs/a/b/c/kernel is inside the source tree $srcabs; refusing to delete it" > "$work/k43want"
+cmp -s "$work/k43want" "$work/k43.err" || { bad "K43 stderr is not exactly the containment line"; cat "$work/k43.err" >&2; }
+[ ! -s "$work/k43.out" ] || bad "K43 wrote to stdout"
+[ ! -e "$src/a" ] || bad "K43 created a directory inside the source"
+note "K43 done rc=$rc"
+
+# K44 round-5: a .git DIRECTORY at the build path refuses by the
+# exact not-a-worktree line and keeps its files
+out=$work/out44; mkdir -p "$out/kernel/.git"
+printf 'valuable\n' > "$out/kernel/valuable.txt"
+rc=0; run_kernel "$out" env >"$work/k44.out" 2>"$work/k44.err" || rc=$?
+[ "$rc" = 1 ] || bad "K44 dotgit-dir rc=$rc want 1"
+printf '%s\n' "build-kernel: $out/kernel is a checkout that is not a worktree of $src; refusing to delete it" > "$work/k44want"
+cmp -s "$work/k44want" "$work/k44.err" || { bad "K44 stderr is not exactly the not-a-worktree line"; cat "$work/k44.err" >&2; }
+[ "$(cat "$out/kernel/valuable.txt")" = valuable ] || bad "K44 valuable.txt destroyed"
+note "K44 done rc=$rc"
+
+# K45 round-5: an NDK tool that exists but is not executable refuses
+# by the missing name (-x, not -e), keeping the previous Image
+ndk45=$work/ndk45; cp -a "$ndk" "$ndk45"; chmod 644 "$ndk45/clang"
+out=$work/out45; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$out" NDK_BIN="$ndk45" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k45.out" 2>"$work/k45.err" || rc=$?
+[ "$rc" = 1 ] || bad "K45 nonexecutable clang rc=$rc want 1"
+printf '%s\n' "build-kernel: missing $ndk45/clang" > "$work/k45want"
+cmp -s "$work/k45want" "$work/k45.err" || { bad "K45 stderr is not exactly the missing line"; cat "$work/k45.err" >&2; }
+[ ! -s "$work/k45.out" ] || bad "K45 wrote to stdout"
+[ "$(cat "$out/Image")" = "old image" ] || bad "K45 previous Image deleted"
+note "K45 done rc=$rc"
+
+# K46 round-5: a failing worktree remove refuses by that name alone
+out=$work/out46
+rc=0; run_kernel "$out" env >"$work/k46a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K46 first build rc=$rc"; cat "$work/k46a.log" >&2; }
+rc=0; PATH="$fakeg:$PATH" run_kernel "$out" env FAKE_GIT_FAIL='worktree remove' >"$work/k46.out" 2>"$work/k46.err" || rc=$?
+[ "$rc" = 1 ] || bad "K46 remove-fail rc=$rc want 1"
+grep -qxF "build-kernel: cannot remove the old worktree at $out/kernel" "$work/k46.err" || { bad "K46 wrong refusal"; cat "$work/k46.err" >&2; }
+[ ! -s "$work/k46.out" ] || bad "K46 wrote to stdout"
+note "K46 done rc=$rc"
+
+# K47 round-5: an empty plain build dir in a read-only parent is
+# left in place and built in; only the final copy into the parent
+# refuses
+out=$work/out47; mkdir -p "$out/kernel"
+chmod 555 "$out"
+rc=0; run_kernel "$out" env >"$work/k47.out" 2>"$work/k47.err" || rc=$?
+chmod 755 "$out"
+[ "$rc" = 1 ] || bad "K47 read-only parent rc=$rc want 1"
+grep -q '^HEAD is now at ' "$work/k47.out" || bad "K47 never built in the empty dir"
+grep -qF "cp: cannot create regular file" "$work/k47.err" || { bad "K47 refusal is not the final copy"; cat "$work/k47.err" >&2; }
+grep -qF "$out/Image" "$work/k47.err" || bad "K47 copy did not name the Image"
+grep -qF "Permission denied" "$work/k47.err" || bad "K47 copy failure is not EACCES"
+grep -q "module tree" "$work/k47.out" && bad "K47 reported success"
+note "K47 done rc=$rc"
+
+# K48 round-5: under env -i the NDK is make's PATH head on both
+# make invocations (the PATH export, not the ambient environment)
+rm -f "$work/k48.log"
+rc=0
+env -i PATH="/usr/bin:/bin" PA1Q_KERNEL_SRC="$src" OUT="$work/out48" NDK_BIN="$ndk" JOBS=2 \
+    FAKE_PATH_LOG="$work/k48.log" \
+    "$root/harness/linux/build-kernel.sh" >"$work/k48.out" 2>"$work/k48.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K48 env-i rc=$rc"; cat "$work/k48.out" "$work/k48.err" >&2; }
+[ "$(grep -c '^yes$' "$work/k48.log" 2>/dev/null)" = 2 ] || bad "K48 PATH head is not the NDK on both makes"
+! grep -qx no "$work/k48.log" 2>/dev/null || bad "K48 PATH head lacks clang"
+note "K48 done"
+
+# K49 round-5: the K17 .git-file case pinned by the exact whole
+# stderr line on the split stream
+out=$work/out49; mkdir -p "$out/kernel"
+printf 'gitdir: elsewhere\n' > "$out/kernel/.git"
+printf 'valuable\n' > "$out/kernel/valuable.txt"
+rc=0; run_kernel "$out" env >"$work/k49.out" 2>"$work/k49.err" || rc=$?
+[ "$rc" = 1 ] || bad "K49 dotgit-file rc=$rc want 1"
+printf '%s\n' "build-kernel: $out/kernel is a checkout that is not a worktree of $src; refusing to delete it" > "$work/k49want"
+cmp -s "$work/k49want" "$work/k49.err" || { bad "K49 stderr is not exactly the not-a-worktree line"; cat "$work/k49.err" >&2; }
+[ "$(cat "$out/kernel/valuable.txt")" = valuable ] || bad "K49 valuable.txt destroyed"
+note "K49 done rc=$rc"
+
+# K50 round-5: the K7 dirty refusal pinned by exact stderr lines
+# (the refusal, then the porcelain line naming the file)
+printf 'edited\n' > "$src/README"
+out=$work/out50; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
+rc=0; run_kernel "$out" env >"$work/k50.out" 2>"$work/k50.err" || rc=$?
+git -C "$src" checkout -- README
+[ "$rc" = 1 ] || bad "K50 dirty rc=$rc want 1"
+[ "$(wc -l <"$work/k50.err" | tr -d ' ')" = 2 ] || { bad "K50 stderr is not exactly two lines"; cat "$work/k50.err" >&2; }
+[ "$(sed -n '1p' "$work/k50.err")" = "build-kernel: $src has dirty tracked edits; commit or stash them first (the worktree build would exclude them)" ] || bad "K50 refusal line is not exact"
+grep -qF "README" "$work/k50.err" || bad "K50 dirty list does not name the file"
+[ "$(cat "$out/Image")" = "old image" ] || bad "K50 previous Image deleted on refusal"
+note "K50 done rc=$rc"
+
+# K51 round-5: rev-parse failure is silent on stderr (the fatal
+# git diagnostic is suppressed, only the refusal line remains)
+mkdir -p "$work/nogit51"
+printf 'CONFIG_FAKE=y\n' > "$work/nogit51/.config"
+rc=0
+env PA1Q_KERNEL_SRC="$work/nogit51" OUT="$work/out51" NDK_BIN="$ndk" JOBS=2 \
+    GIT_CEILING_DIRECTORIES="$work" \
+    "$root/harness/linux/build-kernel.sh" >"$work/k51.out" 2>"$work/k51.err" || rc=$?
+[ "$rc" = 1 ] || bad "K51 non-git rc=$rc want 1"
+printf '%s\n' "build-kernel: $work/nogit51 is not a git tree" > "$work/k51want"
+cmp -s "$work/k51want" "$work/k51.err" || { bad "K51 stderr is not exactly the not-a-git line"; cat "$work/k51.err" >&2; }
+[ ! -s "$work/k51.out" ] || bad "K51 wrote to stdout"
+note "K51 done rc=$rc"
 
 # --- module script under a fake root ---
 mroot=$work/mroot
