@@ -986,5 +986,43 @@ printf 'kernel_args=["%s"]\n' "$longval" >"$work/rootok.toml"
 got=$("$tool" "$work/rootok.toml") || { echo "FAIL: 1023-byte root list rejected" >&2; fail=1; }
 [ "$got" = "$longval" ] || { echo "FAIL: 1023-byte root list changed" >&2; fail=1; }
 
+# Round-4 pins: segment-separator and continuation shapes a weakened
+# keyparse/tail scan would silently accept or refuse.
+printf 'payload.\tkernel_args=["-v"]\n' >"$work/tabdot.toml"
+got=$("$tool" "$work/tabdot.toml" 2>"$work/tabdot.err") || { echo "FAIL: tab after dotted dot rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: tab after dotted dot: got '$got'" >&2; fail=1; }
+
+expect_rc badesc 1 'invalid escape in quoted key' 'has no kernel_args array' <<'EOF'
+[payload]
+"kern\el_args"=["kernel_args"]
+EOF
+
+expect_rc seg2quote 1 'quote in second bare segment' 'has no kernel_args array' <<'EOF'
+kernel_args.x"y=["-v"]
+EOF
+
+expect_rc doubledot 1 'double dot after kernel_args' 'has no kernel_args array' <<'EOF'
+kernel_args..=["-v"]
+EOF
+
+expect_rc segjunk2 1 'junk after dotted segment' 'has no kernel_args array' <<'EOF'
+payload.kernel_args junk=["-v"]
+EOF
+
+expect_ok openalone '-v' 'opening bracket alone on line' <<'EOF'
+[payload]
+kernel_args=[
+"-v"]
+EOF
+
+expect_rc junk1 1 'one-char junk after close' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v"]x
+EOF
+
+printf '[payload]\nkernel_args=\n\t\n["-v"]\n' >"$work/preopentab.toml"
+got=$("$tool" "$work/preopentab.toml" 2>"$work/preopentab.err") || { echo "FAIL: tab-only line before opening bracket rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: tab-only line before opening bracket: got '$got'" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
