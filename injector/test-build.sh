@@ -437,6 +437,19 @@ expect_err "build.sh: cannot check the stub blob (grep exit 2)" "grep failure"
 expect_absent "$inj/stub.dump" "grep failure dump"
 note "a failing grep refuses by its exit code, dump removed"
 
+# Round-2: any other unexpected grep code takes the same catch-all
+# refusal (the case is `*)`, not a literal 2).
+reset_case
+mkdir -p "$work/grepbin3"
+printf '#!/bin/sh\nexit 3\n' > "$work/grepbin3/grep"
+chmod +x "$work/grepbin3/grep"
+CASE_PATH="$work/grepbin3:$fakes:$PATH"
+rc=0; run_build || rc=$?
+expect_rc 1 "grep exit 3"
+expect_err "build.sh: cannot check the stub blob (grep exit 3)" "grep exit 3"
+expect_absent "$inj/stub.dump" "grep exit 3 dump"
+note "an unexpected grep code refuses by its exit code, dump removed"
+
 # B5 symvers refusals happen before make and leave no copied file.
 reset_case
 : > "$sym"
