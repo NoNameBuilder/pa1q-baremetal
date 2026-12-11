@@ -564,6 +564,111 @@ status_of junkmode FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status junkmode 1
 check junkmode "not a plan file" "junkmode: a junk hex digit in the mode is refused"
 
+echo "scanout: --- plan parser edges"
+# Uppercase hex in the mode is a byte: 'A' and 'F' are the two boundary
+# letters of hex_digit. The altered byte reaches SETCRTC, which refuses
+# it; it must not make the plan unreadable.
+sed '/^mode /s/00$/0A/' "$out/plan.txt" > "$out/modeua.txt"
+status_of modeuaplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/modeua.txt" --seconds 0
+check_status modeuaplan 1
+check modeuaplan "SETCRTC: Invalid argument" \
+    "modeuaplan: uppercase A in the mode hex decodes to a byte"
+check_absent modeuaplan "not a plan file" "modeuaplan: uppercase A is not junk"
+sed '/^mode /s/00$/0F/' "$out/plan.txt" > "$out/modeuf.txt"
+status_of modeufplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/modeuf.txt" --seconds 0
+check_status modeufplan 1
+check modeufplan "SETCRTC: Invalid argument" \
+    "modeufplan: uppercase F in the mode hex decodes to a byte"
+check_absent modeufplan "not a plan file" "modeufplan: uppercase F is not junk"
+# Recording over an existing file replaces it: a seeded sentinel must not
+# survive, and exactly one header must remain.
+printf 'SENTINEL\nSENTINEL\n' > "$out/seeded.txt"
+status_of seededplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/seeded.txt"
+check_status seededplan 0
+if [ "$(grep -c '^pa1qscan plan 1$' "$out/seeded.txt")" = 1 ] &&
+    ! grep -q '^SENTINEL$' "$out/seeded.txt"; then
+    echo "scanout: pass: seededplan: --plan truncates instead of appending"
+else
+    echo "scanout: FAIL: seededplan: --plan truncates instead of appending" >&2
+    sed 's/^/    | /' "$out/seeded.txt" >&2
+    fail=1
+fi
+# plan_u32 reads base 0: a hex CRTC id parses, and UINT_MAX parses (then
+# goes stale) instead of being refused as malformed.
+sed 's/^crtc 203$/crtc 0xcb/' "$out/plan.txt" > "$out/hexcrtc.txt"
+status_of hexcrtcplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/hexcrtc.txt" --seconds 0
+check_status hexcrtcplan 0
+check hexcrtcplan "crtc 203, connector 68" "hexcrtcplan: a hex CRTC id parses base 0"
+sed 's/^crtc 203$/crtc 4294967295/' "$out/plan.txt" > "$out/maxcrtc.txt"
+status_of maxcrtcplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/maxcrtc.txt" --seconds 0
+check_status maxcrtcplan 1
+check maxcrtcplan "no longer has that CRTC" \
+    "maxcrtcplan: UINT_MAX parses then goes stale, not malformed"
+check_absent maxcrtcplan "not a plan file" "maxcrtcplan: UINT_MAX is a valid id value"
+# CRLF line endings: plan_read strips CR and LF, so a plan that crossed a
+# DOS-edited copy still replays.
+while IFS= read -r line; do printf '%s\r\n' "$line"; done \
+    < "$out/plan.txt" > "$out/crlf.txt"
+status_of crlfplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/crlf.txt" --seconds 0
+check_status crlfplan 0
+check crlfplan "painted 0000ff into fb" "crlfplan: a CRLF plan replays"
+# The header is an exact string, and line prefixes are exact too: one
+# changed byte in either must refuse, not prefix-match.
+sed 's/^pa1qscan plan 1$/pa1qscan plan 2/' "$out/plan.txt" > "$out/plan2.txt"
+status_of plan2plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/plan2.txt" --seconds 0
+check_status plan2plan 1
+check plan2plan "not a plan file" "plan2plan: a plan 2 header is refused"
+sed 's/^crtc /crtcX/' "$out/plan.txt" > "$out/crtcx.txt"
+status_of crtcxplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/crtcx.txt" --seconds 0
+check_status crtcxplan 1
+check crtcxplan "not a plan file" "crtcxplan: crtcX is not the crtc prefix"
+# A 96-byte detail truncates to 95 in the refusal: detail[96] holds 95
+# chars plus the NUL, never 96.
+xs=; i=0
+while [ "$i" -lt 96 ]; do xs=${xs}d; i=$((i + 1)); done
+need95=; i=0
+while [ "$i" -lt 95 ]; do need95=${need95}d; i=$((i + 1)); done
+sed -e 's/^format 0$/format 1/' -e "s|^detail .*|detail $xs|" \
+    "$out/plan.txt" > "$out/longdetail.txt"
+status_of longdetailplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/longdetail.txt" --seconds 0
+check_status longdetailplan 1
+check longdetailplan "the plan says this modeset cannot work: $need95" \
+    "longdetailplan: a 96-char detail truncates to 95"
+check_absent longdetailplan "cannot work: $xs" \
+    "longdetailplan: no 96th detail char is shown"
+echo "scanout: --- argument edges"
+status_of minuszero FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --crtc -0
+check_status minuszero 2
+check minuszero "--crtc takes an unsigned number" \
+    "minuszero: -0 is refused, not read as 0"
+status_of cardguard FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --card
+check_status cardguard 2
+check cardguard "unknown argument --card" \
+    "cardguard: a trailing --card with no value is unknown, not a crash"
+status_of crtcguard FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --crtc
+check_status crtcguard 2
+check crtcguard "unknown argument --crtc" \
+    "crtcguard: a trailing --crtc with no value is unknown, not a crash"
+status_of bigsec FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --seconds 4294967296
+check_status bigsec 2
+check bigsec "--seconds takes an unsigned number: 4294967296" \
+    "bigsec: an oversized --seconds names --seconds itself, in full"
+status_of secdef FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --heap qcom,display --paint 0000ff
+check_status secdef 0
+check secdef "showing for 8 s" \
+    "secdef: no --seconds holds for the default 8 s"
+
 echo "scanout: --- a plan with exactly one defect is refused as not a plan"
 # Each case differs from the valid plan by one clause of plan_read's final
 # gate, so deleting any one term of that gate fails exactly one case here
