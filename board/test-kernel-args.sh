@@ -1082,5 +1082,77 @@ _rc=0; _got=$("$tool" "$work/readonly.toml" 2>"$work/readonly.err") || _rc=$?
 [ -s "$work/readonly.err" ] && { echo "FAIL: read-only file printed a diagnostic" >&2; fail=1; }
 chmod 644 "$work/readonly.toml"
 
+# Round-6 pins: '.' and '+' are plain boot-arg characters (run.sh
+# accepts both, so neither joins the refused alphabet); a comma may
+# not trail the closing bracket or precede the opening one; every
+# END refusal is a single exact stderr line with rc 1 and no list,
+# so an END exit 0 (which would fall through to the has-no-array
+# line) is caught; the file-error lines keep their exact colon.
+expect_ok dotval 'a.b' 'dot inside a value' <<'EOF'
+[payload]
+kernel_args=["a.b"]
+EOF
+
+expect_ok plusval 'a+b' 'plus inside a value' <<'EOF'
+[payload]
+kernel_args=["a+b"]
+EOF
+
+expect_rc commaafter 1 'comma after close bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v"],
+EOF
+
+expect_rc preopencomma 1 'comma before opening bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=
+,
+["-v"]
+EOF
+
+r6_exact() {
+    _n=$1; _wantrc=$2; _label=$3; _want=$4
+    printf '%s\n' "$_want" >"$work/$_n.want"
+    _rc=0; "$tool" "$work/$_n.toml" >"$work/$_n.out" 2>"$work/$_n.err" || _rc=$?
+    [ "$_rc" = "$_wantrc" ] || { echo "FAIL: $_label gave rc $_rc, not $_wantrc" >&2; fail=1; }
+    [ -s "$work/$_n.out" ] && { echo "FAIL: $_label printed a list" >&2; fail=1; }
+    cmp -s "$work/$_n.want" "$work/$_n.err" ||
+        { echo "FAIL: $_label stderr not exact" >&2; fail=1; }
+}
+
+printf '[payload\nkernel_args=["-v"]\n' >"$work/r6badhdr.toml"
+r6_exact r6badhdr 1 'bad table header' \
+    "kernel-args: malformed kernel_args array (bad table header) in $work/r6badhdr.toml"
+
+printf 'kernel_args=["wrong"\n[payload]\nkernel_args=["-v"]\n' >"$work/r6badarr.toml"
+r6_exact r6badarr 1 'unclosed root at a table header' \
+    "kernel-args: malformed kernel_args array (unterminated array) in $work/r6badarr.toml"
+
+printf '[payload]\nkernel_args=["-v"\n' >"$work/r6inside.toml"
+r6_exact r6inside 1 'unclosed payload at EOF' \
+    "kernel-args: malformed kernel_args array (unterminated array) in $work/r6inside.toml"
+
+longval=$(head -c 1024 /dev/zero | tr '\0' 'a')
+printf '[payload]\nkernel_args=["%s"]\n' "$longval" >"$work/r6paylen.toml"
+r6_exact r6paylen 1 '1024-byte payload list' \
+    "kernel-args: malformed kernel_args array in $work/r6paylen.toml"
+
+printf 'kernel_args=["%s"]\n' "$longval" >"$work/r6rootlen.toml"
+r6_exact r6rootlen 1 '1024-byte root list' \
+    "kernel-args: malformed kernel_args array in $work/r6rootlen.toml"
+
+rm -f "$work/r6absent.toml"
+r6_exact r6absent 2 'absent file' \
+    "kernel-args: no such file: $work/r6absent.toml"
+
+chmod 000 "$work/unreadable.toml"
+_rc=0; run_unreadable >"$work/r6unread.out" 2>"$work/r6unread.err" || _rc=$?
+chmod 644 "$work/unreadable.toml"
+printf 'kernel-args: cannot read %s\n' "$work/unreadable.toml" >"$work/r6unread.want"
+[ "$_rc" = 2 ] || { echo "FAIL: unreadable file (round-6 rerun) gave rc $_rc, not 2" >&2; fail=1; }
+[ -s "$work/r6unread.out" ] && { echo "FAIL: unreadable file (round-6 rerun) printed a list" >&2; fail=1; }
+cmp -s "$work/r6unread.want" "$work/r6unread.err" ||
+    { echo "FAIL: unreadable file (round-6 rerun) stderr not exact" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
