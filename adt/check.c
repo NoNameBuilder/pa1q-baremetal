@@ -604,6 +604,25 @@ static void check_tree(void) {
         CHECK(prop != NULL && prop->length == 0, "empty proxy data is present, zero bytes");
     }
 
+    // Round-5: nvram_empty is a truthiness flag, not a ==1 comparison:
+    // 2 takes the same empty-bank path.
+    {
+        struct pa1q_adt_params nvparams;
+        uint8_t nvseed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&nvparams, 0, sizeof(nvparams));
+        nvparams.memory_size = 0x10000000;
+        nvparams.random_seed = nvseed;
+        nvparams.nvram_empty = 2;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &nvparams, &size) == 0,
+              "nvram_empty 2 builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the nvram_empty 2 tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 0,
+              "nvram_empty 2 bank size is zero");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 0, "nvram_empty 2 proxy data is zero bytes");
+    }
+
     // vmm_present swaps the defaults pair the other way.
     {
         struct pa1q_adt_params params;
@@ -624,6 +643,24 @@ static void check_tree(void) {
               "no ramdisk pair without a ramdisk");
     }
 
+    // Round-5: vmm_present is truthy-only: 2 takes the same path as 1.
+    {
+        struct pa1q_adt_params vmparams;
+        uint8_t vmseed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&vmparams, 0, sizeof(vmparams));
+        vmparams.memory_size = 0x10000000;
+        vmparams.random_seed = vmseed;
+        vmparams.vmm_present = 2;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &vmparams, &size) == 0,
+              "a vmm_present 2 tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the vmm_present 2 tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/defaults", "vmm-present")) == 1,
+              "vmm-present when asked with 2");
+        CHECK(property(&tree, ROOT "/defaults", "sleep-disabled") == NULL,
+              "no sleep-disabled under vmm-present 2");
+    }
+
     // A ramdisk without a trust cache: the pair is sixteen zero bytes.
     {
         struct pa1q_adt_params params;
@@ -640,6 +677,26 @@ static void check_tree(void) {
               "the ramdisk pair is sixteen zero bytes");
         CHECK(property(&tree, ROOT "/chosen/memory-map", "TrustCache") == NULL,
               "no trust pair without a trust cache");
+    }
+
+    // Round-5: ramdisk/trust_cache are truthy-only flags: 2 emits the
+    // same sixteen zero bytes as 1.
+    {
+        struct pa1q_adt_params rtparams;
+        uint8_t rtseed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&rtparams, 0, sizeof(rtparams));
+        rtparams.memory_size = 0x10000000;
+        rtparams.random_seed = rtseed;
+        rtparams.ramdisk = 2;
+        rtparams.trust_cache = 2;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &rtparams, &size) == 0,
+              "a ramdisk/trust flag 2 tree builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the flag-2 tree parses back");
+        CHECK(zero_pair_ok(property(&tree, ROOT "/chosen/memory-map", "RAMDisk")),
+              "the ramdisk pair is sixteen zero bytes with flag 2");
+        CHECK(zero_pair_ok(property(&tree, ROOT "/chosen/memory-map", "TrustCache")),
+              "the trust pair is sixteen zero bytes with flag 2");
     }
 
     // Caller model/product/compatible/product_model, read back whole. The
@@ -1393,6 +1450,12 @@ static void check_rejections(void) {
     params.panic_log_size = 0x80001;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "unaligned panic size");
+    // Round-5: misaligned by half a page (0x800) is still misaligned:
+    // the mask is the full page, not 0x7ff.
+    params.panic_log_size = 0x80800;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic size misaligned by half a page");
+    params.panic_log_size = 0x80000;
     params.panic_log_size = 0x100000000ull;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "panic size past u32");
@@ -1449,6 +1512,55 @@ static void check_rejections(void) {
         soc = *pa1q_adt_default_soc();
         CHECK(!soc_build_fails(&soc, 1), "control: the phone SoC builds");
         CHECK(!soc_build_fails(&soc, 8), "control: eight CPUs fit the phone GICR");
+        // Round-5: the redistributor-stride flag is truthy-only on the
+        // emit side (2 still emits), and any nonzero timebase emits
+        // whole (1, not just the builtin 19200000).
+        soc = *pa1q_adt_default_soc();
+        soc.redistributor_stride = 2;
+        soc.gicr_stride = 0x40000;
+        params.soc = &soc;
+        params.cpu_count = 1;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+              "a stride flag of 2 builds");
+        {
+            struct tree soc_tree;
+            struct prop *stride;
+
+            CHECK(parse(buffer, written, &soc_tree) == 0,
+                  "the stride-flag tree parses back");
+            stride = property(&soc_tree, ROOT "/arm-io/intc", "redistributor-stride");
+            CHECK(stride != NULL && u64_of(stride) == 0x40000,
+                  "stride flag 2 still emits redistributor-stride");
+        }
+        soc = *pa1q_adt_default_soc();
+        soc.timebase = 1;
+        params.soc = &soc;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+              "a timebase of 1 builds");
+        {
+            struct tree soc_tree;
+
+            CHECK(parse(buffer, written, &soc_tree) == 0,
+                  "the timebase-1 tree parses back");
+            CHECK(u32_of(property(&soc_tree, ROOT "/cpus/cpu0", "timebase-frequency")) == 1,
+                  "timebase 1 is emitted whole");
+        }
+        params.soc = 0;
+        params.cpu_count = 0;
+        SOC_MUTANT(gicr_base, soc.gic_base + soc.gic_size - 1, 1,
+                   "soc whose redistributor starts one byte inside the distributor");
+        SOC_MUTANT(arm_io_size, 0x200000ull, 1,
+                   "soc whose arm-io span covers the distributor but not the redistributors");
+        soc = *pa1q_adt_default_soc();
+        soc.gic_base = 0;
+        soc.gic_size = 0x1000;
+        soc.gicr_base = 0x1000;
+        soc.gicr_size = 0xfffffffffffff000ull;
+        soc.arm_io_size = 0x1000;
+        soc.redistributor_stride = 0;
+        CHECK(soc_build_fails(&soc, 1),
+              "soc whose redistributor end wraps exactly to zero");
+        soc = *pa1q_adt_default_soc();
         SOC_MUTANT(cpu_compatible, 0, 1, "soc with no compatible string");
         SOC_MUTANT(cpu_compatible, "", 1, "soc with an empty compatible");
         SOC_MUTANT(timebase, 0, 1, "soc with a zero timebase");
