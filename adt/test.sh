@@ -285,6 +285,25 @@ cpus64_size=$(wc -c <"$out/cpus64.adt" | tr -d ' ')
 grep -qxF "adtgen: $cpus64_size bytes, 256 MiB window, 64 cpus, seed 00010203..., no trust cache, no ramdisk" "$out/cpus64.out" ||
     { echo "adt: FAIL: --cpus 64 summary drifted" >&2; exit 1; }
 echo "adt: pass: --cpus 64 builds at the gen.c ceiling"
+# The summary names trust and ramdisk independently: each flag alone
+# flips only its own half of the ", " pair.
+"$out/adtgen" --output "$out/trustonly.adt" --memory 0x10000000 --trust \
+    --seed "$seed128" >"$out/trustonly.out"
+grep -qF "trust cache, no ramdisk" "$out/trustonly.out" ||
+    { echo "adt: FAIL: --trust-only summary drifted" >&2; exit 1; }
+echo "adt: pass: --trust-only summary names trust cache, no ramdisk"
+"$out/adtgen" --output "$out/ramdiskonly.adt" --memory 0x10000000 --ramdisk \
+    --seed "$seed128" >"$out/ramdiskonly.out"
+grep -qF "no trust cache, ramdisk" "$out/ramdiskonly.out" ||
+    { echo "adt: FAIL: --ramdisk-only summary drifted" >&2; exit 1; }
+echo "adt: pass: --ramdisk-only summary names no trust cache, ramdisk"
+# --truncate takes exactly its file: a trailing extra argument is a
+# usage refusal, not a silent sweep.
+rc=0
+"$out/adt-check" --truncate "$out/pa1q-trust.adt" extra >"$out/trunc.out" 2>&1 || rc=$?
+[ "$rc" = 2 ] ||
+    { echo "adt: FAIL: --truncate with an extra argument gave rc $rc, not 2" >&2; exit 1; }
+echo "adt: pass: --truncate with an extra argument is refused"
 expect_gen_refusal trailgarbage 2 "adtgen: bad --memory" --memory 0x10000000g
 expect_gen_refusal overflow 2 "adtgen: bad --memory" --memory 0xfffffffffffffffff
 expect_gen_refusal socbogus 2 "adtgen: bad --soc" --soc bogus

@@ -1264,6 +1264,11 @@ static void check_rejections(void) {
     params.nvram_size = 4097;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "nvram bank not a whole 16-byte header unit");
+    // 4104 is 8-aligned but not 16-aligned: only the &15 mask refuses it
+    // (4097 above fails an &7 mask too).
+    params.nvram_size = 4104;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "nvram bank 8-aligned but not 16-aligned");
     // 8208 is 16-aligned, so only the size ceiling can refuse it (8193 was
     // refused by alignment too, masking the ceiling clause).
     params.nvram_size = 8208;
@@ -1280,6 +1285,12 @@ static void check_rejections(void) {
     params.memory_size = 0x10100000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "unaligned window");
+    // 0x10200000 is a 2 MiB multiple but not a 4 MiB one: the header
+    // contract mask is 2 MiB (pa1q_adt.h), so this window builds.
+    params.memory_size = 0x10200000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+          "a 2 MiB-multiple window builds");
+    params.memory_size = 0x10000000;
     params.memory_size = 0x400000000ull;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "window too big");
     params.memory_size = 0x10000000;
@@ -1384,6 +1395,34 @@ static void check_rejections(void) {
         soc.gicr_size = 0x10000ull;
         CHECK(soc_build_fails(&soc, 0),
               "soc with no frame for the fallback boot CPU");
+        // The fallback is exactly one CPU: a one-frame stride-gated
+        // redistributor builds at cpu_count 0 (a fallback of 8 would
+        // refuse the frame count).
+        soc = *pa1q_adt_default_soc();
+        soc.redistributor_stride = 1;
+        soc.gicr_stride = 0x40000;
+        soc.gicr_size = 0x40000;
+        CHECK(!soc_build_fails(&soc, 0),
+              "one-frame redistributor builds for the fallback boot CPU");
+        // A redistributor starting exactly where the distributor ends is
+        // adjacent, not overlapping: the window scanner admits it
+        // (pa1q_window.c gic_ok), so the builder must too.
+        soc = *pa1q_adt_default_soc();
+        soc.gicr_base = soc.gic_base + soc.gic_size;
+        CHECK(!soc_build_fails(&soc, 1),
+              "soc with the redistributor adjacent to the distributor builds");
+        // The arm-io span may end exactly at 2^64-1: only a sum past it
+        // wraps. (The window suite pins the same edge.)
+        soc = *pa1q_adt_default_soc();
+        soc.gic_base = 0xffffffff00000000ull;
+        soc.gic_size = 0x10000;
+        soc.gicr_base = soc.gic_base + 0x10000;
+        soc.gicr_size = 0x10000;
+        soc.arm_io_size = 0xffffffffull;
+        soc.gicr_stride = 0;
+        soc.redistributor_stride = 0;
+        CHECK(!soc_build_fails(&soc, 1),
+              "soc whose arm-io span ends exactly at 2^64-1 builds");
 
 #undef SOC_MUTANT
     }
@@ -1552,12 +1591,100 @@ static void check_rejections(void) {
     CHECK(adt_end(&builder) == 0 && adt_size(&builder) != 0,
           "the zero-length property closes into a sized tree");
 
-    // Depth: ADT_MAX_DEPTH nested begins fit, the next refuses.
+    // A begin whose name property does not fit the buffer is refused,
+    // not silently opened: the header fits in 16 bytes, the property
+    // record does not.
+    adt_init(&builder, buffer, 16);
+    CHECK(adt_begin(&builder, "x") != 0,
+          "a begin whose name property does not fit is refused");
+
+    // Depth: 64 nested begins fit, the next refuses. The bound is the
+    // literal 64, not ADT_MAX_DEPTH: the window scanner hardcodes 64
+    // (pa1q_window.c) and refuses deeper trees, so a macro drift in
+    // either direction must fail here rather than follow the macro.
     adt_init(&builder, buffer, sizeof(buffer));
-    for (uint32_t depth = 0; depth < ADT_MAX_DEPTH; depth++) {
+    for (uint32_t depth = 0; depth < 64; depth++) {
         CHECK(adt_begin(&builder, "n") == 0, "nesting to the depth limit");
     }
     CHECK(adt_begin(&builder, "n") != 0, "one past the depth limit is refused");
+
+    // Decoder caps, exactly: 32 nodes / 24 props parse, one more refuses;
+    // a 96-char path survives untruncated (MAX_PATH is 192). Raw trees:
+    // node = props+children u32s, prop = name[32] + u32 len + value.
+    {
+        struct tree t;
+        uint8_t raw[16384];
+
+#define RAW_PROP(at, pname, pval, plen) \
+        do { \
+            uint8_t *rec = raw + (at); \
+            memset(rec, 0, 36); \
+            memcpy(rec, pname, strlen(pname)); \
+            wr32(rec + 32, (plen)); \
+            memcpy(rec + 36, pval, (plen)); \
+            (at) += 36 + (((plen) + 3u) & ~3u); \
+        } while (0)
+
+        for (uint32_t nodes = 32; nodes <= 33; nodes++) {
+            uint64_t at = 0;
+
+            memset(raw, 0, sizeof(raw));
+            for (uint32_t index = 0; index < nodes; index++) {
+                wr32(raw + at, 1);
+                wr32(raw + at + 4, index + 1 < nodes ? 1 : 0);
+                at += 8;
+                RAW_PROP(at, "name", "n", 2);
+            }
+            CHECK(parse(raw, at, &t) == (nodes == 32 ? 0 : -1),
+                  "a 32-node chain parses and a 33rd node refuses");
+        }
+        for (uint32_t props = 24; props <= 25; props++) {
+            uint64_t at = 0;
+            char v4[4] = { 1, 0, 0, 0 };
+
+            memset(raw, 0, sizeof(raw));
+            wr32(raw + at, props);
+            wr32(raw + at + 4, 0);
+            at += 8;
+            RAW_PROP(at, "name", "r", 2);
+            for (uint32_t index = 1; index < props; index++) {
+                char pname[8];
+
+                snprintf(pname, sizeof(pname), "p%u", index - 1);
+                RAW_PROP(at, pname, v4, 4);
+            }
+            CHECK(parse(raw, at, &t) == (props == 24 ? 0 : -1),
+                  "a 24-property root parses and a 25th refuses");
+        }
+        {
+            uint64_t at = 0;
+            char va[32], vb[32], vc[32], want[128];
+
+            memset(va, 'a', 31);
+            va[31] = 0;
+            memset(vb, 'b', 31);
+            vb[31] = 0;
+            memset(vc, 'c', 31);
+            vc[31] = 0;
+            snprintf(want, sizeof(want), "/%s/%s/%s", va, vb, vc);
+            memset(raw, 0, sizeof(raw));
+            wr32(raw + at, 1);
+            wr32(raw + at + 4, 1);
+            at += 8;
+            RAW_PROP(at, "name", va, 32);
+            wr32(raw + at, 1);
+            wr32(raw + at + 4, 1);
+            at += 8;
+            RAW_PROP(at, "name", vb, 32);
+            wr32(raw + at, 1);
+            wr32(raw + at + 4, 0);
+            at += 8;
+            RAW_PROP(at, "name", vc, 32);
+            CHECK(parse(raw, at, &t) == 0, "a 96-char path tree parses");
+            CHECK(find(&t, want) != NULL, "a 96-char path is not truncated");
+        }
+#undef RAW_PROP
+    }
 
     // duplicate(): alignment and the terminator check, past the 4-byte
     // unit the u32 duplicate case above exercised.
