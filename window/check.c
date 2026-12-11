@@ -714,6 +714,41 @@ int main(void) {
     CHECK(layout.trust_size == sizeof(trust),
           "the trust size stays raw, not the ramdisk size");
     CHECK(layout.used == expect_used, "used is 16 KiB aligned");
+    // A ramdisk-only tree (no trust cache declared, trust size 0) still
+    // patches and copies the ramdisk: the ramdisk pair in the copied tree
+    // names the placement and the window holds the ramdisk bytes.
+    {
+        struct adt_builder variant;
+        struct pa1q_window rd_layout;
+        uint64_t variant_size = build_adt_ex(&variant, 1, 0, 0, 1);
+        uint8_t *window2 = malloc(PA1Q_DEFAULT_WINDOW);
+        uint64_t pair_addr = 0;
+        uint64_t pair_bytes = 0;
+
+        CHECK(window2 != NULL, "allocate the ramdisk-only window");
+        if (window2 != NULL) {
+            memset(window2, 0xa5, PA1Q_DEFAULT_WINDOW);
+            CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                              (uint8_t *)ramdisk, sizeof(ramdisk),
+                              NULL, 0, window_base,
+                              PA1Q_DEFAULT_WINDOW, video, command_line,
+                              window2, &rd_layout) == PA1Q_OK,
+                  "a ramdisk-only layout lays out");
+            CHECK(rd_layout.ramdisk != 0 && rd_layout.trust == 0,
+                  "a ramdisk-only layout places no trust cache");
+            memcpy(&pair_addr,
+                   window2 + (rd_layout.tree - window_base) + variant.ramdisk_offset, 8);
+            memcpy(&pair_bytes,
+                   window2 + (rd_layout.tree - window_base) + variant.ramdisk_offset + 8, 8);
+            CHECK(pair_addr == rd_layout.ramdisk &&
+                  pair_bytes == rd_layout.ramdisk_size,
+                  "the ramdisk-only tree pair names the placement");
+            CHECK(memcmp(window2 + (rd_layout.ramdisk - window_base),
+                         ramdisk, sizeof(ramdisk)) == 0,
+                  "the ramdisk-only window holds the ramdisk bytes");
+            free(window2);
+        }
+    }
     CHECK(layout.tree_size == adt_size, "the layout reports the tree size");
     {
         uint64_t check_used = 0;
@@ -1428,6 +1463,22 @@ int main(void) {
                                 &u, &p) == PA1Q_OK &&
               u == expect_used && p == phys_base,
               "a zero window size takes the ADT's declared size");
+        // A zero window size still takes the declared size when that is
+        // smaller than the default: patching the declaration to 128 MiB
+        // must substitute 128 MiB, not the 256 MiB default.
+        {
+            uint8_t saved[8];
+            uint64_t declared = 128u << 20;
+
+            memcpy(saved, adt.bytes + adt.window_offset, 8);
+            put64(adt.bytes + adt.window_offset, declared);
+            CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                    sizeof(ramdisk), sizeof(trust), 0, window_base,
+                                    &u, &p) == PA1Q_OK &&
+                  u == expect_used && p == phys_base,
+                  "a zero window size takes a smaller declared size");
+            memcpy(adt.bytes + adt.window_offset, saved, 8);
+        }
         CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
                                 sizeof(ramdisk), sizeof(trust),
                                 PA1Q_DEFAULT_WINDOW, 0xfffffffff0000000ull,
@@ -1668,6 +1719,23 @@ int main(void) {
                 CHECK(pa1q_scan_adt(tiny, 7, &decl) == PA1Q_ERR_ADT,
                       "a 7-byte ADT is refused cleanly");
                 free(tiny);
+            }
+
+            // Exactly 35 bytes left for the second property record: the
+            // 36-byte record header does not fit, so the scan refuses
+            // without reading the length word past the allocation.
+            uint8_t *scan83 = malloc(83);
+
+            CHECK(scan83 != NULL, "an 83-byte ADT buffer");
+            if (scan83 != NULL) {
+                memset(scan83, 0, 83);
+                put32(scan83, 2);      // root properties
+                put32(scan83 + 4, 0);  // root children
+                memcpy(scan83 + 8, "name", 4);
+                put32(scan83 + 8 + 32, 4); // first property: 4 value bytes
+                CHECK(pa1q_scan_adt(scan83, 83, &decl) == PA1Q_ERR_ADT,
+                      "a property record cut at 35 bytes is refused cleanly");
+                free(scan83);
             }
         }
 
