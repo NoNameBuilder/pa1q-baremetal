@@ -1603,6 +1603,27 @@ int main(void) {
         CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
               "a 12-byte unknown command length is rejected");
 
+        // W02: an 8-byte unknown command exactly at the end of the
+        // command span is inside it (the guard is < 8, not < 9).
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 3);
+        put32(image + 0x14, 72 + 288 + 8);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0x180, 8, 5);
+        threads = image + 104;
+        memset(threads, 0, 288);
+        put32(threads + 0, 5);
+        put32(threads + 4, 288);
+        put32(threads + 8, 6);
+        put32(threads + 12, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        put32(image + 392, 0x99);
+        put32(image + 396, 8);
+        CHECK(pa1q_parse_kernel(image, 400, &kernel) == PA1Q_OK,
+              "a trailing 8-byte command at the span end parses");
+
         // W05: one section needs 152 bytes (72 + 80); a 144-byte
         // segment command claiming one section refuses as SEGMENT.
         memset(image, 0, IMAGE_SIZE);

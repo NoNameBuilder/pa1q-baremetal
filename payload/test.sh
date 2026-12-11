@@ -24,6 +24,186 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$here -I$here/../adt -I$here/../wind
     "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c"
 "$out/check" "$out/pa1q-test.macho" "$out/phone.bin"
 
+# --- check-binary pins (round 4) -------------------------------------------
+# The happy run above pins none of check's own words: a weakened CHECK, a
+# moved channel or a changed rc would pass it silently. Each crafted input
+# below isolates one clause and pins rc, the exact stdout line and an empty
+# stderr (or the exact pass/usage line where the run succeeds).
+patch8() { # $1 file $2 offset $3 byte
+    _oct=$(printf '%03o' "$3")
+    printf "\\$_oct" | dd of="$1" bs=1 seek="$2" count=1 conv=notrunc 2>/dev/null
+}
+patch32() { # $1 file $2 offset $3 value
+    _i=0
+    while [ "$_i" -lt 4 ]; do
+        patch8 "$1" $((_i + $2)) $((($3 >> (8 * _i)) & 255))
+        _i=$((_i + 1))
+    done
+}
+patch64() { # $1 file $2 offset $3 value
+    _i=0
+    while [ "$_i" -lt 8 ]; do
+        patch8 "$1" $((_i + $2)) $((($3 >> (8 * _i)) & 255))
+        _i=$((_i + 1))
+    done
+}
+check_fail() { # $1 label $2 macho $3 payload $4 exact FAIL line (no prefix)
+    _rc=0
+    "$out/check" "$2" "$3" >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+    if [ "$_rc" != 1 ] || ! grep -qxF "FAIL: $4" "$out/cf.log" || [ -s "$out/cf.err" ]; then
+        echo "payload: FAIL: $1 gave rc $_rc (want 1, FAIL: $4, stderr empty)" >&2
+        sed -n '1,3p' "$out/cf.log" >&2
+        sed -n '1,3p' "$out/cf.err" >&2
+        exit 1
+    fi
+}
+check_pass() { # $1 label $2 macho $3 payload $4 exact pass line
+    _rc=0
+    "$out/check" "$2" "$3" >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+    if [ "$_rc" != 0 ] || ! grep -qxF "$4" "$out/cf.log" || [ -s "$out/cf.err" ]; then
+        echo "payload: FAIL: $1 gave rc $_rc (want 0, $4, stderr empty)" >&2
+        sed -n '1,3p' "$out/cf.log" >&2
+        sed -n '1,3p' "$out/cf.err" >&2
+        exit 1
+    fi
+}
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 24 1
+check_fail "header flags" "$out/patched.macho" "$out/phone.bin" \
+    "the header flags word is zero"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 375 1
+check_fail "register byte 375" "$out/patched.macho" "$out/phone.bin" \
+    "the thread registers and CPSR are zero except pc"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 391 1
+check_fail "CPSR byte 391" "$out/patched.macho" "$out/phone.bin" \
+    "the thread registers and CPSR are zero except pc"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 16383 1
+check_fail "padding byte 16383" "$out/patched.macho" "$out/phone.bin" \
+    "the header padding to the file offset is zero"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 55 88
+check_fail "segment name pad" "$out/patched.macho" "$out/phone.bin" \
+    "the segment name is __TEXT zero padded"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 88 7
+check_fail "maxprot" "$out/patched.macho" "$out/phone.bin" \
+    "the segment maxprot is read+execute"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 100 1
+check_fail "segment flags" "$out/patched.macho" "$out/phone.bin" \
+    "the segment flags word is zero"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 92 7
+check_fail "initprot" "$out/patched.macho" "$out/phone.bin" \
+    "the segment is read+execute exactly"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 56 4294971392
+patch64 "$out/patched.macho" 376 4294971392
+check_fail "link base" "$out/patched.macho" "$out/phone.bin" \
+    "the segment is linked at 0x100000000"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 376 4294967304
+check_fail "entry offset" "$out/patched.macho" "$out/phone.bin" \
+    "the entry is the segment's first byte"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 64 8192
+check_fail "span" "$out/patched.macho" "$out/phone.bin" \
+    "the segment span is exactly the page-rounded payload"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 72 12288
+check_fail "file offset" "$out/patched.macho" "$out/phone.bin" \
+    "the segment fields are read from the right offsets"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 80 220
+check_fail "file size" "$out/patched.macho" "$out/phone.bin" \
+    "the segment fields are read from the right offsets"
+
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 16 3
+patch32 "$out/patched.macho" 20 432
+patch32 "$out/patched.macho" 392 25
+patch32 "$out/patched.macho" 396 72
+patch64 "$out/patched.macho" 416 4296015872
+patch64 "$out/patched.macho" 424 4096
+patch64 "$out/patched.macho" 432 16384
+patch32 "$out/patched.macho" 448 5
+patch32 "$out/patched.macho" 452 5
+check_fail "two segments" "$out/patched.macho" "$out/phone.bin" "one segment"
+
+_ob=$(dd if="$out/phone.bin" bs=1 skip=227 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')
+cp "$out/phone.bin" "$out/flipped.bin"
+patch8 "$out/flipped.bin" 227 $(((_ob + 1) % 256))
+check_fail "last code byte" "$out/pa1q-test.macho" "$out/flipped.bin" \
+    "the code is at the entry"
+
+: >"$out/empty.macho"
+check_fail "empty macho" "$out/empty.macho" "$out/phone.bin" "the Mach-O reads"
+
+head -c 20 "$out/pa1q-test.macho" >"$out/trunc.macho"
+check_fail "truncated macho" "$out/trunc.macho" "$out/phone.bin" "the Mach-O parses"
+
+_rc=0
+"$out/check" "$out/pa1q-test.macho" >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+[ "$_rc" = 2 ] && [ ! -s "$out/cf.log" ] &&
+    grep -qxF "usage: $out/check MACHO PAYLOAD.BIN" "$out/cf.err" || {
+    echo "payload: FAIL: wrong-argc gave rc $_rc (want 2, usage on stderr only)" >&2
+    exit 1
+}
+
+check_pass "happy line" "$out/pa1q-test.macho" "$out/phone.bin" \
+    "payload: pass (228 bytes, args at +16384)"
+
+dd if=/dev/zero of="$out/p4096.bin" bs=4096 count=1 2>/dev/null
+"$out/mkpayload" "$out/p4096.bin" "$out/p4096.macho" >"$out/cf.log" 2>&1 || {
+    echo "payload: FAIL: mkpayload refused a 4096-byte payload" >&2; exit 1; }
+check_pass "4096-byte payload" "$out/p4096.macho" "$out/p4096.bin" \
+    "payload: pass (4096 bytes, args at +16384)"
+
+dd if=/dev/zero of="$out/p65536.bin" bs=65536 count=1 2>/dev/null
+"$out/mkpayload" "$out/p65536.bin" "$out/p65536.macho" >"$out/cf.log" 2>&1 || {
+    echo "payload: FAIL: mkpayload refused a 65536-byte payload" >&2; exit 1; }
+check_pass "65536-byte payload" "$out/p65536.macho" "$out/p65536.bin" \
+    "payload: pass (65536 bytes, args at +65536)"
+
+cat >"$out/nullmalloc-check.c" <<'EOF'
+#include <stddef.h>
+#include <stdlib.h>
+extern void *__libc_malloc(size_t);
+void *malloc(size_t n)
+{
+    const char *at = getenv("PA1Q_FAIL_MALLOC_SIZE");
+    if (at != NULL && n == (size_t)atoi(at)) return NULL;
+    return __libc_malloc(n);
+}
+EOF
+"$cc" -shared -fPIC -o "$out/nullmalloc-check.so" "$out/nullmalloc-check.c"
+_msize=$(wc -c <"$out/pa1q-test.macho" | tr -d ' ')
+_rc=0
+PA1Q_FAIL_MALLOC_SIZE=$_msize LD_PRELOAD="$out/nullmalloc-check.so" \
+    "$out/check" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$out/cf.log" 2>"$out/cf.err" || _rc=$?
+[ "$_rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$out/cf.log" &&
+    [ ! -s "$out/cf.err" ] || {
+    echo "payload: FAIL: a failed Mach-O malloc gave rc $_rc (want 1, reads line)" >&2
+    exit 1
+}
+echo "payload: pass: check binary pins (usage, channels, crafted inputs)"
+
 # mkpayload must refuse a short write by name, not report success with a
 # truncated Mach-O (same /dev/full regression as adtgen and qemu-load).
 # rc 1 pinned like the other generator tests: any-nonzero would also pass
