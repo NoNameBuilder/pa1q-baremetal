@@ -1326,6 +1326,14 @@ def main():
         expect(prepare.view_count(FakeKind2(), 0x1000, 0x80) == 2,
                'view_count must dedup by address, not by (address, kind)', result)
 
+        # Round-16: view_count counts any nonzero N_TYPE, so a kind
+        # 0x0c (N_PBUD) symbol is a view even though it is not N_SECT.
+        class FakeKind3:
+            symbols = {'_a': {(0x1000, 0x0c)}}
+
+        expect(prepare.view_count(FakeKind3(), 0x1000, 0x100) == 1,
+               'view_count must count a kind-0x0c (N_PBUD) symbol', result)
+
         # Round-12: has_symbol keys on the kind alone, not the value:
         # an N_SECT bootstrap entry at value 0 still counts (the kind
         # byte is the evidence; the synthetic fixtures run at 0).
@@ -1351,6 +1359,19 @@ def main():
             boot0c, '_source_corecrypto14_bootstrap') is False,
             'a kind-0x0c (N_PBUD) symbol must not count', result)
 
+        # Round-16: kind 0x0a (N_INDR) and 0x0b (N_INDR|N_EXT) are not
+        # N_SECT under the 0x0e mask either.
+        boot0a = object.__new__(prepare.MachO)
+        boot0a.symbols = {'_source_corecrypto14_bootstrap': {(0x2000, 0x0a)}}
+        expect(prepare.MachO.has_symbol(
+            boot0a, '_source_corecrypto14_bootstrap') is False,
+            'a kind-0x0a (N_INDR) symbol must not count', result)
+        boot0b = object.__new__(prepare.MachO)
+        boot0b.symbols = {'_source_corecrypto14_bootstrap': {(0x2000, 0x0b)}}
+        expect(prepare.MachO.has_symbol(
+            boot0b, '_source_corecrypto14_bootstrap') is False,
+            'a kind-0x0b (N_INDR|N_EXT) symbol must not count', result)
+
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
         # the listing reverses the pick, so iteration order is pinned.
@@ -1368,6 +1389,26 @@ def main():
         thumb.sections = dict(reversed(list(exec_first.items())))
         expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
                'the first-listed __text (TEXT) must be the hashed text', result)
+
+        # Round-16: text() matches the section name exactly, so a
+        # __texts section listed first is skipped, and a lone __texts
+        # refuses as no __TEXT,__text.
+        thumb.sections = {
+            ('__TEXT', '__texts'): (0x1000, 0x100, 0x400, 0, 0x1000, 0x400, 0x1000),
+            ('__TEXT', '__text'): (0x2000, 0x2000, 0x800, 0, 0x2000, 0x800, 0x2000),
+        }
+        expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
+               'a __texts section must not be picked as the hashed text', result)
+        thumb.sections = {
+            ('__TEXT', '__texts'): (0x1000, 0x100, 0x400, 0, 0x1000, 0x400, 0x1000),
+        }
+        raised = ''
+        try:
+            prepare.MachO.text(thumb)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'both.macho: no __TEXT,__text',
+               'a lone __texts section must refuse as no __TEXT,__text', result)
 
         # cstr stops at its limit even when no NUL falls inside it: a
         # name unterminated at the string-table end must not absorb the
