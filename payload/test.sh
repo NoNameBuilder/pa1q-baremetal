@@ -1356,3 +1356,20 @@ grep -qxF -- '        put32(copy + 392 + 60, 5);' "$here/check.c" &&
 grep -qxF -- '    put32(header + 0x18, 0);                // flags' "$here/macho.c" ||
     { echo "payload: FAIL: a round-17 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-17 pins present"
+
+# Round-18: source pins for ten more currently-equivalent lines
+# (preempted by earlier checks, byte-identical on zeroed memory,
+# or libc return-contract equivalents).
+grep -qxF -- '        CHECK(rd64(args + 0x08) == kernel.base, "boot_args virtBase is the link base");' "$here/check.c" &&
+grep -qxF -- '    CHECK(memcmp(image + 32 + 8, "__TEXT\0\0\0\0\0\0\0\0\0\0", 16) == 0,' "$here/check.c" &&
+grep -qxF -- '        for (i = 392; i < 0x4000 && i < image_size; i++) {' "$here/check.c" &&
+grep -qxF -- '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/check.c" &&
+grep -qxF -- '        CHECK(rd64(args + 0x60) == kernel.base + (layout.tree - layout.phys_base),' "$here/check.c" &&
+grep -qxF -- '        put64(copy + 392 + 32, 0x1000);' "$here/check.c" &&
+[ "$(grep -cF 'put32(copy + 392 + 0, 0x99);' "$here/check.c")" = 3 ] &&
+[ "$(grep -cF 'put32(copy + 392 + 0, 0x19);' "$here/check.c")" = 1 ] &&
+grep -qxF -- '    put32(header + 0x08, 0);                // CPU_SUBTYPE_ARM64_ALL' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 68, 0);                 // flags' "$here/macho.c" &&
+grep -qxF -- '    if (out != NULL && fclose(out) != 0) {' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-18 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-18 pins present"
