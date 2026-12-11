@@ -1234,6 +1234,35 @@ def main():
                'a view at +0xc0; symbol coverage is incomplete',
                'a view-shaped word ending at the section end must refuse', result)
 
+        # Round-12: the skipped-view scan reads at each section's own
+        # flag_off (72 for __kalloc_var, not __kalloc_type's 40): one
+        # var symbol infers stride 160 over the 160-byte section, and
+        # the view-shaped word at +80+72 must refuse. Hardcoding 40 in
+        # the scan would read the zero word at +80+40 and sail through.
+        class FakeVarScan:
+            symbols = {'_v0': {(0x2000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 128, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 160, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fakevar = bytearray(2000)
+        struct.pack_into('<I', fakevar, 40, viewflags)
+        struct.pack_into('<I', fakevar, 64 + 40, viewflags)
+        struct.pack_into('<I', fakevar, 1000 + 72, viewflags)
+        struct.pack_into('<I', fakevar, 1000 + 152, viewflags)
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeVarScan(), fakevar, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '__kalloc_var: stride 0xa0 from 1 symbols skips '
+               'a view at +0x50; symbol coverage is incomplete',
+               'the var scan must read at the var flag offset (72)', result)
+
         # view_count counts only symbol kinds with a section index
         # (kind & 0xe): kind 0 carries no section and must not inflate the
         # count, which would halve the inferred stride.
@@ -1252,6 +1281,15 @@ def main():
 
         expect(prepare.view_count(FakeKind2(), 0x1000, 0x80) == 2,
                'view_count must dedup by address, not by (address, kind)', result)
+
+        # Round-12: has_symbol keys on the kind alone, not the value:
+        # an N_SECT bootstrap entry at value 0 still counts (the kind
+        # byte is the evidence; the synthetic fixtures run at 0).
+        boot0 = object.__new__(prepare.MachO)
+        boot0.symbols = {'_source_corecrypto14_bootstrap': {(0, 0x0e)}}
+        expect(prepare.MachO.has_symbol(
+            boot0, '_source_corecrypto14_bootstrap') is True,
+            'an N_SECT symbol at value 0 must count', result)
 
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
