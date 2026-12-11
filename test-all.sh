@@ -164,7 +164,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
     # PA1Q_PANIC_LOG/PA1Q_ADT would trip (or dodge) its refusal pair,
     # and an ambient PA1Q_QEMU_PROBE_DONE=1 would silently skip its
     # whole probe section.
-    env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
+    env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE -u PA1Q_CMDLINE -u PA1Q_VIDEO -u BOOT_MPIDR PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
         CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/test.sh" || fail=1
     if [ -f "$here/injector/stub.bin" ]; then
         # boot.sh's knobs too: an ambient NVRAM_SIZE=0 would switch it to
@@ -173,7 +173,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
         env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE -u VIDEO_PA -u NVRAM_SIZE -u SMP \
             -u ADT_CPUS -u BOOT_SECONDS -u ADT_FILE -u PANIC_PA \
             -u WINDOW_BASE -u WINDOW_SIZE -u QEMU_MEM -u KEEP -u STUB_BIN \
-            -u CMDLINE -u PA1Q_VIDEO \
+            -u CMDLINE -u PA1Q_VIDEO -u PA1Q_CMDLINE -u BOOT_MPIDR \
             PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
             CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/boot.sh" || fail=1
     else
@@ -239,6 +239,10 @@ command -v gzip >/dev/null 2>&1 || linux_missing="$linux_missing gzip"
 command -v xxd >/dev/null 2>&1 || linux_missing="$linux_missing xxd"
 command -v timeout >/dev/null 2>&1 || linux_missing="$linux_missing timeout"
 linux_missing=${linux_missing# }
+# Ambient wall-clock limits would false-fail the linux runs on timeout:
+# run.sh reads LINUX_BOOT_SECONDS/GO_SECONDS, so drop any ambient values
+# and let its own defaults (180/45) apply to every invocation below.
+unset LINUX_BOOT_SECONDS GO_SECONDS
 if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] &&
    command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "$cross_cc" >/dev/null 2>&1 &&

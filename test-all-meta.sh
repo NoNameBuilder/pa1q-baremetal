@@ -24,14 +24,15 @@ make_stub() {
     mkdir -p "$d"
     cat > "$stub_root/$1" <<EOF
 #!/bin/sh
-printf '%s CC=%s HOSTCC=%s CROSS_CC=%s CROSS_LD=%s OBJCOPY=%s LD=%s argc=%s a1=%s a2=%s BAR=%s GO=%s SMP=%s MEM=%s PATCH=%s CPUS=%s DRAM=%s PANICLOG=%s ADT=%s MOD=%s PDONE=%s VIDEO_PA=%s NVRAM_SIZE=%s SMPB=%s ADT_CPUS=%s BOOT_SECONDS=%s ADT_FILE=%s PANIC_PA=%s WINDOW_BASE=%s WINDOW_SIZE=%s QEMU_MEM=%s KEEP=%s STUB_BIN=%s CMDLINE=%s PA1Q_VIDEO=%s\n' \\
+printf '%s CC=%s HOSTCC=%s CROSS_CC=%s CROSS_LD=%s OBJCOPY=%s LD=%s argc=%s a1=%s a2=%s BAR=%s GO=%s SMP=%s MEM=%s PATCH=%s CPUS=%s DRAM=%s PANICLOG=%s ADT=%s MOD=%s PDONE=%s VIDEO_PA=%s NVRAM_SIZE=%s SMPB=%s ADT_CPUS=%s BOOT_SECONDS=%s ADT_FILE=%s PANIC_PA=%s WINDOW_BASE=%s WINDOW_SIZE=%s QEMU_MEM=%s KEEP=%s STUB_BIN=%s CMDLINE=%s PA1Q_VIDEO=%s PA1Q_CMDLINE=%s BOOT_MPIDR=%s LINUX_BOOT_SECONDS=%s GO_SECONDS=%s\n' \\
     "$1" "\${CC:-}" "\${HOSTCC:-}" "\${CROSS_CC:-}" "\${CROSS_LD:-}" "\${OBJCOPY:-}" "\${LD:-}" "\$#" "\${1:-}" "\${2:-}" \\
     "\${PA1Q_BAR-unset}" "\${PA1Q_GO-unset}" "\${PA1Q_SMP-unset}" "\${PA1Q_MEM-unset}" "\${PA1Q_LINUX_PATCH-unset}" \\
     "\${PA1Q_CPUS-unset}" "\${PA1Q_DRAM-unset}" "\${PA1Q_PANIC_LOG-unset}" "\${PA1Q_ADT-unset}" "\${PA1Q_MODULE-unset}" \\
     "\${PA1Q_QEMU_PROBE_DONE-unset}" "\${VIDEO_PA-unset}" "\${NVRAM_SIZE-unset}" "\${SMP-unset}" \\
     "\${ADT_CPUS-unset}" "\${BOOT_SECONDS-unset}" "\${ADT_FILE-unset}" "\${PANIC_PA-unset}" \\
     "\${WINDOW_BASE-unset}" "\${WINDOW_SIZE-unset}" "\${QEMU_MEM-unset}" "\${KEEP-unset}" \\
-    "\${STUB_BIN-unset}" "\${CMDLINE-unset}" "\${PA1Q_VIDEO-unset}" >> "\$STUB_LOG"
+    "\${STUB_BIN-unset}" "\${CMDLINE-unset}" "\${PA1Q_VIDEO-unset}" "\${PA1Q_CMDLINE-unset}" \
+    "\${BOOT_MPIDR-unset}" "\${LINUX_BOOT_SECONDS-unset}" "\${GO_SECONDS-unset}" >> "\$STUB_LOG"
 if [ "\${STUB_KILL:-}" = "$1" ]; then kill -TERM \$\$; fi
 if [ "\${STUB_FAIL:-}" = "$1" ]; then exit 3; fi
 exit 0
@@ -122,7 +123,9 @@ grep -F "check-kernel.sh" "$work/c1.log" >/dev/null && bad "c1 check-kernel ran 
 grep -F "check-live-dt.sh" "$work/c1.log" >/dev/null && bad "c1 check-live-dt ran without PA1Q_LIVE_DTB"
 grep_line "$work/c1.log" "board/check.sh" || bad "c1 board/check skipped despite dtc"
 grep_line "$work/c1.out" "live-dt: skipped" || bad "c1 live-dt skip line missing"
+grep -qxF "board: kernel constants skipped (set PA1Q_DEVICE to the kernel device repo)" "$work/c1.out" || bad "c1 board-constants skip tail wrong/missing"
 grep_line "$work/c1.out" "window: real kernel skipped" || bad "c1 window-real skip line missing"
+grep -qxF "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)" "$work/c1.out" || bad "c1 window-real skip tail wrong/missing"
 grep_line "$work/c1.out" "qemu-load: skipped" || bad "c1 qemu-load skip line missing"
 grep_line "$work/c1.out" "qemu-boot: skipped (needs PA1Q_KERNEL" || bad "c1 qemu-boot skip line missing"
 grep -qxF "all: FAIL" "$work/c1.err" || bad "c1 all: FAIL line not exact"
@@ -225,6 +228,18 @@ grep -F -- "harness/linux/run.sh" "$work/c6.log" | grep -q "BAR=0 GO=0 SMP=8 MEM
 grep -F -- "harness/linux/run.sh" "$work/c6.log" | grep -q "MOD=$stub_root/harness/linux/out/pa1q_handoff.ko" || bad "c6 built module not picked"
 note "c6 done"
 
+# --- Case 6b: built Image, no harness ko -> injector ko fallback -----------
+build_root; make_bin ""
+mkdir -p "$stub_root/harness/linux/out" "$stub_root/injector"
+printf 'img\n' > "$stub_root/harness/linux/out/Image"
+printf 'ko\n' > "$stub_root/injector/pa1q_handoff.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho run_meta c6b || rc=$?
+[ "$rc" = 0 ] || { bad "c6b rc=$rc want 0 (injector fallback)"; cat "$work/c6b.err" >&2; }
+n=$(grep -c "harness/linux/run.sh" "$work/c6b.log")
+[ "$n" = 1 ] || bad "c6b linux runs=$n want 1"
+grep -F -- "harness/linux/run.sh" "$work/c6b.log" | grep -q "MOD=$stub_root/injector/pa1q_handoff.ko" || bad "c6b injector module fallback not picked"
+note "c6b done"
+
 # --- Case 7: explicit linux image naming no file fails by name ------------
 build_root; make_bin ""
 rc=0
@@ -249,6 +264,7 @@ line=$(grep "linux-boot: FAIL: PA1Q_LINUX_IMAGE/PA1Q_MODULE configured but missi
 [ -n "$line" ] || { bad "c8 wrong refusal shape"; cat "$work/c8.err" >&2; }
 case "$line" in *"qemu-system-aarch64"*) ;; *) bad "c8 missing list lacks qemu: $line";; esac
 case "$line" in *"cpio"*) ;; *) bad "c8 missing list lacks cpio: $line";; esac
+grep -qxF "linux-boot: FAIL: PA1Q_LINUX_IMAGE/PA1Q_MODULE configured but missing: qemu-system-aarch64 cpio" "$work/c8.err" || bad "c8 missing list exact line wrong (spacing/order)"
 for present in python3 gzip xxd timeout "$work/phone.img" "$work/mod.ko" "PA1Q_KERNEL"; do
     case "$line" in *"$present"*) bad "c8 missing list wrongly names present $present: $line";; esac
 done
@@ -263,6 +279,7 @@ line=$(grep "linux-boot: FAIL: partial default setup:" "$work/c9.err" || true)
 [ -n "$line" ] || { bad "c9 wrong refusal shape"; cat "$work/c9.err" >&2; }
 case "$line" in *"harness/linux/out/kernel present"*) ;; *) bad "c9 present list wrong: $line";; esac
 case "$line" in *"missing: "*"qemu-system-aarch64"*) ;; *) bad "c9 missing lacks qemu: $line";; esac
+case "$line" in *"missing: "*"harness/linux/out/Image"*) ;; *) bad "c9 missing list lacks the Image path: $line";; esac
 case "$line" in *"missing: "*"python3"*) bad "c9 missing wrongly names present python3: $line";; esac
 note "c9 done"
 
@@ -327,6 +344,7 @@ for t in clang ld.lld llvm-objcopy cc; do
     [ "$rc" = 0 ] || bad "payload-drop $t rc=$rc want the rc0 skip"
     grep -q "^payload/test.sh " "$work/gd.log" && bad "payload-drop $t: payload ran without $t"
     grep_line "$work/gd.out" "payload: skipped (needs" || bad "payload-drop $t: skip line missing"
+    grep -qxF "payload: skipped (needs clang, ld.lld, llvm-objcopy and cc)" "$work/gd.out" || bad "payload-drop $t: skip tail wrong/missing"
 done
 for t in qemu-system-aarch64 aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-objcopy timeout; do
     make_bin "$t"
@@ -354,7 +372,7 @@ note "qemu drops done"
 
 # --- Linux gate: explicit config, each remaining tool dropped ---------------
 printf 'img\n' > "$work/phone.img"; printf 'ko\n' > "$work/mod.ko"
-for t in aarch64-linux-gnu-gcc cc python3 gzip xxd timeout; do
+for t in aarch64-linux-gnu-gcc cc python3 cpio gzip xxd timeout; do
     make_bin "$t"
     rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko run_meta ld || rc=$?
     [ "$rc" = 1 ] || bad "linux-drop $t rc=$rc want 1"
@@ -509,6 +527,7 @@ printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
 rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_QEMU_PROBE_DONE=1 PA1Q_PANIC_LOG=0xdead PA1Q_ADT=/ambient \
     VIDEO_PA=0 NVRAM_SIZE=0 SMP=1 ADT_CPUS=9 BOOT_SECONDS=1 ADT_FILE=x PANIC_PA=1 \
     WINDOW_BASE=1 WINDOW_SIZE=1 QEMU_MEM=1 KEEP=1 STUB_BIN=/ambient CMDLINE=x PA1Q_VIDEO=1 \
+    PA1Q_CMDLINE=ambient BOOT_MPIDR=7 LINUX_BOOT_SECONDS=1 GO_SECONDS=1 \
     PA1Q_CPUS=8 PA1Q_MEM=9 PA1Q_DRAM=1 PA1Q_BAR=6 PA1Q_GO=1 run_meta leak || rc=$?
 [ "$rc" = 0 ] || { bad "leak rc=$rc"; cat "$work/leak.err" >&2; }
 qline=$(grep -F "harness/qemu/test.sh" "$work/leak.log" || true)
@@ -516,17 +535,55 @@ case "$qline" in
     *"CPUS=1"*"DRAM=0x20000000"*"PANICLOG=unset"*"PDONE=unset"*) ;;
     *) bad "leak: qemu suite env not pinned: $qline" ;;
 esac
+case "$qline" in
+    *"PA1Q_VIDEO=unset"*"PA1Q_CMDLINE=unset"*"BOOT_MPIDR=unset"*) ;;
+    *) bad "leak: qemu PA1Q_CMDLINE/PA1Q_VIDEO/BOOT_MPIDR leaked: $qline" ;;
+esac
 bline=$(grep -F "harness/qemu/boot.sh" "$work/leak.log" || true)
 case "$bline" in
     *"PDONE=unset VIDEO_PA=unset NVRAM_SIZE=unset SMPB=unset ADT_CPUS=unset BOOT_SECONDS=unset ADT_FILE=unset PANIC_PA=unset WINDOW_BASE=unset WINDOW_SIZE=unset QEMU_MEM=unset KEEP=unset STUB_BIN=unset CMDLINE=unset PA1Q_VIDEO=unset"*) ;;
     *) bad "leak: boot suite env not pinned: $bline" ;;
+esac
+case "$bline" in
+    *"PA1Q_CMDLINE=unset"*"BOOT_MPIDR=unset"*) ;;
+    *) bad "leak: boot PA1Q_CMDLINE/BOOT_MPIDR leaked: $bline" ;;
 esac
 lline=$(grep -F "harness/linux/run.sh" "$work/leak.log" || true)
 case "$lline" in
     *"BAR=0 GO=0 SMP=8 MEM=2048 PATCH=0"*) ;;
     *) bad "leak: linux env not pinned: $lline" ;;
 esac
+case "$lline" in
+    *"LINUX_BOOT_SECONDS=unset"*"GO_SECONDS=unset"*) ;;
+    *) bad "leak: linux wall-clock limits leaked: $lline" ;;
+esac
 note "env leak done"
+
+# --- No dirname in PATH: test-all must exit at once, emitting no skips ------
+build_root; make_bin ""
+rm -f "$bin/dirname"
+rc=0; run_meta nodir || rc=$?
+[ "$rc" != 0 ] || bad "nodir rc=0 want nonzero (set -e at the here= line)"
+grep -q "skipped" "$work/nodir.out" && bad "nodir: skip lines emitted without dirname (set -e dropped?)"
+grep -q "all:" "$work/nodir.out" && bad "nodir: all: line emitted without dirname"
+note "nodir done"
+
+# --- Signal traps: TERM exits 130; KEEP_META=1 keeps the work dir ----------
+# Run a copy of this script (its own tmp/ tree) under timeout; the copy
+# skips this probe via META_SIGNAL_PROBE so it cannot recurse.
+if [ "${META_SIGNAL_PROBE:-}" != 1 ] && command -v timeout >/dev/null 2>&1; then
+    probe=$work/sigprobe
+    mkdir -p "$probe"
+    cp "$here/test-all-meta.sh" "$here/test-all.sh" "$probe/"
+    chmod +x "$probe/test-all-meta.sh" "$probe/test-all.sh"
+    rc=0
+    META_SIGNAL_PROBE=1 KEEP_META=1 timeout --preserve-status -s TERM 3 \
+        "$probe/test-all-meta.sh" >"$work/sigprobe.out" 2>&1 || rc=$?
+    [ "$rc" = 130 ] || bad "term-trap rc=$rc want 130"
+    [ -d "$probe/tmp/test-all-meta" ] || bad "KEEP_META=1: work dir deleted on TERM (EXIT trap)"
+    rm -rf "$probe"
+    note "signal traps done"
+fi
 
 if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi
 if [ "$fail" = 0 ]; then echo "test-all-meta: pass"; else echo "test-all-meta: FAIL" >&2; exit 1; fi
