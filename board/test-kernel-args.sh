@@ -1024,5 +1024,63 @@ printf '[payload]\nkernel_args=\n\t\n["-v"]\n' >"$work/preopentab.toml"
 got=$("$tool" "$work/preopentab.toml" 2>"$work/preopentab.err") || { echo "FAIL: tab-only line before opening bracket rejected" >&2; fail=1; }
 [ "$got" = '-v' ] || { echo "FAIL: tab-only line before opening bracket: got '$got'" >&2; fail=1; }
 
+# Round-5 pins: exact refusal channels a weakened guard would blur
+# (fifo read instead of refused, a second stderr line appended to a
+# named refusal, usage text drift, a readable read-only file refused).
+mkfifo "$work/fifo.toml"
+_rc=0; "$tool" "$work/fifo.toml" >"$work/fifo.out" 2>"$work/fifo.err" || _rc=$?
+[ "$_rc" = 2 ] || { echo "FAIL: fifo gave rc $_rc, not 2" >&2; fail=1; }
+[ -s "$work/fifo.out" ] && { echo "FAIL: fifo printed a list" >&2; fail=1; }
+printf 'kernel-args: not a regular file: %s\n' "$work/fifo.toml" >"$work/fifo.want"
+cmp -s "$work/fifo.want" "$work/fifo.err" ||
+    { echo "FAIL: fifo refusal stderr wrong" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=["-v", "serial=0]\n' >"$work/malformed.toml"
+_rc=0; "$tool" "$work/malformed.toml" >"$work/malformed.out" 2>"$work/malformed.err" || _rc=$?
+[ "$_rc" = 1 ] || { echo "FAIL: malformed array gave rc $_rc, not 1" >&2; fail=1; }
+[ -s "$work/malformed.out" ] && { echo "FAIL: malformed array printed a list" >&2; fail=1; }
+printf 'kernel-args: malformed kernel_args array in %s\n' "$work/malformed.toml" >"$work/malformed.want"
+cmp -s "$work/malformed.want" "$work/malformed.err" ||
+    { echo "FAIL: malformed array stderr not exact" >&2; fail=1; }
+
+_rc=0; "$tool" >"$work/usage.out" 2>"$work/usage.err" || _rc=$?
+[ "$_rc" = 2 ] || { echo "FAIL: no-args gave rc $_rc, not 2" >&2; fail=1; }
+[ -s "$work/usage.out" ] && { echo "FAIL: no-args printed a list" >&2; fail=1; }
+printf 'usage: %s BOARD.TOML\n' "$tool" >"$work/usage.want"
+cmp -s "$work/usage.want" "$work/usage.err" ||
+    { echo "FAIL: usage stderr wrong" >&2; fail=1; }
+
+printf 'kernel_args."x=["-v"]\n' >"$work/dottedjunk.toml"
+_rc=0; "$tool" "$work/dottedjunk.toml" >"$work/dottedjunk.out" 2>"$work/dottedjunk.err" || _rc=$?
+[ "$_rc" = 1 ] || { echo "FAIL: dottedjunk gave rc $_rc, not 1" >&2; fail=1; }
+[ -s "$work/dottedjunk.out" ] && { echo "FAIL: dottedjunk printed a list" >&2; fail=1; }
+printf 'kernel-args: %s has no kernel_args array\n' "$work/dottedjunk.toml" >"$work/dottedjunk.want"
+cmp -s "$work/dottedjunk.want" "$work/dottedjunk.err" ||
+    { echo "FAIL: dottedjunk stderr not exact" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=\n@\n["-v"]\n' >"$work/atpre.toml"
+_rc=0; "$tool" "$work/atpre.toml" >"$work/atpre.out" 2>"$work/atpre.err" || _rc=$?
+[ "$_rc" = 1 ] || { echo "FAIL: at-before-open gave rc $_rc, not 1" >&2; fail=1; }
+[ -s "$work/atpre.out" ] && { echo "FAIL: at-before-open printed a list" >&2; fail=1; }
+printf 'kernel-args: malformed kernel_args array in %s\n' "$work/atpre.toml" >"$work/atpre.want"
+cmp -s "$work/atpre.want" "$work/atpre.err" ||
+    { echo "FAIL: at-before-open stderr not exact" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=[\n@\n"-v"]\n' >"$work/atinside.toml"
+_rc=0; "$tool" "$work/atinside.toml" >"$work/atinside.out" 2>"$work/atinside.err" || _rc=$?
+[ "$_rc" = 1 ] || { echo "FAIL: at-inside gave rc $_rc, not 1" >&2; fail=1; }
+[ -s "$work/atinside.out" ] && { echo "FAIL: at-inside printed a list" >&2; fail=1; }
+printf 'kernel-args: malformed kernel_args array in %s\n' "$work/atinside.toml" >"$work/atinside.want"
+cmp -s "$work/atinside.want" "$work/atinside.err" ||
+    { echo "FAIL: at-inside stderr not exact" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=["-v"]\n' >"$work/readonly.toml"
+chmod 444 "$work/readonly.toml"
+_rc=0; _got=$("$tool" "$work/readonly.toml" 2>"$work/readonly.err") || _rc=$?
+[ "$_rc" = 0 ] || { echo "FAIL: read-only file gave rc $_rc, not 0" >&2; fail=1; }
+[ "$_got" = '-v' ] || { echo "FAIL: read-only file: got '$_got'" >&2; fail=1; }
+[ -s "$work/readonly.err" ] && { echo "FAIL: read-only file printed a diagnostic" >&2; fail=1; }
+chmod 644 "$work/readonly.toml"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
