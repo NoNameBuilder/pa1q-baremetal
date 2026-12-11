@@ -14,6 +14,7 @@ cc=${HOSTCC:-cc}
 
 command -v "$cc" >/dev/null 2>&1 || { echo "payload: missing $cc" >&2; exit 1; }
 
+mkdir -p "$out"
 OUT="$out" "$here/build.sh" >"$out/build.log"
 cat "$out/build.log"
 
@@ -52,7 +53,7 @@ empty_rc=0
     echo "payload: FAIL: mkpayload accepted an empty payload (rc $empty_rc)" >&2
     exit 1
 }
-grep -q "not a payload" "$out/empty.log" || {
+grep -qxF "$out/empty.bin: not a payload of 1..65536 bytes" "$out/empty.log" || {
     echo "payload: FAIL: mkpayload gave the wrong refusal for an empty payload" >&2
     exit 1
 }
@@ -63,7 +64,7 @@ big_rc=0
     echo "payload: FAIL: mkpayload accepted an oversize payload (rc $big_rc)" >&2
     exit 1
 }
-grep -q "not a payload" "$out/big.log" || {
+grep -qxF "$out/big.bin: not a payload of 1..65536 bytes" "$out/big.log" || {
     echo "payload: FAIL: mkpayload gave the wrong refusal for an oversize payload" >&2
     exit 1
 }
@@ -125,6 +126,7 @@ make_objcopy() {
 objcopy_case() {
     # $1 name, $2 payload printf format, $3 want message
     make_objcopy "$fakebin/objcopy-$1" "$2"
+    rm -rf "$fakebin/out-$1"
     rc=0
     OBJCOPY="$fakebin/objcopy-$1" OUT="$fakebin/out-$1" "$here/build.sh" \
         >"$fakebin/$1.log" 2>&1 || rc=$?
@@ -139,6 +141,17 @@ objcopy_case empty '' "payload: FAIL: the payload is empty"
 objcopy_case branch '\000\000\000\024' "payload: FAIL: the payload has an unresolved branch"
 # A literal of the link address + 0x40 (the .quad halt shape).
 objcopy_case linkaddr '@\000\000\000\001\000\000\000' "payload: FAIL: the payload holds its link address"
+# An unresolved bl (0x94000000 little-endian), not only b.
+objcopy_case blbranch '\000\000\000\224' "payload: FAIL: the payload has an unresolved branch"
+# The link address crosses the 16-byte dump line: flattening must join
+# the lines before the literal check, or the pattern splits across it.
+objcopy_case crossline '\000\000\000\000\000\000\000\000\000\000\000\000@\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' "payload: FAIL: the payload holds its link address"
+# A repeated dump line: od -v must print both copies for the join to
+# see the literal spanning the boundary.
+objcopy_case repeatline '\001\000\000\000\000\000\000\000\000\000\000\000@\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000@\000\000\000' "payload: FAIL: the payload holds its link address"
+# The link address mid-payload, not at the start: the check searches
+# the whole flattened dump, unanchored.
+objcopy_case midlink 'ABCDEFGH@\000\000\000\001\000\000\000' "payload: FAIL: the payload holds its link address"
 
 # Stateful PATH fakes for od/tr/grep, which build.sh calls by bare name.
 # $1 dir, $2 tool, $3 fail-on-call (0 = always fail)
@@ -182,6 +195,7 @@ echo "payload: pass: build.sh guards refuse by name under fake tools"
 # Round-2 pins: the rest of the tool loop by name, exact tool argv via
 # logging delegate fakes, and nested OUT creation.
 missing_case() { # $1 var name, $2 missing value
+    rm -rf "$fakebin/out-miss-$1"
     rc=0
     env "$1=$2" OUT="$fakebin/out-miss-$1" "$here/build.sh" \
         >"$fakebin/miss-$1.log" 2>&1 || rc=$?
@@ -199,12 +213,13 @@ farm=$fakebin/farm
 make_farm() { # <excluded bare tool>
     rm -rf "$farm"
     mkdir -p "$farm"
-    for t in dirname mkdir rm wc clang ld.lld llvm-objcopy cc od tr grep; do
+    for t in dirname mkdir rm wc clang ld.lld llvm-objcopy cc od tr grep as ld; do
         [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
     done
 }
 for tool in od tr grep; do
     make_farm "$tool"
+    rm -rf "$fakebin/out-no-$tool"
     rc=0
     PATH="$farm" OUT="$fakebin/out-no-$tool" "$here/build.sh" \
         >"$fakebin/no-$tool.log" 2>&1 || rc=$?
@@ -256,6 +271,46 @@ grep -qF "hostcc -O2 -Wall -Wextra -Werror -o $fakebin/deep/a/b/mkpayload $here/
     echo "payload: FAIL: host compiler argv changed" >&2; cat "$fakebin/argv.log" >&2; exit 1; }
 echo "payload: pass: tool argv exact, nested OUT created"
 
+# Round-3 pins: set -e, the default OUT, and the HOSTCC default.
+# A failing assembler must stop the build even when OUT already holds
+# a valid stale payload set: without -e the stale bytes embed silently.
+staleout=$fakebin/out-stalee
+mkdir -p "$staleout"
+rm -f "$staleout/pa1q-test.macho"
+cp "$out/phone.o" "$out/phone.elf" "$out/phone.bin" "$staleout/"
+printf '#!/bin/sh\nexit 1\n' > "$fakebin/failcc"
+chmod +x "$fakebin/failcc"
+rc=0
+CC="$fakebin/failcc" OUT="$staleout" "$here/build.sh" \
+    >"$fakebin/stalee.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$staleout/pa1q-test.macho" ] &&
+    ! grep -q "bytes of code" "$fakebin/stalee.log" || {
+    echo "payload: FAIL: a failing assembler over a stale OUT gave rc $rc (want 1, no macho, no summary)" >&2
+    sed -n '1,3p' "$fakebin/stalee.log" >&2; exit 1; }
+echo "payload: pass: a failing assembler stops the build over a stale OUT"
+
+# No OUT names the build's own out/ (the documented push path).
+rm -f "$here/out/pa1q-test.macho"
+rm -rf "$here/out2"
+rc=0
+env -u OUT "$here/build.sh" >"$fakebin/defaultout.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ -s "$here/out/pa1q-test.macho" ] || {
+    echo "payload: FAIL: a build without OUT gave rc $rc or made no out/pa1q-test.macho" >&2
+    sed -n '1,3p' "$fakebin/defaultout.log" >&2; exit 1; }
+echo "payload: pass: a build without OUT writes out/pa1q-test.macho"
+
+# HOSTCC defaults to the host cc: with CC an absolute clang and no
+# bare clang in PATH, the host compiler still resolves by its own name.
+make_farm clang
+clang_abs=$(command -v clang)
+rc=0
+PATH="$farm" CC="$clang_abs" OUT="$fakebin/out-hostcc" \
+    "$here/build.sh" >"$fakebin/hostcc.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ -s "$fakebin/out-hostcc/pa1q-test.macho" ] || {
+    echo "payload: FAIL: the HOSTCC default with an absolute CC and no bare clang gave rc $rc" >&2
+    sed -n '1,3p' "$fakebin/hostcc.log" >&2; exit 1; }
+echo "payload: pass: HOSTCC defaults to cc beside an absolute-path CC"
+
 # --- mkpayload pins ---------------------------------------------------------
 mk="$out/mkpayload"
 
@@ -269,7 +324,7 @@ rc=0; "$mk" "$out/phone.bin" "$fakebin/x.macho" extra >"$fakebin/argc3.log" 2>&1
 
 # A missing input refuses at rc1 by name, not as a crash.
 rc=0; "$mk" "$fakebin/absent.bin" "$fakebin/x.macho" >"$fakebin/missing.log" 2>&1 || rc=$?
-[ "$rc" = 1 ] && grep -qF "$fakebin/absent.bin: not a payload" "$fakebin/missing.log" || {
+[ "$rc" = 1 ] && grep -qxF "$fakebin/absent.bin: not a payload of 1..65536 bytes" "$fakebin/missing.log" || {
     echo "payload: FAIL: mkpayload on a missing input gave rc $rc or the wrong message" >&2; exit 1; }
 
 # Exactly at the cap is accepted (the oversize pin above is one past it).
@@ -278,6 +333,25 @@ dd if=/dev/zero of="$fakebin/max.bin" bs=65536 count=1 2>/dev/null
     echo "payload: FAIL: mkpayload refused a payload of exactly 65536 bytes" >&2; exit 1; }
 [ "$(wc -c <"$fakebin/max.macho" | tr -d ' ')" = 81920 ] || {
     echo "payload: FAIL: the 65536-byte Mach-O is the wrong size" >&2; exit 1; }
+
+# The segment vmsize rounds the payload up to whole pages, exactly:
+# one page per started page (LC_SEGMENT_64 vmsize at Mach-O offset 64).
+# Lengths at and just past a page edge pin both rounding directions.
+vmsize_case() { # $1 payload bytes, $2 want vmsize hex (od -tx8 form)
+    dd if=/dev/zero of="$fakebin/v$1.bin" bs=$1 count=1 2>/dev/null
+    "$mk" "$fakebin/v$1.bin" "$fakebin/v$1.macho" >/dev/null 2>&1 || {
+        echo "payload: FAIL: mkpayload refused a $1-byte payload" >&2; exit 1; }
+    vgot=$(od -An -j 64 -N 8 -tx8 "$fakebin/v$1.macho" | tr -d ' \n')
+    [ "$vgot" = "$2" ] || {
+        echo "payload: FAIL: a $1-byte payload got vmsize $vgot, want $2" >&2; exit 1; }
+}
+vmsize_case 1 0000000000001000
+vmsize_case 4096 0000000000001000
+vmsize_case 4097 0000000000002000
+vmax=$(od -An -j 64 -N 8 -tx8 "$fakebin/max.macho" | tr -d ' \n')
+[ "$vmax" = 0000000000010000 ] || {
+    echo "payload: FAIL: a 65536-byte payload got vmsize $vmax, want 0x10000" >&2; exit 1; }
+echo "payload: pass: segment vmsize rounds to whole pages exactly"
 
 # An output in a missing directory refuses at rc1 by name, not as a crash.
 rc=0; "$mk" "$out/phone.bin" "$fakebin/no-dir/x.macho" >"$fakebin/noout.log" 2>&1 || rc=$?
@@ -342,3 +416,28 @@ fault_case fw1 PA1Q_FAIL_FWRITE_AT=1 0
 fault_case fw2 PA1Q_FAIL_FWRITE_AT=2 16384
 fault_case fc PA1Q_FAIL_FCLOSE=1 -1
 echo "payload: pass: mkpayload pins argc, boundaries, short reads and write faults"
+
+# A failed payload malloc refuses as not-a-payload, never crashes:
+# fread must not run on the NULL allocation.
+cat > "$fakebin/nullmalloc.c" <<'EOF'
+#include <stddef.h>
+#include <stdlib.h>
+extern void *__libc_malloc(size_t);
+void *malloc(size_t n)
+{
+    const char *at = getenv("PA1Q_FAIL_MALLOC_SIZE");
+    if (at != NULL && n == (size_t)atoi(at)) return NULL;
+    return __libc_malloc(n);
+}
+EOF
+"$cc" -shared -fPIC -o "$fakebin/nullmalloc.so" "$fakebin/nullmalloc.c"
+psize=$(wc -c <"$out/phone.bin" | tr -d ' ')
+rc=0
+PA1Q_FAIL_MALLOC_SIZE=$psize LD_PRELOAD="$fakebin/nullmalloc.so" \
+    "$mk" "$out/phone.bin" "$fakebin/nullmalloc.macho" \
+    >"$fakebin/nullmalloc.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/nullmalloc.macho" ] &&
+    grep -qxF "$out/phone.bin: not a payload of 1..65536 bytes" "$fakebin/nullmalloc.log" || {
+    echo "payload: FAIL: a failed payload malloc gave rc $rc (want 1, no macho, not-a-payload)" >&2
+    sed -n '1,3p' "$fakebin/nullmalloc.log" >&2; exit 1; }
+echo "payload: pass: mkpayload refuses a failed payload malloc by name"
