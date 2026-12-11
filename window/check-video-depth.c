@@ -358,6 +358,48 @@ int main(void)
               "a frame end past the top still overlaps");
     }
 
+    // Round-6: the byte-ceiling divisor is the row itself, not row-1:
+    // 268435456/16388 is 16380, so height 16381 refuses; dividing by
+    // row-1 gives 16381 and would accept a 268451828-byte frame.
+    base_request(&request);
+    request.depth = 32;
+    request.width = 4097;
+    request.height = 16381;
+    request.row_bytes = 16388;
+    request.region_bytes = 0;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a height past the ceiling for its exact row is refused");
+    CHECK(FRAME_EMPTY(video), "an over-ceiling exact-row frame is left fully empty");
+
+    // Round-6: a zero-size window with a reserve is not empty: the
+    // reserve band below the base is the handoff's memory and a frame
+    // inside it overlaps.
+    {
+        struct pa1q_video handmade;
+        memset(&handmade, 0, sizeof(handmade));
+        handmade.base = 0x1000;
+        handmade.bytes = 0x2000;
+        CHECK(pa1q_video_overlaps(&handmade, 0x3000, 0, 0x2000) == 1,
+              "a frame in the reserve band of a zero-size window overlaps");
+        handmade.base = ~(uint64_t)0 - 50;
+        handmade.bytes = 10;
+        CHECK(pa1q_video_overlaps(&handmade, ~(uint64_t)0, 1, 100) == 1,
+              "a frame under a window ending one past the top overlaps");
+        handmade.base = ~(uint64_t)0 - 1;
+        handmade.bytes = 1;
+        CHECK(pa1q_video_overlaps(&handmade, ~(uint64_t)0 - 1000, 2000, 0) == 1,
+              "a frame ending at the top overlaps a saturated window");
+        handmade.base = 0x1ffff;
+        handmade.bytes = 1;
+        CHECK(pa1q_video_overlaps(&handmade, 0x10000, 0x10000, 0) == 1,
+              "a frame ending at the window end overlaps");
+        handmade.base = ~(uint64_t)0 - 500;
+        handmade.bytes = 1000;
+        CHECK(pa1q_video_overlaps(&handmade, ~(uint64_t)0 - 1, 1, 0) == 1,
+              "a saturated frame end overlaps a window at the top");
+    }
+
     if (failures) {
         printf("video-depth: %d failure(s)\n", failures);
         return 1;
