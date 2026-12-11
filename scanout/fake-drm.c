@@ -186,7 +186,8 @@ static const char *mode_name(void)
         "exact32", "enczero", "twodsi", "crtcoffnodsi", "twofb",
         "ghostcrtc", "prop32", "cursorplane", "blobheadonly", "blob63",
         "props64", "twoprimary", "blob65536", "fbzero",
-        "plane64", "encmaskoff", "fbswap", "atname",
+        "plane64", "encmaskoff", "fbswap", "atname", "dotname", "firstbig",
+        "badpropfirst",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -431,6 +432,10 @@ static void fill_mode_refresh(struct drm_mode_modeinfo *mode, int refresh)
     if (strcmp(mode_name(), "atname") == 0) {
         snprintf(mode->name, sizeof mode->name, "1080x2340@120");
     }
+    /* dotname: same, with the trailing dot the name charset must include. */
+    if (strcmp(mode_name(), "dotname") == 0) {
+        snprintf(mode->name, sizeof mode->name, "1080x2340@120.");
+    }
 }
 
 static void fill_mode(struct drm_mode_modeinfo *mode)
@@ -447,6 +452,20 @@ static int card_resources(struct drm_mode_card_res *res)
         (res->count_crtcs && !res->crtc_id_ptr)) {
         errno = EFAULT;
         return -1;
+    }
+    /* firstbig: the counting call reports 40/40, the filling call the
+     * normal 2/2 -- the tool must refuse at the first call instead of
+     * trusting the second call's smaller totals. */
+    if (!strcmp(mode_name(), "firstbig") && !res->connector_id_ptr) {
+        res->count_connectors = 40;
+        res->count_crtcs = 40;
+        res->count_encoders = 1;
+        res->count_fbs = 0;
+        res->min_width = 0;
+        res->min_height = 0;
+        res->max_width = 20480;
+        res->max_height = 8640;
+        return 0;
     }
     /* manyids: the counting call reports 2/2, the filling call reports
      * 40/40 -- the real kernel's behaviour when the totals grew between the
@@ -1025,6 +1044,17 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
     uint64_t values[3] = {DRM_PLANE_TYPE_PRIMARY, IN_FORMATS_BLOB, 0};
     uint32_t count = 2;
 
+    /* badpropfirst: the unreadable id comes first, so a reader that
+     * stops at it never reaches the type/in-formats properties. */
+    if (strcmp(mode_name(), "badpropfirst") == 0) {
+        ids[0] = 9999;
+        ids[1] = PLANE_TYPE_PROP;
+        ids[2] = PLANE_IN_FORMATS_PROP;
+        values[0] = 0;
+        values[1] = DRM_PLANE_TYPE_PRIMARY;
+        values[2] = IN_FORMATS_BLOB;
+    }
+
     if (props->obj_type != DRM_MODE_OBJECT_PLANE) {
         errno = EINVAL;
         return -1;
@@ -1107,7 +1137,8 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
         return -1;
     }
     /* badprop: a third property id the card cannot name (GETPROPERTY ENOENT). */
-    if (strcmp(mode_name(), "badprop") == 0) {
+    if (strcmp(mode_name(), "badprop") == 0 ||
+        strcmp(mode_name(), "badpropfirst") == 0) {
         count = 3;
     }
     if (props->props_ptr && props->count_props >= 1 && !props->prop_values_ptr) {

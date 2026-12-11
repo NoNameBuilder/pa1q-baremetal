@@ -1023,6 +1023,7 @@ static int plan_read(const char *path, struct panel *panel,
     int header = 0;
     int mode = 0;
     int bad_mode = 0;
+    int bad_line = 0;
 
     memset(panel, 0, sizeof *panel);
     memset(format, 0, sizeof *format);
@@ -1041,14 +1042,17 @@ static int plan_read(const char *path, struct panel *panel,
         } else if (!strncmp(line, "crtc ", 5)) {
             if (plan_u32(line + 5, &panel->crtc_id) < 0) {
                 panel->crtc_id = 0;
+                bad_line = 1;
             }
         } else if (!strncmp(line, "connector ", 10)) {
             if (plan_u32(line + 10, &panel->connector_id) < 0) {
                 panel->connector_id = 0;
+                bad_line = 1;
             }
         } else if (!strncmp(line, "plane ", 6)) {
             if (plan_u32(line + 6, &format->plane_id) < 0) {
                 format->plane_id = 0;
+                bad_line = 1;
             }
         } else if (!strncmp(line, "format ", 7)) {
             // Garbage must not map to FORMAT_OK (0): that is the one state
@@ -1080,6 +1084,11 @@ static int plan_read(const char *path, struct panel *panel,
                 mode = 0;
                 bad_mode = 1;
             }
+        } else {
+            // An unrecognized line is corruption, not commentary:
+            // plan_write emits exactly the lines above, so anything
+            // else means the file no longer describes its recording.
+            bad_line = 1;
         }
     }
     // A read error is not EOF: a plan truncated by a dying medium must not
@@ -1091,7 +1100,7 @@ static int plan_read(const char *path, struct panel *panel,
     }
     fclose(file);
     if (!header || !panel->crtc_id || !panel->connector_id || !mode ||
-        bad_mode) {
+        bad_mode || bad_line) {
         fprintf(stderr,
                 "pa1qscan: %s: not a plan file (write one with --plan)\n",
                 path);

@@ -378,6 +378,12 @@ int main(void)
                   (entries[0] & (1ull << 63)) != 0 &&
                   (entries[1] & (1ull << 63)) != 0,
                   "pagemap multi-entry read served by fake");
+            /* Scattered: page 1 drifts one page past the run (0x90002). */
+            if (getenv("FAKE_DRM_PAGES") &&
+                strcmp(getenv("FAKE_DRM_PAGES"), "scattered") == 0) {
+                CHECK(entries[1] == ((1ull << 63) | 0x90002ull),
+                      "scattered drift starts at half");
+            }
             CHECK(munmap(map, 8192) == 0, "munmap");
             CHECK(pread(pm, &one, sizeof one, at) == (ssize_t)sizeof one &&
                   one == 0, "pagemap entry gone after munmap");

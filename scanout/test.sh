@@ -64,6 +64,17 @@ if [ "$probe_status" -ne 0 ]; then
 else
     echo "scanout: pass: fake-drm probe (stale replies cleared, crtc-off)"
 fi
+probe_status=0
+LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" FAKE_DRM_MODE=dsi \
+    FAKE_DRM_PAGES=scattered \
+    "$out/fake-probe" >"$out/probe-scattered.log" 2>&1 || probe_status=$?
+if [ "$probe_status" -ne 0 ]; then
+    echo "scanout: FAIL: fake-drm probe (scattered) rc=$probe_status" >&2
+    sed 's/^/    | /' "$out/probe-scattered.log" >&2
+    fail=1
+else
+    echo "scanout: pass: fake-drm probe (scattered drift at half)"
+fi
 
 # run NAME [ENV=value ...] -- ARGS...
 # The env words are set for the tool only, never for the harness itself.
@@ -193,6 +204,12 @@ check sdeplanes "crtc[4] 320: fb 396, mode invalid" \
     "sdeplanes: crtc[4] recorded fb"
 check sdeplanes "plane 158: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
     "sdeplanes: second scanning plane"
+check sdeplanes "connector 33: Virtual-1, encoder 32, 1 possible encoders" \
+    "sdeplanes: first Virtual connector named"
+check sdeplanes "connector 65: Virtual-2, encoder 64, 1 possible encoders" \
+    "sdeplanes: second Virtual connector named"
+check sdeplanes "crtc[6] 346: fb 400, mode invalid" \
+    "sdeplanes: crtc[6] recorded fb"
 status_of sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/sde.plan"
 check_status sdeplan 0
@@ -487,6 +504,19 @@ status_of staleconn FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/staleconn.txt"
 check_status staleconn 1
 check staleconn "no longer has that connector" "staleconn: a stale connector is named"
+# Round-9: plan_read is strict like plan_write: an unrecognized line or
+# a bogus plane id is corruption, not commentary to skip.
+cp "$out/plan.txt" "$out/bogusline.txt"
+printf 'bogus\n' >> "$out/bogusline.txt"
+status_of bogusline FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/bogusline.txt"
+check_status bogusline 1
+check bogusline "not a plan file" "bogusline: an unknown plan line is refused"
+sed 's/^plane .*/plane zz/' "$out/plan.txt" > "$out/badplane.txt"
+status_of badplane FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/badplane.txt"
+check_status badplane 1
+check badplane "not a plan file" "badplane: a bogus plane id is refused"
 # A leading space is not part of a number: strtoul skips it, so "crtc  203"
 # used to replay as CRTC 203 instead of refusing the corrupted plan.
 sed 's/^crtc 203$/crtc  203/' "$out/plan.txt" > "$out/spacecrtc.txt"
@@ -1371,6 +1401,29 @@ check negbase "FAKE_DRM_PA is not a number" "negbase: a negative PA is refused, 
 status_of atname FAKE_DRM_MODE=atname FAKE_DRM_PAGES=contiguous --
 check_status atname 0
 check_absent atname "(1080x2340@120)" "atname: a name restating the numbers is not printed in parentheses"
+status_of dotname FAKE_DRM_MODE=dotname FAKE_DRM_PAGES=contiguous --
+check_status dotname 0
+check_absent dotname "(1080x2340@120.)" "dotname: a dotted restating name is not parenthesized"
+status_of bareplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --plan
+check_status bareplan 2
+check bareplan "unknown argument --plan" "bareplan: a trailing --plan is unknown"
+longheap=$(printf 'a%.0s' $(seq 300))
+status_of longheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap "$longheap" --seconds 0
+check_status longheap 1
+check longheap "pa1qscan: heap path too long" "longheap: an over-long heap name is refused"
+status_of hexpa FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0X90000000 -- \
+    --paint 0000ff --heap system --seconds 0
+check_status hexpa 0
+check hexpa "jump with --fb 0x90000000" "hexpa: an uppercase 0X PA parses"
+status_of firstbig FAKE_DRM_MODE=firstbig FAKE_DRM_PAGES=contiguous --
+check_status firstbig 1
+check firstbig "too many resources" "firstbig: the counting call's totals are refused"
+check_absent firstbig "panel connector 68" "firstbig: no panel line after the refusal"
+status_of badpropfirst FAKE_DRM_MODE=badpropfirst FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status badpropfirst 0
+check badpropfirst "primary plane 138: ok" "badpropfirst: an unreadable first property does not hide the type"
 status_of plane64 FAKE_DRM_MODE=plane64 FAKE_DRM_PAGES=contiguous -- --planes
 check_status plane64 0
 check plane64 "64 planes, 2 crtcs" "plane64: exactly 64 planes is accepted"
