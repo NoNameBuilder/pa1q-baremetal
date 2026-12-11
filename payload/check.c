@@ -133,6 +133,23 @@ int main(int argc, char **argv)
      * maxprot mirroring initprot, segment flags, and zero padding from the
      * end of the load commands to the file offset. */
     CHECK(rd32(image + 0x18) == 0, "the header flags word is zero");
+    CHECK(rd32(image + 0x1c) == 0, "the header reserved word is zero");
+    /* The LC_UNIXTHREAD register block is zero except pc: x0..x28 and
+     * fp/lr sit at file offsets 120..375, pc at 376..383 (checked above
+     * against the elf entry), CPSR at 384..391. Only the memset writes
+     * those bytes, so a stray store there passes every parser. */
+    {
+        size_t i;
+        int regs_zero = 1;
+
+        for (i = 120; i < 376 && i < image_size; i++) {
+            if (image[i] != 0) { regs_zero = 0; break; }
+        }
+        for (i = 384; i < 392 && i < image_size; i++) {
+            if (image[i] != 0) { regs_zero = 0; break; }
+        }
+        CHECK(regs_zero, "the thread registers and CPSR are zero except pc");
+    }
     CHECK(memcmp(image + 32 + 8, "__TEXT\0\0\0\0\0\0\0\0\0\0", 16) == 0,
           "the segment name is __TEXT zero padded");
     CHECK(rd32(image + 32 + 56) == 5, "the segment maxprot is read+execute");

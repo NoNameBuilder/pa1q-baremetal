@@ -314,6 +314,35 @@ echo "payload: pass: HOSTCC defaults to cc beside an absolute-path CC"
 # --- mkpayload pins ---------------------------------------------------------
 mk="$out/mkpayload"
 
+# Every diagnostic goes to stderr, stdout stays empty, and the usage
+# line is exact (argv0 as invoked): a channel swap or a truncated
+# usage text passes every merged-stream pin above.
+channel_case() { # $1 label, $2 want rc, $3 want stderr line, rest: argv
+    label=$1; want_rc=$2; want_err=$3; shift 3
+    rc=0
+    "$mk" "$@" >"$fakebin/$label.out" 2>"$fakebin/$label.err" || rc=$?
+    [ "$rc" = "$want_rc" ] && [ ! -s "$fakebin/$label.out" ] &&
+        grep -qxF "$want_err" "$fakebin/$label.err" || {
+        echo "payload: FAIL: mkpayload channel case $label gave rc $rc (want $want_rc), stdout/stderr wrong" >&2
+        sed -n '1,3p' "$fakebin/$label.err" >&2; exit 1; }
+}
+channel_case usage 2 "usage: $mk PAYLOAD.BIN OUT.MACHO"
+channel_case missingerr 1 "$fakebin/absent.bin: not a payload of 1..65536 bytes" \
+    "$fakebin/absent.bin" "$fakebin/x.macho"
+channel_case noouterr 1 "$fakebin/no-dir/x.macho: cannot write" \
+    "$out/phone.bin" "$fakebin/no-dir/x.macho"
+echo "payload: pass: mkpayload diagnostics are exact on stderr, stdout empty"
+
+# The output opens truncating ("wb"): a longer existing file at the
+# same path is replaced whole, never appended to (build.sh reuses the
+# path every build).
+dd if=/dev/zero of="$fakebin/prefill.macho" bs=20000 count=1 2>/dev/null
+"$mk" "$out/phone.bin" "$fakebin/prefill.macho" >/dev/null 2>&1 || {
+    echo "payload: FAIL: mkpayload over a prefilled output refused" >&2; exit 1; }
+[ "$(wc -c <"$fakebin/prefill.macho" | tr -d ' ')" = 16612 ] || {
+    echo "payload: FAIL: mkpayload over a prefilled output gave size $(wc -c <"$fakebin/prefill.macho"), want 16612" >&2; exit 1; }
+echo "payload: pass: mkpayload truncates a longer existing output"
+
 # argc: no arguments and an extra argument both refuse at rc2 with usage.
 rc=0; "$mk" >"$fakebin/argc.log" 2>&1 || rc=$?
 [ "$rc" = 2 ] && grep -q "usage:" "$fakebin/argc.log" || {
@@ -416,6 +445,39 @@ fault_case fw1 PA1Q_FAIL_FWRITE_AT=1 0
 fault_case fw2 PA1Q_FAIL_FWRITE_AT=2 16384
 fault_case fc PA1Q_FAIL_FCLOSE=1 -1
 echo "payload: pass: mkpayload pins argc, boundaries, short reads and write faults"
+
+# Partial writes (return 1, neither 0 nor the full count) must refuse
+# too: checking `!= 0` instead of `== length` would report success
+# with a headerless or payload-less Mach-O the window parser refuses.
+cat > "$fakebin/part.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+static size_t (*real_write)(const void *, size_t, size_t, FILE *);
+static int calls;
+size_t fwrite(const void *p, size_t s, size_t n, FILE *f)
+{
+    const char *at = getenv("PA1Q_PARTIAL_FWRITE_AT");
+    if (real_write == NULL) real_write = dlsym(RTLD_NEXT, "fwrite");
+    calls++;
+    if (at != NULL && calls == atoi(at)) return 1;
+    return real_write(p, s, n, f);
+}
+EOF
+"$cc" -shared -fPIC -o "$fakebin/part.so" "$fakebin/part.c" -ldl
+partial_case() { # $1 label, $2 call number
+    rc=0
+    env "PA1Q_PARTIAL_FWRITE_AT=$2" LD_PRELOAD="$fakebin/part.so" \
+        "$mk" "$out/phone.bin" "$fakebin/$1.macho" \
+        >"$fakebin/$1.log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] && grep -qxF "$fakebin/$1.macho: cannot write" "$fakebin/$1.log" || {
+        echo "payload: FAIL: a partial fwrite at call $2 gave rc $rc (want 1, cannot write)" >&2
+        exit 1; }
+}
+partial_case part1 1
+partial_case part2 2
+echo "payload: pass: mkpayload refuses partial writes at both fwrites"
 
 # A failed payload malloc refuses as not-a-payload, never crashes:
 # fread must not run on the NULL allocation.
