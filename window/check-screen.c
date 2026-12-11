@@ -272,6 +272,20 @@ static void test_no_font(void)
               s.font.height == 16 && s.font.data == glyphs,
               "begin did not copy a not-present font whole");
     }
+    // A present font with NULL data is copied whole too: only a NULL
+    // pointer clears the fields (pixels stay colour-only either way, so
+    // the field copy is the only observable).
+    {
+        struct pa1q_font nodata;
+
+        memset(&s, 0, sizeof s);
+        make_font(&nodata);
+        nodata.data = 0;
+        pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &nodata);
+        check(s.font.present == 1 && s.font.width == 8 &&
+              s.font.height == 16 && s.font.data == 0,
+              "begin did not copy a data-less font whole");
+    }
     free(f.base);
 }
 
@@ -405,6 +419,9 @@ static void test_small_font(void)
     for (row = 0; row < 8; row++) {
         glyphs['A' * 8 + row] = 0xff;
     }
+    // The byte just past the glyph is solid too: the row loop must stop
+    // at the font height (8), not run into the next glyph's first row.
+    glyphs['A' * 8 + 8] = 0xff;
     font.present = 1;
     font.width = 4;
     font.height = 8;
@@ -422,6 +439,76 @@ static void test_small_font(void)
     check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
     check(ink_count == 2 * 4 * 8 * 4, "the small-font ink count is not exact");
     check(canary_intact(&f), "the small-font redraw ran past the frame");
+    // The second line advances by the font height, not a fixed 16:
+    // line 1 starts at y=28 (8 + 8*2 + 4), so its top row lands there
+    // and not at y=44.
+    add(&s, "A");
+    pa1q_screen_redraw(&s);
+    check(px[28 * 64 + 8] == 0xffffffffu, "the second small-font line is misplaced");
+    check(px[44 * 64 + 8] == PA1Q_STAGE_FB, "the second small-font line ran to y=44");
+    check(canary_intact(&f), "the small-font second line ran past the frame");
+    free(f.base);
+}
+
+// A 4-wide glyph ending flush at the row end draws: the pitch clip uses
+// the font width (4*SCALE=8 px), not a fixed 8*SCALE, so the fourth
+// glyph at x=32 ends exactly at word 40 of a 160-byte pitch.
+static void test_small_font_flush_fit(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    unsigned int row;
+    const uint32_t *px;
+
+    memset(&s, 0, sizeof s);
+    memset(glyphs, 0, sizeof glyphs);
+    for (row = 0; row < 8; row++) {
+        glyphs['A' * 8 + row] = 0xff;
+    }
+    font.present = 1;
+    font.width = 4;
+    font.height = 8;
+    font.data = glyphs;
+    check(frame_init(&f, 160, 64) == 0, "allocate the flush-fit frame");
+    pa1q_screen_begin(&s, f.base, 160, 64, 1, &font);
+    add(&s, "AAAA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 40 + 32] == 0xffffffffu, "the flush-fit fourth glyph was clipped");
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 4 * 4 * 8 * 4, "the flush-fit ink count is not exact");
+    check(canary_intact(&f), "the flush-fit redraw ran past the frame");
+    free(f.base);
+}
+
+// The column cap is the pitch clip, not PA1Q_SCREEN_COLS-2: on a wide
+// pitch the 95th column (x=1512 of 1536 words) still draws.
+static void test_wide_pitch_last_column(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    const uint32_t *px;
+    char line[96];
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    memset(line, 'A', 95);
+    line[95] = 0;
+    check(frame_init(&f, 6144, 64) == 0, "allocate the wide-pitch frame");
+    pa1q_screen_begin(&s, f.base, 6144, 64, 1, &font);
+    add(&s, "%s", line);
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 1536 + 1512] == 0xffffffffu, "the 95th column was not drawn");
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 95UL * 8 * 16 * 4, "the wide-pitch ink count is not exact");
+    check(canary_intact(&f), "the wide-pitch redraw ran past the frame");
     free(f.base);
 }
 
@@ -841,6 +928,8 @@ int main(void)
     test_count_clamp();
     test_glyph_position();
     test_small_font();
+    test_small_font_flush_fit();
+    test_wide_pitch_last_column();
     test_font_guards();
     test_clip_edges();
     test_long_line();
