@@ -156,6 +156,7 @@ out=$work/out8; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
 rc=0; run_kernel "$out" env >"$work/k8.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K8 assume-unchanged rc=$rc want 1"
 grep -q "assume-unchanged/skip-worktree" "$work/k8.log" || { bad "K8 wrong refusal"; cat "$work/k8.log" >&2; }
+[ "$(sed -n '2p' "$work/k8.log")" = "h README" ] || bad "K8 hidden list line 2 is not exactly 'h README'"
 [ "$(cat "$out/Image")" = "old image" ] || bad "K8 previous Image deleted on refusal"
 git -C "$src" update-index --no-assume-unchanged README
 git -C "$src" checkout -- README
@@ -164,6 +165,7 @@ git -C "$src" update-index --skip-worktree README
 rc=0; run_kernel "$out" env >"$work/k8b.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K8b skip-worktree rc=$rc want 1"
 grep -q "assume-unchanged/skip-worktree" "$work/k8b.log" || { bad "K8b wrong refusal"; cat "$work/k8b.log" >&2; }
+[ "$(sed -n '2p' "$work/k8b.log")" = "S README" ] || bad "K8b hidden list line 2 is not exactly 'S README'"
 git -C "$src" update-index --no-skip-worktree README
 git -C "$src" checkout -- README
 note "K8 done rc=$rc"
@@ -429,6 +431,7 @@ out=$work/out25
 rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_APPEND=1 >"$work/k25a.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K25a appended-byte copy rc=$rc want 1"
 grep -q "refusing a truncated copy" "$work/k25a.log" || { bad "K25a wrong refusal"; cat "$work/k25a.log" >&2; }
+grep -qxF "build-kernel: copied $out/Image is 1049601 bytes, expected 1049600; refusing a truncated copy" "$work/k25a.log" || { bad "K25a truncated-copy line is not exact"; cat "$work/k25a.log" >&2; }
 [ ! -e "$out/Image" ] || bad "K25a appended copy left behind"
 rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_BADMAGIC=1 >"$work/k25b.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K25b magic-corrupt copy rc=$rc want 1"
@@ -507,6 +510,14 @@ rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out29d" env FAKE_GIT_FAIL='ls-files 
 [ "$rc" = 1 ] || bad "K29d ls-files rc=$rc want 1"
 grep -qxF "build-kernel: cannot list the tracked files of $src" "$work/k29d.log" || { bad "K29d wrong refusal"; cat "$work/k29d.log" >&2; }
 note "K29 done"
+
+# K55 round-12: a failed worktree add still invalidates the stale
+# Image first (rm before add), leaving no stale artifact behind.
+mkdir -p "$work/out55"; printf 'stale image\n' > "$work/out55/Image"
+rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out55" env FAKE_GIT_FAIL='worktree add' >"$work/k55.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "K55 worktree-add failure rc=0"
+[ ! -e "$work/out55/Image" ] || bad "K55 stale Image survived a failed worktree add"
+note "K55 done rc=$rc"
 
 # K30 round-4: happy stdout is exactly the worktree HEAD line and
 # the two success lines, first run and rerun alike (an unsilenced
@@ -806,6 +817,8 @@ out=$work/out54
 rc=0; run_kernel "$out" env LC_ALL=C.UTF-8 FAKE_IMAGE_MULTIBYTE=1 >"$work/k54.out" 2>"$work/k54.err" || rc=$?
 [ "$rc" = 0 ] || { bad "K54 multibyte Image rc=$rc"; cat "$work/k54.out" "$work/k54.err" >&2; }
 [ "$(sed -n '2p' "$work/k54.out")" = "build-kernel: $out/Image (1200000 bytes)" ] || bad "K54 Image success line does not count bytes"
+# Round-12: the truncated-copy refusal names both sizes exactly.
+grep -qxF "build-kernel: copied $work/out2/Image is 100 bytes, expected 1049600; refusing a truncated copy" "$work/k2.log" || { bad "K2 truncated-copy line is not exact"; cat "$work/k2.log" >&2; }
 note "K54 done"
 
 # --- module script under a fake root ---
@@ -1316,6 +1329,80 @@ env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp4:$PATH" "$mroot/
 [ "$rc" != 0 ] || bad "M30g failing handoff cp rc=0"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M30g a half pair landed in OUT"
 note "M30g done rc=$rc"
+
+# M49 round-12: a cp failure on the FULL .ko (after the handoff copy
+# succeeded) also leaves neither output in OUT, not a lone handoff.
+fcp5=$work/fcp5; mkdir -p "$fcp5"
+cat > "$fcp5/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*/pa1q_handoff.full.ko) exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$fcp5/cp"
+out=$work/mout49
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp5:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m49.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "M49 failing full cp rc=0"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M49 a lone handoff was left in OUT"
+note "M49 done rc=$rc"
+
+# M50 round-12: the dotfile sweep removes a depth-1 symlink
+# .cmd in the copied injector tree unlinking the link, not its target.
+printf 'victim50\n' > "$work/victim50"
+ln -s "$work/victim50" "$mroot/injector/.link.cmd"
+out=$work/mout50
+rc=0; run_module "$out" >"$work/m50.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M50 happy rc=$rc"; cat "$work/m50.log" >&2; }
+[ ! -e "$out/module/injector/.link.cmd" ] || bad "M50 copied .link.cmd symlink survived the sweep"
+[ "$(cat "$work/victim50")" = victim50 ] || bad "M50 symlink target was destroyed"
+rm -f "$mroot/injector/.link.cmd"
+note "M50 done rc=$rc"
+
+# M51 round-12: stale outputs are invalidated before the tree copy:
+# a cp -a failure leaves neither output behind.
+fcp6=$work/fcp6; mkdir -p "$fcp6"
+cat > "$fcp6/cp" <<'EOF'
+#!/bin/sh
+case "$1" in
+-a) exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$fcp6/cp"
+out=$work/mout51; mkdir -p "$out"
+printf 'stale handoff\n' > "$out/pa1q_handoff.ko"
+printf 'stale full\n' > "$out/pa1q_handoff.full.ko"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp6:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m51.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "M51 failing tree cp rc=0"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M51 stale pair survived a failed tree copy"
+note "M51 done rc=$rc"
+
+# M52 round-12: KERNEL_BUILD with a trailing /. is handed to the
+# injector build verbatim as KERNEL_DIR, not canonicalized.
+rm -f "$work/m52.log"
+out=$work/mout52
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild/." NDK_BIN="$ndk" FAKE_BUILD_ENV_LOG="$work/m52.log" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m52.out" 2>"$work/m52.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M52 KERNEL_BUILD/. rc=$rc"; cat "$work/m52.out" "$work/m52.err" >&2; }
+grep -qxF "KERNEL_DIR=$kbuild/." "$work/m52.log" || bad "M52 KERNEL_DIR is not the verbatim /. path"
+note "M52 done"
+
+# M53 round-12: invoked through a symlinked script dir, the trees
+# copied come from the logical invoked root, not the physical one.
+cp -a "$mroot" "$work/logroot"
+rm -rf "$work/logroot/harness/linux"
+ln -s "$mroot/harness/linux" "$work/logroot/harness/linux"
+sed -i 's/head -c 5000/head -c 6000/' "$work/logroot/injector/build.sh"
+out=$work/mout53
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" "$work/logroot/harness/linux/build-module.sh" >"$work/m53.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M53 logical-root rc=$rc"; cat "$work/m53.log" >&2; }
+[ "$(wc -c < "$out/pa1q_handoff.ko")" = 6000 ] || bad "M53 copied the physical root's injector tree, not the logical one"
+note "M53 done rc=$rc"
 
 # M31 round-5: the happy run's stdout is exactly the one success
 # line and stderr is empty (split streams)

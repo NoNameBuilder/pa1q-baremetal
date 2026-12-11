@@ -102,8 +102,12 @@ PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
     { echo "build-module: build left no pa1q_handoff.full.ko" >&2; exit 1; }
 handoff_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.ko")
 full_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.full.ko")
-cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko"
-cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko"
+cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko" ||
+    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.ko to $out/pa1q_handoff.ko" >&2
+      rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
+cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko" ||
+    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.full.ko to $out/pa1q_handoff.full.ko" >&2
+      rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
 if ! [ -s "$out/pa1q_handoff.ko" ] || ! [ -s "$out/pa1q_handoff.full.ko" ]; then
     echo "build-module: a copied .ko is missing or empty in $out" >&2
     rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
