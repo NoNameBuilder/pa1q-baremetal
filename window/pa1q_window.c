@@ -341,6 +341,9 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint8_t *state = 0;
     uint8_t *type = 0;
     uint32_t type_length = 0;
+    int reg_seen = 0;
+    int state_seen = 0;
+    int type_seen = 0;
 
     // Same limit as the other ADT walkers: this runs on the kernel stack,
     // and a tree nested past the scan's limit must not recurse past it here.
@@ -357,9 +360,24 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         field = data + *offset;
         length = rd32(field + 32);
         if ((uint64_t)length > size - *offset - 36) { return -1; }
-        if (field_is(field, "reg") && length == 4) { reg = field + 36; }
-        if (field_is(field, "state") && length == 8) { state = field + 36; }
-        if (field_is(field, "device_type")) { type = field + 36; type_length = length; }
+        // A repeated handled property is corruption, not last-wins:
+        // XNU reads the first name match, so patching a later
+        // duplicate would write a property nothing reads.
+        if (field_is(field, "reg")) {
+            if (reg != 0 || reg_seen) { return -1; }
+            reg_seen = 1;
+            if (length == 4) { reg = field + 36; }
+        }
+        if (field_is(field, "state")) {
+            if (state != 0 || state_seen) { return -1; }
+            state_seen = 1;
+            if (length == 8) { state = field + 36; }
+        }
+        if (field_is(field, "device_type")) {
+            if (type != 0 || type_seen) { return -1; }
+            type_seen = 1;
+            type = field + 36; type_length = length;
+        }
         // 64-bit padding: a length near UINT32_MAX would wrap the 32-bit add
         // and desynchronize the walk from the buffer.
         *offset += 36 + (((uint64_t)length + 3) & ~3ull);
@@ -520,25 +538,35 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             if (reg != 0) { return -1; }
             reg = field + 36;
             reg_length = length;
+        // Repeated handled properties refuse (like name/ranges/reg
+        // above): XNU reads the first match, so last-wins patching
+        // would write a property nothing reads.
         } else if (field_is(field, "redistributor-stride")) {
+            if (stride != 0) { return -1; }
             stride = field + 36;
             stride_length = length;
         } else if (field_is(field, "timebase-frequency")) {
+            if (timebase != 0) { return -1; }
             timebase = field + 36;
             timebase_length = length;
         } else if (field_is(field, "method")) {
+            if (method != 0) { return -1; }
             method = field + 36;
             method_length = length;
         } else if (field_is(field, "psci-method")) {
+            if (psci_method != 0) { return -1; }
             psci_method = field + 36;
             psci_method_length = length;
         } else if (field_is(field, "random-seed")) {
+            if (seed != 0) { return -1; }
             seed = field + 36;
             seed_length = length;
         } else if (field_is(field, "model")) {
+            if (model != 0) { return -1; }
             model = field + 36;
             model_length = length;
         } else if (field_is(field, "embedded-panic-log-size")) {
+            if (embedded != 0) { return -1; }
             embedded = field + 36;
             embedded_length = length;
         }

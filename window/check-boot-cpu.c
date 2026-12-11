@@ -528,6 +528,24 @@ int main(void) {
         CHECK(pa1q_adt_cpu_count(tree, size) == 7);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // Round-16: a second "reg" on a cpu node (its state prop
+        // renamed onto the reg name) refuses at every entry point.
+        // XNU reads the first name match, so last-wins patching
+        // would write a property nothing reads.
+        uint64_t at = find_prop(tree, size, "state", 8);
+        uint32_t reg_before;
+
+        CHECK(at != size);
+        memset(tree + at, 0, 32);
+        memcpy(tree + at, "reg", 3);
+        reg_before = rd32(tree + find_prop(tree, size, "reg", 4) + 36);
+        CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
+        CHECK(rd32(tree + find_prop(tree, size, "reg", 4) + 36) == reg_before);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
     // Walk guards no generated tree reaches: nesting past the depth limit
     // and a property length past the buffer refuse at every entry point.

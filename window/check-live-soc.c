@@ -1268,6 +1268,27 @@ int main(void) {
         CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
         CHECK(memcmp(before, tree, size) == 0);
 
+        // Round-16: a second redistributor-stride on intc (its
+        // interrupt-controller prop renamed onto the stride name)
+        // refuses and touches nothing. XNU reads the first match,
+        // so last-wins patching would write the wrong property.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "interrupt-controller", 7);
+        CHECK(f2 != size);
+        memset(tree + f2, 0, 32);
+        memcpy(tree + f2, "redistributor-stride", 20);
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0x00020000;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
         // A stale intc reg cell 0 is rewritten to the relative base 0.
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
         f2 = find_field(tree, size, "reg", 32);
