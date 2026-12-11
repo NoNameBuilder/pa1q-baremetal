@@ -223,6 +223,16 @@ if [ "$rc" != 1 ]; then
 fi
 grep -qF "board: --firmware needs a file" "$work/absent.log" ||
     { echo "board-check-test: FAIL: a missing --firmware file was not refused by name" >&2; fail=1; }
+# The needs-a-file refusal is stderr-only (split streams).
+rc=0
+OUT="$work/absent-out2" "$here/check.sh" --firmware "$work/absent.bin" \
+    >"$work/absent.out" 2>"$work/absent.err" || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qF "board: --firmware needs a file" "$work/absent.err" ||
+    grep -qF "board: --firmware needs a file" "$work/absent.out"; then
+    echo "board-check-test: FAIL: the needs-a-file refusal is not stderr-only (rc $rc)" >&2
+    fail=1
+fi
 
 # A firmware FDT carrying the panel name but wrong geometry must be refused:
 # the width/height/framerate greps in the firmware branch are load-bearing.
@@ -443,6 +453,13 @@ if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/nowrite.log" || grep -qF "
     echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count refusal" >&2
     fail=1
 fi
+# Every need refuses by name (36 FAIL lines, not an early exit after
+# the first), and the first names its pattern unswapped.
+if [ "$(grep -c '^FAIL:' "$work/nowrite.log")" != 36 ] ||
+    ! grep -qxF "FAIL: panel name: cannot count 'qcom,mdss-dsi-panel-name = \"PA1_S6E3FAE_AMB616FL03\";' in the decompiled overlay" "$work/nowrite.log"; then
+    echo "board-check-test: FAIL: a no-write decompile did not refuse every need by name" >&2
+    fail=1
+fi
 
 # Scratch-copy helper for the single-fact pins below.
 mk_scratch() { # NAME
@@ -533,6 +550,16 @@ if [ "$rc" != 1 ] ||
     echo "board-check-test: FAIL: a vdd/vci voltage swap passed the supply counts (rc $rc)" >&2
     fail=1
 fi
+# The supply FAIL is stdout-only (split streams), like the timing FAIL.
+rc=0
+OUT="$work/supplyswap-out2" "$work/supplyswap-src/check.sh" \
+    >"$work/supplyswap.out" 2>"$work/supplyswap.err" || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qF "FAIL: supply entries:" "$work/supplyswap.out" ||
+    grep -qF "FAIL: supply entries:" "$work/supplyswap.err"; then
+    echo "board-check-test: FAIL: the supply FAIL is not stdout-only (rc $rc)" >&2
+    fail=1
+fi
 
 # Association blindness, timings: one timing width wrong, the correct
 # width moved onto the parent panel node keeps the count at 7; only
@@ -552,6 +579,23 @@ if [ "$rc" != 1 ] ||
     ! grep -qF "FAIL: timing blocks:" "$work/timecomp.log" ||
     grep -qF "board: pass" "$work/timecomp.log"; then
     echo "board-check-test: FAIL: a compensated timing width passed the width count (rc $rc)" >&2
+    fail=1
+fi
+
+# A "};" inside a string value does not close the timing block: the
+# walker close pattern is end-anchored. The note line sits inside the
+# first timing block, after its framerate line.
+mk_scratch noteclose
+awk '{ print; if (!d && index($0, "qcom,mdss-dsi-panel-framerate = <0x78>;")) { print "\t\t\t\t\t\tnote = \"};\";"; d = 1 } }' \
+    "$work/noteclose-src/pa1q-overlay.dts" >"$work/noteclose-src/tmp.dts"
+mv "$work/noteclose-src/tmp.dts" "$work/noteclose-src/pa1q-overlay.dts"
+grep -qF 'note = "};";' "$work/noteclose-src/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: note-close fixture not built" >&2; exit 1; }
+rc=0
+OUT="$work/noteclose-out" "$work/noteclose-src/check.sh" >"$work/noteclose.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/noteclose.log"; then
+    echo "board-check-test: FAIL: a brace-in-string note gave rc $rc (want the pass)" >&2
     fail=1
 fi
 
@@ -1335,6 +1379,49 @@ if ! cmp -s "$work/twogenuine-out/pa1q-firmware.dtb" "$work/panel.dtb"; then
     fail=1
 fi
 
+# The decompiled firmware text is DTS text (a final -O dts), not a raw
+# DTB re-dump: it starts with the /dts-v1/ header.
+if [ "$(head -c 8 "$work/twogenuine-out/pa1q-firmware.dts")" != "/dts-v1/" ]; then
+    echo "board-check-test: FAIL: the firmware decompile does not start with /dts-v1/" >&2
+    fail=1
+fi
+
+# --- Round-7 pins: need order, candidate size bounds. ---
+
+# Need order is the check.sh order: panel name before panel width.
+mk_scratch needorder
+sed -i \
+    -e 's/qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";/qcom,mdss-dsi-panel-name = "PA1_WRONG";/' \
+    -e 's/qcom,mdss-dsi-panel-width = <0x438>;/qcom,mdss-dsi-panel-width = <0x439>;/g' \
+    "$work/needorder-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/needorder-out" "$work/needorder-src/check.sh" >"$work/needorder.log" 2>&1 || rc=$?
+name_line=$(grep -n "FAIL: panel name:" "$work/needorder.log" | head -1 | cut -d: -f1)
+width_line=$(grep -n "FAIL: panel width 1080:" "$work/needorder.log" | head -1 | cut -d: -f1)
+if [ "$rc" != 1 ] || [ -z "$name_line" ] || [ -z "$width_line" ] ||
+    [ "$name_line" -ge "$width_line" ]; then
+    echo "board-check-test: FAIL: panel name/width FAILs are not in name,width order (rc $rc)" >&2
+    fail=1
+fi
+
+# The spi need precedes the timing walker: with spi wrong and the
+# second timing block's height deleted, touch spi FAILs first.
+mk_scratch spiorder
+sed -i 's/spi-max-frequency = <0x989680>;/spi-max-frequency = <0x989681>;/' \
+    "$work/spiorder-src/pa1q-overlay.dts"
+awk 'BEGIN { n = 0 } { if (index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) { n++; if (n == 2) next } print }' \
+    "$work/spiorder-src/pa1q-overlay.dts" >"$work/spiorder-src/tmp.dts"
+mv "$work/spiorder-src/tmp.dts" "$work/spiorder-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/spiorder-out" "$work/spiorder-src/check.sh" >"$work/spiorder.log" 2>&1 || rc=$?
+spi_line=$(grep -n "FAIL: touch spi frequency:" "$work/spiorder.log" | head -1 | cut -d: -f1)
+timing_line=$(grep -n "FAIL: timing blocks:" "$work/spiorder.log" | head -1 | cut -d: -f1)
+if [ "$rc" != 1 ] || [ -z "$spi_line" ] || [ -z "$timing_line" ] ||
+    [ "$spi_line" -ge "$timing_line" ]; then
+    echo "board-check-test: FAIL: spi/timing FAILs are not in spi,timing order (rc $rc)" >&2
+    fail=1
+fi
+
 # --- Round-6 pins: remaining walker clears, supply gates, stream
 # splits, need order, and quoted/fresh paths.
 
@@ -1581,6 +1668,52 @@ if [ "$rc" != 1 ] ||
     ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwbound.log" ||
     [ -e "$work/fwbound-out/pa1q-candidate.dtb" ]; then
     echo "board-check-test: FAIL: an over-file-size claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
+# A zero-claim candidate (size field 0) is skipped before any dd: no
+# candidate.dtb is left behind.
+{
+    printf 'junk-junk-junk'
+    printf '\320\015\376\355\000\000\000\000'
+} >"$work/fwzero.bin"
+rc=0
+OUT="$work/fwzero-out" "$here/check.sh" --firmware "$work/fwzero.bin" \
+    >"$work/fwzero.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwzero.log" ||
+    [ -e "$work/fwzero-out/pa1q-candidate.dtb" ]; then
+    echo "board-check-test: FAIL: a zero-size claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
+# A claim of 50,000,001 bytes is over the 50,000,000 cap even when the
+# (sparse) file is big enough to hold it: skipped before any dd.
+truncate -s 50000015 "$work/fwcap.bin"
+printf '\320\015\376\355\002\372\360\201' | dd of="$work/fwcap.bin" bs=1 conv=notrunc status=none
+rc=0
+OUT="$work/fwcap-out" "$here/check.sh" --firmware "$work/fwcap.bin" \
+    >"$work/fwcap.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwcap.log" ||
+    [ -e "$work/fwcap-out/pa1q-candidate.dtb" ]; then
+    echo "board-check-test: FAIL: a 50000001-byte claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
+# A claim that fits the cap but overruns the file end (20 bytes at
+# offset 14 of a 22-byte file) is skipped before any dd.
+{
+    printf 'junk-junk-junk'
+    printf '\320\015\376\355\000\000\000\024'
+} >"$work/fwfit.bin"
+rc=0
+OUT="$work/fwfit-out" "$here/check.sh" --firmware "$work/fwfit.bin" \
+    >"$work/fwfit.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwfit.log" ||
+    [ -e "$work/fwfit-out/pa1q-candidate.dtb" ]; then
+    echo "board-check-test: FAIL: an over-file-end claim gave rc $rc or left a candidate.dtb" >&2
     fail=1
 fi
 
