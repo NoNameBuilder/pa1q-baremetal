@@ -186,6 +186,22 @@ has "pa1qgo: --cmdline must not contain quotes or whitespace other than space" "
 go_run "$bin" --image "$image" --adt "$adt" --cmdline "a'b"
 expect_rc 2 "a single-quoted --cmdline exits 2"
 
+# The rest of the rejected whitespace set, one char at a time: newline,
+# vertical tab (013), form feed (014), carriage return. (Tab and CR/LF
+# spellings above pin the named escapes; octal keeps dash printf honest
+# about the two control chars it may not name.)
+for wsname in newline vtab formfeed cr; do
+    case $wsname in
+        newline) bad=$(printf 'a\nb') ;;
+        vtab) bad=$(printf 'a\013b') ;;
+        formfeed) bad=$(printf 'a\014b') ;;
+        cr) bad=$(printf 'a\rb') ;;
+    esac
+    go_run "$bin" --image "$image" --adt "$adt" --cmdline "$bad"
+    expect_rc 2 "a $wsname --cmdline exits 2"
+    has "pa1qgo: --cmdline must not contain quotes or whitespace other than space" "$wsname --cmdline message"
+done
+
 go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100
 expect_rc 2 "--fb-pid without --fb-va exits 2"
 has "pa1qgo: --fb-pid and --fb-va must be given together" "--fb-pid alone message"
@@ -207,6 +223,40 @@ has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry-wi
 
 go_run "$bin" --image "$image" --adt "$adt" --kick
 expect_rc 2 "--kick without --fb exits 2"
+
+# Geometry disjuncts one at a time: width, height and depth each alone
+# without --fb refuse with the geometry message (depth 32 passes the
+# depth check first, so this also pins the gate order).
+for geom in "--fb-width 1080" "--fb-height 2340" "--fb-depth 32"; do
+    # Word splitting of the pair is intentional.
+    go_run "$bin" --image "$image" --adt "$adt" $geom
+    expect_rc 2 "geometry [$geom] without --fb exits 2"
+    has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry [$geom] message"
+done
+
+# --kick is satisfied by the --fb-pid/--fb-va pair too, not only --fb.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100 --fb-va 0x1000 --kick
+expect_rc 0 "--kick with the pid/va pair loads"
+cap_has "kick=1 " "--kick with pid/va wires kick=1"
+
+# Flags trailing the value options: --kick/--bar as the last argument
+# still parse as flags (the missing-value usage check runs after the
+# flag checks), and a trailing value option without a value is usage.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --kick
+expect_rc 0 "trailing --kick loads"
+cap_has "kick=1 " "trailing --kick wires kick=1"
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --bar
+expect_rc 0 "trailing --bar loads"
+has ", bar only" "trailing --bar banner"
+cap_has "bar=1 " "trailing --bar wires bar=1"
+
+go_run "$bin" --image "$image" --adt "$adt" --cmdline
+expect_rc 2 "a trailing --cmdline without a value prints usage"
+usage_first "trailing --cmdline usage line"
 
 setup_root
 long=$(head -c 1100 /dev/zero | tr '\0' 'a')
@@ -270,6 +320,18 @@ for tok in trust_len=2000 ramdisk_len=1000 window=0x100000000 \
            kln_font=0x3333; do
     cap_has "$tok" "full params carry $tok"
 done
+case "$line" in
+    *" adt=0x"*) check 0 "full params carry the adt base" ;;
+    *) check 1 "full params carry the adt base (line [$line])" ;;
+esac
+case "$line" in
+    *" trust=0x"*" ramdisk=0x"*) check 0 "full params carry trust and ramdisk bases" ;;
+    *) check 1 "full params carry trust and ramdisk bases (line [$line])" ;;
+esac
+case "$line" in
+    *" trust=0x0 "*" ramdisk=0x0 "*) check 1 "trust/ramdisk bases must be the mapped inputs, not the zero default" ;;
+    *) check 0 "trust/ramdisk bases are not the zero default" ;;
+esac
 line=$(sed -n '1p' "$capture")
 case "$line" in
     *" kln_random=0x4444 flags=0") check 0 "full params end with kln_random=0x4444 flags=0" ;;
@@ -324,6 +386,27 @@ expect_rc 1 "finit EINVAL refuses the load"
 cap_lines 1 "finit EINVAL does not fall back to init_module"
 has "pa1qgo: load failed: Invalid argument (22); " "finit EINVAL failure line"
 has "ctx=testctx modules_disabled=0" "failure line describes context and modules_disabled"
+
+# read_text trim and absence, through the same failure line: CRLF and
+# repeated terminators do not leak into the printed values, and an
+# empty or missing proc file reads as "?" rather than an empty field.
+setup_root
+printf 'testctx\r\r\n' > "$root/proc/self/attr/current"
+printf '0\r\n' > "$root/proc/sys/kernel/modules_disabled"
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "CRLF context fixtures still refuse at finit"
+has "ctx=testctx modules_disabled=0" "CRLF terminators are trimmed from ctx and modules_disabled"
+
+setup_root
+: > "$root/proc/self/attr/current"
+: > "$root/proc/sys/kernel/modules_disabled"
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+has "ctx=? modules_disabled=?" "empty ctx/modules_disabled read as ?"
+
+setup_root
+rm -f "$root/proc/self/attr/current" "$root/proc/sys/kernel/modules_disabled"
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+has "ctx=? modules_disabled=?" "missing ctx/modules_disabled read as ?"
 
 setup_root
 go_run FAKE_FINIT_ERR=1 "$bin" --image "$image" --adt "$adt"
