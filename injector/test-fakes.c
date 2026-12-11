@@ -37,6 +37,9 @@
  *                      substring: partial (1 byte per write), eintr<N>
  *                      (first N writes fail EINTR), fail (EIO), zero
  *                      (return 0). Unset: writes pass through.
+ *   FAKE_READ_FAULT    same grammar for reads: partial (1 byte per
+ *                      read), eintr<N>, fail (EIO), zero (return 0,
+ *                      i.e. immediate EOF). Unset: reads pass through.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -58,6 +61,7 @@ extern int __real_fstat(int fd, struct stat *st);
 extern int __real_close(int fd);
 extern void *__real_mmap(void *addr, size_t len, int prot, int flags,
                          int fd, off_t off);
+extern ssize_t __real_read(int fd, void *buf, size_t n);
 extern ssize_t __real_write(int fd, const void *buf, size_t n);
 extern long __real_syscall(long n, ...);
 extern int __real_execve(const char *path, char *const argv[], char *const envp[]);
@@ -73,8 +77,13 @@ static int fault_fd = -1;
 static char fault_mode[16];
 static int fault_budget;
 
-static void fault_arm(int fd, const char *p) {
-    const char *spec = getenv("FAKE_WRITE_FAULT");
+static int rfault_fd = -1;
+static char rfault_mode[16];
+static int rfault_budget;
+
+static void fault_arm(const char *env, int fd, const char *p,
+                      int *slot_fd, char *mode_buf, int *budget) {
+    const char *spec = getenv(env);
     char needle[256];
     const char *colon;
     size_t nlen;
@@ -87,9 +96,9 @@ static void fault_arm(int fd, const char *p) {
     memcpy(needle, spec, nlen);
     needle[nlen] = '\0';
     if (!strstr(p, needle)) return;
-    snprintf(fault_mode, sizeof fault_mode, "%s", colon + 1);
-    fault_fd = fd;
-    fault_budget = atoi(fault_mode + 5) > 0 ? atoi(fault_mode + 5) : 0;
+    snprintf(mode_buf, 16, "%s", colon + 1);
+    *slot_fd = fd;
+    *budget = atoi(mode_buf + 5) > 0 ? atoi(mode_buf + 5) : 0;
 }
 
 static void marker_path(char *buf, size_t n) {
@@ -227,7 +236,10 @@ int __wrap_open(const char *path, int flags, ...) {
                 ko_rdonly_fd = -1;
             }
         }
-        if (fd >= 0) fault_arm(fd, p);
+        if (fd >= 0) {
+            fault_arm("FAKE_WRITE_FAULT", fd, p, &fault_fd, fault_mode, &fault_budget);
+            fault_arm("FAKE_READ_FAULT", fd, p, &rfault_fd, rfault_mode, &rfault_budget);
+        }
         return fd;
     }
 }
@@ -281,6 +293,7 @@ int __wrap_close(int fd) {
     {
         int rc = __real_close(fd);
         if (rc == 0 && fd == fault_fd) fault_fd = -1;
+        if (rc == 0 && fd == rfault_fd) rfault_fd = -1;
         return rc;
     }
 }
@@ -304,6 +317,27 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
         }
     }
     return __real_write(fd, buf, n);
+}
+
+ssize_t __wrap_read(int fd, void *buf, size_t n) {
+    if (fd == rfault_fd && rfault_fd >= 0) {
+        if (!strcmp(rfault_mode, "partial")) {
+            return __real_read(fd, buf, n ? 1 : 0);
+        }
+        if (!strncmp(rfault_mode, "eintr", 5)) {
+            if (rfault_budget > 0) {
+                rfault_budget--;
+                errno = EINTR;
+                return -1;
+            }
+        } else if (!strcmp(rfault_mode, "fail")) {
+            errno = EIO;
+            return -1;
+        } else if (!strcmp(rfault_mode, "zero")) {
+            return 0;
+        }
+    }
+    return __real_read(fd, buf, n);
 }
 
 void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,

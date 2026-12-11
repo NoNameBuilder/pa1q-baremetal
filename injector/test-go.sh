@@ -22,7 +22,7 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap,--wrap=write 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write,--wrap=read 2> "$work/build.log"; then
     echo "go: FAIL: host build of go.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -407,6 +407,50 @@ setup_root
 rm -f "$root/proc/self/attr/current" "$root/proc/sys/kernel/modules_disabled"
 go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
 has "ctx=? modules_disabled=?" "missing ctx/modules_disabled read as ?"
+
+# --- read/write loop faults ---------------------------------------------------
+
+setup_root
+go_run FAKE_READ_FAULT="meminfo:partial" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "one-byte partial meminfo reads still load"
+has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "partial meminfo reads assemble the full line"
+
+setup_root
+go_run FAKE_READ_FAULT="meminfo:eintr1" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "an EINTR during the meminfo read is retried"
+has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "EINTR-retried meminfo read assembles the full line"
+
+setup_root
+go_run FAKE_READ_FAULT="meminfo:fail" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a failing meminfo read does not stop the load"
+grep -qF "memory before:" "$log"; [ $? -ne 0 ]
+check $? "a failing meminfo read prints no memory line (error is not EOF)"
+
+setup_root
+go_run FAKE_READ_FAULT="meminfo:zero" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "an empty meminfo read still loads"
+grep -qxF "pa1qgo: memory before:" "$log"
+check $? "a zero-byte meminfo read prints the bare memory line"
+
+setup_root
+go_run FAKE_FINIT_ERR=22 FAKE_READ_FAULT="attr/current:partial" "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "partial ctx reads still refuse at finit"
+has "ctx=testctx modules_disabled=0" "partial attr/current read assembles the full ctx"
+
+setup_root
+go_run FAKE_WRITE_FAULT="drop_caches:partial" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "one-byte partial drop_caches writes still load"
+has "pa1qgo: reclaim: drop_caches ok, compact_memory ok" "partial drop_caches write reports ok"
+
+setup_root
+go_run FAKE_WRITE_FAULT="drop_caches:eintr1" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "an EINTR during the drop_caches write is retried"
+has "pa1qgo: reclaim: drop_caches ok, compact_memory ok" "EINTR-retried drop_caches write reports ok"
+
+setup_root
+go_run FAKE_WRITE_FAULT="drop_caches:fail" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a failing drop_caches write does not stop the load"
+has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "drop_caches write failure names its errno"
 
 setup_root
 go_run FAKE_FINIT_ERR=1 "$bin" --image "$image" --adt "$adt"

@@ -25,7 +25,7 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap,--wrap=write 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write,--wrap=read 2> "$work/build.log"; then
     echo "load: FAIL: host build of load.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -308,6 +308,22 @@ load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 \
 expect_rc 1 "a failing attr/exec write refuses the insmod step"
 has "attr/exec setcon failed: Input/output error" "attr/exec write failure names its errno"
 has "    -> failed (EIO (insmod child failed; its own error is above))" "attr/exec failure surfaces as step-4 EIO"
+
+setup_root
+load_run FAKE_READ_FAULT="attr/current:partial" "$bin"
+expect_rc 0 "one-byte partial attr/current reads still load"
+has "selinux ctx: testctx" "partial attr/current read assembles the ctx line"
+
+setup_root
+load_run FAKE_READ_FAULT="attr/current:eintr1" "$bin"
+expect_rc 0 "an EINTR during the attr/current read is retried"
+has "selinux ctx: testctx" "EINTR-retried attr/current read assembles the ctx line"
+
+setup_root
+load_run FAKE_READ_FAULT="attr/current:fail" "$bin"
+expect_rc 0 "a failing attr/current read does not stop the probe"
+grep -qF "selinux ctx:" "$log"; [ $? -ne 0 ]
+check $? "a failing attr/current read prints no ctx line (error is not EOF)"
 
 # --- kernel log dump ----------------------------------------------------------
 
