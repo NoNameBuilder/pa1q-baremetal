@@ -58,6 +58,7 @@ case "${FAKE_STUB:-good}" in
 empty) : > "$out" ;;
 unresolved) printf '\000\000\000\224stubblobxx' > "$out" ;;
 unresolved2) printf '\000\000\000\024stubblobxx' > "$out" ;;
+multibyte) printf '\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251' > "$out" ;;
 *) printf 'stubblob-16bytes' > "$out" ;;
 esac
 EOF
@@ -621,6 +622,99 @@ do
         bad "Makefile lost its exact line: $_line"
 done
 note "Makefile object, flags and dependency lines pinned"
+
+# Round-7 pins: empty env vars refuse at the colon guards before
+# anything builds; a directory at stub.o is refused, never rm -rf'd;
+# the stub dump runs od with its exact argv; an unresolved stub
+# writes nothing to stdout; a happy build leaves stderr empty and
+# no dump; a SYMVERS path aliasing the tree's own file is the same
+# file; the stub size counts bytes.
+sym=$work/Module.symvers
+reset_case
+rc=0; run_build || rc=$?
+expect_rc 0 "round-7 happy build"
+[ ! -s "$errlog" ] || bad "happy build wrote to stderr (trace creep)"
+expect_absent "$inj/stub.dump" "happy build dump"
+note "happy build leaves stderr empty and no dump"
+
+reset_case
+rc=0
+env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR= SYMVERS="$sym" FAKE_LOG="$log" \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 1 "empty KERNEL_DIR"
+grep -qF "set KERNEL_DIR to the configured android15-6.6 tree" "$errlog" ||
+    bad "empty KERNEL_DIR message"
+expect_absent "$inj/stub.o" "empty KERNEL_DIR stub object"
+note "an empty KERNEL_DIR refuses at the colon guard"
+
+reset_case
+rc=0
+env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$kdir" SYMVERS= FAKE_LOG="$log" \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 1 "empty SYMVERS"
+grep -qF "set SYMVERS to the phone" "$errlog" ||
+    bad "empty SYMVERS message"
+expect_absent "$inj/stub.o" "empty SYMVERS stub object"
+[ ! -s "$log" ] || bad "empty SYMVERS reached a tool"
+note "an empty SYMVERS refuses before any tool runs"
+
+reset_case
+mkdir -p "$inj/stub.o"
+printf 'inner\n' > "$inj/stub.o/inner"
+rc=0; run_build || rc=$?
+[ "$rc" != 0 ] || bad "a directory at stub.o built successfully"
+[ "$(cat "$inj/stub.o/inner" 2>/dev/null)" = inner ] ||
+    bad "a directory at stub.o was removed"
+note "a directory where stub.o belongs is refused, never removed"
+
+reset_case
+mkdir -p "$work/odbin2"
+printf '#!/bin/sh\necho "od $@" >> "$FAKE_LOG"\nexec %s "$@"\n' "$(command -v od)" > "$work/odbin2/od"
+chmod +x "$work/odbin2/od"
+CASE_PATH="$work/odbin2:$fakes:$PATH"
+rc=0; run_build || rc=$?
+expect_rc 0 "logging-od happy build"
+grep -qxF "od -An -tx4 -v $inj/stub.bin" "$log" ||
+    bad "stub dump od argv is not exactly -An -tx4 -v"
+note "the stub dump runs od with the exact argv"
+
+reset_case
+FAKE_STUB=unresolved
+rc=0; run_build || rc=$?
+expect_rc 1 "unresolved stub stdout"
+expect_err "build.sh: the stub has an unresolved branch (offset 0)" "unresolved stub stdout"
+[ ! -s "$outlog" ] || bad "an unresolved stub wrote grep matches to stdout"
+note "an unresolved stub leaves stdout empty"
+
+reset_case
+printf 'alias-crcs\n' > "$kdir/Module.symvers"
+touch -d @1000000000 "$kdir/Module.symvers"
+sym=$kdir/../kdir/Module.symvers
+rc=0; run_build || rc=$?
+expect_rc 0 "aliased SYMVERS path"
+[ "$(cat "$kdir/Module.symvers")" = alias-crcs ] ||
+    bad "aliased SYMVERS content changed"
+[ "$(stat -c %Y "$kdir/Module.symvers")" -gt 1000000000 ] ||
+    bad "aliased SYMVERS mtime was not refreshed"
+sym=$work/Module.symvers
+note "a SYMVERS path aliasing the tree file skips the copy"
+
+reset_case
+FAKE_STUB=multibyte
+_save_lc=${LC_ALL:-}
+export LC_ALL=C.UTF-8
+rc=0; run_build || rc=$?
+if [ -n "$_save_lc" ]; then export LC_ALL="$_save_lc"; else unset LC_ALL; fi
+expect_rc 0 "multibyte stub"
+printf 'injector: %s/pa1q_el1.ko\ninjector: %s/pa1q_handoff.ko (32 bytes of stub)\ninjector: %s/pa1qgo\n' \
+    "$inj" "$inj" "$inj" >"$work/expected.out"
+cmp -s "$work/expected.out" "$outlog" ||
+    { bad "multibyte stub stdout is not the exact byte count"; cat "$outlog" >&2; }
+note "the stub size in stdout counts bytes, not characters"
 
 if [ "$fail" = 0 ]; then
     echo "build: pass"
