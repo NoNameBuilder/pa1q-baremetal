@@ -416,6 +416,27 @@ int main(void)
               "a saturated frame end overlaps a window at the top");
     }
 
+    // Round-7: a padded stride (the real panel pitch is 4352, not
+    // width*4=4320) carries bytes by rows and reaches XNU's Video[2]
+    // as the stride itself. Every accepted frame above has
+    // row_bytes == width*4, so substituting width*4 in either place
+    // used to pass: bytes would shrink and the block would lie about
+    // the pitch XNU scans out.
+    {
+        uint64_t block[6];
+        base_request(&request);
+        request.depth = 32;
+        request.row_bytes = 4352;
+        CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+              "a padded-stride frame is accepted");
+        CHECK(video.row_bytes == 4352 &&
+              video.bytes == 4352ull * PA1Q_PANEL_HEIGHT,
+              "a padded-stride frame carries row_bytes*height bytes");
+        pa1q_video_boot_args(&video, block);
+        CHECK(block[2] == 4352 && block[3] == PA1Q_PANEL_WIDTH,
+              "Video[2] is the padded row stride, not width*4");
+    }
+
     if (failures) {
         printf("video-depth: %d failure(s)\n", failures);
         return 1;
