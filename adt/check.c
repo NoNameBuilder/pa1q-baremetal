@@ -291,6 +291,14 @@ static void check_tree(void) {
     CHECK(prop_index(&tree, ROOT, "model") >= 0 &&
           prop_index(&tree, ROOT, "model") < prop_index(&tree, ROOT, "target-type"),
           "root model precedes target-type");
+    CHECK(prop_index(&tree, ROOT "/chosen", "osenvironment") >= 0 &&
+          prop_index(&tree, ROOT "/chosen", "osenvironment") <
+          prop_index(&tree, ROOT "/chosen", "crypto-hash-method"),
+          "osenvironment precedes crypto-hash-method in chosen");
+    CHECK(prop_index(&tree, ROOT "/arm-io/intc", "compatible") >= 0 &&
+          prop_index(&tree, ROOT "/arm-io/intc", "compatible") <
+          prop_index(&tree, ROOT "/arm-io/intc", "interrupt-controller"),
+          "intc compatible precedes interrupt-controller");
 
     for (const char *const *path = (const char *const[]){
              "/device-tree", ROOT "/chosen", ROOT "/chosen/memory-map",
@@ -890,6 +898,10 @@ static void check_cpus(void) {
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
           "the eight-CPU tree builds");
     CHECK(parse(buffer, size, &tree) == 0, "the eight-CPU tree parses back");
+    CHECK(prop_index(&tree, ROOT "/cpus/cpu0", "state") >= 0 &&
+          prop_index(&tree, ROOT "/cpus/cpu0", "state") <
+          prop_index(&tree, ROOT "/cpus/cpu0", "reg"),
+          "cpu state precedes reg");
 
     // The phone has eight cores, and XNU treats one running node as the boot
     // CPU and starts the rest through PSCI. This is the same split the QEMU
