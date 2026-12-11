@@ -495,6 +495,187 @@ static void test_unaligned_pitch(void)
     free(f.base);
 }
 
+// Round-6: ink choice per channel weight, boundary pitches, guard
+// early-returns, and the lines past the end of the log.
+static void test_round6(void)
+{
+    // Ink colour: each bar sits where exactly one wrong channel or
+    // weight flips the threshold. LAYOUT (orange) and STUB (green)
+    // are the module's real stage colours (handoff.c), not inventions.
+    static const struct { uint32_t bar; uint32_t ink; const char *what; } inks[] = {
+        { 0xffff5000u, 0xffffffffu, "the blue channel is the low byte (white ink)" },
+        { 0xff0096ffu, 0xffffffffu, "the blue weight is 114 (white ink)" },
+        { 0xff878787u, 0xff000000u, "a luminance of 135 takes black ink" },
+        { PA1Q_STAGE_LAYOUT, 0xff000000u, "orange takes black ink" },
+        { PA1Q_STAGE_STUB, 0xff000000u, "green takes black ink" },
+    };
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    const uint32_t *px;
+    size_t index;
+    int untouched;
+
+    for (index = 0; index < sizeof inks / sizeof inks[0]; index++) {
+        memset(&s, 0, sizeof s);
+        make_font(&font);
+        check(frame_init(&f, 256, 64) == 0, "allocate an ink-choice frame");
+        pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+        add(&s, "A");
+        s.bar = inks[index].bar;
+        pa1q_screen_redraw(&s);
+        px = (const uint32_t *)f.base;
+        check(px[8 * 64 + 8] == inks[index].ink, inks[index].what);
+        check_pixels(&f, inks[index].bar, inks[index].ink, &bar_count, &ink_count);
+        check(ink_count == 8 * 16 * 4, "an ink-choice glyph did not draw solid");
+        free(f.base);
+    }
+
+    // A zero row or height, and a zero-width or zero-height font, refuse
+    // before the count clamp: the count comes back exactly as set.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 64) == 0, "allocate a guard frame");
+    pa1q_screen_begin(&s, f.base, 0, 64, 1, &font);
+    s.count = -7;
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(s.count == -7, "a zero row_bytes redraw clamped the count");
+    pa1q_screen_begin(&s, f.base, 256, 0, 1, &font);
+    s.count = PA1Q_SCREEN_LINES + 99;
+    pa1q_screen_redraw(&s);
+    check(s.count == PA1Q_SCREEN_LINES + 99, "a zero height redraw clamped the count");
+    font.width = 0;
+    pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+    s.count = -5;
+    pa1q_screen_redraw(&s);
+    check(s.count == -5, "a zero-width font redraw clamped the count");
+    make_font(&font);
+    font.height = 0;
+    pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+    s.count = -5;
+    pa1q_screen_redraw(&s);
+    check(s.count == -5, "a zero-height font redraw clamped the count");
+    free(f.base);
+
+    // A pitch of 4350 is a multiple of 2 but not of 4: still untouched.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 4350, 64) == 0, "allocate the 4350-pitch frame");
+    pa1q_screen_begin(&s, f.base, 4350, 64, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    untouched = 1;
+    for (index = 0; index < f.frame_bytes; index++) {
+        if (f.base[index] != FRAME_BYTE) {
+            untouched = 0;
+        }
+    }
+    check(untouched, "a pitch of 4350 (not a multiple of 4) was drawn into");
+    free(f.base);
+
+    // The fill is row_bytes*height/4 words: at height 65 the last row
+    // is filled too, not dropped by height/4 rounding.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 65) == 0, "allocate the 65-row frame");
+    pa1q_screen_begin(&s, f.base, 256, 65, 1, &font);
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(bar_count == 256 * 65 / 4 && ink_count == 0,
+          "the 65th row was not filled with the stage colour");
+    free(f.base);
+
+    // The line loop stops at count: index 24 would read the count field
+    // itself as text (byte 24, glyph 0x18) at y = 872 on the panel.
+    {
+        unsigned int row;
+        int line;
+
+        memset(&s, 0, sizeof s);
+        make_font(&font);
+        for (row = 0; row < 16; row++) {
+            glyphs[0x18 * 16 + row] = 0xff;
+        }
+        check(frame_init(&f, 4352, 2340) == 0, "allocate the panel loop frame");
+        pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &font);
+        add(&s, "A");
+        for (line = 1; line < PA1Q_SCREEN_LINES; line++) {
+            add(&s, "x");
+        }
+        s.bar = PA1Q_STAGE_FB;
+        pa1q_screen_redraw(&s);
+        px = (const uint32_t *)f.base;
+        check(px[8 * 1088 + 8] == 0xffffffffu, "the panel loop frame first line missing");
+        check(px[872 * 1088 + 8] == PA1Q_STAGE_FB,
+              "a phantom 25th line drew below the log");
+        free(f.base);
+    }
+
+    // The pitch clip is exact: at row 156 (39 words) the second glyph
+    // starting at word 24 needs words 24..39, so it is absent.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 156, 64) == 0, "allocate the 156-pitch frame");
+    pa1q_screen_begin(&s, f.base, 156, 64, 1, &font);
+    add(&s, "AA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 39 + 8] == 0xffffffffu, "the 156-pitch first glyph is missing");
+    check(px[8 * 39 + 24] == PA1Q_STAGE_FB,
+          "a glyph past a 156-byte pitch drew into the next row");
+    free(f.base);
+
+    // Clipping one line stops that line only: the next line still draws.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 160, 64) == 0, "allocate the clip-next frame");
+    pa1q_screen_begin(&s, f.base, 160, 64, 1, &font);
+    add(&s, "AAAA");
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 40 + 8] == 0xffffffffu, "the clipped line first glyph is missing");
+    check(px[44 * 40 + 8] == 0xffffffffu,
+          "the line after a clipped line did not draw");
+    free(f.base);
+
+    // begin keeps the buffered log and stores the ram flag whole.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 64) == 0, "allocate the begin frame");
+    add(&s, "early line");
+    pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+    check(s.ram == 1, "begin dropped a ram flag of 1");
+    check(s.count == 1 && strcmp(s.lines[0], "early line") == 0,
+          "begin dropped the log buffered before the map");
+    pa1q_screen_begin(&s, f.base, 256, 64, 0, &font);
+    check(s.ram == 0, "begin kept a stale ram flag");
+    check(s.count == 1, "a second begin dropped the buffered log");
+    free(f.base);
+
+    // Glyph rows stop at the font height: row 16 of 'A' is 'B' row 0 in
+    // the 8x16 stride, and must not ghost below the 'A'.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    glyphs['B' * 16 + 0] = 0x80;
+    check(frame_init(&f, 256, 64) == 0, "allocate the ghost-row frame");
+    pa1q_screen_begin(&s, f.base, 256, 64, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    px = (const uint32_t *)f.base;
+    check(px[8 * 64 + 8] == 0xffffffffu, "the ghost-row glyph is missing");
+    check(px[40 * 64 + 8] == PA1Q_STAGE_FB && px[41 * 64 + 8] == PA1Q_STAGE_FB,
+          "glyph row 16 ghosted below the text");
+    free(f.base);
+}
+
 int main(void)
 {
     test_panel();
@@ -511,6 +692,7 @@ int main(void)
     test_clip_edges();
     test_long_line();
     test_unaligned_pitch();
+    test_round6();
 
     if (failures) {
         fprintf(stderr, "screen: %d failure(s)\n", failures);
