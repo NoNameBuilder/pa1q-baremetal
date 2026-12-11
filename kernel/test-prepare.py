@@ -284,12 +284,34 @@ def main():
         expect(result.returncode == 0, 'a second prepare must succeed', result)
         expect(open(path, 'rb').read() == fixed, 'prepare must be idempotent', result)
         expect(result.stderr == '', 'an idempotent rerun must be silent', result)
+        expect(open(path + '.prepare.json').read().count('"kernel_sha256"') == 1,
+               'the sidecar must be rewritten, not appended to', result)
         expect(json.load(open(path + '.prepare.json'))['fips_seal']['stored_sha256'] == want.hex(),
                'an idempotent rerun must rewrite the sidecar', result)
 
         # Refusals.
         static_if, _ = build(with_static_if=True)
         expect_refusal(tmp, 'static-if.macho', static_if, 'static_if')
+
+        # The static_if refusal keys on the symbol kind (N_SECT), not
+        # bare name presence: the same name at kind 0x01 (no section)
+        # must not refuse, and the seal must be written normally.
+        static_if_kind = bytearray(static_if)
+        at = 32
+        while struct.unpack_from('<I', static_if_kind, at)[0] != 0x2:
+            at += struct.unpack_from('<I', static_if_kind, at + 4)[0]
+        symoff_k, nsyms_k, stroff_k, _sz_k = struct.unpack_from('<IIII', static_if_kind, at + 8)
+        name_at = bytes(static_if_kind).find(b'_static_if_tests_setup\0')
+        want_strx = name_at - stroff_k
+        for entry_i in range(nsyms_k):
+            if struct.unpack_from('<I', static_if_kind, symoff_k + entry_i * 16)[0] == want_strx:
+                static_if_kind[symoff_k + entry_i * 16 + 4] = 0x01
+                break
+        kind_path = os.path.join(tmp, 'static-if-kind.macho')
+        open(kind_path, 'wb').write(bytes(static_if_kind))
+        result = run(kind_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a kind-0x01 static_if name must not trigger the refusal', result)
 
         collection, _ = build(kind=12)
         expect_refusal(tmp, 'collection', collection, 'kernel collection')
@@ -874,6 +896,8 @@ def main():
                'a populated symtab without bootstrap must skip the seal', result)
         expect(open(noboot_path, 'rb').read()[hmac_off:hmac_off + 32] == bytes(32),
                'no seal may be written without the bootstrap symbol', result)
+        expect(json.load(open(noboot_path + '.prepare.json'))['fips_seal'] is None,
+               'the no-bootstrap sidecar must record fips_seal None', result)
 
         # No-bootstrap does not skip the kalloc overlap checks: fix_kalloc
         # has already cleared flag words, so a __kalloc_type aliasing the
@@ -1220,6 +1244,15 @@ def main():
         expect(prepare.view_count(FakeKind(), 0x1000, 0x100) == 2,
                'kind-0 symbols must not count as views', result)
 
+        # view_count dedups by address alone: the same address under two
+        # kinds (0x02 and 0x0e) is still one view, not two.
+        class FakeKind2:
+            symbols = {'_a': {(0x1000, 2)}, '_a2': {(0x1000, 0x0e)},
+                       '_b': {(0x1040, 2)}}
+
+        expect(prepare.view_count(FakeKind2(), 0x1000, 0x80) == 2,
+               'view_count must dedup by address, not by (address, kind)', result)
+
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
         # the listing reverses the pick, so iteration order is pinned.
@@ -1260,12 +1293,49 @@ def main():
         expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
                'a __DATA __text must not be picked as the hashed text', result)
 
+        # A zero-size __text is still the hashed text extent: text()
+        # must return it, not skip to "no __TEXT,__text".
+        thumb.sections = {
+            ('__TEXT', '__text'): (0x1000, 0, 0x400, 0, 0x1000, 0x400, 0x1000),
+        }
+        raised = ''
+        try:
+            got_text = prepare.MachO.text(thumb)
+        except SystemExit as exc:
+            raised = str(exc)
+            got_text = None
+        expect(got_text == (0x1000, 0, 0x400),
+               'a zero-size __text must be returned, not skipped: ' + raised, result)
+
+        # section() refuses a congruent extent below its segment's file
+        # range (the file-lo disjunct), even though no byte runs past
+        # the file or the high end.
+        thumb.data = bytes(0x1000)
+        thumb.sections = {
+            ('__TEXT', '__fips_hmacs'): (0x1f00, 0x20, 0x700, 0, 0x2000, 0x800, 0x1000),
+        }
+        raised = ''
+        try:
+            prepare.MachO.section(thumb, '__TEXT', '__fips_hmacs')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'both.macho: truncated or malformed Mach-O '
+               '(__TEXT,__fips_hmacs lies outside its segment file range)',
+               'section() must refuse an extent below the segment file range', result)
+
+        # has_symbol scans every entry for the name: a kind-0x01 entry
+        # listed alongside a kind-0x0e one still counts as present.
+        thumb.symbols = {'_source_corecrypto14_bootstrap': {(0x3000, 0x01), (0x2000, 0x0e)}}
+        expect(prepare.MachO.has_symbol(thumb, '_source_corecrypto14_bootstrap') is True,
+               'has_symbol must scan all entries, not only the first', result)
+
         # check_kalloc_overlaps covers BOTH kalloc sections: fixtures
         # until now only ever moved __kalloc_type, so truncating the
         # loop to its first section (__kalloc_var unchecked) passed.
         # One var offender per interval kind, exact messages.
         class FakeKov:
             def __init__(self, var_ext, hmac_ext=(0x3000, 32, 0x800), seal=False):
+                self.symbols = {}
                 self._var = var_ext
                 self._ext = {
                     ('__TEXT', '__fips_hmacs'): hmac_ext,
@@ -1429,6 +1499,17 @@ def main():
         struct.pack_into('<Q', zfm, 216, TEXT_VA - 0x400 + 0x2500)
         struct.pack_into('<I', zfm, 232, 0x2500)
         expect_refusal(tmp, 'zerofillmask.macho', zfm,
+                       'lies outside its segment file range')
+
+        # Bits 8 and 16 set (0x10101): the parse mask is one byte, so
+        # the type is still 1 and the exemption stands -- refusal stays
+        # at the acted-on file-range check, not the parse message. A
+        # 16-bit mask would read 0x0101 and refuse at parse instead.
+        zfm2 = bytearray(image)
+        struct.pack_into('<I', zfm2, 248, 0x10101)
+        struct.pack_into('<Q', zfm2, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', zfm2, 232, 0x2500)
+        expect_refusal(tmp, 'zerofillmask2.macho', zfm2,
                        'lies outside its segment file range')
 
         # An 8-byte unknown load command is the smallest legal length:
@@ -2059,6 +2140,14 @@ def main():
                in result.stderr
                and 'static_if' not in result.stderr,
                'the kalloc flags refusal must precede the static_if refusal', result)
+
+        # The flags refusal names the offending view index: view 0
+        # parsed, view 1 flags-only-DATA_ONLY must refuse as [1].
+        imgV1, _t = build()
+        imgV1 = bytearray(imgV1)
+        struct.pack_into('<I', imgV1, data_off + 64 + 40, KT_DATA_ONLY)
+        expect_refusal(tmp, 'view1.macho', imgV1,
+                       '__kalloc_type[1]: flags 0x8 are not a parsed kalloc_type_view')
 
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
