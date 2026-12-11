@@ -281,6 +281,13 @@ for _line in \
     '        CHECK(memcmp(args + 0x6c, "-v", 3) == 0, "boot_args commandLine is \"-v\"");' \
     '        CHECK(rd64(args + 0x470) == 0, "boot_args flags are zero");' \
     '            put32(copy + 16, 3);' \
+    '    params.random_seed = seed;' \
+    '    uint8_t adt[16384];' \
+    '    CHECK(layout.phys_base == window_base, "the physical base is the window base");' \
+    '    CHECK(layout.tree == layout.args + PA1Q_PAGE && layout.tree_size == adt_size,' \
+    '        CHECK(rd64(args + 0x478) == PA1Q_DEFAULT_WINDOW,' \
+    '        CHECK(pa1q_parse_kernel(image, 20, &mutated) == PA1Q_ERR_TRUNCATED,' \
+    '        memset(copy + image_size, 0, 4096);' \
     '                     code + 8, code_size - 8) == 0,'
 do
     grep -qxF -- "$_line" "$here/check.c" || {
@@ -927,3 +934,254 @@ rc=0; "$fakebin/mkpayload-asan" "$out/phone.bin" "$fakebin/asan.macho" \
 cmp -s "$fakebin/asan.macho" "$fakebin/happy.macho" || {
     echo "payload: FAIL: the ASan mkpayload wrapped differently" >&2; exit 1; }
 echo "payload: pass: mkpayload frees the payload (ASan clean)"
+
+# --- Round-8/9 macho pins and round-6 check pins ---------------------------
+# macho.c: the header memset covers the whole 16 KiB header buffer.
+grep -qxF '    memset(header, 0, sizeof(header));' "$here/macho.c" || {
+    echo "payload: FAIL: macho.c lost its exact header memset line" >&2; exit 1; }
+
+# macho.c: the size cap compares the full ftell value. A forged
+# 4294967297 (2^32+1) must refuse as not-a-payload with no output;
+# the generous shims (oversize malloc/fread/fwrite served from a
+# static buffer) let a truncating cap comparison run to rc0.
+cat > "$fakebin/cap.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern void *__libc_malloc(size_t);
+static char big[131072];
+void *malloc(size_t n)
+{
+    if (n > 65536) return big;
+    return __libc_malloc(n);
+}
+long ftell(FILE *f)
+{
+    (void)f;
+    return 4294967297L;
+}
+size_t fread(void *p, size_t s, size_t n, FILE *f)
+{
+    static size_t (*real_read)(void *, size_t, size_t, FILE *);
+    if (real_read == NULL) real_read = dlsym(RTLD_NEXT, "fread");
+    if (s * n > 65536) {
+        size_t got = real_read(p, 1, 65536, f);
+        (void)got;
+        return s * n;
+    }
+    return real_read(p, s, n, f);
+}
+size_t fwrite(const void *p, size_t s, size_t n, FILE *f)
+{
+    static size_t (*real_write)(const void *, size_t, size_t, FILE *);
+    if (real_write == NULL) real_write = dlsym(RTLD_NEXT, "fwrite");
+    if (s * n > 65536) {
+        (void)real_write(p, 1, 65536, f);
+        return s * n;
+    }
+    return real_write(p, s, n, f);
+}
+EOF
+"$cc" -shared -fPIC -o "$fakebin/cap.so" "$fakebin/cap.c" -ldl || {
+    echo "payload: FAIL: the cap preload refused to build" >&2; exit 1; }
+rm -f "$fakebin/cap.macho"
+rc=0; LD_PRELOAD="$fakebin/cap.so" "$mk" "$out/phone.bin" "$fakebin/cap.macho" \
+    >"$fakebin/cap.out" 2>"$fakebin/cap.err" || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/cap.macho" ] && [ ! -s "$fakebin/cap.out" ] &&
+    grep -qxF "$out/phone.bin: not a payload of 1..65536 bytes" "$fakebin/cap.err" || {
+    echo "payload: FAIL: a forged 2^32+1 ftell gave rc $rc (want 1, not-a-payload, no macho)" >&2
+    sed -n '1,2p' "$fakebin/cap.err" >&2; exit 1; }
+echo "payload: pass: mkpayload refuses a forged 2^32+1 size"
+
+# macho.c: the error paths close and free. An empty payload counts one
+# non-std fclose; a zero fread counts one free of the payload buffer.
+cat > "$fakebin/track.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern void *__libc_malloc(size_t);
+extern void __libc_free(void *);
+static void mark(const char *envname)
+{
+    const char *path = getenv(envname);
+    int fd;
+    if (path == NULL) return;
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    (void)!write(fd, "x", 1);
+    close(fd);
+}
+int fclose(FILE *f)
+{
+    static int (*real_close)(FILE *);
+    if (real_close == NULL) real_close = dlsym(RTLD_NEXT, "fclose");
+    if (f != stdin && f != stdout && f != stderr) mark("PA1Q_FCLOSE_LOG");
+    return real_close(f);
+}
+static void *table[128];
+static size_t sizes[128];
+static size_t tables;
+static size_t tracked_size(void)
+{
+    const char *at = getenv("PA1Q_TRACK_SIZE");
+    return at == NULL ? 0 : (size_t)atoi(at);
+}
+void *malloc(size_t n)
+{
+    void *p = __libc_malloc(n);
+    if (p != NULL && tables < 128) {
+        table[tables] = p;
+        sizes[tables] = n;
+        tables++;
+    }
+    return p;
+}
+void free(void *p)
+{
+    size_t i;
+    if (p == NULL) return;
+    for (i = 0; i < tables; i++) {
+        if (table[i] == p) {
+            size_t n = sizes[i];
+            tables--;
+            table[i] = table[tables];
+            sizes[i] = sizes[tables];
+            if (n == tracked_size()) mark("PA1Q_FREE_LOG");
+            break;
+        }
+    }
+    __libc_free(p);
+}
+size_t fread(void *p, size_t s, size_t n, FILE *f)
+{
+    (void)p; (void)s; (void)n; (void)f;
+    return 0;
+}
+EOF
+"$cc" -shared -fPIC -o "$fakebin/track.so" "$fakebin/track.c" -ldl || {
+    echo "payload: FAIL: the tracking preload refused to build" >&2; exit 1; }
+rm -f "$fakebin/fclose.log" "$fakebin/emptyfree.bin"
+: > "$fakebin/emptyfree.bin"
+rc=0; PA1Q_FCLOSE_LOG="$fakebin/fclose.log" LD_PRELOAD="$fakebin/track.so" \
+    "$mk" "$fakebin/emptyfree.bin" "$fakebin/track.macho" \
+    >"$fakebin/track.out" 2>"$fakebin/track.err" || rc=$?
+[ "$rc" = 1 ] &&
+    grep -qxF "$fakebin/emptyfree.bin: not a payload of 1..65536 bytes" "$fakebin/track.err" &&
+    [ "$(wc -c <"$fakebin/fclose.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: an empty payload gave rc $rc or an fclose count != 1" >&2
+    sed -n '1,2p' "$fakebin/track.err" >&2; exit 1; }
+rm -f "$fakebin/free.log"
+rc=0; PA1Q_FREE_LOG="$fakebin/free.log" PA1Q_TRACK_SIZE=$psize LD_PRELOAD="$fakebin/track.so" \
+    "$mk" "$out/phone.bin" "$fakebin/track2.macho" \
+    >"$fakebin/track2.out" 2>"$fakebin/track2.err" || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/track2.macho" ] &&
+    [ "$(wc -c <"$fakebin/free.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: a zero fread gave rc $rc or a free count != 1" >&2
+    sed -n '1,2p' "$fakebin/track2.err" >&2; exit 1; }
+echo "payload: pass: mkpayload closes and frees on its error paths"
+
+# macho.c: the output opens write-only ("wb", not "wb+"): a
+# write-only existing output still wraps whole.
+printf 'stale' > "$fakebin/wronly.macho"
+chmod 0200 "$fakebin/wronly.macho"
+rc=0; "$mk" "$out/phone.bin" "$fakebin/wronly.macho" \
+    >"$fakebin/wronly.out" 2>"$fakebin/wronly.err" || rc=$?
+chmod 0644 "$fakebin/wronly.macho"
+[ "$rc" = 0 ] && [ ! -s "$fakebin/wronly.out" ] && [ ! -s "$fakebin/wronly.err" ] &&
+    cmp -s "$fakebin/wronly.macho" "$fakebin/happy.macho" || {
+    echo "payload: FAIL: a write-only output gave rc $rc (want 0, byte-identical)" >&2
+    sed -n '1,2p' "$fakebin/wronly.err" >&2; exit 1; }
+echo "payload: pass: mkpayload wraps onto a write-only output"
+
+# macho.c: the read-error path frees the payload buffer. Under ASan
+# with a zero fread, pristine stderr is exactly the refusal and no
+# Mach-O appears; a leaked buffer adds a LeakSanitizer report.
+asan_lib=$(cc -print-file-name=libasan.so)
+rm -f "$fakebin/asanfree.macho"
+rc=0; LD_PRELOAD="$asan_lib:$fakebin/short.so" \
+    "$fakebin/mkpayload-asan" "$out/phone.bin" "$fakebin/asanfree.macho" \
+    >"$fakebin/asanfree.out" 2>"$fakebin/asanfree.err" || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/asanfree.macho" ] && [ ! -s "$fakebin/asanfree.out" ] &&
+    grep -qxF "$out/phone.bin: not a payload of 1..65536 bytes" "$fakebin/asanfree.err" || {
+    echo "payload: FAIL: the ASan short-read case gave rc $rc or extra stderr" >&2
+    sed -n '1,4p' "$fakebin/asanfree.err" >&2; exit 1; }
+echo "payload: pass: mkpayload frees the payload on a short read (ASan)"
+rm -f "$fakebin/asanfree.macho"
+
+# macho.c: the header memset covers the last header byte. Built with
+# pattern auto-init, a short memset leaves 0xFE at offset 16383.
+"$cc" -O2 -Wall -Wextra -Werror -ftrivial-auto-var-init=pattern \
+    -o "$fakebin/mkpayload-pattern" "$here/macho.c" || {
+    echo "payload: FAIL: the pattern-init mkpayload build refused" >&2; exit 1; }
+"$fakebin/mkpayload-pattern" "$out/phone.bin" "$fakebin/pattern.macho" \
+    >"$fakebin/pattern.out" 2>"$fakebin/pattern.err" || {
+    echo "payload: FAIL: the pattern-init mkpayload refused phone.bin" >&2; exit 1; }
+[ "$(dd if="$fakebin/pattern.macho" bs=1 skip=16383 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')" = 0 ] || {
+    echo "payload: FAIL: header byte 16383 is not zero under pattern-init" >&2; exit 1; }
+cmp -s "$fakebin/pattern.macho" "$fakebin/happy.macho" || {
+    echo "payload: FAIL: the pattern-init Mach-O differs from the happy one" >&2; exit 1; }
+echo "payload: pass: mkpayload zeroes the whole header (pattern-init)"
+
+# check.c: missing and empty inputs refuse at the read, by name.
+rm -f "$out/absent.macho"
+check_fail "missing macho" "$out/absent.macho" "$out/phone.bin" "the Mach-O reads"
+check_fail "missing payload" "$out/pa1q-test.macho" "$out/absent.bin" "the payload reads"
+check_fail "empty payload" "$out/pa1q-test.macho" "$out/empty.bin" "the payload reads"
+
+# check.c: field variants the landed pins do not reach.
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 27 1
+check_fail "header flags top byte" "$out/patched.macho" "$out/phone.bin" \
+    "the header flags word is zero"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 31 1
+check_fail "header reserved top byte" "$out/patched.macho" "$out/phone.bin" \
+    "the header reserved word is zero"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 88 1
+check_fail "maxprot one" "$out/patched.macho" "$out/phone.bin" \
+    "the segment maxprot is read+execute"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch8 "$out/patched.macho" 103 1
+check_fail "segment flags top byte" "$out/patched.macho" "$out/phone.bin" \
+    "the segment flags word is zero"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 92 4
+check_fail "initprot four" "$out/patched.macho" "$out/phone.bin" \
+    "the segment is read+execute exactly"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 56 4294963200
+patch64 "$out/patched.macho" 376 4294963200
+check_fail "link base below" "$out/patched.macho" "$out/phone.bin" \
+    "the segment is linked at 0x100000000"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch64 "$out/patched.macho" 64 2048
+check_fail "span 2048" "$out/patched.macho" "$out/phone.bin" \
+    "the segment span is exactly the page-rounded payload"
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+truncate -s 20480 "$out/patched.macho"
+patch64 "$out/patched.macho" 80 4096
+check_fail "file size 4096 in a longer file" "$out/patched.macho" "$out/phone.bin" \
+    "the segment fields are read from the right offsets"
+echo "payload: pass: check binary round-6 field variants refuse by name"
+
+# check.c: a short Mach-O read frees the image buffer. Under ASan
+# with a 1-byte fread, pristine stderr stays empty; a leak adds a
+# LeakSanitizer report naming the image allocation.
+"$cc" $flags -fsanitize=address -g -o "$out/check-asan" \
+    "$here/check.c" "$here/../window/pa1q_window.c" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" || {
+    echo "payload: FAIL: the ASan check build refused" >&2; exit 1; }
+rc=0; LD_PRELOAD="$asan_lib:$out/onebyte.so" \
+    "$out/check-asan" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$out/asancheck.log" 2>"$out/asancheck.err" || rc=$?
+[ "$rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$out/asancheck.log" &&
+    [ ! -s "$out/asancheck.err" ] || {
+    echo "payload: FAIL: the ASan 1-byte-fread check gave rc $rc or stderr noise" >&2
+    sed -n '1,4p' "$out/asancheck.err" >&2; exit 1; }
+echo "payload: pass: check frees the image on a short read (ASan)"
