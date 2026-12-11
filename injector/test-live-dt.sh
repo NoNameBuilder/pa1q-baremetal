@@ -135,11 +135,17 @@ variant wdtabsent 's/qcom,gh-watchdog {/other-watchdog {/'
 # Timer reached through a compatible list.
 variant timlist 's/        timebase-frequency = <0x124f800>;//
 s/    soc {/    soc {\n        timer {\n            compatible = "qcom,x", "arm,armv8-timer";\n            clock-frequency = <0x124f800>;\n        };/' 
-# device_type must be the exact memory string, and must exist.
+# device_type is read as its first string (a list headed "memory" counts);
+# the handoff falls back to iomem rows, so a wrong or missing type is a
+# note, not a refusal. A root model of "memory" is not a device_type.
 variant memtypex 's/device_type = "memory"/device_type = "memoryx"/'
 variant memnotype '/device_type = "memory";/d'
-# GIC cell-width sources: node, then root, then the 2/1 defaults. The
-# absent-all reg is 2/1-encoded, so a width of 1 anywhere refuses it.
+variant memlist 's/device_type = "memory";/device_type = "memory", "rescue";/'
+variant memmodeltype '/device_type = "memory";/d
+s/model = "Test | SoC"/model = "memory"/'
+# GIC width sources: ancestors only (the kernel encodes a node's reg with
+# its parent's cells, walking up; the node's own cells govern children).
+# The absent-all reg is 2/1-encoded, so a width of 1 anywhere refuses it.
 variant gicnode2 's/^            #address-cells = <1>;/            #address-cells = <2>;/
 s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/'
 variant gicroot2 '/^            #address-cells/d
@@ -168,9 +174,12 @@ variant gicfwdovl 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x171
 # High cells swapped in a 2/1 encoding: only the x2^32 compose refuses.
 variant gichiswap 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;/
 s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x0 0x10000 0x0 0x17180000 0x200000>/'
-# Only the first #cells cell is read, from either side.
-variant gicacfirst 's/^            #address-cells = <1>;/            #address-cells = <1 9>;/' 
-variant gicacfirst2 's/^            #address-cells = <1>;/            #address-cells = <2 1>;/' 
+# Only the first #cells cell is read, from either side: the ancestor
+# /soc carries <1 9> over a <2> root (a second-cell read sees width 10),
+# and <2 1> (a second-cell read sees the passing width 2).
+variant gicacfirst 's/    soc {/    soc {\n        #address-cells = <1 9>;/
+s/^    #address-cells = <1>;/    #address-cells = <2>;/' 
+variant gicacfirst2 's/    soc {/    soc {\n        #address-cells = <2 1>;/' 
 # A zero third window is never read by the handoff.
 variant gicthirdzero 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x10000 0x17180000 0x200000 0x0 0x0>/'
 variant nogic 's/compatible = "arm,gic-v3"/compatible = "arm,gic-v2"/'
@@ -182,18 +191,24 @@ variant stridehi 's/redistributor-stride = <0x00 0x40000>/redistributor-stride =
 variant memnoreg '/reg = <0x80000000 0x80000000>/d'
 variant memparent 's/^    #address-cells = <1>;/    #address-cells = <2>;/
 s/        device_type = "memory";/        device_type = "memory";\n        #address-cells = <1>;\n        #size-cells = <1>;/
+s/    soc {/    soc {\n        #address-cells = <1>;\n        #size-cells = <1>;/
 s/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x80000000>/'
 variant memrootac '/^    memory@80000000 {$/,/^    };$/d
 s/^    #address-cells = <1>;/    #address-cells = <2>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/
 s/    soc {/    soc {\n        memory@80000000 {\n            device_type = "memory";\n            reg = <0x80000000 0x0 0x80000000>;\n        };/' 
 variant memrootsc '/^    memory@80000000 {$/,/^    };$/d
 s/^    #size-cells = <1>;/    #size-cells = <2>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x0 0x10000 0x17180000 0x0 0x200000>/
 s/    soc {/    soc {\n        memory@80000000 {\n            device_type = "memory";\n            reg = <0x80000000 0x0 0x80000000>;\n        };/' 
 variant memabsent '/^    #address-cells/d
 /^    #size-cells/d
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/
 s/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x80000000>/'
 # An explicit root #address-cells = <0> leaves no usable memory width.
-variant memac0 's/^    #address-cells = <1>;/    #address-cells = <0>;/' 
+# (/soc keeps 1/1 so the GIC decode is unaffected by the root change.)
+variant memac0 's/^    #address-cells = <1>;/    #address-cells = <0>;/
+s/    soc {/    soc {\n        #address-cells = <1>;\n        #size-cells = <1>;/' 
 # A usable second window carries a size-0 first window.
 variant memsecond 's/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x90000000 0x10000000>/'
 # Model sources: absent, soc-only, and the empty byte form.
@@ -213,6 +228,50 @@ s/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-time
 # Two timers: only the first (zero) is read, the second cannot save it.
 variant twotimers 's/        timebase-frequency = <0x124f800>;//
 s/    soc {/    soc {\n        timer@1 {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x0>;\n        };\n        timer@2 {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x124f800>;\n        };/'
+# Round-2 pins: byte-form model, string-internal semicolon, @unit suffix
+# with hex letters, two-char PSCI method, one-cell zero stride, detection
+# strings appearing only inside the model value, near-miss PSCI spelling.
+variant bytemodel 's/model = "Test | SoC"/model = [01]/'
+variant semimodel 's/model = "Test | SoC"/model = "a;b"/'
+variant wdtat1f 's/qcom,gh-watchdog {/qcom,gh-watchdog@1f {/'
+variant psci2char 's/method = "smc"/method = "sm"/'
+variant stridezero 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x0>/'
+variant gicfake 's/compatible = "arm,gic-v3"/compatible = "arm,gic-v2"/
+s/model = "Test | SoC"/model = "arm,gic-v3"/'
+variant psicfake 's/compatible = "arm,psci-1.0"/compatible = "arm,psci-9.9"/
+s/model = "Test | SoC"/model = "arm,psci-1.0"/'
+variant psci1x0 's/compatible = "arm,psci-1.0"/compatible = "arm,psci-1x0"/'
+# Overlap boundaries: one cell inside the first window refuses; the
+# f/digit and hex-vs-decimal compose cases refuse only when the full
+# hex value is composed (a dropped or base-10 digit passes them).
+variant gicovl1 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x80000 0x1717ffff 0x200000>/'
+variant gichibnd 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x1 0x80000000 0x10000 0x0 0x90000000 0x200000>/'
+variant gicfoverlap 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x1f0000 0x17180000 0x200000>/'
+variant gicdecoverlap 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17100000 0x100000 0x17180000 0x200000>/'
+# Grandparent cells: /soc carries 2/1, the /soc/bus parent carries none,
+# so only the ancestor walk decodes this reg at the right width.
+variant gicgrand 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;\n        bus {/
+s/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x17100000 0x10000 0x0 0x17180000 0x200000>/
+s/redistributor-stride = <0x00 0x40000>;/redistributor-stride = <0x00 0x40000>;\n        };/' 
+# Memory: node-own cells do not encode the node's reg (root 1/1 width
+# makes this reg a placeholder), an explicit root #size-cells = <0>
+# leaves no usable size, and a straddling final cell is not a window.
+variant memnodeonly 's/        device_type = "memory";/        device_type = "memory";\n        #address-cells = <2>;\n        #size-cells = <1>;/
+s/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x80000000>/'
+variant memsc0root 's/^    #size-cells = <1>;/    #size-cells = <0>;/
+s/    soc {/    soc {\n        #address-cells = <1>;\n        #size-cells = <1>;/' 
+variant memstraddle 's/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x90000000>/'
+# Only the first GIC node is evaluated, in both directions.
+variant twogicssecond 's/        psci {/        interrupt-controller@17101000 {\n            compatible = "arm,gic-v3";\n            reg = <0x0 0x0 0x0 0x0>;\n        };\n        psci {/'
+variant twogicsfirst 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x0 0x0 0x0>/
+s/        psci {/        interrupt-controller@17101000 {\n            compatible = "arm,gic-v3";\n            reg = <0x17100000 0x10000 0x17180000 0x200000>;\n        };\n        psci {/'
+# PSCI sources: a duplicate compatible node's method is never read (the
+# first node per string only), and a methodless /psci falls through to
+# the compatible source.
+variant duppsci '/method = "smc";/d
+s/        qcom,gh-watchdog {/        psci@1 {\n            compatible = "arm,psci-1.0";\n            method = "smc";\n        };\n        qcom,gh-watchdog {/'
+variant pscirootnomethod 's/    soc {/    psci {\n    };\n    soc {/'
 
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
@@ -244,8 +303,11 @@ if OUT="$work" "$here/check-live-dt.sh" "$work/zerotb.dtb" >"$work/zerotb.log" 2
     echo "live-dt-test: FAIL: a zero timebase-frequency was accepted" >&2
     fail=1
 fi
-grep -qF "timebase-frequency <0x00> is zero" "$work/zerotb.log" ||
-    { echo "live-dt-test: FAIL: the zero-timebase tree was not refused on its value" >&2; fail=1; }
+grep -qxF "live-dt: FAIL: /cpus timebase-frequency <0x00> is zero" "$work/zerotb.log" ||
+    { echo "live-dt-test: FAIL: the zero-timebase tree was not refused on its exact zero line" >&2; fail=1; }
+if grep -qF "is zero" "$work/good.log"; then
+    echo "live-dt-test: FAIL: the good tree carries a spurious zero-source note" >&2; fail=1
+fi
 # The empty watchdog node in the good tree is present by name alone.
 grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/good.log" ||
     { echo "live-dt-test: FAIL: the empty watchdog node was not seen" >&2; fail=1; }
@@ -276,18 +338,26 @@ accepted wide2
 refused zerosize "has no usable address/size windows"
 refused zerosecond "has no usable address/size windows"
 refused onewindow "has no usable address/size windows"
-refused fivecell "has no usable address/size windows"
+# A ragged tail past the two windows the handoff reads changes nothing:
+# of_address_to_resource(index 0/1) never looks at it.
+accepted fivecell
+grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/fivecell.log" ||
+    { echo "live-dt-test: FAIL: a ragged trailing GIC cell refused the tree" >&2; fail=1; }
 refused swappedreg "windows are not distributor-then-redistributor"
 refused tbsecond "is zero"
 accepted stride1
 refused stride00 "redistributor-stride"
-refused stride3 "is not a usable value"
+# Three cells: the handoff reads the first two as the 64-bit stride.
+accepted stride3
 accepted hvc
 accepted timeronly
 accepted zeromem
 grep -qF "is a placeholder" "$work/zeromem.log" ||
     { echo "live-dt-test: FAIL: the all-zero memory placeholder was not noted" >&2; fail=1; }
-refused psci99 "no usable PSCI method"
+# No usable source: the handoff keeps the generated conduit.
+accepted psci99
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/psci99.log" ||
+    { echo "live-dt-test: FAIL: an ignored PSCI compatible was not noted as kept-generated" >&2; fail=1; }
 accepted tbzerotimer
 grep -qF "another source carries it" "$work/tbzerotimer.log" ||
     { echo "live-dt-test: FAIL: the zero /cpus timebase was not noted as carried by the timer" >&2; fail=1; }
@@ -315,7 +385,9 @@ grep -qF 'pass: /psci method "smc"' "$work/rootpsci.log" ||
 accepted psciweird
 grep -qF 'method "sio"' "$work/psciweird.log" ||
     { echo "live-dt-test: FAIL: a non-binding PSCI method was not read as usable" >&2; fail=1; }
-refused pscishort "no usable PSCI method"
+accepted pscishort
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/pscishort.log" ||
+    { echo "live-dt-test: FAIL: a one-char PSCI method was not noted as kept-generated" >&2; fail=1; }
 accepted wdtcompat
 grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/wdtcompat.log" ||
     { echo "live-dt-test: FAIL: a compatible-only watchdog was not seen" >&2; fail=1; }
@@ -331,12 +403,24 @@ grep -qF "live-dt: note: no qcom,gh-watchdog; --wdt 1 will skip the SMC" "$work/
 accepted timlist
 grep -qF "clock-frequency" "$work/timlist.log" ||
     { echo "live-dt-test: FAIL: a list-compatible timer was not seen" >&2; fail=1; }
-refused memtypex "no memory node"
-refused memnotype "no memory node"
-# GIC width sources and window rules.
-accepted gicnode2
-grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/gicnode2.log" ||
-    { echo "live-dt-test: FAIL: the node-width GIC reg was not passed" >&2; fail=1; }
+# Memory type: a wrong or missing device_type is a note (the iomem
+# fallback), a list headed "memory" counts, and a model string does not.
+accepted memtypex
+grep -qF "note: no memory node; the iomem fallback carries memory" "$work/memtypex.log" ||
+    { echo "live-dt-test: FAIL: a memoryx device_type was not noted as iomem fallback" >&2; fail=1; }
+accepted memnotype
+grep -qF "note: no memory node; the iomem fallback carries memory" "$work/memnotype.log" ||
+    { echo "live-dt-test: FAIL: a typeless memory node was not noted as iomem fallback" >&2; fail=1; }
+accepted memlist
+grep -qF "pass: /memory@80000000 reg" "$work/memlist.log" ||
+    { echo "live-dt-test: FAIL: a memory-headed device_type list was not seen" >&2; fail=1; }
+accepted memmodeltype
+grep -qF "note: no memory node; the iomem fallback carries memory" "$work/memmodeltype.log" ||
+    { echo "live-dt-test: FAIL: a model string of memory counted as a memory node" >&2; fail=1; }
+# GIC width sources and window rules. The node-own-cells case refuses:
+# the kernel encodes the node's reg from its ancestors (root 1/1 here),
+# so a 2/1-encoded reg has no usable window there.
+refused gicnode2 "has no usable address/size windows"
 accepted gicroot2
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/gicroot2.log" ||
     { echo "live-dt-test: FAIL: the root-width GIC reg was not passed" >&2; fail=1; }
@@ -361,14 +445,18 @@ refused gicacfirst2 "has no usable address/size windows"
 accepted gicthirdzero
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/gicthirdzero.log" ||
     { echo "live-dt-test: FAIL: a zero third GIC window refused the tree" >&2; fail=1; }
-refused nogic "no arm,gic-v3 node"
+accepted nogic
+grep -qF "note: no arm,gic-v3 node; the generated GIC is kept" "$work/nogic.log" ||
+    { echo "live-dt-test: FAIL: a missing GIC node was not noted as kept-generated" >&2; fail=1; }
 accepted stridegone
 grep -qF "has no redistributor-stride" "$work/stridegone.log" ||
     { echo "live-dt-test: FAIL: a missing stride was not noted" >&2; fail=1; }
 refused stridehi "is not a usable value"
 # Memory width sources: a wrong width reads the placeholder note, so
 # the pass line (not the exit code) is the assertion.
-refused memnoreg "has no reg"
+accepted memnoreg
+grep -qF "has no reg; the iomem fallback carries memory" "$work/memnoreg.log" ||
+    { echo "live-dt-test: FAIL: a regless memory node was not noted as iomem fallback" >&2; fail=1; }
 accepted memparent
 grep -qF "pass: /memory@80000000 reg" "$work/memparent.log" ||
     { echo "live-dt-test: FAIL: the parent-width memory reg was a placeholder" >&2; fail=1; }
@@ -392,9 +480,62 @@ refused nomodel "root has no model"
 refused socmodel "root has no model"
 refused emptymodel "root has no model"
 refused timersec "is zero"
-refused soctb "no timebase source"
+accepted soctb
+grep -qF "note: no timebase source; CNTFRQ_EL0 carries it" "$work/soctb.log" ||
+    { echo "live-dt-test: FAIL: a sourceless timebase was not noted as CNTFRQ-carried" >&2; fail=1; }
 refused bothtbzero "cpus timebase-frequency"
 refused twotimers "is zero"
+# Round-2 pins (see the variant definitions): byte-form model refuses
+# like an absent one; the rest mirror one handoff read each.
+refused bytemodel "root has no model"
+accepted semimodel
+grep -qF 'root model "a;b"' "$work/semimodel.log" ||
+    { echo "live-dt-test: FAIL: a semicolon inside the model string was cut" >&2; fail=1; }
+accepted wdtat1f
+grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/wdtat1f.log" ||
+    { echo "live-dt-test: FAIL: a qcom,gh-watchdog@1f node was not seen" >&2; fail=1; }
+accepted psci2char
+grep -qF 'pass: /soc/psci method "sm"' "$work/psci2char.log" ||
+    { echo "live-dt-test: FAIL: a two-char PSCI method was not read as usable" >&2; fail=1; }
+refused stridezero "is not a usable value"
+accepted gicfake
+grep -qF "note: no arm,gic-v3 node; the generated GIC is kept" "$work/gicfake.log" ||
+    { echo "live-dt-test: FAIL: a GIC compatible inside the model string counted as a GIC" >&2; fail=1; }
+accepted psicfake
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/psicfake.log" ||
+    { echo "live-dt-test: FAIL: a PSCI compatible inside the model string counted as a source" >&2; fail=1; }
+if grep -qF 'pass: ' "$work/psicfake.log" && grep -qF 'method "smc"' "$work/psicfake.log"; then
+    echo "live-dt-test: FAIL: a model-string PSCI method was credited" >&2; fail=1
+fi
+accepted psci1x0
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/psci1x0.log" ||
+    { echo "live-dt-test: FAIL: an arm,psci-1x0 compatible counted as a source" >&2; fail=1; }
+refused gicovl1 "windows are not distributor-then-redistributor"
+refused gichibnd "windows are not distributor-then-redistributor"
+refused gicfoverlap "windows are not distributor-then-redistributor"
+refused gicdecoverlap "windows are not distributor-then-redistributor"
+accepted gicgrand
+grep -qF "pass: /soc/bus/interrupt-controller@17100000 reg" "$work/gicgrand.log" ||
+    { echo "live-dt-test: FAIL: grandparent GIC cells were not walked" >&2; fail=1; }
+accepted memnodeonly
+grep -qF "is a placeholder" "$work/memnodeonly.log" ||
+    { echo "live-dt-test: FAIL: node-own memory cells encoded the node's own reg" >&2; fail=1; }
+accepted memsc0root
+grep -qF "is a placeholder" "$work/memsc0root.log" ||
+    { echo "live-dt-test: FAIL: a root #size-cells = <0> was not a placeholder" >&2; fail=1; }
+accepted memstraddle
+grep -qF "is a placeholder" "$work/memstraddle.log" ||
+    { echo "live-dt-test: FAIL: a straddling memory cell counted as a window" >&2; fail=1; }
+accepted twogicssecond
+grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/twogicssecond.log" ||
+    { echo "live-dt-test: FAIL: the first GIC node was not the one passed" >&2; fail=1; }
+refused twogicsfirst "has no usable address/size windows"
+accepted duppsci
+grep -qF "no usable PSCI method; the generated conduit is kept" "$work/duppsci.log" ||
+    { echo "live-dt-test: FAIL: a duplicate PSCI node's method was credited" >&2; fail=1; }
+accepted pscirootnomethod
+grep -qF 'pass: /soc/psci method "smc"' "$work/pscirootnomethod.log" ||
+    { echo "live-dt-test: FAIL: a methodless /psci did not fall through to the compatible source" >&2; fail=1; }
 # Argument count is exact: an explicit empty path is an error (2), not the
 # no-tree skip, and a second argument is never silently ignored.
 rc=0; OUT="$work" "$here/check-live-dt.sh" "" >"$work/argcempty.log" 2>&1 || rc=$?
@@ -446,6 +587,39 @@ fi
 rc=0; OUT="$work/fresh/sub" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/fresh.log" 2>&1 || rc=$?
 if [ "$rc" != 0 ]; then
     echo "live-dt-test: FAIL: a fresh nested OUT gave rc $rc, not 0" >&2; fail=1
+fi
+# No OUT at all (and OUT= empty) defaults beside the checker, even when
+# invoked by absolute path from another directory.
+rc=0; (cd "$work" && env -u OUT -u PA1Q_LIVE_DTB "$here/check-live-dt.sh" "$work/good.dtb") >"$work/noout.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || ! grep -qxF "live-dt: pass" "$work/noout.log"; then
+    echo "live-dt-test: FAIL: a no-OUT run from another cwd gave rc $rc, want the pass verdict" >&2; fail=1
+fi
+rc=0; OUT="" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/emptyout.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || ! grep -qxF "live-dt: pass" "$work/emptyout.log"; then
+    echo "live-dt-test: FAIL: an empty OUT gave rc $rc, want the default directory" >&2; fail=1
+fi
+# An explicit argument beats the env tree, and a directory is refused
+# by name like a missing file.
+rc=0; PA1Q_LIVE_DTB="$work/bad.dtb" OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/argwins.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || ! grep -qxF "live-dt: pass" "$work/argwins.log"; then
+    echo "live-dt-test: FAIL: the env tree beat the explicit argument" >&2; fail=1
+fi
+mkdir -p "$work/dir.dtb"
+rc=0; OUT="$work" "$here/check-live-dt.sh" "$work/dir.dtb" >"$work/dirarg.log" 2>&1 || rc=$?
+if [ "$rc" != 2 ] || ! grep -qxF "live-dt: no such file: $work/dir.dtb" "$work/dirarg.log"; then
+    echo "live-dt-test: FAIL: a directory tree gave rc $rc, want 2 by name" >&2; fail=1
+fi
+# Refusals keep dtc's own diagnostics off the checker's stderr: stdout
+# stays empty and stderr is exactly the one named line.
+rc=0; DTC=/nonexistent-dtc OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/nodtc.out" 2>"$work/nodtc.err" || rc=$?
+if [ "$rc" != 1 ] || [ -s "$work/nodtc.out" ] ||
+   ! grep -qxF "live-dt: missing /nonexistent-dtc (set DTC to a dtc path)" "$work/nodtc.err"; then
+    echo "live-dt-test: FAIL: a missing-dtc refusal leaked streams or text (rc $rc)" >&2; fail=1
+fi
+rc=0; OUT="$work" "$here/check-live-dt.sh" "$work/tree.dts" >"$work/garbage.out" 2>"$work/garbage.err" || rc=$?
+if [ "$rc" != 2 ] || [ -s "$work/garbage.out" ] ||
+   ! grep -qxF "live-dt: cannot decompile $work/tree.dts" "$work/garbage.err"; then
+    echo "live-dt-test: FAIL: an undecompilable refusal leaked dtc output (rc $rc)" >&2; fail=1
 fi
 if OUT="$work/custom" "$here/check-live-dt.sh" "$work/bad.dtb" >"$work/custombad.log" 2>&1; then
     echo "live-dt-test: FAIL: the bad tree passed under a custom OUT" >&2; fail=1

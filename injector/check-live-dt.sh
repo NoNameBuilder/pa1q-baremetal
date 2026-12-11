@@ -94,6 +94,19 @@ function cells(v, a,   s) {
 function zero(v) { return v ~ /^0[xX]0*$/ || v ~ /^0+$/ }
 function last(path,   a, n) { n = split(path, a, "/"); return a[n] }
 function parent_of(path,   s) { s = path; sub(/\/[^\/]*$/, "", s); return s == "" ? "/" : s }
+# The kernel encodes the reg of a node with the PARENT #address-cells /
+# #size-cells, walking up the ancestors when the parent defines none
+# (of_n_addr_cells/of_n_size_cells); the own cells of a node govern its
+# children, and absent everywhere the binding defaults are 2/1.
+function anc_prop(path, prop,   p, v) {
+    p = parent_of(path)
+    for (;;) {
+        v = P[p, prop]
+        if (v != "") return v
+        if (p == "/") return ""
+        p = parent_of(p)
+    }
+}
 function smallnum(v,   t, i, d, c, n) {
     t = v; n = 0
     if (t ~ /^0[xX]/) {
@@ -113,19 +126,29 @@ function smallnum(v,   t, i, d, c, n) {
     return n
 }
 BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
-        have_timebase = 0; first_timer = "" }
+        have_timebase = 0; first_timer = ""; first_gic = "";
+        rootpsci = 0; psci_f10 = ""; psci_f02 = ""; psci_fbare = "" }
 {
     v = $3
     for (i = 4; i <= NF; i++) v = v "|" $i
     P[$1, $2] = v
-    if ($2 == "compatible" && v ~ /"arm,gic-v3"/) gic[$1] = 1
-    # Mirror the handoff sources exactly: the /psci path, or a compatible
-    # from the fixed binding list at any depth. A prefix match would pass
-    # "arm,psci-9.9", which the exact handoff list ignores; a bare node
-    # named psci somewhere other than /psci is likewise not a source.
-    if ($1 == "/psci" ||
-        ($2 == "compatible" && (v ~ /"arm,psci-1\.0"/ || v ~ /"arm,psci-0\.2"/ ||
-                                v ~ /"arm,psci"/))) psci[$1] = 1
+    # of_find_compatible_node returns the first match in tree order; the
+    # handoff evaluates that one GIC node and ignores any later ones.
+    if ($2 == "compatible" && v ~ /"arm,gic-v3"/) {
+        gic[$1] = 1
+        if (first_gic == "") first_gic = $1
+    }
+    # Mirror the handoff sources exactly, in its search order: the /psci
+    # path, then the first node per fixed binding compatible. A prefix
+    # match would pass "arm,psci-9.9", which the exact handoff list
+    # ignores; a bare node named psci somewhere other than /psci is
+    # likewise not a source.
+    if ($1 == "/psci") rootpsci = 1
+    if ($2 == "compatible") {
+        if (v ~ /"arm,psci-1\.0"/ && psci_f10 == "") psci_f10 = $1
+        if (v ~ /"arm,psci-0\.2"/ && psci_f02 == "") psci_f02 = $1
+        if (v ~ /"arm,psci"/ && psci_fbare == "") psci_fbare = $1
+    }
     # of_find_node_by_name matches the name before any @unit suffix, so a
     # qcom,gh-watchdog@0 node counts even with no compatible.
     if ($2 == "<node>") {
@@ -133,40 +156,38 @@ BEGIN { fail = 0; n_gic = 0; n_psci = 0; have_wdt = 0; have_mem = 0;
         if (wname == "qcom,gh-watchdog") have_wdt = 1
     }
     if ($2 == "compatible" && v ~ /"qcom,gh-watchdog"/) have_wdt = 1
-    if ($2 == "device_type" && v == "\"memory\"") mem[$1] = 1
+    if ($2 == "device_type" && v ~ /^"memory"([, \t]|$)/) mem[$1] = 1
     if ($2 == "compatible" && v ~ /"arm,armv8-timer"/) {
         if (first_timer == "") first_timer = $1
     }
 }
 END {
     for (p in gic) {
+        if (p != first_gic) continue
         n_gic++
         reg = P[p, "reg"]
         if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
         n = cells(reg, c)
-        # Window width from the parent cell counts (a reg is encoded in the
-        # parent #address-cells/#size-cells), falling back to the node, then
-        # the root. A zero address or size window is not a GIC: cell count
-        # alone used to pass an all-zero reg. Only the first two windows
-        # are zero-checked: the handoff reads windows 0 and 1 only, so a
-        # zero third window changes nothing it consumes.
-        par = parent_of(p)
-        acv = P[par, "#address-cells"]; if (acv == "") acv = P[p, "#address-cells"]
-        if (acv == "") acv = P["/", "#address-cells"]
-        scv = P[par, "#size-cells"]; if (scv == "") scv = P[p, "#size-cells"]
-        if (scv == "") scv = P["/", "#size-cells"]
+        # Window width from the ancestor cell counts (see anc_prop). A
+        # zero address or size window is not a GIC: cell count alone used
+        # to pass an all-zero reg. Only the first two windows are
+        # zero-checked: the handoff reads windows 0 and 1 only, so a zero
+        # or ragged third window changes nothing it consumes.
+        acv = anc_prop(p, "#address-cells")
+        scv = anc_prop(p, "#size-cells")
         ac = sc = -1
         if (acv != "" && cells(acv, av) >= 1) ac = smallnum(av[1])
         if (scv != "" && cells(scv, sv) >= 1) sc = smallnum(sv[1])
         # Absent defaults to 2 (the binding encoding); an explicit
-        # #address-cells = <0> is not absent -- defaulting it to 2 let a
-        # 2/1-encoded reg pass a tree the handoff cannot decode at all.
-        # (#size-cells explicit 0 already fails below via size_zero.)
+        # #address-cells = <0> on any ancestor is not absent -- defaulting
+        # it to 2 let a 2/1-encoded reg pass a tree the handoff cannot
+        # decode at all. (#size-cells explicit 0 already fails below via
+        # size_zero.)
         if (acv == "" && ac < 1) ac = 2
         if (sc < 0) sc = 1
         width = ac + sc
         badwin = 0
-        if (ac < 1 || n < 2 * width || n % width != 0) {
+        if (ac < 1 || n < 2 * width) {
             badwin = 1
         } else {
             for (w = 1; w + width - 1 <= n && w <= 2 * width; w += width) {
@@ -202,7 +223,9 @@ END {
             print "live-dt: note: " p " has no redistributor-stride; the generated value is kept"
         } else {
             n = cells(stride, s)
-            if (n == 2 && zero(s[1]) && !zero(s[2])) {
+            # The handoff reads at least the first two cells (length >= 8)
+            # as the 64-bit stride and ignores any later cells.
+            if (n >= 2 && zero(s[1]) && !zero(s[2])) {
                 print "live-dt: pass: " p " redistributor-stride " stride " (two cells)"
             } else if (n == 1 && !zero(s[1])) {
                 print "live-dt: pass: " p " redistributor-stride " stride
@@ -212,20 +235,33 @@ END {
             }
         }
     }
-    if (n_gic == 0) { print "live-dt: FAIL: no arm,gic-v3 node"; fail = 1 }
+    # No GIC node: the handoff keeps the generated GIC (gic_present
+    # unset), so this is a note, not a refusal. A present-but-unusable
+    # node still refuses above, exactly as the handoff refuses the jump.
+    if (n_gic == 0) { print "live-dt: note: no arm,gic-v3 node; the generated GIC is kept" }
 
     # Mirror the handoff: any method of at least 2 visible characters is
     # usable (an "hvc" prefix selects HVC, anything else is read as SMC),
-    # so the exact binding spellings are not the acceptance test.
-    for (p in psci) {
+    # so the exact binding spellings are not the acceptance test. Sources
+    # are tried in handoff order (/psci, then the first node per
+    # compatible string), and a source with no usable method falls
+    # through to the next; with none usable the generated conduit is
+    # kept, so this is a note, not a refusal.
+    ncand = 0
+    if (rootpsci) cand[++ncand] = "/psci"
+    if (psci_f10 != "") cand[++ncand] = psci_f10
+    if (psci_f02 != "") cand[++ncand] = psci_f02
+    if (psci_fbare != "") cand[++ncand] = psci_fbare
+    for (ci = 1; ci <= ncand && !n_psci; ci++) {
+        p = cand[ci]
         m = P[p, "method"]
         if (length(m) >= 4 && substr(m, 1, 1) == "\"" &&
             substr(m, length(m), 1) == "\"") {
-            n_psci++
+            n_psci = 1
             print "live-dt: pass: " p " method " m
         }
     }
-    if (n_psci == 0) { print "live-dt: FAIL: no usable PSCI method"; fail = 1 }
+    if (!n_psci) { print "live-dt: note: no usable PSCI method; the generated conduit is kept" }
 
     if (have_wdt) {
         print "live-dt: pass: qcom,gh-watchdog present"
@@ -236,18 +272,17 @@ END {
     for (p in mem) {
         have_mem++
         reg = P[p, "reg"]
-        if (reg == "") { print "live-dt: FAIL: " p " has no reg"; fail = 1; continue }
+        # A memory node with no reg contributes no range; the handoff
+        # moves on and the iomem fallback carries memory.
+        if (reg == "") { print "live-dt: note: " p " has no reg; the iomem fallback carries memory"; continue }
         n = cells(reg, c)
         # The handoff skips size-0 windows entirely (dram_bounds), so a reg
         # whose every window has size 0 yields no range at all -- the
         # placeholder case, whatever the addresses say. Decode window
-        # sizes in the parent cell counts (node, then root; absent
-        # defaults 2/1 like the GIC path) instead of only all-zero cells.
-        par = parent_of(p)
-        macv = P[par, "#address-cells"]; if (macv == "") macv = P[p, "#address-cells"]
-        if (macv == "") macv = P["/", "#address-cells"]
-        mscv = P[par, "#size-cells"]; if (mscv == "") mscv = P[p, "#size-cells"]
-        if (mscv == "") mscv = P["/", "#size-cells"]
+        # sizes in the ancestor cell counts (absent defaults 2/1 like the
+        # GIC path) instead of only all-zero cells.
+        macv = anc_prop(p, "#address-cells")
+        mscv = anc_prop(p, "#size-cells")
         mac = msc = -1
         if (macv != "" && cells(macv, av) >= 1) mac = smallnum(av[1])
         if (mscv != "" && cells(mscv, sv) >= 1) msc = smallnum(sv[1])
@@ -269,13 +304,15 @@ END {
             print "live-dt: pass: " p " reg " reg
         }
     }
-    if (have_mem == 0) { print "live-dt: FAIL: no memory node"; fail = 1 }
+    # No memory node at all: the handoff falls back to iomem ranges.
+    if (have_mem == 0) { print "live-dt: note: no memory node; the iomem fallback carries memory" }
 
-    # dtc decompiles an empty model to the byte form [00], which is
-    # neither "" nor "\"\"" as text: reject it too, like model[0] != 0.
-    if (P["/", "model"] != "" && P["/", "model"] != "\"\"" &&
-        P["/", "model"] != "[00]") {
-        print "live-dt: pass: root model " P["/", "model"]
+    # dtc decompiles a stringless model to the byte form ([00] for "",
+    # [01] for a stray byte). of_property_read_string fails on both, so
+    # neither counts as the root model the handoff reads.
+    mv = P["/", "model"]
+    if (mv ~ /^".+"$/) {
+        print "live-dt: pass: root model " mv
     } else {
         print "live-dt: FAIL: root has no model"
         fail = 1
@@ -315,9 +352,10 @@ END {
         }
     }
     if (!have_timebase) {
-        if (zero_tb != "") print "live-dt: FAIL: " zero_tb
-        else print "live-dt: FAIL: no timebase source"
-        fail = 1
+        if (zero_tb != "") { print "live-dt: FAIL: " zero_tb; fail = 1 }
+        # No tree source at all: the handoff reads CNTFRQ_EL0 first, which
+        # an offline dtb cannot show, so absence is a note, not a refusal.
+        else print "live-dt: note: no timebase source; CNTFRQ_EL0 carries it"
     } else if (zero_tb != "") {
         print "live-dt: note: " zero_tb "; another source carries it"
     }
