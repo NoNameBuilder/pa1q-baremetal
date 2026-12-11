@@ -1098,6 +1098,19 @@ grep -qxF "load: boot cpu 0 for MPIDR 0x9999" "$out/probe.out" || {
     cat "$out/probe.out" >&2
     exit 1
 }
+# Round-4 loader pins: a tab-prefixed base refuses like a space one;
+# BOOT_MPIDR=0 is a real cpu-0 selection, not the octal trap.
+expect_load "bad window base [tab]" 2 "$BADWIN" "$(printf '\t0x60000000')" 0x4000000
+_mpidr_set=1; _mpidr_val="0"
+expect_load "BOOT_MPIDR 0 selects cpu 0" 0 "" 0x60000000 0x4000000
+grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out" || {
+    echo "qemu-load: FAIL: BOOT_MPIDR=0 did not name cpu 0 for MPIDR 0" >&2
+    cat "$out/probe.out" >&2
+    exit 1
+}
+# A default-geometry video base outside the window loads clean.
+_video_set=1; _video_val="0x50000000"
+expect_load "PA1Q_VIDEO outside the window accepted" 0 "" 0x60000000 0x4000000
 
 # Ordering failures: a rejected layout writes nothing, a bad Mach-O is
 # refused by the layout check, and an unwritable output directory fails
@@ -1134,6 +1147,14 @@ if [ "$_rc" != 1 ] || ! grep -qxF "$probe_dir/nope: No such file or directory" "
     exit 1
 fi
 echo "qemu-load: pass: a missing kernel fails by name"
+# Exactly that one line: a combined NULL guard weakened to && falls
+# through and adds boot-cpu/layout chatter after the perror.
+if [ "$(wc -l <"$out/probe.err" | tr -d ' ')" != 1 ]; then
+    echo "qemu-load: FAIL: a missing kernel left more than the single perror line" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a missing kernel leaves exactly the perror line"
 # argc is refused with the usage line, never a dereference of argv[5].
 for argc_probe in "" "a b c d" "a b c d e f g"; do
     _rc=0
@@ -1173,6 +1194,145 @@ if grep -q '^TREE_PA=' "$out/layout.env" || grep -q '^DEVICE_TREE=' "$out/layout
     exit 1
 fi
 echo "qemu-load: pass: layout.env vector/image arithmetic is exact, dead fields gone"
+
+# Round-4 happy-run values, exact: every layout.env field, the full
+# window size on disk, both summary lines, the default cmdline in
+# the boot_args, and an all-zero video block with no framebuffer.
+for _want in \
+    "WINDOW_BASE=0x60000000" "WINDOW_SIZE=0x4000000" "USED=0x1360000" \
+    "NEED=0x1400000" "PHYS_BASE=0x60004000" "ARGS_PA=0x6135c000" \
+    "ENTRY_PA=0x6044d488" "LINK_BASE=0xfffffff007004000" \
+    "PHYS_END=0x6135c000" "LINK_END=0xfffffff00835c000" \
+    "VECTOR_SYMBOL=0xfffffff007449000" "VECTOR_END=0xfffffff00744a000"
+do
+    grep -qxF -- "$_want" "$out/layout.env" || {
+        echo "qemu-load: FAIL: layout.env lacks the exact line $_want" >&2
+        cat "$out/layout.env" >&2
+        exit 1
+    }
+done
+echo "qemu-load: pass: layout.env happy-run values are exact"
+[ "$(wc -c <"$out/window.bin" | tr -d ' ')" = 67108864 ] || {
+    echo "qemu-load: FAIL: window.bin is not the full 0x4000000 window" >&2
+    exit 1
+}
+echo "qemu-load: pass: window.bin carries the full window size"
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+unset PA1Q_VIDEO BOOT_MPIDR
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || {
+    echo "qemu-load: FAIL: the summary probe run was refused" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+}
+grep -qxF "load: window 60000000+4000000, kernel phys 60004000, args 6135c000, tree 6135d000, used 1360000, need 1400000" "$out/probe.out" || {
+    echo "qemu-load: FAIL: the load summary window line is wrong" >&2
+    cat "$out/probe.out" >&2
+    exit 1
+}
+grep -qxF "load: entry 6044d488, device tree fffffff00835d000" "$out/probe.out" || {
+    echo "qemu-load: FAIL: the load summary entry line is wrong" >&2
+    cat "$out/probe.out" >&2
+    exit 1
+}
+echo "qemu-load: pass: load summary lines are exact"
+grep -a -qF -- "-v serial=0 debug=0x14e" "$probe_dir/window.bin" || {
+    echo "qemu-load: FAIL: the default cmdline is not in the boot_args" >&2
+    exit 1
+}
+echo "qemu-load: pass: the default cmdline reaches the boot_args"
+[ "$(od -An -v -tu8 -j $((0x135c028)) -N 48 "$probe_dir/window.bin" | awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}')" = 0 ] || {
+    echo "qemu-load: FAIL: the no-framebuffer video block is not all zero" >&2
+    exit 1
+}
+echo "qemu-load: pass: the no-framebuffer video block is all zero"
+# A 7-argument load embeds the caller's cmdline, not the default.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    "MYCMDLINE42" >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: a 7-argument load was refused" >&2
+    exit 1
+}
+grep -a -qF "MYCMDLINE42" "$probe_dir/window.bin" || {
+    echo "qemu-load: FAIL: a 7-argument load ignored the caller cmdline" >&2
+    exit 1
+}
+echo "qemu-load: pass: a 7-argument load embeds the caller cmdline"
+# With a framebuffer the boot_args video block carries its base.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+PA1Q_VIDEO=0x50000000 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" \
+    0x60000000 0x4000000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: a PA1Q_VIDEO load was refused" >&2
+    exit 1
+}
+[ "$(od -An -v -tu8 -j $((0x135c028)) -N 8 "$probe_dir/window.bin" | tr -d ' ')" = 1342177280 ] || {
+    echo "qemu-load: FAIL: the boot_args video base is not the framebuffer" >&2
+    exit 1
+}
+echo "qemu-load: pass: the boot_args video base carries the framebuffer"
+# An output path filling the 4096 buffer exactly refuses by name.
+longdir=$(printf 'a%.0s' $(seq 1 4085))
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$longdir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 2 ] || ! grep -qxF "load: output path too long" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a buffer-filling output path gave rc=$_rc, not the too-long refusal" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a buffer-filling output path is refused by name"
+# One char shorter fits the 4096 buffer: the refusal is the fopen
+# perror (rc1), not the too-long rc2.
+longdir=$(printf 'a%.0s' $(seq 1 4084))
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$longdir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || grep -qxF "load: output path too long" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a 4095-char output path gave rc=$_rc, want the fopen rc1" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a one-char-shorter output path takes the fopen refusal"
+# need == window and used+BLOCK == window both fit (inclusive):
+# grow __LINKEDIT by 0xa0000 in a copied kernel so NEED lands
+# exactly on a 0x1600000 window.
+cp "$kernel" "$probe_dir/biglinkedit.macho"
+python3 - "$probe_dir/biglinkedit.macho" <<'PY'
+import struct, sys
+path = sys.argv[1]
+data = bytearray(open(path, 'rb').read())
+ncmds = struct.unpack_from('<I', data, 16)[0]
+off = 32
+done = False
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack_from('<2I', data, off)
+    if cmd == 0x19 and data[off+8:off+24].rstrip(b'\0') == b'__LINKEDIT':
+        vm = struct.unpack_from('<Q', data, off + 32)[0]
+        assert vm == 0x694000, hex(vm)
+        struct.pack_into('<Q', data, off + 32, 0x734000)
+        done = True
+    off += cmdsize
+assert done, 'no __LINKEDIT segment'
+open(path, 'wb').write(bytes(data))
+PY
+rm -rf "$probe_dir/bigout"
+mkdir -p "$probe_dir/bigout"
+"$out/load" "$probe_dir/biglinkedit.macho" "$out/virt.adt" "$probe_dir/bigout" \
+    0x60000000 0x1600000 >/dev/null 2>"$out/probe.err" || {
+    echo "qemu-load: FAIL: need==window was refused" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+}
+grep -qxF "USED=0x1400000" "$probe_dir/bigout/layout.env" &&
+grep -qxF "NEED=0x1600000" "$probe_dir/bigout/layout.env" || {
+    echo "qemu-load: FAIL: the grown kernel USED/NEED are wrong" >&2
+    cat "$probe_dir/bigout/layout.env" >&2
+    exit 1
+}
+echo "qemu-load: pass: need and used+BLOCK exactly filling the window are accepted"
 
 # The entry fixture branches to the physical entry the layout produced, with
 # x0 = the physical boot_args pointer, exactly like the injector's stub.
