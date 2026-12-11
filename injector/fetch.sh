@@ -287,4 +287,4 @@ xxd -r -p "$hexdata" >"$out" || {
     rm -f "$out"
     exit 1
 }
-echo "fetch: $total bytes from $address -> $out"
+printf 'fetch: %s bytes from %s -> %s\n' "$total" "$address" "$out"

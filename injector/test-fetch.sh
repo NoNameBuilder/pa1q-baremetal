@@ -35,6 +35,7 @@ if [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c id" ]; then
     exit 0
 fi
 [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c 'sh -s'" ] || exit 2
+[ "${FAKE_MAINERR:-0}" = 1 ] && echo "adb host warn" >&2
 ring=$FAKE_RING
 loaded=$FAKE_RING.loaded
 tryfile=$FAKE_RING.try
@@ -85,6 +86,7 @@ while IFS= read -r line; do
                 wrongaddr:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 wrongaddr:1) printf '[    0.000000] pa1q: peek a1509999+4\n[    0.000001] pa1q: 0: 00112233\n' >>"$ring" ;;
                 count4:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                extra0:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n[    0.000001] pa1q: peek a1500004+0\n' >>"$ring" ;;
                 shortcounts:0) printf '[    0.000000] pa1q: peek a1500000+2\n[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
                 shortcounts:1) printf '[    0.000000] pa1q: peek a1500004+2\n[    0.000001] pa1q: 0: ccdd\n' >>"$ring" ;;
                 esac
@@ -1353,6 +1355,61 @@ rm -f "$sigfake3"
     { echo "fetch: FAIL: SIGQUIT gave rc=$_rc (want rc1 climb refusal)" >&2; exit 1; }
 no_tmp_leftovers "the SIGQUIT read"
 echo "fetch: pass: SIGQUIT falls through to the climb refusal"
+
+# Round-8: the shebang is /bin/sh: a BASH_ENV startup file never runs.
+printf 'echo bash-env-loaded >&2\n' >"$work/bashenv"
+_rc=0
+_out=$(BASH_ENV=$work/bashenv "$fetch" --plan 0xa1500000 4096 2>"$work/bashenv.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ ! -s "$work/bashenv.err" ] &&
+  printf '%s' "$_out" | grep -qF "peek_bytes=4096" &&
+  [ "$(printf '%s\n' "$_out" | wc -l | tr -d ' ')" = 4 ]; } ||
+    { echo "fetch: FAIL: the BASH_ENV plan gave rc=$_rc err='$(cat "$work/bashenv.err")' (want rc0, silent, 4 lines)" >&2; exit 1; }
+no_tmp_leftovers "the BASH_ENV plan"
+echo "fetch: pass: BASH_ENV never runs under the /bin/sh shebang"
+
+# Round-8: the adb path is quoted: a spaced ADB still reads.
+mkdir -p "$work/with space"
+cp "$fake" "$work/with space/adb"
+chmod +x "$work/with space/adb"
+_rc=0
+_out=$(ADB="$work/with space/adb" "$fetch" 0xa1500000 4 "$work/spaceadb.bin" 2>"$work/spaceadb.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/spaceadb.bin" ] &&
+  [ ! -s "$work/spaceadb.err" ] &&
+  [ "$(od -An -tx1 "$work/spaceadb.bin" | tr -d ' \n')" = 00010203 ]; } ||
+    { echo "fetch: FAIL: a spaced ADB gave rc=$_rc out='$_out' err='$(cat "$work/spaceadb.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the spaced-adb read"
+echo "fetch: pass: a spaced ADB path still reads"
+
+# Round-8: host-side adb stderr reaches the operator (the main read's
+# stderr is not silenced).
+_rc=0
+_out=$(FAKE_MAINERR=1 ADB=$fake "$fetch" 0xa1500000 4 "$work/warn.bin" 2>"$work/warn.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/warn.bin" ] &&
+  [ "$(cat "$work/warn.err")" = "adb host warn" ] &&
+  [ "$(od -An -tx1 "$work/warn.bin" | tr -d ' \n')" = 00010203 ]; } ||
+    { echo "fetch: FAIL: the host-warn read gave rc=$_rc err='$(cat "$work/warn.err")' (want rc0, warn shown)" >&2; exit 1; }
+no_tmp_leftovers "the host-warn read"
+echo "fetch: pass: host-side adb stderr reaches the operator"
+
+# Round-8: the heads walk advances by the counted bytes, not the chunk
+# size: a trailing zero-count header at the exact end still reads.
+_rc=0
+_out=$(FAKE_STREAM=extra0 ADB=$fake "$fetch" 0xa1500000 4 "$work/extra0.bin" 2>"$work/extra0.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/extra0.bin" ] &&
+  [ "$(od -An -tx1 "$work/extra0.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the extra0 read gave rc=$_rc err='$(cat "$work/extra0.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the extra0 read"
+echo "fetch: pass: a trailing zero-count header at the exact end reads"
+
+# Round-8: the success line is literal (printf, not echo): a backslash
+# in the output path prints as-is, never as an escape.
+_rc=0
+_out=$(ADB=$fake "$fetch" 0xa1500000 4 "$work/back\\t.bin" 2>"$work/back.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/back\\t.bin" ] &&
+  [ "$(od -An -tx1 "$work/back\\t.bin" 2>/dev/null | tr -d ' \n')" = 00010203 ]; } ||
+    { echo "fetch: FAIL: the backslash-out read gave rc=$_rc out='$_out' (want the literal path)" >&2; exit 1; }
+no_tmp_leftovers "the backslash-out read"
+echo "fetch: pass: the success line prints the output path literally"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
