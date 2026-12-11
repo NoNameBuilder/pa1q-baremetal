@@ -2820,6 +2820,25 @@ PA1Q_KERNEL="$out" STUB_BIN="$out/stub0.bin" \
     expect_boot_refusal "directory kernel refused as missing" 1 "qemu-boot: missing kernel $out"
 STUB_BIN="$out/no-stub.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "missing stub refused" 1 "qemu-boot: missing $out/no-stub.bin (run injector/build.sh)"
+# A directory named as the stub is missing, not present: the -f test,
+# not -e, refuses it by name before wc ever sees it.
+mkdir -p "$out/stubdir"
+STUB_BIN="$out/stubdir" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "directory stub refused as missing" 1 "qemu-boot: missing $out/stubdir (run injector/build.sh)"
+# prepare.py diagnostics stay on boot.sh's stderr: prepare.log takes
+# stdout only, so a truncated kernel names itself on stderr and the
+# log stays empty (a 2>&1 on the prepare line inverts both channels).
+rm -rf "$out/bootprobe"
+_rc=0
+KEEP=1 STUB_BIN="$out/stub4096.bin" PA1Q_KERNEL="$out/fake.macho" \
+    OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" != 1 ] || [ -s "$out/bootprobe/boot/prepare.log" ] || \
+   ! grep -qxF "$out/bootprobe/boot/kernel.macho: truncated or malformed Mach-O (unpack_from requires a buffer of at least 28 bytes for unpacking 28 bytes at offset 0 (actual buffer size is 12))" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: a truncated kernel gave rc=$_rc or prepare diagnostics moved channel" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: prepare diagnostics stay on boot.sh stderr, prepare.log is stdout only"
 # python3 is the loop's bare-name entry: a PATH holding only dirname (the
 # one external command boot.sh runs before the loop) refuses it by name.
 # Inline rather than expect_boot_refusal: a PATH prefix on a function
@@ -2945,7 +2964,26 @@ for i, a in enumerate(argv):
         mon = argv[i + 1][5:].split(',')[0]
 if os.environ.get('FAKE_QEMU_DELAY_BIND'):
     import time
+    if os.environ.get('FAKE_QEMU_PIDFILE'):
+        open(os.environ['FAKE_QEMU_PIDFILE'], 'w').write(str(os.getpid()))
     time.sleep(float(os.environ['FAKE_QEMU_DELAY_BIND']))
+if os.environ.get('FAKE_QEMU_TRAP_TERM'):
+    # Bind then close the monitor socket like the stall fake, but trap
+    # SIGTERM and record the signal number: a kill -9 EXIT trap leaves
+    # no markfile, the plain kill writes 15.
+    import signal, time
+    _tmark = os.environ['FAKE_QEMU_TRAP_TERM']
+    def _on_term(signum, frame):
+        open(_tmark, 'w').write(str(signum))
+        os._exit(0)
+    signal.signal(signal.SIGTERM, _on_term)
+    _t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    _t.bind(mon)
+    _t.close()
+    if os.environ.get('FAKE_QEMU_PIDFILE'):
+        open(os.environ['FAKE_QEMU_PIDFILE'], 'w').write(str(os.getpid()))
+    time.sleep(60)
+    sys.exit(0)
 if os.environ.get('FAKE_QEMU_STALL'):
     # Bind then close the monitor socket and sleep holding nothing: the
     # client's connect is refused at once, so boot.sh exits while this
@@ -2961,7 +2999,23 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(mon)
 srv.listen(1)
 conn, _ = srv.accept()
-conn.sendall(b'(qemu) ')
+_prebuf = b''
+if os.environ.get('FAKE_QEMU_SPLIT_PROMPT'):
+    # Send the greeting in two pieces. The client pipelines its first
+    # command before reading any prompt, so read exactly that one line
+    # (byte at a time, leaving anything later buffered), then probe:
+    # a client acting on the first chunk (while not data) sends its
+    # second command into the pause; a client waiting for the whole
+    # prompt sends nothing more.
+    import select, time
+    conn.sendall(b'(qe')
+    while b'\n' not in _prebuf:
+        _prebuf += conn.recv(1)
+    _r, _, _ = select.select([conn], [], [], 1.0)
+    open(os.environ['FAKE_QEMU_SPLIT_PROMPT'], 'w').write('EARLY-CMD' if _r else 'NO-EARLY')
+    conn.sendall(b'mu) ')
+else:
+    conn.sendall(b'(qemu) ')
 if os.environ.get('FAKE_QEMU_CLOSE'):
     conn.close()
     sys.exit(0)
@@ -2973,7 +3027,7 @@ LOG = [
     '[    0.500000]: bsd_autoconf: calling kminit',
 ]
 commands = []
-buf = b''
+buf = _prebuf
 while True:
     # Line-buffered: the client can run ahead of us and coalesce several
     # commands into one recv; treating that blob as one line would match
@@ -3495,6 +3549,16 @@ FAKEEOF
         exit 1
     fi
     expect_stall_dead "the EXIT trap after a failed monitor pass"
+    # The refused connect surfaces by name at once: only
+    # FileNotFoundError is retried, so a bound-then-closed socket
+    # raises ConnectionRefusedError straight through (an except OSError
+    # would retry it away and exhaust the loop instead).
+    grep -qxF "ConnectionRefusedError: [Errno 111] Connection refused" "$out/stall.err" || {
+        echo "qemu-load: FAIL: a refused monitor connect did not surface ConnectionRefusedError" >&2
+        cat "$out/stall.err" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: a refused monitor connect surfaces ConnectionRefusedError at once"
     for _sig in "INT 130" "TERM 143"; do
         _signame=${_sig% *}; _want_rc=${_sig#* }
         rm -rf "$out/fakeboot" "$out/stall.pid"
@@ -3536,6 +3600,111 @@ FAKEEOF
     fi
     rm -rf "$here/out/boot"
     echo "qemu-load: pass: an empty OUT is the default OUT"
+    # Round-7 pins. A deep fresh OUT is created (mkdir -p, not mkdir):
+    # a plain mkdir refuses the missing parents.
+    rm -rf "$out/deep"
+    _rc=0
+    BOOT_SECONDS=0 OUT="$out/deep/a/b/c" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/deepboot.out" 2>"$out/deepboot.err" || _rc=$?
+    if [ "$_rc" != 0 ] || ! grep -qF "pass: text console painted" "$out/deepboot.out" \
+            || [ ! -f "$out/deep/a/b/c/boot/prepare.log" ]; then
+        echo "qemu-load: FAIL: a deep fresh OUT gave rc=$_rc" >&2
+        cat "$out/deepboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a deep fresh OUT is created"
+    # A spaced NVRAM_SIZE reaches virt-dt as one argument: quoted, it
+    # is refused as a bad value; unquoted, the split turns it into a
+    # usage error instead.
+    rm -rf "$out/fakeboot"
+    _rc=0
+    NVRAM_SIZE="0 4096" BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/nvramboot.out" 2>"$out/nvramboot.err" || _rc=$?
+    if [ "$_rc" != 2 ] || ! grep -qxF "virt-dt: bad --nvram-size" "$out/nvramboot.err"; then
+        echo "qemu-load: FAIL: a spaced NVRAM_SIZE gave rc=$_rc without the virt-dt refusal" >&2
+        cat "$out/nvramboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a spaced NVRAM_SIZE reaches virt-dt as one argument"
+    # The EXIT trap kill stays silent on a happy boot: QEMU already
+    # exited, so without its 2>/dev/null the shell reports the kill.
+    rm -rf "$out/fakeboot"
+    _rc=0
+    BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/trapboot.out" 2>"$out/trapboot.err" || _rc=$?
+    if [ "$_rc" != 0 ] || grep -qF "kill:" "$out/trapboot.err"; then
+        echo "qemu-load: FAIL: a happy boot gave rc=$_rc or the EXIT trap kill leaked to stderr" >&2
+        cat "$out/trapboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: the EXIT trap kill stays silent on a happy boot"
+    # The EXIT trap sends SIGTERM, not SIGKILL: a trapping fake records
+    # the signal it died on (15, and a markfile at all).
+    rm -rf "$out/fakeboot" "$out/trap.pid" "$out/trap.mark"
+    _rc=0
+    FAKE_QEMU_TRAP_TERM="$out/trap.mark" FAKE_QEMU_PIDFILE="$out/trap.pid" \
+        BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/trapboot.out" 2>"$out/trapboot.err" || _rc=$?
+    _i=0
+    while [ ! -f "$out/trap.mark" ] && [ "$_i" -lt 20 ]; do _i=$((_i + 1)); sleep 0.1; done
+    if [ "$_rc" != 1 ] || [ "$(cat "$out/trap.mark" 2>/dev/null)" != "15" ]; then
+        echo "qemu-load: FAIL: the EXIT trap gave rc=$_rc mark='$(cat "$out/trap.mark" 2>/dev/null)' (want rc1, mark 15)" >&2
+        cat "$out/trapboot.err" >&2
+        exit 1
+    fi
+    if [ -f "$out/trap.pid" ]; then
+        _fake_pid=$(cat "$out/trap.pid")
+        _i=0
+        while kill -0 "$_fake_pid" 2>/dev/null; do
+            _i=$((_i + 1))
+            if [ "$_i" -gt 20 ]; then
+                kill -9 "$_fake_pid" 2>/dev/null || true
+                echo "qemu-load: FAIL: the trapped fake QEMU outlived boot.sh" >&2
+                exit 1
+            fi
+            sleep 0.1
+        done
+    fi
+    echo "qemu-load: pass: the EXIT trap sends SIGTERM to a live QEMU"
+    # A monitor that never binds exhausts the retry loop and names the
+    # missing socket itself (a bare raise in the for-else would die as
+    # RuntimeError instead; dropping the else runs into the dead socket).
+    rm -rf "$out/fakeboot" "$out/delay.pid"
+    _rc=0
+    FAKE_QEMU_DELAY_BIND=15 FAKE_QEMU_PIDFILE="$out/delay.pid" \
+        BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/delayboot.out" 2>"$out/delayboot.err" || _rc=$?
+    if [ "$_rc" != 1 ] || ! grep -qxF "FileNotFoundError: $out/fakeboot/boot/mon" "$out/delayboot.err"; then
+        echo "qemu-load: FAIL: an exhausted monitor retry gave rc=$_rc without the FileNotFoundError" >&2
+        cat "$out/delayboot.err" >&2
+        exit 1
+    fi
+    if [ -f "$out/delay.pid" ]; then
+        _fake_pid=$(cat "$out/delay.pid")
+        _i=0
+        while kill -0 "$_fake_pid" 2>/dev/null; do
+            _i=$((_i + 1))
+            if [ "$_i" -gt 20 ]; then
+                kill -9 "$_fake_pid" 2>/dev/null || true
+                echo "qemu-load: FAIL: the delay-bind fake QEMU outlived boot.sh" >&2
+                exit 1
+            fi
+            sleep 0.1
+        done
+    fi
+    echo "qemu-load: pass: an exhausted monitor retry names the missing socket"
+    # The monitor client waits for the whole (qemu) prompt: a greeting
+    # split across two chunks must not trigger an early command.
+    rm -rf "$out/fakeboot" "$out/split.mark"
+    _rc=0
+    FAKE_QEMU_SPLIT_PROMPT="$out/split.mark" BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/splitboot.out" 2>"$out/splitboot.err" || _rc=$?
+    if [ "$_rc" != 0 ] || [ "$(cat "$out/split.mark" 2>/dev/null)" != "NO-EARLY" ]; then
+        echo "qemu-load: FAIL: a split monitor prompt gave rc=$_rc mark='$(cat "$out/split.mark" 2>/dev/null)'" >&2
+        cat "$out/splitboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: the monitor client waits for the whole prompt"
     unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO FAKE_QEMU_CLOSE
     # load's diagnostics keep their channel: stdout goes to load.log,
     # stderr stays on boot.sh's stderr (an in-window VIDEO_PA makes

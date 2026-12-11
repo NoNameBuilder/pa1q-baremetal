@@ -213,7 +213,7 @@ for _ in range(100):
     except FileNotFoundError:
         time.sleep(0.1)
 else:
-    raise
+    raise FileNotFoundError(os.path.join(work, 'mon'))
 sock.settimeout(30)
 
 def command(line):
