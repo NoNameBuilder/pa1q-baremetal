@@ -85,7 +85,8 @@ rm -f "$here/stub.dump"
 # Same-file copy would fail outright; the tree's own Module.symvers is
 # already where modpost reads it. An empty SYMVERS is never valid (modpost
 # then fails on every symbol as undefined, without naming this file).
-[ -s "$SYMVERS" ] || { echo "build.sh: SYMVERS $SYMVERS is missing or empty" >&2; exit 1; }
+[ -f "$SYMVERS" ] && [ -s "$SYMVERS" ] ||
+    { echo "build.sh: SYMVERS $SYMVERS is missing or empty" >&2; exit 1; }
 if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
     cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
 fi

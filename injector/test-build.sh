@@ -22,6 +22,9 @@ cat > "$fakes/cc" <<'EOF'
 #!/bin/sh
 printf 'cc %s\n' "$*" >> "$FAKE_LOG"
 if [ "${FAKE_CC_FAIL:-0}" = 1 ]; then exit 3; fi
+if [ "${FAKE_CC_FAIL_LOADER:-0}" = 1 ]; then
+    case "$*" in *load.c|*go.c) exit 3 ;; esac
+fi
 out=
 prev=
 for a in "$@"; do
@@ -67,6 +70,7 @@ EOF
 cat > "$fakes/strip" <<'EOF'
 #!/bin/sh
 printf 'strip %s\n' "$*" >> "$FAKE_LOG"
+if [ "${FAKE_STRIP_FAIL:-0}" = 1 ]; then exit 3; fi
 out=
 prev=
 for a in "$@"; do
@@ -92,6 +96,10 @@ good)
     ;;
 empty)
     : > "$dir/pa1q_el1.ko"
+    : > "$dir/pa1q_handoff.ko"
+    ;;
+empty2)
+    printf 'el1-ko-bytes\n' > "$dir/pa1q_el1.ko"
     : > "$dir/pa1q_handoff.ko"
     ;;
 none) ;;
@@ -129,6 +137,8 @@ reset_case() {
     FAKE_STUB=good
     FAKE_MAKE_KO=good
     FAKE_CC_FAIL=0
+    FAKE_CC_FAIL_LOADER=0
+    FAKE_STRIP_FAIL=0
     FAKE_MAKE_FAIL=0
 }
 
@@ -138,6 +148,8 @@ run_build() {
         KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
         FAKE_STUB="$FAKE_STUB" FAKE_MAKE_KO="$FAKE_MAKE_KO" \
         FAKE_CC_FAIL="$FAKE_CC_FAIL" FAKE_MAKE_FAIL="$FAKE_MAKE_FAIL" \
+        FAKE_CC_FAIL_LOADER="$FAKE_CC_FAIL_LOADER" \
+        FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" \
         "$inj/build.sh" >"$outlog" 2>"$errlog"
 }
 
@@ -194,6 +206,12 @@ expect_log "HOSTCC=gcc" "make hostcc"
 expect_log "HOSTCXX=g++" "make hostcxx"
 expect_log "-d -o $inj/pa1q_el1.ko $inj/pa1q_el1.full.ko" "strip el1"
 expect_log "-d -o $inj/pa1q_handoff.ko $inj/pa1q_handoff.full.ko" "strip handoff"
+expect_log "-o $inj/stub.o $inj/../stub/entry.S" "stub compile output"
+expect_log "-C $kdir M=$inj ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules" "make argv"
+expect_log "-Os -Wall -Wextra -Werror -s -o $inj/pa1qload $inj/load.c" "loader load"
+expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/pa1qload-static $inj/load.c" "loader load static"
+expect_log "-Os -Wall -Wextra -Werror -s -o $inj/pa1qgo $inj/go.c" "loader go"
+expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/pa1qgo-static $inj/go.c" "loader go static"
 [ "$(grep -c -- '-static' "$log")" = 2 ] ||
     bad "static loader count is not exactly 2"
 cmp -s "$sym" "$kdir/Module.symvers" ||
@@ -359,6 +377,117 @@ expect_absent "$inj/pa1qload-static" "stale pa1qload-static"
 expect_absent "$inj/ko_img.h" "stale ko header"
 expect_absent "$inj/stub_img.h" "stale stub header"
 note "a failed rebuild removes the previous outputs"
+
+# B8 round-2 pins: every tool-loop entry, the full up-front rm list,
+# the second module in the strip loop, and strip/loader failures.
+farm=$work/farm
+make_farm() { # <excluded tool or empty>
+    rm -rf "$farm"
+    mkdir -p "$farm"
+    for t in dirname rm cp touch grep wc od gcc g++; do
+        [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
+    done
+}
+
+for spec in "LD nope-ld" "OBJCOPY nope-objcopy" "XXD nope-xxd" "STRIP nope-strip"; do
+    reset_case
+    make_farm ""
+    set -- $spec
+    rc=0
+    env PATH="$farm:$fakes" CC="$fakes/cc" LD="$fakes/ld.lld" \
+        OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+        "$1=$work/nope-$2" \
+        KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+        FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+        FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 \
+        "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+    expect_rc 1 "missing $2"
+    expect_err "build.sh: missing $work/nope-$2" "missing $2"
+    expect_absent "$inj/stub.o" "missing $2 stub object"
+done
+note "missing ld/objcopy/xxd/strip refuse by name"
+
+for tool in gcc g++ od; do
+    reset_case
+    make_farm "$tool"
+    CASE_PATH="$farm:$fakes"
+    rc=0; run_build || rc=$?
+    expect_rc 1 "missing $tool"
+    expect_err "build.sh: missing $tool" "missing $tool"
+    expect_absent "$inj/stub.o" "missing $tool stub object"
+done
+note "missing gcc/g++/od refuse by name"
+
+reset_case
+make_farm ""
+CASE_PATH="$farm"
+rc=0; run_build || rc=$?
+expect_rc 1 "missing make"
+expect_err "build.sh: missing make" "missing make"
+expect_absent "$inj/stub.o" "missing make stub object"
+note "missing make refuses by name"
+
+# The up-front rm list, whole: every planted stale output is gone even
+# when the very first compile fails.
+reset_case
+for f in stub.o stub.elf stub.bin stub.dump stub_img.h ko_img.h go_img.h \
+         pa1q_el1.ko pa1q_el1.full.ko pa1q_handoff.ko pa1q_handoff.full.ko \
+         pa1qload pa1qload-static pa1qgo pa1qgo-static; do
+    printf 'stale\n' > "$inj/$f"
+done
+FAKE_CC_FAIL=1
+rc=0; run_build || rc=$?
+expect_rc 3 "full invalidation compile failure"
+for f in stub.o stub.elf stub.bin stub.dump stub_img.h ko_img.h go_img.h \
+         pa1q_el1.ko pa1q_el1.full.ko pa1q_handoff.ko pa1q_handoff.full.ko \
+         pa1qload pa1qload-static pa1qgo pa1qgo-static; do
+    expect_absent "$inj/$f" "invalidated $f"
+done
+note "a failed rebuild removes every listed stale output"
+
+# Second module empty: the strip loop refuses on pa1q_handoff by name,
+# after pa1q_el1 was already stripped.
+reset_case
+FAKE_MAKE_KO=empty2
+rc=0; run_build || rc=$?
+expect_rc 1 "handoff empty ko"
+expect_err "build.sh: pa1q_handoff.ko is missing or empty after make/strip" "handoff empty ko"
+expect_present "$inj/pa1q_el1.ko" "handoff empty el1 stripped first"
+expect_absent "$inj/go_img.h" "handoff empty go header"
+expect_absent "$inj/pa1qgo" "handoff empty loader"
+note "an empty second module refuses by name"
+
+reset_case
+FAKE_STRIP_FAIL=1
+rc=0; run_build || rc=$?
+expect_rc 3 "strip failure propagation"
+expect_absent "$inj/ko_img.h" "strip failure header"
+expect_absent "$inj/pa1qgo" "strip failure loader"
+note "a failing strip exits with its status"
+
+reset_case
+FAKE_CC_FAIL_LOADER=1
+rc=0; run_build || rc=$?
+expect_rc 3 "loader compile failure propagation"
+expect_present "$inj/go_img.h" "loader failure headers done"
+expect_absent "$inj/pa1qgo" "loader failure go loader"
+note "a failing loader compile exits with its status"
+
+reset_case
+printf 'x\n' > "$work/kfile"
+kdir=$work/kfile
+rc=0; run_build || rc=$?
+expect_rc 1 "KERNEL_DIR is a file"
+expect_err "build.sh: KERNEL_DIR $work/kfile is not a directory" "KERNEL_DIR file guard"
+note "a regular file as KERNEL_DIR refuses by name"
+
+reset_case
+kdir=$work/kdir
+sym=$kdir
+rc=0; run_build || rc=$?
+expect_rc 1 "SYMVERS is a directory"
+expect_err "build.sh: SYMVERS $kdir is missing or empty" "SYMVERS directory guard"
+note "a directory as SYMVERS refuses by name"
 
 if [ "$fail" = 0 ]; then
     echo "build: pass"
