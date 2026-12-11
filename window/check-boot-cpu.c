@@ -185,6 +185,11 @@ int main(void) {
     uint32_t running;
     uint32_t got[8];
 
+    // Round-13: wr32 writes all four bytes in order (every other
+    // wr32 value in this file has byte1==byte2 or byte2==byte3).
+    { uint8_t w[4]; wr32(w, 0x01020304u);
+      CHECK(w[0] == 0x04 && w[1] == 0x03 && w[2] == 0x02 && w[3] == 0x01); }
+
     memset(seed, 7, sizeof(seed));
     memset(&params, 0, sizeof(params));
     params.memory_size = 0x10000000;
@@ -196,6 +201,31 @@ int main(void) {
     // copy that also rewrote another node's reg would duplicate the boot
     // core and lose a real one while running_reg still looked right.
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    CHECK(regs_of(tree, size, got, 8) == 8);
+    // Round-13: find_prop stops at a junk pad byte (a missed prop is
+    // not skipped over), and the cpu walk compares all of
+    // device_type ("cpu\0", not a 3-byte prefix).
+    {
+        uint64_t at = find_prop(tree, size, "device_type", 4);
+
+        tree[at + 12] = 1;
+        CHECK(find_prop(tree, size, "device_type", 4) != at);
+        tree[at + 12] = 0;
+        tree[at + 36 + 3] = 'x';
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(regs_of(tree, size, got, 8) == 7);
+        tree[at + 36 + 3] = 0;
+    }
+    // Round-13: a property whose padded length runs past the buffer
+    // refuses instead of reading on.
+    {
+        uint8_t shorty[48] = {0};
+
+        wr32(shorty, 1);
+        memcpy(shorty + 8, "reg", 4);
+        wr32(shorty + 40, 5);
+        CHECK(running_reg(shorty, 48, &running) == 0xffffffffu);
+    }
     CHECK(regs_of(tree, size, got, 8) == 8);
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 3) == 3);
     CHECK(running_reg(tree, size, &running) == 3);
@@ -274,6 +304,8 @@ int main(void) {
     params.soc = pa1q_adt_qemu_soc();
     params.cpu_count = 65;
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    // Round-13: the walk caps at 64 cpus (a <= cap writes slot 64).
+    { uint32_t many[64]; CHECK(regs_of(tree, size, many, 64) == 64); }
     CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_boot_cpu(tree, size, 64) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
