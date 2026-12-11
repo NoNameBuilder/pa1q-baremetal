@@ -378,6 +378,14 @@ if [ "$bound_rc" -ne 2 ] || [ -n "$bound_out" ] ||
    [ "$(cat "$work/bound.err")" != "fetch: BYTES is too large" ]; then
     echo "fetch: FAIL: BYTES=2^62 gave rc=$bound_rc, want rc2 BYTES too large" >&2; exit 1
 fi
+# BYTES=2^64-1 is negative as a signed shell total: the positivity
+# check must refuse it by name, not wave it through to an empty plan.
+max_rc=0
+max_out=$("$fetch" --plan 0xa1b80000 0xffffffffffffffff 2>"$work/max.err") || max_rc=$?
+if [ "$max_rc" -ne 2 ] || [ -n "$max_out" ] ||
+   [ "$(cat "$work/max.err")" != "fetch: BYTES must be positive" ]; then
+    echo "fetch: FAIL: BYTES=2^64-1 gave rc=$max_rc, want rc2 BYTES must be positive" >&2; exit 1
+fi
 # One prefix only: stripping 0x then 0X accepted 0x0X1000 as 0x1000, reading
 # a different address than the one named.
 if "$fetch" --plan 0x0X1000 4096 >/dev/null 2>&1; then
