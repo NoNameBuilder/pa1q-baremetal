@@ -1343,6 +1343,14 @@ def main():
             boot1e, '_source_corecrypto14_bootstrap') is True,
             'a kind-0x1e (N_SECT|N_PEXT) symbol must count', result)
 
+        # Round-15: kind 0x0c (N_PBUD) is not N_SECT under the 0x0e
+        # mask, so it must not count as the bootstrap symbol.
+        boot0c = object.__new__(prepare.MachO)
+        boot0c.symbols = {'_source_corecrypto14_bootstrap': {(0x2000, 0x0c)}}
+        expect(prepare.MachO.has_symbol(
+            boot0c, '_source_corecrypto14_bootstrap') is False,
+            'a kind-0x0c (N_PBUD) symbol must not count', result)
+
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
         # the listing reverses the pick, so iteration order is pinned.
