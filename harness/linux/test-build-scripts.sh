@@ -54,6 +54,7 @@ case " $* " in *" Image "*) ;;
 [ -n "${FAKE_MAKE_FAIL:-}" ] && exit 3
 mkdir -p "$dir/arch/arm64/boot"
 dd if=/dev/zero of="$dir/arch/arm64/boot/Image" bs=1 count="${FAKE_IMAGE_BYTES:-1049600}" 2>/dev/null
+[ -z "${FAKE_IMAGE_MULTIBYTE:-}" ] || perl -e 'print "\xC3\xA9" x 600000' > "$dir/arch/arm64/boot/Image"
 [ -n "${FAKE_IMAGE_BADMAGIC:-}" ] || printf 'ARMd' | dd of="$dir/arch/arm64/boot/Image" bs=1 seek=56 conv=notrunc 2>/dev/null
 [ -n "${FAKE_IMAGE_CHMOD0:-}" ] && chmod 000 "$dir/arch/arm64/boot/Image"
 [ -n "${FAKE_MAKE_FAIL_AFTER:-}" ] && exit 3
@@ -729,6 +730,48 @@ cmp -s "$work/k51want" "$work/k51.err" || { bad "K51 stderr is not exactly the n
 [ ! -s "$work/k51.out" ] || bad "K51 wrote to stdout"
 note "K51 done rc=$rc"
 
+# K52 round-6: OUT such that the build tree IS the source tree
+# (build_abs == src_abs) refuses by the exact containment line,
+# source intact (the $build_abs/ pattern must match equality too)
+mkdir -p "$work/eq"
+cp -a "$src" "$work/eq/kernel"
+srcabs52=$(cd "$work/eq/kernel" && pwd -P)
+rc=0
+env PA1Q_KERNEL_SRC="$work/eq/kernel" OUT="$work/eq" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k52.out" 2>"$work/k52.err" || rc=$?
+[ "$rc" = 1 ] || bad "K52 equal-trees rc=$rc want 1"
+printf '%s\n' "build-kernel: build tree $srcabs52 is inside the source tree $srcabs52; refusing to delete it" > "$work/k52want"
+cmp -s "$work/k52want" "$work/k52.err" || { bad "K52 stderr is not exactly the containment line"; cat "$work/k52.err" >&2; }
+[ ! -s "$work/k52.out" ] || bad "K52 wrote to stdout"
+[ -f "$work/eq/kernel/README" ] && [ -s "$work/eq/kernel/.config" ] || bad "K52 source tree damaged"
+note "K52 done rc=$rc"
+
+# K53 round-6: a registered worktree at a path with our build path as
+# a prefix ($out/kernel2) must not satisfy the exact-line match for
+# $out/kernel (grep -qxF, not -qF): the unregistered checkout refuses
+# by the exact not-a-worktree line and kernel2 stays registered
+out=$work/out53; mkdir -p "$out/kernel"
+printf 'valuable\n' > "$out/kernel/valuable.txt"
+printf 'gitdir: elsewhere\n' > "$out/kernel/.git"
+git -C "$src" worktree add -q "$out/kernel2" HEAD >/dev/null 2>&1
+rc=0; run_kernel "$out" env >"$work/k53.out" 2>"$work/k53.err" || rc=$?
+[ "$rc" = 1 ] || bad "K53 prefix-worktree rc=$rc want 1"
+printf '%s\n' "build-kernel: $out/kernel is a checkout that is not a worktree of $src; refusing to delete it" > "$work/k53want"
+cmp -s "$work/k53want" "$work/k53.err" || { bad "K53 stderr is not exactly the not-a-worktree line"; cat "$work/k53.err" >&2; }
+[ ! -s "$work/k53.out" ] || bad "K53 wrote to stdout"
+[ "$(cat "$out/kernel/valuable.txt")" = valuable ] || bad "K53 valuable.txt destroyed"
+git -C "$src" worktree list --porcelain | grep -qxF "worktree $out/kernel2" || bad "K53 kernel2 registration lost"
+note "K53 done rc=$rc"
+
+# K54 round-6: the Image size counts bytes (wc -c), not characters:
+# 600000 2-byte characters (1200000 bytes, magic at 56) report and
+# gate as 1200000 under LC_ALL=C.UTF-8
+out=$work/out54
+rc=0; run_kernel "$out" env LC_ALL=C.UTF-8 FAKE_IMAGE_MULTIBYTE=1 >"$work/k54.out" 2>"$work/k54.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K54 multibyte Image rc=$rc"; cat "$work/k54.out" "$work/k54.err" >&2; }
+[ "$(sed -n '2p' "$work/k54.out")" = "build-kernel: $out/Image (1200000 bytes)" ] || bad "K54 Image success line does not count bytes"
+note "K54 done"
+
 # --- module script under a fake root ---
 mroot=$work/mroot
 mkdir -p "$mroot/harness/linux" "$mroot/injector" "$mroot/window" "$mroot/stub"
@@ -744,7 +787,7 @@ printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
 if [ "${FAKE_BUILD_EMPTY:-}" = handoff ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_MULTIBYTE:-}" ]; then i=0; : > "$here/pa1q_handoff.ko"; while [ $i -lt 2500 ]; do printf '\303\251' >> "$here/pa1q_handoff.ko"; i=$((i+1)); done; else head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; fi
-if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_MULTIBYTE:-}" = full ]; then i=0; : > "$here/pa1q_handoff.full.ko"; while [ $i -lt 2500 ]; do printf '\303\251' >> "$here/pa1q_handoff.full.ko"; i=$((i+1)); done; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
 [ -z "${FAKE_BUILD_FAIL_AFTER:-}" ] || exit 1
 EOF
 chmod +x "$mroot/injector/build.sh"
@@ -1359,6 +1402,58 @@ cmp -s "$work/m42want" "$work/m42.err" || { bad "M42 stderr is not exactly the f
 [ ! -s "$work/m42.out" ] || bad "M42 wrote to stdout"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M42 left a copy behind"
 note "M42 done rc=$rc"
+
+# M43 round-6: with llvm-ar AND llvm-nm both missing, the refusal
+# names llvm-ar first (the tool order in the guard loop), exactly,
+# and the scratch tree is untouched
+ndk43=$work/ndk43; cp -a "$ndk" "$ndk43"; rm -f "$ndk43/llvm-ar" "$ndk43/llvm-nm"
+out=$work/mout43; mkdir -p "$out/module"
+printf 'valuable\n' > "$out/module/valuable.txt"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk43" "$mroot/harness/linux/build-module.sh" >"$work/m43.out" 2>"$work/m43.err" || rc=$?
+[ "$rc" = 1 ] || bad "M43 ar+nm missing rc=$rc want 1"
+printf '%s\n' "build-module: missing $ndk43/llvm-ar" > "$work/m43want"
+cmp -s "$work/m43want" "$work/m43.err" || { bad "M43 stderr is not exactly the llvm-ar line"; cat "$work/m43.err" >&2; }
+[ ! -s "$work/m43.out" ] || bad "M43 wrote to stdout"
+[ "$(cat "$out/module/valuable.txt")" = valuable ] || bad "M43 scratch wiped on a refused run"
+note "M43 done rc=$rc"
+
+# M44 round-6: the full .ko size counts bytes (wc -c), not
+# characters: 2500 copies of a 2-byte character report and gate as
+# 5000 copied bytes under LC_ALL=C.UTF-8
+out=$work/mout44
+_save_lc=${LC_ALL:-}
+export LC_ALL=C.UTF-8
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_MULTIBYTE=full \
+    "$mroot/harness/linux/build-module.sh" >"$work/m44.out" 2>"$work/m44.err" || rc=$?
+if [ -n "$_save_lc" ]; then export LC_ALL="$_save_lc"; else unset LC_ALL; fi
+[ "$rc" = 0 ] || { bad "M44 multibyte full rc=$rc"; cat "$work/m44.out" "$work/m44.err" >&2; }
+[ -s "$out/pa1q_handoff.ko" ] && [ -s "$out/pa1q_handoff.full.ko" ] || bad "M44 outputs missing"
+note "M44 done"
+
+# M45 round-6: the default OUT follows the logical (symlinked)
+# script directory, so stdout names the link path, not the physical
+# one (here is pwd, not pwd -P; root still resolves through ../..)
+ln -s linux "$mroot/harness/linklinux"
+rc=0
+env -u OUT KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" \
+    "$mroot/harness/linklinux/build-module.sh" >"$work/m45.out" 2>"$work/m45.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M45 symlinked script dir rc=$rc"; cat "$work/m45.out" "$work/m45.err" >&2; }
+printf '%s\n' "build-module: $mroot/harness/linklinux/out/pa1q_handoff.ko (5000 bytes)" > "$work/m45want"
+cmp -s "$work/m45want" "$work/m45.out" || { bad "M45 stdout is not the symlinked default OUT line"; cat "$work/m45.out" >&2; }
+[ ! -s "$work/m45.err" ] || bad "M45 wrote to stderr"
+note "M45 done"
+
+# M46 round-6: a DIRECTORY named .* .cmd in the injector tree does
+# not kill the sweep (find only removes files/links; rm -f on a
+# directory exits 1 and set -e would abort the build)
+mkdir -p "$mroot/injector/.dir.cmd"
+out=$work/mout46
+rc=0; run_module "$out" >"$work/m46.out" 2>"$work/m46.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M46 dotcmd-directory rc=$rc"; cat "$work/m46.out" "$work/m46.err" >&2; }
+[ -s "$out/pa1q_handoff.ko" ] && [ -s "$out/pa1q_handoff.full.ko" ] || bad "M46 outputs missing"
+note "M46 done"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi
