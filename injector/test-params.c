@@ -584,6 +584,103 @@ int main(void)
           "fb hex digits are not lowercase", params);
     p.fb = 0x47000000;
 
+    /* Round-6: the remaining hex fields print lowercase, the
+     * remaining length fields print unsigned decimal, and no hex
+     * or decimal field zero-pads a one-digit value. */
+    p.adt = 0xabcdef1UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " adt=0xabcdef1 ") != NULL,
+          "adt hex digits are not lowercase", params);
+    p.adt = 0x5678;
+    p.trust = 0xabcdef1UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " trust=0xabcdef1 ") != NULL,
+          "trust hex digits are not lowercase", params);
+    p.trust = 0x1111;
+    p.ramdisk = 0xabcdef1UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " ramdisk=0xabcdef1 ") != NULL,
+          "ramdisk hex digits are not lowercase", params);
+    p.ramdisk = 0x3333;
+    p.ram_end = 0xabcdef1UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " ram_end=0xabcdef1 ") != NULL,
+          "ram_end hex digits are not lowercase", params);
+    p.ram_end = 0x380000000UL;
+
+    p.adt_len = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " adt_len=18446744073709551615 ") != NULL,
+          "adt_len=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.adt_len = 10144;
+    p.trust_len = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " trust_len=18446744073709551615 ") != NULL,
+          "trust_len=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.trust_len = 2222;
+    p.ramdisk_len = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " ramdisk_len=18446744073709551615 ") != NULL,
+          "ramdisk_len=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.ramdisk_len = 4444;
+
+    p.adt = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " adt=0x5 ") != NULL,
+          "a one-digit adt is not emitted unpadded", params);
+    p.adt = 0x5678;
+    p.trust = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " trust=0x5 ") != NULL,
+          "a one-digit trust is not emitted unpadded", params);
+    p.trust = 0x1111;
+    p.ramdisk = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " ramdisk=0x5 ") != NULL,
+          "a one-digit ramdisk is not emitted unpadded", params);
+    p.ramdisk = 0x3333;
+    p.window = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " window=0x5 ") != NULL,
+          "a one-digit window is not emitted unpadded", params);
+    p.window = 0x370000000UL;
+    p.fb = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb=0x5 ") != NULL,
+          "a one-digit fb is not emitted unpadded", params);
+    p.fb = 0x47000000;
+    p.fb_va = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_va=0x5 ") != NULL,
+          "a one-digit fb_va is not emitted unpadded", params);
+    p.fb_va = 0x7f0000000000UL;
+
+    p.image_len = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " image_len=5 ") != NULL,
+          "a one-digit image_len is not emitted unpadded", params);
+    p.image_len = 4096;
+    p.fb_pid = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_pid=5 ") != NULL,
+          "a one-digit fb_pid is not emitted unpadded", params);
+    p.fb_pid = 4242;
+    p.fb_width = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_width=5 ") != NULL,
+          "a one-digit fb_width is not emitted unpadded", params);
+    p.fb_width = 1080;
+    p.fb_height = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_height=5 ") != NULL,
+          "a one-digit fb_height is not emitted unpadded", params);
+    p.fb_height = 2340;
+    p.adt_len = 5;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " adt_len=5 ") != NULL,
+          "a one-digit adt_len is not emitted unpadded", params);
+    p.adt_len = 10144;
+
     if (failures) {
         return 1;
     }
