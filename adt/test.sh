@@ -829,4 +829,125 @@ expect_parse_refusal zeros100 zeros100.adt --truncate
 expect_parse_refusal deep70 deep70.adt --scan-truncate
 echo "adt: pass: crafted layouts and invalid sweep inputs are refused cleanly"
 
+# Round-6 gen.c pins. gen6 NAME ARGS... runs adtgen verbatim.
+gen6() {
+    _name=$1; shift
+    rm -f "$out/g6-$_name.adt"
+    _rc=0
+    "$out/adtgen" "$@" >"$out/g6-$_name.out" 2>"$out/g6-$_name.err" || _rc=$?
+}
+g6fail() { echo "adt: FAIL: $1" >&2; sed -n '1,3p' "$out/g6-$2.err" "$out/g6-$2.out" >&2; exit 1; }
+_seedcolon=":$(printf '0%.0s' $(seq 127))"
+gen6 colonseed --output "$out/g6-colonseed.adt" --seed "$_seedcolon"
+[ "$_rc" = 2 ] && grep -qxF "adtgen: --seed needs 128 hex digits" "$out/g6-colonseed.err" &&
+    [ ! -e "$out/g6-colonseed.adt" ] || g6fail "a ':' seed digit was not refused rc2" colonseed
+echo "adt: pass: a ':' seed digit is refused rc2"
+_tab=$(printf '\t')
+gen6 tabmem --output "$out/g6-tabmem.adt" --memory "${_tab}0x10000000" --seed "$seed128"
+[ "$_rc" = 2 ] && grep -qxF "adtgen: bad --memory" "$out/g6-tabmem.err" &&
+    [ ! -e "$out/g6-tabmem.adt" ] || g6fail "a tab-prefixed --memory was not refused rc2" tabmem
+echo "adt: pass: a tab-prefixed --memory is refused rc2"
+gen6 maxmem --output "$out/g6-maxmem.adt" --memory 0xffffffffffffffff --seed "$seed128"
+[ "$_rc" = 1 ] && grep -qxF "adtgen: the tree was rejected" "$out/g6-maxmem.err" &&
+    [ ! -e "$out/g6-maxmem.adt" ] || g6fail "a UINT64_MAX --memory was not tree-rejected rc1" maxmem
+echo "adt: pass: a UINT64_MAX --memory is tree-rejected rc1"
+gen6 unknowneol --bogus
+[ "$_rc" = 2 ] && [ "$(tail -c1 "$out/g6-unknowneol.err" | od -An -tx1 | tr -d ' ')" = 0a ] ||
+    g6fail "the usage line lost its trailing newline" unknowneol
+echo "adt: pass: the usage line ends in a newline"
+gen6 trustlast --output "$out/g6-trustlast.adt" --seed "$seed128" --cpus 8 --trust
+[ "$_rc" = 0 ] && grep -qF "trust cache, no ramdisk" "$out/g6-trustlast.out" ||
+    g6fail "a trailing --trust did not build rc0" trustlast
+echo "adt: pass: a trailing --trust builds"
+gen6 modpref --output "$out/g6-modpref.adt" --mod ModelX --seed "$seed128"
+[ "$_rc" = 2 ] && grep -qxF "$usage_line" "$out/g6-modpref.err" &&
+    [ ! -e "$out/g6-modpref.adt" ] || g6fail "a --mod prefix was not refused with usage" modpref
+echo "adt: pass: a --mod prefix is refused with usage"
+gen6 prodpref --output "$out/g6-prodpref.adt" --prod X --seed "$seed128"
+[ "$_rc" = 2 ] && grep -qxF "$usage_line" "$out/g6-prodpref.err" &&
+    [ ! -e "$out/g6-prodpref.adt" ] || g6fail "a --prod prefix was not refused with usage" prodpref
+echo "adt: pass: a --prod prefix is refused with usage"
+gen6 randpref --output "$out/g6-randpref.adt" --seed "$seed128" --rand
+[ "$_rc" = 2 ] && grep -qxF "$usage_line" "$out/g6-randpref.err" &&
+    [ ! -e "$out/g6-randpref.adt" ] || g6fail "a --rand prefix was not refused with usage" randpref
+echo "adt: pass: a --rand prefix is refused with usage"
+gen6 socpref --output "$out/g6-socpref.adt" --soc qemuX --seed "$seed128"
+[ "$_rc" = 2 ] && grep -qxF "adtgen: bad --soc" "$out/g6-socpref.err" &&
+    [ ! -e "$out/g6-socpref.adt" ] || g6fail "a qemuX --soc was not refused rc2" socpref
+echo "adt: pass: a qemuX --soc is refused rc2"
+rm -f "$out/g6-dupout1.adt" "$out/g6-dupout2.adt"
+gen6 dupout --output "$out/g6-dupout1.adt" --output "$out/g6-dupout2.adt" --seed "$seed128"
+[ "$_rc" = 0 ] && [ -e "$out/g6-dupout2.adt" ] && [ ! -e "$out/g6-dupout1.adt" ] ||
+    g6fail "a duplicate --output did not keep the last" dupout
+echo "adt: pass: a duplicate --output keeps the last"
+gen6 dupseed --output "$out/g6-dupseed.adt" --seed "$(printf 'Z%.0s' $(seq 128))" --seed "$seed128"
+[ "$_rc" = 0 ] || g6fail "a duplicate --seed did not build rc0" dupseed
+_dupseed_got=$("$out/adt-check" --prop "$out/g6-dupseed.adt" /device-tree/chosen random-seed)
+[ "$_dupseed_got" = "0x706050403020100 0xf0e0d0c0b0a0908 0x1716151413121110 0x1f1e1d1c1b1a1918 0x2726252423222120 0x2f2e2d2c2b2a2928 0x3736353433323130 0x3f3e3d3c3b3a3938" ] ||
+    { echo "adt: FAIL: a duplicate --seed kept '$ _dupseed_got', want the last seed" >&2; exit 1; }
+echo "adt: pass: a duplicate --seed keeps the last"
+gen6 dupcpus --output "$out/g6-dupcpus.adt" --cpus 8 --cpus 2 --seed "$seed128"
+[ "$_rc" = 0 ] && grep -qF "2 cpus" "$out/g6-dupcpus.out" ||
+    g6fail "a duplicate --cpus did not keep the last" dupcpus
+echo "adt: pass: a duplicate --cpus keeps the last"
+gen6 dupplog --output "$out/g6-dupplog.adt" --panic-log 0xa1b80000 --panic-log 0xa1c00000 --panic-log-size 0x80000 --seed "$seed128"
+[ "$_rc" = 0 ] || g6fail "a duplicate --panic-log did not build rc0" dupplog
+_dupplog_reg=$("$out/adt-check" --reg "$out/g6-dupplog.adt" /device-tree/pram)
+[ "$_dupplog_reg" = "0xa1c00000 0x80000" ] ||
+    { echo "adt: FAIL: a duplicate --panic-log kept '$_dupplog_reg', want the last" >&2; exit 1; }
+echo "adt: pass: a duplicate --panic-log keeps the last"
+gen6 dupplogsz --output "$out/g6-dupplogsz.adt" --panic-log 0xa1b80000 --panic-log-size 0x80000 --panic-log-size 0x90000 --seed "$seed128"
+[ "$_rc" = 0 ] || g6fail "a duplicate --panic-log-size did not build rc0" dupplogsz
+_dupsz_reg=$("$out/adt-check" --reg "$out/g6-dupplogsz.adt" /device-tree/pram)
+[ "$_dupsz_reg" = "0xa1b80000 0x90000" ] ||
+    { echo "adt: FAIL: a duplicate --panic-log-size kept '$_dupsz_reg', want the last" >&2; exit 1; }
+echo "adt: pass: a duplicate --panic-log-size keeps the last"
+gen6 modeltrust --output "$out/g6-modeltrust.adt" --model --trust --seed "$seed128"
+[ "$_rc" = 0 ] && grep -qF "no trust cache" "$out/g6-modeltrust.out" &&
+    grep -qF -- "--trust" "$out/g6-modeltrust.adt" ||
+    g6fail "a dash --model value did not land verbatim" modeltrust
+echo "adt: pass: a dash --model value lands verbatim"
+gen6 modelempty --output "$out/g6-modelempty.adt" --model '' --seed "$seed128"
+[ "$_rc" = 1 ] && grep -qxF "adtgen: the tree was rejected" "$out/g6-modelempty.err" &&
+    [ ! -e "$out/g6-modelempty.adt" ] || g6fail "an empty --model was not tree-rejected rc1" modelempty
+echo "adt: pass: an empty --model is tree-rejected rc1"
+gen6 outempty --output '' --seed "$seed128"
+[ "$_rc" = 1 ] && grep -qxF "No such file or directory" "$out/g6-outempty.err" ||
+    g6fail "an empty --output was not refused rc1 by name" outempty
+echo "adt: pass: an empty --output is refused rc1 by name"
+gen6 pairnocpus --output "$out/g6-pairnocpus.adt" --panic-log 0xa1b80000 --panic-log-size 0x80000 --seed "$seed128"
+[ "$_rc" = 0 ] || g6fail "an explicit panic pair without --cpus did not build rc0" pairnocpus
+echo "adt: pass: an explicit panic pair without --cpus builds"
+gen6 lonewithcpus --output "$out/g6-lonewithcpus.adt" --cpus 8 --panic-log 0xa1b80000 --seed "$seed128"
+[ "$_rc" = 0 ] || g6fail "a lone --panic-log with --cpus did not build rc0" lonewithcpus
+_lone_sz=$("$out/adt-check" --prop "$out/g6-lonewithcpus.adt" /device-tree/chosen embedded-panic-log-size)
+[ "$_lone_sz" = "0x40000" ] ||
+    { echo "adt: FAIL: a lone --panic-log with --cpus embedded size is '$_lone_sz', want 0x40000" >&2; exit 1; }
+echo "adt: pass: a lone --panic-log with --cpus defaults its size"
+_lowseed="ffaabbcc$(printf '0%.0s' $(seq 120))"
+gen6 lowseed --output "$out/g6-lowseed.adt" --seed "$_lowseed"
+[ "$_rc" = 0 ] && grep -qF "seed ffaabbcc..." "$out/g6-lowseed.out" &&
+    [ "$(tail -c1 "$out/g6-lowseed.out" | od -An -tx1 | tr -d ' ')" = 0a ] ||
+    g6fail "the summary seed/terminator drifted" lowseed
+echo "adt: pass: the summary seed is lowercase and newline-terminated"
+cat >"$out/shortseed.c" <<'EOF'
+#include <stdio.h>
+#include <errno.h>
+size_t fread(void *p, size_t s, size_t n, FILE *f)
+{ (void)p; (void)s; (void)n; (void)f; errno = EIO; return 63; }
+EOF
+"$cc" -shared -fPIC -o "$out/shortseed.so" "$out/shortseed.c"
+rm -f "$out/g6-shortseed.adt"
+_rc=0
+LD_PRELOAD="$out/shortseed.so" \
+    "$out/adtgen" --output "$out/g6-shortseed.adt" >"$out/g6-shortseed.out" 2>"$out/g6-shortseed.err" || _rc=$?
+[ "$_rc" = 1 ] && grep -qxF "adtgen: /dev/urandom: Input/output error" "$out/g6-shortseed.err" &&
+    [ ! -e "$out/g6-shortseed.adt" ] ||
+    { echo "adt: FAIL: a 63-byte urandom read gave rc $_rc (want 1, no tree)" >&2
+      cat "$out/g6-shortseed.err" >&2; exit 1; }
+echo "adt: pass: a short urandom read is refused rc1"
+grep -qxF '    memset(&params, 0, sizeof(params));' "$here/gen.c" ||
+    { echo "adt: FAIL: gen.c lost its exact memset line" >&2; exit 1; }
+echo "adt: pass: gen.c zeroes the whole params struct"
+
 echo "adt: pass"
