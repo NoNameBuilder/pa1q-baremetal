@@ -57,9 +57,9 @@ setup_root() {
     # Hermetic /proc fixtures: the remap sends these exact paths here, so
     # the loaders never read the host's kallsyms/meminfo. The zero
     # addresses are kptr_restrict=2's view of the phone: no symbols.
-    printf 'MemTotal: 16384000 kB\nMemFree: 123456 kB\n' \
+    printf 'MemTotal: 16384000 kB\nMemFree: 123456 kB\nMemFreeFake: 111 kB\n' \
         > "$root/proc/meminfo"
-    printf 'MemAvailable: 654321 kB\nCmaFree: 7777 kB\n' >> "$root/proc/meminfo"
+    printf 'MemAvailable: 654321 kB\nCmaFree: 7777 kB\nCmaFreeFake: 222 kB\n' >> "$root/proc/meminfo"
     printf '0000000000000000 T trans_pgd_idmap_page\n' \
         > "$root/proc/kallsyms"
     printf '0000000000000000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
@@ -331,6 +331,18 @@ case "$mmapline" in
     *) check 1 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0 (line [$mmapline])" ;;
 esac
 has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "meminfo fixture line exact"
+# Round-8: decoy lines sharing the field-name prefix must not be
+# picked up (a shortened prefix match would read the Fake values).
+if grep -qF "111 kB" "$log"; then
+    echo "go: FAIL: the MemFreeFake decoy value was read" >&2; fail=1
+else
+    echo "go: pass: the MemFreeFake decoy is ignored"
+fi
+if grep -qF "222 kB" "$log"; then
+    echo "go: FAIL: the CmaFreeFake decoy value was read" >&2; fail=1
+else
+    echo "go: pass: the CmaFreeFake decoy is ignored"
+fi
 has "pa1qgo: no symbol addresses; the module will use a kprobe" "zero kallsyms fixture yields no symbols"
 cap_lines 1 "dry run makes exactly one finit call"
 line=$(sed -n '1p' "$capture")
@@ -396,6 +408,20 @@ case "$line" in
     *) check 1 "full params end with kln_random=0x4444 flags=0" ;;
 esac
 
+# Round-8: trust/ramdisk params carry their own mmap bases exactly,
+# not each other's (the swapped-base mutant passed the nonzero pins).
+setup_root
+go_run FAKE_SYSCALL_FILE="$work/syscalls" "$bin" --image "$image" --adt "$adt" \
+    --trust "$work/in/trust.bin" --ramdisk "$work/in/ramdisk.bin"
+expect_rc 0 "trust/ramdisk base run loads"
+trustaddr=$(grep -m1 'len=2000 ' "$work/syscalls" | sed 's/.*addr=//')
+ramaddr=$(grep -m1 'len=1000 ' "$work/syscalls" | sed 's/.*addr=//')
+line=$(sed -n '1p' "$capture")
+case "$line" in
+    *"trust=$trustaddr trust_len=2000 ramdisk=$ramaddr ramdisk_len=1000 "*) check 0 "trust/ramdisk bases are their mmap bases" ;;
+    *) check 1 "trust/ramdisk bases are their mmap bases (line [$line], trust=$trustaddr ramdisk=$ramaddr)" ;;
+esac
+
 # --- kallsyms fixture: symbols, partial table, CLI wins --------------------
 
 setup_root
@@ -421,6 +447,17 @@ cap_has "kln_random=0xffff000080003000 " "partial kallsyms still seeds random"
 cap_has "kln_idmap=0x0 " "partial kallsyms leaves idmap zero"
 cap_has "kln_font=0x0 " "partial kallsyms leaves font zero"
 
+# Round-8: exactly one pair member in kallsyms (idmap without clean)
+# still leaves the pair unset; the gate is OR, not AND.
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "idmap-only kallsyms still loads"
+has "pa1qgo: no symbol addresses; the module will use a kprobe" "idmap-only kallsyms leaves pair unset"
+cap_has "kln_idmap=0x0 " "idmap-only kallsyms leaves idmap zero"
+cap_has "kln_random=0xffff000080003000 " "idmap-only kallsyms still seeds random"
+
 setup_root
 printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
 printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
@@ -429,6 +466,36 @@ printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
 go_run "$bin" --image "$image" --adt "$adt" --kln-font 0x9999
 expect_rc 0 "CLI symbol values win over kallsyms"
 has "pa1qgo: symbols passed in: idmap ffff000080000000 clean ffff000080001000 font 9999 random ffff000080003000" "CLI font wins, rest from kallsyms"
+
+# Round-8: the CLI idmap/clean guards themselves (only font was pinned).
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt" --kln-idmap 0x1111
+expect_rc 0 "CLI idmap wins over kallsyms"
+has "pa1qgo: symbols passed in: idmap 1111 clean ffff000080001000 font ffff000080002000 random ffff000080003000" "CLI idmap wins, rest from kallsyms"
+cap_has "kln_idmap=0x1111 " "CLI idmap wired"
+
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt" --kln-clean 0x2222
+expect_rc 0 "CLI clean wins over kallsyms"
+has "pa1qgo: symbols passed in: idmap ffff000080000000 clean 2222 font ffff000080002000 random ffff000080003000" "CLI clean wins, rest from kallsyms"
+cap_has "kln_clean=0x2222 " "CLI clean wired"
+
+# Round-8: one CLI symbol alone does not trip the symbols-passed
+# print (the gate needs the pair), but the value still wires through.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --kln-idmap 0x1111
+expect_rc 0 "a single CLI symbol still loads"
+has "pa1qgo: no symbol addresses; the module will use a kprobe" "single CLI symbol leaves the print gate closed"
+cap_has "kln_idmap=0x1111 " "single CLI idmap still wired"
+cap_has "kln_clean=0x0 " "single CLI idmap leaves clean zero"
 
 setup_root
 go_run "$bin" --image "$image" --adt "$adt" --fb-pid 0100 --fb-va 0x7f000000
@@ -454,6 +521,14 @@ printf '0\r\n' > "$root/proc/sys/kernel/modules_disabled"
 go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
 expect_rc 1 "CRLF context fixtures still refuse at finit"
 has "ctx=testctx modules_disabled=0" "CRLF terminators are trimmed from ctx and modules_disabled"
+
+# Round-8: a 31-char modules_disabled fills its buffer exactly (a
+# halved buffer would truncate the printed value).
+setup_root
+printf '1234567890123456789012345678901\n' > "$root/proc/sys/kernel/modules_disabled"
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "31-char modules_disabled still refuses at finit"
+has "ctx=testctx modules_disabled=1234567890123456789012345678901" "31-char modules_disabled printed whole"
 
 setup_root
 : > "$root/proc/self/attr/current"
@@ -518,6 +593,13 @@ setup_root
 go_run FAKE_CLOSEFAIL_SUB="drop_caches" "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "a failing drop_caches close does not stop the load"
 has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "drop_caches close failure names its errno"
+
+# Round-8: a distinct close errno survives write_text (the close
+# failure is reported by name, not collapsed to EIO).
+setup_root
+go_run FAKE_CLOSEFAIL_SUB="drop_caches" FAKE_CLOSEFAIL_ERR=16 "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "an EBUSY drop_caches close does not stop the load"
+has "pa1qgo: reclaim: drop_caches Device or resource busy, compact_memory ok" "close EBUSY reported by name"
 
 setup_root
 go_run "$bin" --image "$image" --adt "$adt"
@@ -587,11 +669,30 @@ go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 FAKE_WRITE_FAULT="pa1q_handoff.ko:fail"
 expect_rc 1 "vendor child KO write failure reaches the fallback refusal"
 has "pa1qgo: load failed: Input/output error (5); " "vendor child KO write failure travels back over the pipe"
 
+# Round-8: a KO written in 1-byte writes still lands whole (the
+# short-write loop must accumulate, not complete on the first step).
+setup_root
+go_run FAKE_WRITE_FAULT="pa1q_handoff.ko:partial" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "partial KO write still loads via finit"
+first=$(sed -n '1p' "$capture")
+case "$first" in
+    "finit "*) check 0 "partial KO write lands on finit" ;;
+    *) check 1 "partial KO write lands on finit (line [$first])" ;;
+esac
+
 setup_root
 go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=22 "$bin" --image "$image" --adt "$adt"
 expect_rc 1 "init EINVAL refuses without the vendor fallback"
 cap_lines 2 "init EINVAL makes no vendor attempt"
 has "pa1qgo: load failed: Invalid argument (22); " "init EINVAL failure line"
+
+# Round-8: init ENOSYS refuses by name (it is not in init's
+# EPERM/EACCES vendor-fallback set, unlike finit's wider set).
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=38 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "init ENOSYS refuses the load"
+cap_lines 2 "init ENOSYS makes no vendor attempt"
+has "pa1qgo: load failed: Function not implemented (38); " "init ENOSYS reported by name"
 
 # EBUSY and ENOMEM are retryable: exactly three attempts, two compactions
 # between them, then the refusal names the errno.
@@ -653,6 +754,13 @@ setup_root
 go_run FAKE_KO_PIN_MODE=ino FAKE_INIT_ERR=1 "$bin" --image "$image" --adt "$adt"
 expect_rc 1 "a KO pin failure through the whole ladder exits 1"
 has "pa1qgo: load failed: Input/output error (5); " "KO pin mismatch reports EIO end to end"
+
+# Round-8: a distinct second-fstat errno survives ko_read_fd (the
+# reopened fd's fstat failure is reported by name, not as EIO).
+setup_root
+go_run FAKE_KO_PIN_MODE=afterfstatfail FAKE_KO_PIN_ERR=13 FAKE_INIT_ERR=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "an EACCES second-fstat failure exits 1"
+has "pa1qgo: load failed: Permission denied (13); " "second-fstat EACCES reported by name"
 
 # --- --go CPU power-off wiring --------------------------------------------
 
@@ -834,6 +942,56 @@ cap_lines 0 "power-off refusal loads nothing"
 [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
 check $? "cpu1 restored after the power-off refusal"
 chmod 644 "$root/sys/devices/system/cpu/cpu2/online"
+
+# Round-8: a close failure on the cpu2 power-off write aborts the
+# sweep and restores cpu2 (readback records it as ours first).
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_CLOSEFAIL_SUB="cpu2/online" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "close-failed cpu2 power-off aborts the sweep"
+has "pa1qgo: cannot power off cpu2: Input/output error" "close-failed power-off named"
+cap_lines 0 "close-failed power-off loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu2/online")" = "1" ]
+check $? "cpu2 restored after the close-failed power-off"
+
+# Round-8: the sweep reaches cpu63 (the last non-primary index).
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu63"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu63/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a cpu63 sweep still refuses the returned jump"
+has "pa1qgo: cpu63 off" "cpu63 powered off"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu63/online")" = "1" ]
+check $? "cpu63 restored after the refusal"
+
+# Round-8: an EINTR on the per-cpu state read is retried.
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_READ_FAULT="cpu1/online:eintr1" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an EINTR-retried sweep still refuses the returned jump"
+has "pa1qgo: cpu1 off" "EINTR-retried cpu1 read powers off"
+
+# Round-8: an aggregate that drifts mid-sweep refuses the jump and
+# restores every CPU the sweep took (final verify, not just setup).
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_CPU_FLIP="0,3" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a mid-sweep aggregate drift refuses the jump"
+cap_lines 0 "aggregate drift loads nothing"
+has "pa1qgo: still online: 0,3" "aggregate drift named in the final verify"
+for cpu in 1 2; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu restored after the aggregate drift"
+done
 
 # --- round-6 pins: describe/read bounds, reclaim zero-write, meminfo
 # prefix length, banner precedence, dry-run CPU gating, KO write

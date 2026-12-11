@@ -43,7 +43,12 @@
  *   FAKE_UID/FAKE_EUID getuid/geteuid return these (go link only):
  *                      distinct values separate a swapped print.
  *   FAKE_CLOSEFAIL_SUB first close of an fd opened on a path holding
- *                      this substring fails EIO (write_text probe).
+ *                      this substring fails EIO (write_text probe);
+ *                      FAKE_CLOSEFAIL_ERR picks a distinct errno.
+ *   FAKE_KO_PIN_ERR    errno afterfstatfail fails with (default EIO).
+ *   FAKE_CPU_FLIP      text the aggregate cpu/online file is rewritten
+ *                      to at the first per-cpu online write of "0"
+ *                      (mid-sweep aggregate drift).
  *   FAKE_PIPE_READ_EINTR first N reads from a FIFO fail EINTR
  *                      (the vendor child's error pipe).
  *   FAKE_INSMOD_SIGNAL execve of an insmod path kills the child with
@@ -102,6 +107,9 @@ static int rfault_budget;
 
 /* FAKE_CLOSEFAIL_SUB target, recorded by __wrap_open. */
 static int closefail_fd = -1;
+/* FAKE_CPU_FLIP target: first per-cpu online write flips the aggregate. */
+static int flip_fd = -1;
+static int flip_done;
 static int pipe_read_budget = -1;
 
 static void fault_arm(const char *env, int fd, const char *p,
@@ -271,6 +279,11 @@ int __wrap_open(const char *path, int flags, ...) {
             fault_arm("FAKE_WRITE_FAULT", fd, p, &fault_fd, fault_mode, &fault_budget);
             fault_arm("FAKE_READ_FAULT", fd, p, &rfault_fd, rfault_mode, &rfault_budget);
             if (cfsub && strstr(p, cfsub)) closefail_fd = fd;
+            if (getenv("FAKE_CPU_FLIP") && strstr(p, "/cpu") &&
+                strstr(p, "/online") && !strstr(p, "cpu/online") &&
+                (flags & O_ACCMODE) != O_RDONLY) {
+                flip_fd = fd;
+            }
         }
         return fd;
     }
@@ -303,7 +316,7 @@ int __wrap_fstat(int fd, struct stat *st) {
         return -1;
     }
     if (mode && !strcmp(mode, "afterfstatfail") && fd == ko_rdonly_fd) {
-        errno = EIO;
+        errno = env_int("FAKE_KO_PIN_ERR", EIO);
         return -1;
     }
     rc = __real_fstat(fd, st);
@@ -328,7 +341,7 @@ int __wrap_close(int fd) {
     }
     if (fd == closefail_fd && closefail_fd >= 0) {
         closefail_fd = -1;
-        errno = EIO;
+        errno = env_int("FAKE_CLOSEFAIL_ERR", EIO);
         return -1;
     }
     {
@@ -352,6 +365,8 @@ uid_t __wrap_geteuid(void) {
 }
 
 ssize_t __wrap_write(int fd, const void *buf, size_t n) {
+    ssize_t rc;
+
     if (fd == fault_fd && fault_fd >= 0) {
         if (!strcmp(fault_mode, "partial")) {
             return __real_write(fd, buf, n ? 1 : 0);
@@ -369,7 +384,24 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
             return 0;
         }
     }
-    return __real_write(fd, buf, n);
+    rc = __real_write(fd, buf, n);
+    if (rc > 0 && fd == flip_fd && !flip_done && n > 0 &&
+        ((const char *)buf)[0] == '0') {
+        const char *content = getenv("FAKE_CPU_FLIP");
+        char agg[1024];
+        int afd;
+
+        flip_done = 1;
+        snprintf(agg, sizeof agg, "%s/sys/devices/system/cpu/online",
+                 root() ? root() : ".");
+        afd = __real_open(agg, O_WRONLY | O_TRUNC);
+        if (afd >= 0) {
+            __real_write(afd, content, strlen(content));
+            __real_write(afd, "\n", 1);
+            __real_close(afd);
+        }
+    }
+    return rc;
 }
 
 ssize_t __wrap_read(int fd, void *buf, size_t n) {
