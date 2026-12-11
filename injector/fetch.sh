@@ -87,6 +87,7 @@ case $bytes in
     ''|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;
     esac
     bhex=$(printf '%s' "$bhex" | sed 's/^0*//')
+    [ -n "$bhex" ] || bhex=0
     [ "${#bhex}" -le 16 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }
     total=$((0x$bhex)) ;;
 *)
@@ -205,8 +206,12 @@ if [ "$status" -ne 0 ]; then
 fi
 # A failed extraction must not exit past the cleanup under set -e and
 # leave the partial hex and raw device output readable as evidence.
-if ! sed -n -e 's/^.*pa1q: peek \([0-9a-f]*\)+\([0-9]*\)$/H \1 \2/p' \
-            -e 's/^.*pa1q: \([0-9a-f]*\): \([0-9a-f]*\)$/D \1 \2/p' \
+# Header address/count and data offset are \+ (the module always prints
+# at least one digit): an empty field would reach $((0x)) arithmetic or
+# a `[ "" -ne N ]` test that errors false. Data stays * so an empty
+# payload line still extracts and the climb's length clause refuses it.
+if ! sed -n -e 's/^.*pa1q: peek \([0-9a-f]\+\)+\([0-9]\+\)$/H \1 \2/p' \
+            -e 's/^.*pa1q: \([0-9a-f]\+\): \([0-9a-f]*\)$/D \1 \2/p' \
         <"$raw" >"$stream"; then
     echo "fetch: could not extract the peek lines from the device output" >&2
     show_device_tail

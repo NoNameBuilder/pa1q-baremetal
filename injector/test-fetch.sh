@@ -31,6 +31,7 @@ cat >"$fake" <<'EOF'
 #!/bin/sh
 if [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c id" ]; then
     echo "uid=0(root) gid=0(root)"
+    [ "${FAKE_IDERR:-0}" = 1 ] && echo "id-warn" >&2
     exit 0
 fi
 [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c 'sh -s'" ] || exit 2
@@ -97,7 +98,11 @@ while IFS= read -r line; do
             # The real module prints the header address with %lx (no 0x);
             # printing the plan's 0x form here would pass a header check
             # the phone's lines could never satisfy.
-            printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$hn" >>"$ring"
+            case "${FAKE_HDR:-}" in
+            emptyaddr) printf '[    0.000000] pa1q: peek +%s\n' "$hn" >>"$ring" ;;
+            upper) _up=$(printf %s "${at#0x}" | tr 'a-f' 'A-F'); printf '[    0.000000] pa1q: peek %s+%s\n' "$_up" "$hn" >>"$ring" ;;
+            *) printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$hn" >>"$ring" ;;
+            esac
             if [ "${FAKE_EMPTY:-0}" = 1 ]; then
                 printf '[    0.000001] pa1q: 0000: \n' >>"$ring"
             fi
@@ -118,7 +123,11 @@ while IFS= read -r line; do
     'dmesg')
         # FAKE_SWAP: the first two payload lines of the chunk change
         # places (ring line 1 is the header, lines 2-3 the first data).
-        if [ "${FAKE_SWAP:-0}" = 1 ]; then
+        if [ "${FAKE_EMPTYOFF:-0}" = 1 ]; then
+            awk 'NR==2{sub(/pa1q: 0000:/, "pa1q: :")} {print}' "$ring"
+        elif [ "${FAKE_TRAILJUNK:-0}" = 1 ]; then
+            awk 'NR==2{print $0 " zz"; next} {print}' "$ring"
+        elif [ "${FAKE_SWAP:-0}" = 1 ]; then
             awk 'NR==2{a=$0; next} NR==3{print; print a; next} {print}' "$ring"
         else
             cat "$ring"
@@ -371,10 +380,16 @@ if [ "$chunkbad_rc" -ne 2 ] || [ -n "$chunkbad_out" ] ||
    [ "$(cat "$work/badchunk.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=abc gave rc=$chunkbad_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+CHUNK=0x10 _rc=0
+_out=$(CHUNK=0x10 "$fetch" --plan 0xa1b80000 4096 2>"$work/badchunkx.err") || _rc=$?
+if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
+   [ "$(cat "$work/badchunkx.err")" != "fetch: CHUNK must be a decimal number" ]; then
+    echo "fetch: FAIL: CHUNK=0x10 gave rc=$_rc, want rc2 decimal refusal" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -382,7 +397,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id'; do
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -815,6 +830,26 @@ MODULE=/custom/x.ko FAKE_MODULE=/custom/x.ko ADB=$fake "$fetch" 0xa1500000 4096 
 MODULE=/custom/x.ko check_plan 'insmod /custom/x.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 no_tmp_leftovers "the custom SU/MODULE reads"
 
+# The SU bare-command class admits / . _ - : a path-shaped su must reach
+# the device unchanged (the fake only answers the exact string).
+SU=/opt/my-su_1.2 FAKE_SU=/opt/my-su_1.2 ADB=$fake "$fetch" 0xa1500000 4096 "$work/su_path.bin" ||
+    { echo "fetch: FAIL: a path-shaped SU was not used" >&2; exit 1; }
+[ -s "$work/su_path.bin" ] ||
+    { echo "fetch: FAIL: the path-SU read wrote no output" >&2; exit 1; }
+
+# The su -c id precheck's stderr stays redirected even on success: an id
+# that warns on stderr must not ride into fetch's own stderr.
+FAKE_IDERR=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/iderr.bin" \
+    >"$work/iderr.out" 2>"$work/iderr.err" ||
+    { echo "fetch: FAIL: a stderr-warning id read was refused" >&2; exit 1; }
+if [ "$(cat "$work/iderr.out")" != "fetch: 4096 bytes from 0xa1500000 -> $work/iderr.bin" ] ||
+   [ -s "$work/iderr.err" ]; then
+    echo "fetch: FAIL: the precheck stderr leaked into fetch stderr:" >&2
+    cat "$work/iderr.out" "$work/iderr.err" >&2; exit 1
+fi
+echo "fetch: pass: path-shaped SU works, precheck stderr stays redirected"
+no_tmp_leftovers "the path-SU and id-stderr reads"
+
 # Empty overrides take the defaults (:-, not -): an exported-but-empty
 # SU/MODULE/CHUNK must behave exactly like unset, in the device commands
 # (SU, pinned by the fake's exact strings), the plan's insmod line
@@ -1001,6 +1036,66 @@ for sig in TERM INT HUP; do
 done
 echo "fetch: pass: TERM, INT and HUP during the read clean up at rc1"
 rm -f "$sigfake"
+
+# --plan arity low side: --plan alone and --plan ADDR are usage rc2 with
+# empty stdout (a -le 2 loosening planned with whatever was present).
+for pargs in alone onearg; do
+    _rc=0
+    if [ "$pargs" = alone ]; then
+        _out=$("$fetch" --plan 2>"$work/planarity.err") || _rc=$?
+    else
+        _out=$("$fetch" --plan 0xa1500000 2>"$work/planarity.err") || _rc=$?
+    fi
+    if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
+       [ "$(cat "$work/planarity.err")" != "$usage_want" ]; then
+        echo "fetch: FAIL: --plan $pargs gave rc=$_rc, want rc2 exact usage" >&2; exit 1
+    fi
+done
+# A third --plan argument names a file fetch must not touch: plan writes
+# nothing, so the planted file stays byte-identical through the refusal.
+printf 'keepme\n' >"$work/planextra.bin"
+_rc=0
+_out=$("$fetch" --plan 0xa1500000 4096 "$work/planextra.bin" 2>/dev/null) || _rc=$?
+{ [ "$_rc" -eq 2 ] && [ -z "$_out" ] && [ "$(cat "$work/planextra.bin")" = keepme ]; } ||
+    { echo "fetch: FAIL: --plan ADDR BYTES F gave rc=$_rc out='$_out' file='$(cat "$work/planextra.bin" 2>/dev/null)'" >&2; exit 1; }
+
+# All-zero hex BYTES strips to empty and must take the 0 fallback like
+# the decimal branch, refusing as not-positive by name (not $((0x))).
+for zb in 0x0 0x0000 0X000; do
+    _rc=0
+    _out=$("$fetch" --plan 0xa1500000 "$zb" 2>&1 >/dev/null) || _rc=$?
+    if [ "$_rc" -ne 2 ] || [ "$_out" != "fetch: BYTES must be positive" ]; then
+        echo "fetch: FAIL: BYTES=$zb gave rc=$_rc out='$_out', want rc2 must-be-positive" >&2; exit 1
+    fi
+done
+echo "fetch: pass: plan arity exact both sides, all-zero hex BYTES refuses by name"
+
+# Sed extraction contract: the module prints lowercase %lx fields, so an
+# empty-address header, an uppercase header, and a data line with
+# trailing junk each extract nothing usable and refuse at the climb.
+for fmode in emptyaddr upper; do
+    _rc=0
+    _out=$(FAKE_HDR=$fmode ADB=$fake "$fetch" 0xa1500000 4096 "$work/hdr.bin" 2>&1 >/dev/null) || _rc=$?
+    { [ "$_rc" -eq 1 ] && [ ! -e "$work/hdr.bin" ]; } ||
+        { echo "fetch: FAIL: FAKE_HDR=$fmode gave rc=$_rc or left output" >&2; exit 1; }
+    exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$_out" "a $fmode header was not refused by the climb"
+    no_tmp_leftovers "the $fmode header read"
+done
+_rc=0
+_out=$(FAKE_TRAILJUNK=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/junk.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/junk.bin" ]; } ||
+    { echo "fetch: FAIL: a trailing-junk data line gave rc=$_rc or left output" >&2; exit 1; }
+exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$_out" "a trailing-junk data line was not refused by the climb"
+no_tmp_leftovers "the trailing-junk read"
+# An empty data offset would hexval() to 0 and pass the climb's first
+# step if the sed offset capture admitted empty fields.
+_rc=0
+_out=$(FAKE_EMPTYOFF=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/off.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/off.bin" ]; } ||
+    { echo "fetch: FAIL: an empty-offset data line gave rc=$_rc or left output" >&2; exit 1; }
+exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$_out" "an empty-offset data line was not refused by the climb"
+no_tmp_leftovers "the empty-offset read"
+echo "fetch: pass: empty/uppercase headers and trailing-junk lines refuse at the climb"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
