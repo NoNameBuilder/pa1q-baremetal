@@ -271,6 +271,83 @@ do
         pin_fail "blob.ld lost its exact line: $_line"
 done
 
+# injector/dpu_kick.c never runs here (no device tree, no MMIO), and
+# safety/check.sh pins only the three writel strings and their count.
+# Every CTL offset, pipe bit table, pick/kick guard and poll bound is
+# therefore pinned by exact text: a wrong register offset or bit
+# writes the flush into a neighbouring register and latches nothing,
+# silently. Order: PREPARE, wmb, FLUSH, START, wmb.
+for _pat in \
+    '#define CTL_TOP                 0x014' \
+    '#define CTL_START               0x01c' \
+    '#define CTL_FLUSH               0x018' \
+    '#define CTL_PREPARE             0x0d0' \
+    '#define CTL_INTF_ACTIVE         0x0f4' \
+    '#define CTL_FETCH_PIPE_ACTIVE   0x0fc' \
+    '#define CTL_FLUSH_MASK_CTL      17' \
+    'static const u32 vig_flush[4] = {0, 1, 2, 18};' \
+    'static const u32 vig_fetch[4] = {16, 17, 18, 19};' \
+    'static const u32 dma_flush[6] = {11, 12, 24, 25, 13, 14};' \
+    'static const u32 dma_fetch[6] = {0, 1, 2, 3, 4, 5};' \
+    'static const u32 lm_flush[PA1Q_MAX_LM] = {6, 7, 8, 9, 10, 20, 21, 27};' \
+    'return active != 0xffffffffu && (active & dsi_intfs) != 0;' \
+    'if (count > max) {' \
+    'if (fetch & pipes[index].fetch) {' \
+    'live_flush |= pipes[index].flush;' \
+    'if (!live_flush) {' \
+    'live_flush = all_flush;' \
+    'live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);' \
+    'if (mixer_flush) {' \
+    'live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;' \
+    'return live_flush ? 0 : -ENODEV;' \
+    'of_find_compatible_node(NULL, NULL, "qcom,sde-kms")' \
+    'of_address_to_resource(np, 0, &res)' \
+    'mdss = ioremap(res.start, mdss_bytes);' \
+    'if (ctl_count <= 0 || intf_count <= 0 || sspp_count <= 0) {' \
+    'if (mdss_bytes < 0x1000 || ctl_offs[index] > mdss_bytes - 0x1000 ||' \
+    '(ctl_offs[index] & 3)) {' \
+    'if (!strcmp(type, "dsi")) {' \
+    'if (!dsi_intfs) {' \
+    'if (!strcmp(type, "primary")) {' \
+    'primary_ctls |= BIT(index);' \
+    'if (strcmp(type, "primary")) {' \
+    'if (index >= PA1Q_MAX_LM) {' \
+    'mixer_flush |= BIT(lm_flush[index]);' \
+    'if (vig < 4 && pipe_count < PA1Q_MAX_SSPP) {' \
+    'pipes[pipe_count].fetch = BIT(vig_fetch[vig]);' \
+    'pipes[pipe_count].flush = BIT(vig_flush[vig]);' \
+    'all_flush |= BIT(vig_flush[vig]);' \
+    'if (dma < 6 && pipe_count < PA1Q_MAX_SSPP) {' \
+    'pipes[pipe_count].fetch = BIT(dma_fetch[dma]);' \
+    'pipes[pipe_count].flush = BIT(dma_flush[dma]);' \
+    'all_flush |= BIT(dma_flush[dma]);' \
+    'if (!pipe_count) {' \
+    'if (live) {' \
+    'return 0;' \
+    'live = true;' \
+    'writel(1, mdss + live_ctl_off + CTL_PREPARE);' \
+    'writel(live_flush, mdss + live_ctl_off + CTL_FLUSH);' \
+    'writel(1, mdss + live_ctl_off + CTL_START);' \
+    'polls++ < 1000) {' \
+    'udelay(50);' \
+    'if (!live || pick()) {' \
+    'if (!live_cmd) {' \
+    '& live_flush) ?' \
+    '-ETIMEDOUT : 0;' \
+    '& live_flush) &&' \
+    'int pa1q_dpu_open(void);' \
+    'int pa1q_dpu_kick(void);'
+do
+    grep -qF -- "$_pat" "$here/injector/dpu_kick.c" "$here/injector/dpu_kick.h" ||
+        pin_fail "dpu_kick lost its exact text: $_pat"
+done
+_prep=$(grep -n 'CTL_PREPARE);' "$here/injector/dpu_kick.c" | cut -d: -f1 | head -1)
+_flush=$(grep -n 'CTL_FLUSH);' "$here/injector/dpu_kick.c" | cut -d: -f1 | head -1)
+[ -n "$_prep" ] && [ -n "$_flush" ] && [ "$_prep" -lt "$_flush" ] ||
+    pin_fail "dpu_kick must write CTL_PREPARE before CTL_FLUSH"
+[ "$(grep -c 'iounmap(mdss);' "$here/injector/dpu_kick.c")" = 2 ] ||
+    pin_fail "dpu_kick must unmap on both the open-failure and close paths"
+
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.
 run_case() { # NAME, extra cppflags
