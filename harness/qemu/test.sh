@@ -1850,8 +1850,20 @@ count = sum(1 for w in words if w & 0xFFF8001F == 0x37280006)
 if count != 3:
     print(f'qemu-load: FAIL: entry fixture has {count} TXFF poll loops on w6, want 3', file=sys.stderr)
     sys.exit(1)
+# puts() polls TXFF on w3 before its first byte: the serial log cannot
+# see a poll on the wrong register or bit (the file: backend drains
+# instantly), so count that encoding too (imm5=5, Rt=w3 is 0x37280003).
+count3 = sum(1 for w in words if w & 0xFFF8001F == 0x37280003)
+if count3 != 1:
+    print(f'qemu-load: FAIL: entry fixture has {count3} TXFF poll loops on w3, want 1', file=sys.stderr)
+    sys.exit(1)
 PY
 echo "qemu-load: pass: hex() keeps all three TXFF poll loops"
+"$readelf" -h "$out/entry.elf" | grep -q "Entry point address:.*0x40080000" || {
+    echo "qemu-load: FAIL: entry.elf entry is not 0x40080000 (link.ld)" >&2; exit 1; }
+"$readelf" -lW "$out/entry.elf" | grep -q "0x0000000040080000 0x0000000040080000" || {
+    echo "qemu-load: FAIL: entry.elf LOAD paddr is not 0x40080000" >&2; exit 1; }
+echo "qemu-load: pass: entry.elf entry/LOAD pins"
 
 # -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
 # from its own vector table if the fault lands before XNU installs one. The
@@ -1924,6 +1936,11 @@ for label in (rb'CurrentEL', rb'MMFR0', rb'CNTFRQ'):
     if not re.search(label + rb'=0x[0-9a-f]{16}\r\n', data):
         print(f'qemu-load: FAIL: the {label.decode()} hex probe line lost its CR/LF terminator', file=sys.stderr)
         sys.exit(1)
+# Shape alone passes with the hex digit table mangled (a/b swapped):
+# QEMU virt CNTFRQ is 62.5 MHz, so the printed digits must be exact.
+if b'CNTFRQ=0x0000000003b9aca0\r\n' not in data:
+    print('qemu-load: FAIL: the CNTFRQ probe line is not exactly 0x3b9aca0 (digit table?)', file=sys.stderr)
+    sys.exit(1)
 PY
 echo "qemu-load: pass: hex probe lines keep their CR/LF terminator"
 
@@ -3294,6 +3311,10 @@ FAKEEOF
         echo "qemu-load: FAIL: host.elf pool lacks STUB_PA from the stub loader addr" >&2; exit 1; }
     grep -qF "mov	x1, #0x401" "$out/host.dis" || {
         echo "qemu-load: FAIL: host.elf L1 device entry lost its AF bit (0x401)" >&2; exit 1; }
+    grep -qE "\.word[[:space:]]+0x0*ff00$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks the MAIR value 0xff00" >&2; exit 1; }
+    grep -Eq 'orr[[:space:]]+x1, x1, #0x1[[:space:]]*$' "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf SCTLR setup lost orr x1, x1, #0x1 (M bit)" >&2; exit 1; }
     [ "$(grep -c 'tbnz	w11, #5' "$out/host.dis")" = 1 ] || {
         echo "qemu-load: FAIL: host.elf UART poll is not exactly one tbnz w11, #5" >&2; exit 1; }
     grep -q "bl.*<mmu_on>" "$out/host.dis" || {
