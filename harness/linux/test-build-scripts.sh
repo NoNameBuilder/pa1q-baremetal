@@ -20,6 +20,16 @@ cat > "$src/scripts/config" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${FAKE_CONFIG_LOG:-/dev/null}"
 [ -z "${FAKE_CONFIG_FAIL:-}" ] || exit 1
+# Round-11: the --file target must already exist (the .config copy
+# lands before config runs) and receives a stamp, so swapping the
+# two copies above loses the stamp instead of passing silently.
+file=
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--file" ]; then file=$2; fi
+    shift
+done
+[ -n "$file" ] && [ -f "$file" ] || exit 1
+printf 'CONFIG_STAMP=y\n' >> "$file"
 exit 0
 EOF
 chmod +x "$src/scripts/config"
@@ -201,6 +211,7 @@ grep -qF -- "--set-str UNUSED_KSYMS_WHITELIST" "$work/config.log" || bad "K11 co
 [ "$(sed -n '2p' "$work/make.log")" = "-C $out/kernel ARCH=arm64 LLVM=1 -j2 Image modules" ] || bad "K11 make line 2 is not exact"
 grep -qxF -- "--file $out/kernel/.config -d MODULE_SIG_PROTECT -d MODULE_SIG -d MODULE_SIG_ALL -d SYSTEM_TRUSTED_KEYRING -d SYSTEM_REVOCATION_LIST -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST " "$work/config.log" || bad "K11 config argv line is not exact"
 grep -q "CONFIG_FAKE=y" "$out/kernel/.config" || bad "K11 .config was not copied into the build tree"
+grep -qxF "CONFIG_STAMP=y" "$out/kernel/.config" || bad "K11 config stamp missing (config ran before the .config copy)"
 note "K11 done"
 
 # K12 a failing make invalidates the previous Image instead of leaving
@@ -1239,6 +1250,19 @@ rc=0; run_module "$out" >"$work/m47.log" 2>&1 || rc=$?
 [ "$out/module/injector/keephard-a.txt" -ef "$out/module/injector/keephard-b.txt" ] || bad "M47 hardlinked pair was split by the tree copy"
 rm -f "$mroot/injector/keephard-a.txt" "$mroot/injector/keephard-b.txt"
 note "M47 done"
+
+# M48 round-11: a symlink to a regular file at the scratch path is
+# unlinked (the link, not its target) and the build proceeds there.
+out=$work/mout48; mkdir -p "$out"
+printf 'valuable\n' > "$work/victim48"
+ln -s "$work/victim48" "$out/module"
+rc=0; run_module "$out" >"$work/m48.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M48 symlink-to-file rc=$rc"; cat "$work/m48.log" >&2; }
+[ "$(cat "$work/victim48")" = valuable ] || bad "M48 symlink target was destroyed"
+[ ! -L "$out/module" ] || bad "M48 scratch path is still a symlink"
+[ -f "$out/module/.pa1q-scratch-marker" ] || bad "M48 scratch marker missing"
+[ -s "$out/pa1q_handoff.ko" ] || bad "M48 .ko missing"
+note "M48 done"
 
 # M30d round-4: a directory named like a stale object does not stop
 # the cleanup (the rm list is silenced and tolerated)
