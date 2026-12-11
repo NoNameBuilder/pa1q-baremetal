@@ -1527,6 +1527,9 @@ def main():
         expect(kov_raised(FakeKov((0x6000, 80, 0x480)))
                == '__kalloc_var overlaps the hashed text',
                'a var file-overlap with the text must refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var starting before the text but ending inside it must refuse', result)
         expect(kov_raised(FakeKov((0x6000, 80, 0x7f0)))
                == '__kalloc_var overlaps __fips_hmacs',
                'a var file-overlap with the seal field must refuse', result)
