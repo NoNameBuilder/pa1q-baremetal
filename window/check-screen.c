@@ -565,6 +565,12 @@ static void test_round6(void)
         { 0xffff5000u, 0xffffffffu, "the blue channel is the low byte (white ink)" },
         { 0xff0096ffu, 0xffffffffu, "the blue weight is 114 (white ink)" },
         { 0xff878787u, 0xff000000u, "a luminance of 135 takes black ink" },
+        /* Threshold-adjacent values: each channel/weight sits one
+         * step from flipping the >128 decision. */
+        { 0x818181u, 0xff000000u, "a luminance of 129 takes black ink" },
+        { 0xffff5903u, 0xffffffffu, "a luminance of 128 takes white ink (red weight low edge)" },
+        { 0xffff5904u, 0xffffffffu, "a luminance of 128 takes white ink (green weight low edge)" },
+        { 0xff00aaffu, 0xffffffffu, "a luminance of 128 takes white ink (blue weight low edge)" },
         { PA1Q_STAGE_LAYOUT, 0xff000000u, "orange takes black ink" },
         { PA1Q_STAGE_STUB, 0xff000000u, "green takes black ink" },
     };
