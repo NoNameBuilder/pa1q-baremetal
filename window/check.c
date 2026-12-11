@@ -657,6 +657,12 @@ int main(void) {
         return 1;
     }
 
+    // Round-17: only the used prefix is zeroed, not the whole
+    // window: poison at and past the used end must survive.
+    CHECK(window[layout.used] == 0xa5 &&
+          window[layout.window_size - 1] == 0xa5,
+          "only the used prefix of the window is zeroed");
+
     const uint64_t phys_base = window_base + (TEXT_VMADDR & (PA1Q_BLOCK - 1));
     uint64_t expect_args = align_up(phys_base + (kernel.end - kernel.base), 16384);
     uint64_t expect_tree = expect_args + PA1Q_PAGE;
@@ -2163,6 +2169,18 @@ int main(void) {
                   !decl.has_window_size && decl.window_size == 0 &&
                   decl.window_offset == 0,
                   "an ADT with no window size reports zero");
+        }
+        {
+            // Round-17: an exact-fit empty root (8 bytes, no props,
+            // no children) scans: the precheck is strict greater.
+            uint8_t tiny[8] = {0};
+
+            CHECK(pa1q_scan_adt(tiny, sizeof(tiny), &decl) == PA1Q_OK &&
+                  !decl.has_window_size && decl.window_size == 0 &&
+                  decl.window_offset == 0 && !decl.has_ramdisk &&
+                  !decl.has_trust && !decl.has_dram_base &&
+                  !decl.has_dram_size && !decl.packed,
+                  "an exact-fit empty root ADT scans");
         }
 
         // A05: darwinboot-memory-size on the root node refuses.
