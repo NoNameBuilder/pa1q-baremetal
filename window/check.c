@@ -287,6 +287,31 @@ static void check_window_choice(void) {
     CHECK(pa1q_choose_window(0, 0x1000, PA1Q_MIN_WINDOW, 0, 0, &base) == PA1Q_ERR_WINDOW,
           "a RAM range smaller than the window at address zero is refused");
 
+    // One block below the minimum window size is refused even though it
+    // fits the span: the size floor is PA1Q_MIN_WINDOW exactly.
+    CHECK(pa1q_choose_window(0, PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW - PA1Q_BLOCK,
+                             0, 0, &base) == PA1Q_ERR_WINDOW,
+          "a window one block below the minimum size is refused");
+
+    // An inverted range whose end is smaller than the window still
+    // refuses: the start<end clause, not the wrapped span, rejects it.
+    CHECK(pa1q_choose_window(0x100000000ull, 0x1000, PA1Q_MIN_WINDOW, 0, 0, &base) ==
+              PA1Q_ERR_WINDOW,
+          "an inverted range smaller than the window is refused");
+
+    // A window starting exactly at an exclusion's end is clear of it:
+    // adjacency is not overlap. With the top MIN excluded below and the
+    // second MIN excluded above, the middle MIN is the exact choice.
+    exclude[0].start = 3 * PA1Q_MIN_WINDOW;
+    exclude[0].end = 4 * PA1Q_MIN_WINDOW;
+    exclude[1].start = PA1Q_MIN_WINDOW;
+    exclude[1].end = 2 * PA1Q_MIN_WINDOW;
+    base = 999;
+    CHECK(pa1q_choose_window(0, 4 * PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW, exclude, 2, &base) ==
+              PA1Q_OK &&
+          base == 2 * PA1Q_MIN_WINDOW,
+          "a window starts exactly at an exclusion end without overlapping it");
+
     // Stepping below block zero stops: with only block zero left and it
     // excluded by overlap, the search refuses instead of wrapping.
     exclude[0].start = PA1Q_BLOCK;
@@ -417,6 +442,15 @@ static void check_gaps(void) {
     CHECK(count == 1, "clipped exclusions leave one gap");
     CHECK(gaps[0].start == 0x200000ull && gaps[0].end == 0x1fe00000ull,
           "the gap is aligned inward");
+
+    // An exclusion ending one byte into a block: the next gap starts at
+    // the following block boundary, never back inside the exclusion tail.
+    exclude[0].start = 0;
+    exclude[0].end = PA1Q_BLOCK + 1;
+    count = pa1q_gaps(0, 0x10000000ull, exclude, 1, gaps, 8);
+    CHECK(count == 1 && gaps[0].start == 2 * PA1Q_BLOCK &&
+          gaps[0].end == 0x10000000ull,
+          "a gap after a sub-page exclusion tail starts at the next block");
 
     // A hole smaller than one block is not a gap.
     CHECK(pa1q_gaps(0x1000ull, 0x1fffffull, 0, 0, gaps, 8) == 0,
