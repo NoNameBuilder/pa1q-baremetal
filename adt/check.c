@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/mman.h>
 
 #include "../window/pa1q_window.h"
 #include "adt.h"
@@ -1891,6 +1892,36 @@ static void check_rejections(void) {
     CHECK(memcmp(buffer + 56 + 36, "\xc3\xa9\0", 3) == 0,
           "the string bytes and NUL land intact");
 
+    // same_name compares bytes, not signed chars: a duplicated
+    // non-ASCII property name is still a duplicate.
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "\xc3\xa9", "v", 1) == 0, "a non-ASCII property name");
+    CHECK(adt_prop(&builder, "\xc3\xa9", "w", 1) != 0,
+          "a duplicate non-ASCII property name is refused");
+    CHECK(adt_end(&builder) != 0, "the duplicate poisons the node");
+    CHECK(adt_size(&builder) == 0, "the duplicate reports no size");
+
+    // A string at the u32 wrap point (length 0xffffffff) is refused:
+    // accepting it would emit a zero-length property and report success.
+    {
+        char *huge = mmap(NULL, 0x100000000ull, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+        CHECK(huge != MAP_FAILED, "map the wrap-point string");
+        if (huge != MAP_FAILED) {
+            memset(huge, 'a', 0x100000000ull);
+            huge[0xffffffffu] = 0;
+            adt_init(&builder, buffer, sizeof(buffer));
+            CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+            CHECK(adt_string(&builder, "x", huge) != 0,
+                  "a wrap-point string is refused");
+            CHECK(adt_end(&builder) != 0, "the wrap-point string poisons the node");
+            CHECK(adt_size(&builder) == 0, "the wrap-point string reports no size");
+            munmap(huge, 0x100000000ull);
+        }
+    }
+
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, NULL) != 0, "a NULL node name is refused");
 
@@ -2017,6 +2048,13 @@ static void check_rejections(void) {
     CHECK(adt_prop(&builder, "x", NULL, 0) == 0, "a zero-length NULL value accepts");
     CHECK(adt_end(&builder) == 0 && adt_size(&builder) != 0,
           "the zero-length property closes into a sized tree");
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+    CHECK(adt_prop(&builder, "x", NULL, 0) == 0, "a zero-length property");
+    CHECK(adt_prop(&builder, "x", NULL, 0) != 0,
+          "a duplicate zero-length property is refused");
+    CHECK(adt_end(&builder) != 0, "the duplicate poisons the node");
+    CHECK(adt_size(&builder) == 0, "the duplicate reports no size");
 
     // A begin whose name property does not fit the buffer is refused,
     // not silently opened: the header fits in 16 bytes, the property
