@@ -593,6 +593,78 @@ for oct in 072 057 100 107 140; do
 done
 expect_virt_refusal seedhighbad "virt-dt: --seed needs 128 hex digits" --seed "g0${zeros126}"
 expect_virt_refusal seedlowbad "virt-dt: --seed needs 128 hex digits" --seed "0g${zeros126}"
+# Round-6 virt-dt pins: the dram floor's interior (0x8000 is refused
+# by the default-panic-size clause, not the range clause), the panic
+# base's low edge (one page below DRAM base), the memory floor's
+# interior (254 MiB), and a missing --output under a zero dram.
+expect_virt_refusal dramtiny "virt-dt: --dram-size is too small for the default panic region" --dram-size 0x8000
+expect_virt_refusal panicjustbelow "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x3ffff000 --panic-log-size 0x100000
+expect_virt_refusal memjustbelow "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x0fe00000
+rc=0
+"$out/virt-dt" --dram-size 0 2>"$out/nooutputdram0.log" || rc=$?
+if [ "$rc" != 2 ] || [ "$(cat "$out/nooutputdram0.log")" != "usage: virt-dt --output FILE [--memory SIZE] [--dram-size SIZE] [--cpus COUNT] [--seed HEX128] [--panic-log ADDR] [--panic-log-size SIZE] [--nvram-size SIZE]" ]; then
+    echo "qemu-load: FAIL: no --output with --dram-size 0 gave rc $rc, not the usage refusal" >&2
+    cat "$out/nooutputdram0.log" >&2
+    exit 1
+fi
+echo "qemu-load: pass: missing --output is the usage refusal even at dram 0"
+# A repeated option takes its last value: the second --output alone
+# is created, and the second --seed alone shapes the tree.
+rm -f "$out/dup-first.adt" "$out/dup-second.adt"
+rc=0
+"$out/virt-dt" --output "$out/dup-first.adt" --output "$out/dup-second.adt" \
+    2>"$out/dupout.log" || rc=$?
+if [ "$rc" != 0 ] || [ -e "$out/dup-first.adt" ] || [ ! -s "$out/dup-second.adt" ]; then
+    echo "qemu-load: FAIL: a repeated --output gave rc $rc or wrote the first path" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a repeated --output takes the last value"
+zeros128=$(printf '0%.0s' $(seq 1 128))
+ones128=$(printf '1%.0s' $(seq 1 128))
+"$out/virt-dt" --output "$out/dupseed.adt" --seed "$zeros128" --seed "$ones128" \
+    2>"$out/dupseed.log" || { echo "qemu-load: FAIL: a repeated --seed run was refused" >&2; exit 1; }
+"$out/virt-dt" --output "$out/oneseed.adt" --seed "$ones128" \
+    2>"$out/oneseed.log" || { echo "qemu-load: FAIL: the single-seed run was refused" >&2; exit 1; }
+cmp -s "$out/dupseed.adt" "$out/oneseed.adt" || {
+    echo "qemu-load: FAIL: a repeated --seed did not take the last value" >&2
+    exit 1
+}
+echo "qemu-load: pass: a repeated --seed takes the last value"
+# The output is truncated, never appended: a longer sentinel seeded
+# at the output path must be gone byte for byte.
+printf 'SENTINEL%.0s' $(seq 1 2000) >"$out/trunc.adt"
+"$out/virt-dt" --output "$out/trunc.adt" --output "$out/trunc-fresh.adt" \
+    2>"$out/trunc.log" || { echo "qemu-load: FAIL: the truncate run was refused" >&2; exit 1; }
+printf 'SENTINEL%.0s' $(seq 1 2000) >"$out/trunc.adt"
+"$out/virt-dt" --output "$out/trunc.adt" 2>"$out/trunc2.log" || {
+    echo "qemu-load: FAIL: the sentinel run was refused" >&2; exit 1; }
+cmp -s "$out/trunc.adt" "$out/trunc-fresh.adt" || {
+    echo "qemu-load: FAIL: a seeded output kept sentinel bytes" >&2; exit 1; }
+echo "qemu-load: pass: the virt-dt output is truncated, not appended"
+# A short fwrite is a write failure: the preload returns size-1.
+cat >"$out/partwrite.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    static size_t (*real_fwrite)(const void *, size_t, size_t, FILE *);
+    size_t total = size * nmemb;
+    if (!real_fwrite) real_fwrite = dlsym(RTLD_NEXT, "fwrite");
+    if (total > 10) return real_fwrite(ptr, 1, total - 1, stream);
+    return real_fwrite(ptr, size, nmemb, stream);
+}
+EOF
+"$cc" -shared -fPIC -o "$out/partwrite.so" "$out/partwrite.c" -ldl || {
+    echo "qemu-load: FAIL: cannot build the partial-fwrite preload" >&2; exit 1; }
+rc=0
+LD_PRELOAD="$out/partwrite.so" "$out/virt-dt" --output "$out/partwrite.adt" \
+    >"$out/partwrite.out" 2>"$out/partwrite.log" || rc=$?
+if [ "$rc" != 1 ] || [ "$(cat "$out/partwrite.log")" != "virt-dt: cannot write $out/partwrite.adt" ]; then
+    echo "qemu-load: FAIL: a partial fwrite gave rc $rc, not the cannot-write refusal" >&2
+    cat "$out/partwrite.log" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a partial fwrite is refused as cannot-write"
 
 # A leading '+' slips past strtoull's sign handling and past the octal
 # guard ("+010" read as 8): --cpus must refuse it, not build 8 CPUs.
@@ -1882,6 +1954,53 @@ for _i in range(432000, 432500):
 case('video-nearwhite', 1, '(500 white glyph words on 10000 background '
      'words, last row 399)',
      video_bytes=_words.tobytes(), video_pa='0x50000000')
+
+# Round-6 check-boot pins: the video gate is truthiness, not > 0
+# (a -1 base still takes the painted channel on both branches); the
+# FIPS and BSD refusal texts are exact; the FUNK warning is matched
+# case-sensitively; only an uppercase FAILED condemns a FIPSPOST
+# line; dump.bin is read before panic.bin; and early.log is written
+# before the log prints, so an unwritable early.log leaves stdout
+# empty.
+case('deliberate-video-negpa', 0, 'deliberate panic painted the screen (12000 band words)',
+     video_bytes=video(bands=12000), video_pa='-1', nvram='0')
+case('normal-video-negpa', 0, 'pass: text console painted 1000 white glyph words '
+     'on 10000 background words, through row 400',
+     video_bytes=painted(range(432000, 433000), 10000), video_pa='-1')
+_r = raw_run(os.path.join(root, 'missing-fips'))
+chan_fail('fips-why-text', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'all tests PASSED' "
+                       "(the FIPS POST passed every KAT)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot FIPS refusal text is exact')
+_r = raw_run(os.path.join(root, 'missing-bsd'))
+chan_fail('bsd-why-text', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'bsd_autoconf: calling "
+                       "kminit' (BSD autoconf ran)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot BSD refusal text is exact')
+case('funk-uppercase', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l.replace("didn't extract panic log",
+                                 "DIDN'T EXTRACT PANIC LOG") for l in LINES]))
+case('fipspost-lower-failed', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT failed quietly']))
+_empty = os.path.join(root, 'missing-both')
+os.makedirs(_empty, exist_ok=True)
+_r = subprocess.run([sys.executable, checker, _empty, '0', ''],
+                    capture_output=True, text=True)
+chan_fail('dump-read-first', _r.returncode == 1 and 'dump.bin' in _r.stderr
+          and 'panic.bin' not in _r.stderr,
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot reads dump.bin before panic.bin')
+_nowrite = os.path.join(root, 'earlylog-dir')
+os.makedirs(_nowrite + '/early.log', exist_ok=True)
+open(_nowrite + '/dump.bin', 'wb').write(dump(LINES))
+open(_nowrite + '/panic.bin', 'wb').write(b'\0' * 4096)
+_r = subprocess.run([sys.executable, checker, _nowrite, '0', ''],
+                    capture_output=True, text=True)
+chan_fail('earlylog-before-print', _r.returncode == 1 and _r.stdout == '',
+          f'rc={_r.returncode} stdout={_r.stdout!r}')
+print('qemu-load: pass: check-boot writes early.log before printing')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
