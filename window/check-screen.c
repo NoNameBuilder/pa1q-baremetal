@@ -199,6 +199,28 @@ static void test_log_cap(void)
           "the log lost the newest line");
     check(strcmp(s.lines[PA1Q_SCREEN_LINES - 2], "line 29") == 0,
           "the log shift dropped the wrong line");
+
+    // The shift copies whole rows: a 95-column line keeps its NUL at
+    // column 95, so a byte poked there does not extend the string.
+    {
+        char full[PA1Q_SCREEN_COLS];
+        int inner;
+
+        memset(&s, 0, sizeof s);
+        memset(full, 'A', PA1Q_SCREEN_COLS - 1);
+        full[PA1Q_SCREEN_COLS - 1] = 0;
+        add(&s, "short");
+        add(&s, "%s", full);
+        for (inner = 0; inner < PA1Q_SCREEN_LINES - 2; inner++) {
+            add(&s, "x");
+        }
+        s.lines[0][PA1Q_SCREEN_COLS - 1] = 'X';
+        add(&s, "new");
+        check(strlen(s.lines[0]) == PA1Q_SCREEN_COLS - 1 &&
+              s.lines[0][PA1Q_SCREEN_COLS - 1] == 0 &&
+              strcmp(s.lines[0], full) == 0,
+              "the log shift did not copy the whole line row");
+    }
 }
 
 static void test_unmapped(void)
@@ -236,6 +258,19 @@ static void test_no_font(void)
 
         check_pixels(&f, PA1Q_STAGE_CLEAN, 0xff000000u, &bar_count, &ink_count);
         check(ink_count == 0, "a missing font drew text from stale state");
+    }
+    // A font struct that is present as a pointer but marked absent is
+    // still copied whole; only a NULL pointer clears the fields.
+    {
+        struct pa1q_font absent;
+
+        memset(&s, 0, sizeof s);
+        make_font(&absent);
+        absent.present = 0;
+        pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &absent);
+        check(s.font.present == 0 && s.font.width == 8 &&
+              s.font.height == 16 && s.font.data == glyphs,
+              "begin did not copy a not-present font whole");
     }
     free(f.base);
 }
@@ -279,6 +314,11 @@ static void test_count_clamp(void)
     check(s.count == 1, "a negative count was not clamped on add");
     check(strcmp(s.lines[0], "after negative") == 0,
           "the clamped add did not land on line 0");
+
+    s.count = -1;
+    add(&s, "after minus one");
+    check(s.count == 1 && strcmp(s.lines[0], "after minus one") == 0,
+          "a count of -1 was not clamped on add");
 
     s.count = PA1Q_SCREEN_LINES + 99;
     s.bar = PA1Q_STAGE_FB;
@@ -451,6 +491,22 @@ static void test_clip_edges(void)
     check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
     check(ink_count == 6 * 8 * 4, "a bottom-clipped glyph lost its fitting rows");
     check(canary_intact(&f), "the partial-line redraw ran past the frame");
+    free(f.base);
+
+    // Height 9: the first line at y = 8 still fits its first glyph row,
+    // so exactly one row of ink lands.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 9) == 0, "allocate the last-row frame");
+    pa1q_screen_begin(&s, f.base, 256, 9, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    check(ink_count == 16, "a glyph row ending at the frame bottom was dropped");
+    check(((const uint32_t *)f.base)[8 * 64 + 8] == 0xffffffffu,
+          "the last-row glyph did not land");
+    check(canary_intact(&f), "the last-row redraw ran past the frame");
     free(f.base);
 }
 
@@ -725,6 +781,48 @@ static void test_round6(void)
     free(f.base);
 }
 
+// A reused slot: vsnprintf writes "B" and its NUL over the first two
+// bytes of a 95-column 'A' row, leaving stale 'A' bytes behind the NUL.
+// Redraw must stop at the NUL, not draw the stale row behind it.
+static void test_reused_slot(void)
+{
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+    unsigned long bar_count = 0, ink_count = 0;
+    const uint32_t *px;
+    char full[PA1Q_SCREEN_COLS];
+    int line;
+
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    glyphs['B' * 16 + 0] = 0x80;   // one inked bit in 'B' row 0
+    check(frame_init(&f, 4352, 2340) == 0, "allocate the reused-slot frame");
+    pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &font);
+    memset(full, 'A', PA1Q_SCREEN_COLS - 1);
+    full[PA1Q_SCREEN_COLS - 1] = 0;
+    for (line = 0; line < PA1Q_SCREEN_LINES - 1; line++) {
+        add(&s, "x");
+    }
+    add(&s, "%s", full);
+    add(&s, "B");
+    s.bar = PA1Q_STAGE_FB;   // red, so the ink is white
+    pa1q_screen_redraw(&s);
+    check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
+    px = (const uint32_t *)f.base;
+    // The last line sits at y = 8 + 23 * 36 = 836, 1088 words per row.
+    // 'B' inks (8, 836); x = 40 is past its NUL and stays stage colour.
+    check(px[836 * 1088 + 8] == 0xffffffffu,
+          "the reused-slot B glyph did not land");
+    check(px[836 * 1088 + 40] == PA1Q_STAGE_FB,
+          "text ran past the NUL in a reused slot");
+    // The full 'A' line above pitch-clips to 67 glyphs; 'B' adds 4 px.
+    check(ink_count == 67 * 8 * 16 * 4 + 4,
+          "the reused slot drew the stale line behind its NUL");
+    check(canary_intact(&f), "the reused-slot redraw ran past the frame");
+    free(f.base);
+}
+
 int main(void)
 {
     test_panel();
@@ -742,6 +840,7 @@ int main(void)
     test_long_line();
     test_unaligned_pitch();
     test_round6();
+    test_reused_slot();
 
     if (failures) {
         fprintf(stderr, "screen: %d failure(s)\n", failures);
