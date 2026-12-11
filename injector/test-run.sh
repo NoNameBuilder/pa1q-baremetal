@@ -1540,7 +1540,40 @@ for pin in \
     'reserved_capacity = (int)count + 3;' \
     'exclude_range(pram_start, pram_bytes, "pram")' \
     'exclude_range(fb_pa, fb_bytes, "framebuffer")' \
-    'exclude_range(stack_pa, PA1Q_STACK_BYTES, "stub stack")'; do
+    'exclude_range(stack_pa, PA1Q_STACK_BYTES, "stub stack")' \
+    'static_assert(PA1Q_PAGE == PAGE_SIZE,' \
+    'clean_area(start, end - start);' \
+    '#define IDMAP_MAX 8' \
+    'if (idmap_count >= IDMAP_MAX) {' \
+    '(tcr & 0x3f) != 16' \
+    'l0[(dst >> 39) & 0x1ff]' \
+    'if (count >= max) {' \
+    'length != 4 && length != 8' \
+    'be32_to_cpu(prop[0]) << 32' \
+    'out->gicr_base >= out->gic_base + out->gic_size &&' \
+    'if (index >= 3) {' \
+    'pa != previous + PAGE_SIZE' \
+    '(unsigned long)got < want' \
+    'va + span > vma->vm_end' \
+    '(VM_IO | VM_PFNMAP)' \
+    '#define PA1Q_SCAN_ATTEMPTS 16384' \
+    '(entry->flags & IORESOURCE_SYSTEM_RAM) != IORESOURCE_SYSTEM_RAM' \
+    'of_address_to_resource(node, 0, &resource) == 0' \
+    '!pfn_valid(pfn) || is_migrate_cma_page(pfn_to_page(pfn))' \
+    '!pfn_valid(pfn) || !is_migrate_cma_page(pfn_to_page(pfn))' \
+    '} else if (!go && !range_all_movable(start, end)) {' \
+    'if (reservations[index].held) {' \
+    'if (low < start) { low = start; }' \
+    'static __nocfi noinline void clean_poc_range' \
+    'if (bar && go) {' \
+    'kln("dcache_clean_inval_poc")' \
+    '(trust_ptr == 0) != (trust_len == 0)' \
+    'if (random_bytes != 0) {' \
+    'live_soc.gic_present && !have_gic' \
+    '(uint32_t)nodes != count' \
+    'stack_order = get_order(PA1Q_STACK_BYTES);' \
+    'if (!go) {' \
+    'fb_ram = range_is_ram(fb_pa, fb_bytes);'; do
     if ! grep -qF "$pin" "$here/handoff.c"; then
         echo "run-test: FAIL: handoff.c lost: $pin" >&2
         _capfail=1
@@ -1549,6 +1582,17 @@ for pin in \
 done
 if [ "$_capfail" -eq 0 ]; then
     echo "run-test: pass: exclusion list sized for pram + framebuffer + stub stack"
+fi
+# Round-3 counts: the status and pfn_valid guards each guard exactly
+# the sites their consumers count on (run.sh parses the module's
+# status lines; the dry-run and jump paths share the pfn checks).
+_status0=$(grep -cF 'if (status == 0) {' "$here/handoff.c")
+_pfnvalid=$(grep -cF 'if (!pfn_valid(pfn)) {' "$here/handoff.c")
+if [ "$_status0" != 2 ] || [ "$_pfnvalid" != 5 ]; then
+    echo "run-test: FAIL: handoff.c guard counts drifted (status0=$_status0 want 2, pfn_valid=$_pfnvalid want 5)" >&2
+    fail=1
+else
+    echo "run-test: pass: handoff.c status/pfn_valid guard counts pinned"
 fi
 
 # The default module and loader are build products. run.sh cannot rebuild
