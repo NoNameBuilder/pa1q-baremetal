@@ -2161,6 +2161,107 @@ _r = subprocess.run([sys.executable, checker, _nowrite, '0', ''],
 chan_fail('earlylog-before-print', _r.returncode == 1 and _r.stdout == '',
           f'rc={_r.returncode} stdout={_r.stdout!r}')
 print('qemu-load: pass: check-boot writes early.log before printing')
+
+# Round-4b pins: deliberate/video verdict channels exact, required and
+# forbidden needle order both ways, timestamp regex residue classes,
+# region text from the first tuple needle (not the first in the bytes),
+# and band/black counting past the first words.
+_r = raw_run(os.path.join(root, 'deliberate-video-12000'), '0x50000000', '0')
+chan_fail('painted-pass-channels', _r.returncode == 0 and _r.stderr == '' and
+          'deliberate panic painted the screen (12000 band words)' in _r.stdout,
+          f'rc={_r.returncode} stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot painted pass keeps stderr empty')
+_r = raw_run(os.path.join(root, 'deliberate-video-11999'), '0x50000000', '0')
+chan_fail('paint-fail-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: the deliberate panic did not paint '
+                       'the screen (11999 band words)\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot paint refusal is exact stderr')
+_r = raw_run(os.path.join(root, 'deliberate-headless-missing'), '0', '0')
+chan_fail('headless-fail-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: the deliberate panic did not reach '
+                       'the embedded log\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot headless refusal is exact stderr')
+_r = raw_run(os.path.join(root, 'video-white-999'), '0x50000000', '')
+chan_fail('video-fail-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: the text console stopped painting '
+                       '(999 white glyph words on 20000 background words, '
+                       'last row 400)\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot video refusal is exact stderr')
+case('required-swap-fips-bsd', 1, "missing 'all tests PASSED'",
+     dump_bytes=dump([l for l in LINES
+                      if 'all tests PASSED' not in l and 'bsd_autoconf' not in l]))
+_r = raw_run(os.path.join(root, 'required-swap-fips-bsd'))
+chan_fail('required-swap-fips-bsd-channels', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing 'all tests PASSED' "
+                       "(the FIPS POST passed every KAT)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot FIPS is judged before BSD')
+case('required-swap-corecrypto-fips', 1,
+     "missing 'corecrypto_kext_start completed successfully'",
+     dump_bytes=dump([l for l in LINES
+                      if 'corecrypto_kext_start' not in l and
+                      'all tests PASSED' not in l]))
+_r = raw_run(os.path.join(root, 'required-swap-corecrypto-fips'))
+chan_fail('required-swap-corecrypto-fips-channels', _r.returncode == 1 and
+          _r.stderr == "qemu-boot: FAIL: missing "
+                       "'corecrypto_kext_start completed successfully' "
+                       "(the source corecrypto bootstrap finished)\n",
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot corecrypto is judged before FIPS')
+case('forbidden-swap-panic-fipspost', 1, 'panic(cpu 0): later line',
+     dump_bytes=dump(LINES + ['[    0.600000]: FIPSPOST_KEXT FAILED earlier',
+                              '[    0.700000]: panic(cpu 0): later line']))
+_r = raw_run(os.path.join(root, 'forbidden-swap-panic-fipspost'))
+chan_fail('forbidden-swap-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: [    0.700000]: panic(cpu 0): later line\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot panic beats FIPSPOST regardless of line order')
+case('badts-colon-tab', 1, 'no kernel early log in the dump',
+     dump_bytes=dump([l.replace(']: ', ']:\t') for l in LINES]))
+print('qemu-load: pass: check-boot rejects a tab after the colon')
+case('badts-int-hex', 1, 'no kernel early log in the dump',
+     dump_bytes=dump([l.replace('[    0.', '[    1a.') for l in LINES]))
+print('qemu-load: pass: check-boot rejects a hex letter in the integer part')
+case('badts-frac-hex', 1, 'no kernel early log in the dump',
+     dump_bytes=dump([l[:7] + '00000a' + l[13:] for l in LINES]))
+print('qemu-load: pass: check-boot rejects a hex letter in the fraction')
+case('region-first100', 1, 'a panic is present in the embedded region',
+     panic=b'\0' * 200 + b'panic(deep) yy\0')
+if open(root + '/region-first100/panic.log').read() != 'panic(deep) yy':
+    print('qemu-load: FAIL: check-boot panic.log missed a deep region needle',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log reads past 200 leading NULs')
+case('region-assert-first-needle', 1, 'a panic is present in the embedded region',
+     panic=b'panic(early) Assertion failed: late\0')
+if open(root + '/region-assert-first-needle/panic.log').read() != 'Assertion failed: late':
+    print('qemu-load: FAIL: check-boot panic.log is not from the assert needle',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log starts at the assert needle first')
+_words = array.array('I', bytes(131072))
+for _i in range(20000, 32000):
+    _words[_i] = 0xffff4040
+case('deliberate-video-late-bands', 0, '(12000 band words)',
+     video_bytes=_words.tobytes(), video_pa='0x50000000', nvram='0')
+_words = array.array('I', bytes(600000 * 4))
+for _i in range(20000, 30000):
+    _words[_i] = 0xff000000
+for _i in range(432000, 433000):
+    _words[_i] = 0xffffffff
+case('video-late-blacks', 0, 'through row 400',
+     video_bytes=_words.tobytes(), video_pa='0x50000000')
+case('forbidden-two-panic-lines', 1, 'panic(cpu 0): first line',
+     dump_bytes=dump(LINES + ['[    0.600000]: panic(cpu 0): first line',
+                              '[    0.700000]: panic(cpu 0): second line']))
+_r = raw_run(os.path.join(root, 'forbidden-two-panic-lines'))
+chan_fail('forbidden-two-lines-channels', _r.returncode == 1 and
+          _r.stderr == 'qemu-boot: FAIL: [    0.600000]: panic(cpu 0): first line\n',
+          f'stderr={_r.stderr!r}')
+print('qemu-load: pass: check-boot names the first of two panic lines')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
