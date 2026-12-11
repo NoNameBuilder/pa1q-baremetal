@@ -978,6 +978,22 @@ echo "qemu-load: pass: layout.env vector/image arithmetic is exact, dead fields 
     -o "$out/entry.o" "$here/entry.S"
 "$cross_ld" -T "$here/link.ld" -o "$out/entry.elf" "$out/entry.o"
 
+# hex() polls TXFF before its digit and both terminator bytes: three
+# tbnz w6, #5 loops in the linked fixture. The serial-log checks below
+# cannot see a dropped poll loop (the -serial file: backend drains
+# instantly; a real PL011 FIFO does not), so count the encodings:
+# TBNZ with imm5=5, Rt=w6 is 0x37280006 under mask 0xFFF8001F.
+python3 - "$out/entry.elf" <<'PY'
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+words = struct.unpack('<%dI' % (len(data) // 4), data[:len(data) // 4 * 4])
+count = sum(1 for w in words if w & 0xFFF8001F == 0x37280006)
+if count != 3:
+    print(f'qemu-load: FAIL: entry fixture has {count} TXFF poll loops on w6, want 3', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "qemu-load: pass: hex() keeps all three TXFF poll loops"
+
 # -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
 # from its own vector table if the fault lands before XNU installs one. The
 # monitor saves guest RAM after the boot has had time to run, so the kernel's

@@ -1057,6 +1057,91 @@ def main():
         expect(prepare.cstr(b'_var_0ZZ\0more', 0, 6) == '_var_0',
                'cstr must stop at its limit, not at the next NUL', result)
 
+        # cstr decodes latin1, not utf-8: section and symbol names are
+        # arbitrary bytes, and a utf-8 decode would traceback on a
+        # non-UTF8 name instead of naming it.
+        expect(prepare.cstr(b'\xff\xfe\0x', 0, 2) == '\xff\xfe',
+               'cstr must decode latin1 for non-UTF8 names', result)
+
+        # text() allowlist: a __DATA __text listed first is not the
+        # hashed text; only __TEXT/__TEXT_EXEC qualify, so the pick
+        # must skip it without consulting its extent.
+        thumb.sections = {
+            ('__DATA', '__text'): (0x9000, 0x100, 0x900, 0, 0x9000, 0x900, 0x1000),
+            ('__TEXT', '__text'): (0x2000, 0x2000, 0x800, 0, 0x2000, 0x800, 0x2000),
+        }
+        expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
+               'a __DATA __text must not be picked as the hashed text', result)
+
+        # check_kalloc_overlaps covers BOTH kalloc sections: fixtures
+        # until now only ever moved __kalloc_type, so truncating the
+        # loop to its first section (__kalloc_var unchecked) passed.
+        # One var offender per interval kind, exact messages.
+        class FakeKov:
+            def __init__(self, var_ext, hmac_ext=(0x3000, 32, 0x800), seal=False):
+                self._var = var_ext
+                self._ext = {
+                    ('__TEXT', '__fips_hmacs'): hmac_ext,
+                    ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x900),
+                    ('__DATA_CONST', '__kalloc_var'): var_ext,
+                }
+                self._seal = seal
+
+            def text(self):
+                return (0x1000, 0x100, 0x400)
+
+            def section(self, segment, name):
+                return self._ext[(segment, name)]
+
+            def has_symbol(self, name):
+                return self._seal and name == '_source_corecrypto14_bootstrap'
+
+        def kov_raised(fake):
+            try:
+                prepare.check_kalloc_overlaps(fake)
+            except SystemExit as exc:
+                return str(exc)
+            return ''
+
+        expect(kov_raised(FakeKov((0x6000, 80, 0x480)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var file-overlap with the text must refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 80, 0x7f0)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'a var file-overlap with the seal field must refuse', result)
+        expect(kov_raised(FakeKov((0x1080, 80, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'a var address-overlap with the text must refuse', result)
+        expect(kov_raised(FakeKov((0x3000, 80, 0xa00)))
+               == '__kalloc_var overlaps __fips_hmacs by address',
+               'a var address-overlap with the seal field must refuse', result)
+
+        # Exact adjacency is legal in every interval check: an end
+        # equal to the other start does not overlap. A <= on the
+        # second clause of any check falsely refuses these layouts.
+        expect(kov_raised(FakeKov((0x6000, 0x40, 0x3c0))) == '',
+               'var file end == text file start must not refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 0x40, 0x7c0))) == '',
+               'var file end == seal-field file start must not refuse', result)
+        expect(kov_raised(FakeKov((0xfc0, 0x40, 0xa00))) == '',
+               'var address end == text address must not refuse', result)
+        expect(kov_raised(FakeKov((0x2fc0, 0x40, 0xa00))) == '',
+               'var address end == seal-field address must not refuse', result)
+
+        # The seal field itself may end exactly where the text begins,
+        # by file offset or by address: fix_seal's adjacency checks
+        # (second clause each) must let both layouts seal.
+        seal1 = prepare.fix_seal(FakeKov((0x6000, 80, 0xa00),
+                                         hmac_ext=(0x3000, 32, 0x3e0), seal=True),
+                                 bytearray(0x2000), False)
+        expect(seal1 is not None and seal1['matched'],
+               'seal field ending at the text file start must seal', result)
+        seal2 = prepare.fix_seal(FakeKov((0x6000, 80, 0xa00),
+                                         hmac_ext=(0xfe0, 32, 0x800), seal=True),
+                                 bytearray(0x2000), False)
+        expect(seal2 is not None and seal2['matched'],
+               'seal field ending at the text address must seal', result)
+
         # The stride inference only adopts size//count when count divides
         # size: 191 bytes with 2 symbols must keep the 64-byte base stride
         # (and refuse by size, naming 64), not adopt a 95-byte stride.
@@ -1089,6 +1174,17 @@ def main():
         struct.pack_into('<Q', zf, 216, TEXT_VA - 0x400 + 0x2500)
         struct.pack_into('<I', zf, 232, 0x2500)
         expect_refusal(tmp, 'zerofill12.macho', zf,
+                       'lies outside its segment file range')
+
+        # The section-type mask decides the parse exemption: attributes
+        # above byte 0 (0x80000001) must not change its zerofill type,
+        # so this refuses as acted-on outside the segment file range,
+        # not at parse time under the segment message.
+        zfm = bytearray(image)
+        struct.pack_into('<I', zfm, 248, 0x80000001)
+        struct.pack_into('<Q', zfm, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', zfm, 232, 0x2500)
+        expect_refusal(tmp, 'zerofillmask.macho', zfm,
                        'lies outside its segment file range')
 
         # An 8-byte unknown load command is the smallest legal length:
@@ -1160,6 +1256,34 @@ def main():
         result = run(ip)
         expect(result.returncode == 0 and 'wrote' not in result.stdout,
                'an in-place run must not print a wrote line', result)
+
+        # --check on the prepared no-bootstrap image passes: the seal
+        # slot is None there, and the rc computation must not index it.
+        result = run(noboot_path, '--check')
+        expect(result.returncode == 0,
+               '--check after a no-bootstrap prepare must pass', result)
+
+        # A refused --output run writes nothing: pre-existing output
+        # and sidecar sentinels stay byte-identical, an absent output
+        # is not created, and the input is unchanged.
+        bad_path = os.path.join(tmp, 'badout.macho')
+        open(bad_path, 'wb').write(image[:200])
+        out_path = os.path.join(tmp, 'sentinel.macho')
+        open(out_path, 'wb').write(b'SENTINEL-OUT')
+        open(out_path + '.prepare.json', 'wb').write(b'SENTINEL-SIDE')
+        result = run(bad_path, '--output', out_path)
+        expect(result.returncode != 0 and 'Traceback' not in result.stderr,
+               'a truncated image must refuse with --output', result)
+        expect(open(out_path, 'rb').read() == b'SENTINEL-OUT',
+               'a refused --output run must not touch the output', result)
+        expect(open(out_path + '.prepare.json', 'rb').read() == b'SENTINEL-SIDE',
+               'a refused --output run must not touch the sidecar', result)
+        expect(open(bad_path, 'rb').read() == image[:200],
+               'a refused --output run must not touch the input', result)
+        absent_path = os.path.join(tmp, 'absent.macho')
+        result = run(bad_path, '--output', absent_path)
+        expect(result.returncode != 0 and not os.path.exists(absent_path),
+               'a refused --output run must not create the output', result)
 
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
