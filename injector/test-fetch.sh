@@ -128,6 +128,7 @@ while IFS= read -r line; do
             missingprefix) printf '[    0.000000] junk peek deadbeef+4\n' >>"$ring" ;;
             emptyaddr) printf '[    0.000000] pa1q: peek +4\n' >>"$ring" ;;
             emptycount) printf '[    0.000000] pa1q: peek a1500000+\n' >>"$ring" ;;
+            hexcount) printf '[    0.000000] pa1q: peek a1500000+4a\n' >>"$ring" ;;
             data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
             esac
             case "${FAKE_HDR:-}" in
@@ -410,7 +411,7 @@ for bad_addr in nothex 1x2 0x '' 1g 0x1z a150_0000; do
         echo "fetch: FAIL: ADDRESS='$bad_addr' gave rc=$_rc, want rc2 not-hexadecimal" >&2; exit 1
     fi
 done
-for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g; do
+for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5; do
     _rc=0
     _out=$("$fetch" --plan 0xa1b80000 "$bad_bytes" 2>"$work/badbytes.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -445,7 +446,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1263,7 +1264,7 @@ echo "fetch: pass: the summary names the parsed byte count for hex BYTES"
 # chunk extract nothing (the \+ captures), uppercase payload extracts
 # no data lines, and a junk-suffixed header extracts no header: the
 # first two still read the valid chunk, the rest refuse at the climb.
-for pmode in emptyaddr emptycount; do
+for pmode in emptyaddr emptycount hexcount; do
     _rc=0
     _out=$(FAKE_PREHDR=$pmode ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" 2>&1 >/dev/null) || _rc=$?
     { [ "$_rc" -eq 0 ] && [ -s "$work/prehdr.bin" ]; } ||
