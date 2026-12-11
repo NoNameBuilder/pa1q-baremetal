@@ -66,7 +66,9 @@ fi
 # (shown lowercase by ls-files -v) or --skip-worktree (shown 'S'): on disk
 # they may differ from HEAD while git reports clean, and the worktree
 # below would silently build the HEAD copy. Refuse those too.
-hidden=$(git -C "$src" ls-files -v | grep -E '^[a-zS]' || true)
+hidden_files=$(git -C "$src" ls-files -v) ||
+    { echo "build-kernel: cannot list the tracked files of $src" >&2; exit 1; }
+hidden=$(printf '%s\n' "$hidden_files" | grep -E '^[a-zS]' || true)
 if [ -n "$hidden" ]; then
     echo "build-kernel: $src has assume-unchanged/skip-worktree tracked files; their edits would be silently excluded from the worktree build" >&2
     printf '%s\n' "$hidden" >&2

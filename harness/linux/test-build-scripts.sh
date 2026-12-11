@@ -464,6 +464,11 @@ grep -qxF "build-kernel: $src is not a git tree" "$work/k29b.log" || { bad "K29b
 rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out1" env FAKE_GIT_FAIL='worktree list' >"$work/k29c.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K29c worktree-list rc=$rc want 1"
 grep -qxF "build-kernel: cannot list worktrees of $src" "$work/k29c.log" || { bad "K29c wrong refusal"; cat "$work/k29c.log" >&2; }
+# ls-files failure refuses by name too: the grep pipeline must not
+# swallow the git exit code and build HEAD over hidden edits
+rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out29d" env FAKE_GIT_FAIL='ls-files -v' >"$work/k29d.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K29d ls-files rc=$rc want 1"
+grep -qxF "build-kernel: cannot list the tracked files of $src" "$work/k29d.log" || { bad "K29d wrong refusal"; cat "$work/k29d.log" >&2; }
 note "K29 done"
 
 # K30 round-4: happy stdout is exactly the worktree HEAD line and
@@ -1290,6 +1295,7 @@ rc=0; run_module "$out" >"$work/m37.out" 2>"$work/m37.err" || rc=$?
 [ "$rc" = 0 ] || { bad "M37 symlinked scratch rc=$rc"; cat "$work/m37.out" "$work/m37.err" >&2; }
 [ "$(cat "$work/victim37/valuable.txt")" = valuable ] || bad "M37 victim behind the symlink was wiped"
 [ ! -L "$out/module" ] && [ -f "$out/module/.pa1q-scratch-marker" ] || bad "M37 scratch is not a fresh real tree"
+[ "$(cat "$out/module/.pa1q-scratch-marker")" = "pa1q build-module scratch tree" ] || bad "M37 marker text is not exact"
 [ -s "$out/pa1q_handoff.ko" ] || bad "M37 outputs missing"
 note "M37 done"
 
