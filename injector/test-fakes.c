@@ -17,6 +17,10 @@
  *   FAKE_SYSCALL_FILE  file receiving execve/syslog/other-syscall captures
  *                      (same reason; unset: those fakes capture nothing)
  *   FAKE_AFFINITY_ERR  errno sched_setaffinity fails with
+ *   FAKE_KO_PIN_MODE   crafted ko_read_fd/write_ko pin failures:
+ *                      dev|ino|size perturb that fstat field on the
+ *                      reopened KO fd; fstatfail fails the writer fstat;
+ *                      closefail fails the writer close
  *   FAKE_FINIT_ERR     errno the first FAKE_FINIT_FAILS finit attempts
  *                      fail with (unset: finit always succeeds; FAILS
  *                      unset: every attempt fails)
@@ -45,10 +49,18 @@
 extern int __real_open(const char *path, int flags, ...);
 extern FILE *__real_fopen(const char *path, const char *mode);
 extern int __real_stat(const char *path, struct stat *st);
+extern int __real_fstat(int fd, struct stat *st);
+extern int __real_close(int fd);
+extern void *__real_mmap(void *addr, size_t len, int prot, int flags,
+                         int fd, off_t off);
 extern long __real_syscall(long n, ...);
 extern int __real_execve(const char *path, char *const argv[], char *const envp[]);
 
 static const char *root(void) { return getenv("FAKE_ROOT"); }
+
+/* FAKE_KO_PIN_MODE targets, recorded by __wrap_open. */
+static int ko_rdonly_fd = -1;
+static int ko_writer_fd = -1;
 
 static void marker_path(char *buf, size_t n) {
     snprintf(buf, n, "%s/.module-loaded", root() ? root() : ".");
@@ -169,9 +181,24 @@ int __wrap_open(const char *path, int flags, ...) {
         snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
         p = swap;
     }
-    if (flags & (O_CREAT | O_TMPFILE))
-        return __real_open(p, flags, mode);
-    return __real_open(p, flags);
+    {
+        int is_ko = strstr(p, ".ko") != NULL;
+        int fd = (flags & (O_CREAT | O_TMPFILE)) ? __real_open(p, flags, mode)
+                                                 : __real_open(p, flags);
+        if (fd >= 0 && is_ko && getenv("FAKE_KO_PIN_MODE")) {
+            if ((flags & O_ACCMODE) == O_RDONLY) {
+                ko_rdonly_fd = fd;
+            } else if ((flags & O_ACCMODE) == O_RDWR) {
+                ko_writer_fd = fd;
+                /* A forked vendor child inherits the parent's rdonly fd
+                 * number; the writer open can reuse it, and perturbing
+                 * the writer's "before" snapshot by the same field would
+                 * cancel the mismatch. Clear until the reopen. */
+                ko_rdonly_fd = -1;
+            }
+        }
+        return fd;
+    }
 }
 
 FILE *__wrap_fopen(const char *path, const char *mode) {
@@ -188,6 +215,48 @@ int __wrap_stat(const char *path, struct stat *st) {
         return -1;
     }
     return __real_stat(path, st);
+}
+
+static const char *pin_mode(void) { return getenv("FAKE_KO_PIN_MODE"); }
+
+int __wrap_fstat(int fd, struct stat *st) {
+    const char *mode = pin_mode();
+    int rc;
+
+    if (mode && !strcmp(mode, "fstatfail") && fd == ko_writer_fd) {
+        errno = EIO;
+        return -1;
+    }
+    rc = __real_fstat(fd, st);
+    if (rc == 0 && mode && fd == ko_rdonly_fd) {
+        if (!strcmp(mode, "dev")) {
+            st->st_dev ^= 1;
+        } else if (!strcmp(mode, "ino")) {
+            st->st_ino++;
+        } else if (!strcmp(mode, "size")) {
+            st->st_size++;
+        }
+    }
+    return rc;
+}
+
+int __wrap_close(int fd) {
+    const char *mode = pin_mode();
+
+    if (mode && !strcmp(mode, "closefail") && fd == ko_writer_fd) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_close(fd);
+}
+
+void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,
+                  off_t off) {
+    char line[128];
+    snprintf(line, sizeof line, "mmap len=%zu prot=%d flags=%d fd=%d off=%ld\n",
+             len, prot, flags, fd, (long)off);
+    capture_write_to("FAKE_SYSCALL_FILE", line);
+    return __real_mmap(addr, len, prot, flags, fd, off);
 }
 
 int __wrap_sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {

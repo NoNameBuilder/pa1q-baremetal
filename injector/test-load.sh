@@ -24,7 +24,8 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         -DKO_PATH="\"$kop\"" -o "$bin" "$here/load.c" \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
---wrap=sched_setaffinity,--wrap=execve 2> "$work/build.log"; then
+--wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
+--wrap=mmap 2> "$work/build.log"; then
     echo "load: FAIL: host build of load.c failed" >&2
     cat "$work/build.log" >&2
     exit 1

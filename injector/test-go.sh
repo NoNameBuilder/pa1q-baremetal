@@ -21,7 +21,8 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         -D_FORTIFY_SOURCE=0 -o "$bin" "$here/go.c" \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
---wrap=sched_setaffinity,--wrap=execve 2> "$work/build.log"; then
+--wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
+--wrap=mmap 2> "$work/build.log"; then
     echo "go: FAIL: host build of go.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -139,13 +140,23 @@ has "$work/in/empty.bin: not a file with bytes" "empty image message"
 go_run "$bin" --image "$image"
 expect_rc 2 "an image without an ADT prints usage"
 
-for bad in x -1 +1 " 1" 1x 99999999999999999999999999; do
+for bad in x -1 +1 " 1" 1x 99999999999999999999999999 ""; do
     go_run "$bin" --image "$image" --adt "$adt" --window "$bad"
     expect_rc 2 "malformed --window [$bad] exits 2"
     has "pa1qgo: not a number: $bad" "malformed --window [$bad] is named"
 done
 
-for bad in 0x10 12x; do
+tabwin=$(printf '\t1')
+go_run "$bin" --image "$image" --adt "$adt" --window "$tabwin"
+expect_rc 2 "a tab-prefixed --window exits 2"
+has "pa1qgo: not a number: $tabwin" "tab-prefixed --window is named"
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --window 010
+expect_rc 0 "--window 010 reads octal"
+cap_has "window=0x8 " "--window 010 wires window=0x8, not decimal 10"
+
+for bad in 0x10 12x -1 +1 " 1" "" 99999999999999999999999999; do
     go_run "$bin" --image "$image" --adt "$adt" --fb-pid "$bad" --fb-va 0x1000
     expect_rc 2 "malformed --fb-pid [$bad] exits 2"
     has "pa1qgo: not a decimal number: $bad" "malformed --fb-pid [$bad] is named as decimal"
@@ -197,6 +208,7 @@ has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry-wi
 go_run "$bin" --image "$image" --adt "$adt" --kick
 expect_rc 2 "--kick without --fb exits 2"
 
+setup_root
 long=$(head -c 1100 /dev/zero | tr '\0' 'a')
 go_run "$bin" --image "$image" --adt "$adt" --cmdline "$long"
 expect_rc 2 "an over-long --cmdline exits 2"
@@ -212,9 +224,14 @@ cap_lines 0 "already-loaded refusal loads nothing"
 # --- parameter wiring through the fake finit_module ----------------------
 
 setup_root
-go_run "$bin" --image "$image" --adt "$adt"
+go_run FAKE_SYSCALL_FILE="$work/syscalls" "$bin" --image "$image" --adt "$adt"
 expect_rc 0 "a dry run loads through finit_module"
 has "pa1qgo: module loaded; see dmesg, then rmmod it" "dry-run success line"
+mmapline=$(sed -n '1p' "$work/syscalls")
+case "$mmapline" in
+    "mmap len=4000 prot=1 flags=2 fd="?*" off=0") check 0 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0" ;;
+    *) check 1 "inputs mmap PROT_READ/MAP_PRIVATE at offset 0 (line [$mmapline])" ;;
+esac
 has "pa1qgo: memory before: MemFree: 123456 kB MemAvailable: 654321 kB CmaFree: 7777 kB" "meminfo fixture line exact"
 has "pa1qgo: no symbol addresses; the module will use a kprobe" "zero kallsyms fixture yields no symbols"
 cap_lines 1 "dry run makes exactly one finit call"
@@ -347,6 +364,26 @@ expect_rc 0 "a swapped reopen falls back to init_module"
 cap_lines 1 "swapped reopen skips finit_module"
 first=$(sed -n '1p' "$capture")
 case "$first" in "init "*) check 0 "the one attempt is init_module" ;; *) check 1 "the one attempt is init_module" ;; esac
+
+# Crafted single-field pin failures: each mode perturbs exactly one
+# clause of the dev+ino+size reopen pin (or the writer fstat/close),
+# so deleting any one clause lets that mode reach finit_module.
+for mode in dev ino size fstatfail closefail; do
+    setup_root
+    go_run FAKE_KO_PIN_MODE=$mode "$bin" --image "$image" --adt "$adt"
+    expect_rc 0 "KO pin mode $mode falls back to init_module"
+    cap_lines 1 "KO pin mode $mode skips finit_module"
+    first=$(sed -n '1p' "$capture")
+    case "$first" in
+        "init "*) check 0 "KO pin mode $mode lands on init_module" ;;
+        *) check 1 "KO pin mode $mode lands on init_module (line [$first])" ;;
+    esac
+done
+
+setup_root
+go_run FAKE_KO_PIN_MODE=ino FAKE_INIT_ERR=1 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "a KO pin failure through the whole ladder exits 1"
+has "pa1qgo: load failed: Input/output error (5); " "KO pin mismatch reports EIO end to end"
 
 # --- --go CPU power-off wiring --------------------------------------------
 
