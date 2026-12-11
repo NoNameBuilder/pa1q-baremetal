@@ -183,7 +183,10 @@ int main(void)
         fb2.height = 2340;
         fb2.pixel_format = 0x34325258u;
         fb2.handles[0] = 99;
-        fb2.pitches[0] = 1080u * 4u;
+        /* Isolate the handle: every other field well-formed, so only
+         * the unknown handle can refuse this. */
+        fb2.pitches[0] = 4352;
+        fb2.flags = 2; /* DRM_MODE_FB_MODIFIERS */
         errno = 0;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
               "ADDFB2 unknown buffer handle refused");
@@ -193,6 +196,10 @@ int main(void)
         fb2.flags = 2; /* DRM_MODE_FB_MODIFIERS */
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) == 0 &&
               fb2.fb_id == 501, "ADDFB2 well-formed heap handle");
+        fb2.handles[0] = 1;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) == 0 &&
+              fb2.fb_id == 501, "ADDFB2 dumb handle 1 accepted");
+        fb2.handles[0] = 2;
         fb2.pixel_format = 0x34325241u; /* ARGB8888 */
         errno = 0;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0,
@@ -230,8 +237,8 @@ int main(void)
         enc.encoder_id = 66;
         enc.possible_clones = 0xffffffffu;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 &&
-              enc.possible_clones == 0,
-              "GETENCODER writes possible_clones");
+              enc.possible_clones == 0 && enc.encoder_type == 3,
+              "GETENCODER writes possible_clones, DSI type 3");
         memset(&plane, 0, sizeof plane);
         plane.plane_id = 138;
         plane.crtc_id = 777;
@@ -255,6 +262,26 @@ int main(void)
               errno == EFAULT, "OBJ_GETPROPERTIES NULL values EFAULT");
     }
 
+    /* The IN_FORMATS blob lists both formats under the linear modifier. */
+    {
+        static volatile struct {
+            struct drm_format_modifier_blob head;
+            uint32_t formats[2];
+            uint32_t pad;
+            struct drm_format_modifier mod;
+        } bb;
+        struct drm_mode_get_blob gb;
+
+        memset((void *)&bb, 0, sizeof bb);
+        memset(&gb, 0, sizeof gb);
+        gb.blob_id = 300;
+        gb.length = sizeof bb;
+        gb.data = (uint64_t)(uintptr_t)&bb;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETPROPBLOB, &gb) == 0 &&
+              bb.mod.formats == 0x3 && bb.mod.modifier == 0,
+              "IN_FORMATS blob 300 mask 0x3 linear");
+    }
+
     /* Counting calls report totals; short buffers get the copied prefix. */
     {
         struct drm_mode_get_connector conn;
@@ -266,8 +293,9 @@ int main(void)
         conn.encoders_ptr = 0;
         conn.count_encoders = 0;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 &&
-              conn.count_encoders == 1,
-              "GETCONNECTOR counting call reports 1 encoder");
+              conn.count_encoders == 1 && conn.count_props == 33 &&
+              conn.mm_width == 71 && conn.mm_height == 154,
+              "GETCONNECTOR counting call reports 1 encoder, 33 props, 71x154mm");
         memset(&res, 0, sizeof res);
         res.connector_id_ptr = (uint64_t)(uintptr_t)one;
         res.count_connectors = 1;

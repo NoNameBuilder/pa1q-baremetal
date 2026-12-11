@@ -143,6 +143,8 @@ check query "connector 39 DP-1 disconnected" "query: the idle connector is repor
 check query "panel connector 68 on crtc 203, fb 394, mode 1080x2340" "query: live crtc and fb"
 check query "dma-buf heaps:" "query: heaps are listed"
 check query "qcom,display" "query: qcom,display is listed"
+check query "2 crtcs, 2 connectors, 1 encoders, 0x0..20480x8640" \
+    "query: resources line"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
 check_absent query "SET_MASTER taken" "query: no master is taken"
 
@@ -167,6 +169,8 @@ check planes "plane 138: type 1 (primary), IN_FORMATS 300" \
     "planes: the primary type and blob are read"
 check planes "plane 138: formats 34325258 34325241" \
     "planes: XRGB8888 and ARGB8888 are listed"
+check planes "plane 139: possible_crtcs 0x1, crtc 0, fb 0, 1 formats" \
+    "planes: overlay plane unbound"
 check planes "connector 39: DP-1, encoder 0, 0 possible encoders" \
     "planes: the idle connector reports its real (zero) encoder count"
 check_absent planes "SET_MASTER taken" "planes: no master is taken"
@@ -183,6 +187,12 @@ check sdeplanes "plane 154: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
     "sdeplanes: the scanning plane and its fb"
 check sdeplanes "plane 154: type 0 (overlay)" \
     "sdeplanes: no plane is marked primary (type 0 is overlay, not unknown)"
+check sdeplanes "encoder 67: crtc 203, possible_crtcs 0xff, possible_clones 0x7" \
+    "sdeplanes: DSI encoder mask and clones"
+check sdeplanes "crtc[4] 320: fb 396, mode invalid" \
+    "sdeplanes: crtc[4] recorded fb"
+check sdeplanes "plane 158: possible_crtcs 0xff, crtc 203, fb 399, 40 formats" \
+    "sdeplanes: second scanning plane"
 status_of sdeplan FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/sde.plan"
 check_status sdeplan 0
