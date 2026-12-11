@@ -137,6 +137,17 @@ go_run "$bin" --image "$work/in/empty.bin" --adt "$adt"
 expect_rc 1 "an empty image file is refused"
 has "$work/in/empty.bin: not a file with bytes" "empty image message"
 
+go_run "$bin" --image "$work/in" --adt "$adt"
+expect_rc 1 "a directory as the image is refused"
+has "$work/in: mmap: " "directory image names the mmap failure"
+
+printf 'x' > "$work/in/noperm.bin"
+chmod 000 "$work/in/noperm.bin"
+go_run "$bin" --image "$work/in/noperm.bin" --adt "$adt"
+expect_rc 1 "an unreadable image file is refused"
+has "$work/in/noperm.bin: Permission denied" "unreadable image names path and errno"
+chmod 600 "$work/in/noperm.bin"
+
 go_run "$bin" --image "$image"
 expect_rc 2 "an image without an ADT prints usage"
 
