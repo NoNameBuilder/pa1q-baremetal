@@ -186,6 +186,7 @@ static const char *mode_name(void)
         "exact32", "enczero", "twodsi", "crtcoffnodsi", "twofb",
         "ghostcrtc", "prop32", "cursorplane", "blobheadonly", "blob63",
         "props64", "twoprimary", "blob65536", "fbzero",
+        "plane64", "encmaskoff", "fbswap", "atname",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -425,6 +426,11 @@ static void fill_mode_refresh(struct drm_mode_modeinfo *mode, int refresh)
         mode->type = 8; /* DRM_MODE_TYPE_DRIVER, as GETCRTC reported it */
         snprintf(mode->name, sizeof mode->name, "1080x2340x120xcmdHS");
     }
+    /* atname: a mode name that only restates the numbers (digits, x, @, .),
+     * so name_adds_info must refuse to print it in parentheses. */
+    if (strcmp(mode_name(), "atname") == 0) {
+        snprintf(mode->name, sizeof mode->name, "1080x2340@120");
+    }
 }
 
 static void fill_mode(struct drm_mode_modeinfo *mode)
@@ -518,7 +524,7 @@ static int card_resources(struct drm_mode_card_res *res)
     } else if (strcmp(m, "twodsi") == 0) {
         conn_ids = twodsi_connectors;
         conn_n = 3;
-    } else if (strcmp(m, "twofb") == 0) {
+    } else if (strcmp(m, "twofb") == 0 || strcmp(m, "fbswap") == 0) {
         res_crtcs = swapped_crtcs;
     } else if (strcmp(m, "noenc2") == 0) {
         res_crtcs = swapped_crtcs;
@@ -577,6 +583,7 @@ static int card_connector(struct drm_mode_get_connector *conn)
                      strcmp(mode, "enczero") == 0 ||
                      strcmp(mode, "crtcoffnodsi") == 0 ||
                      strcmp(mode, "fbzero") == 0 ||
+                     strcmp(mode, "fbswap") == 0 ||
                      strcmp(mode, "twofb") == 0;
     int unbound = strcmp(mode, "unbound") == 0;
     int virt = strcmp(mode, "virtfirst") == 0 ||
@@ -809,7 +816,8 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
     }
     enc->encoder_type = 3; /* DRM_MODE_ENCODER_DSI */
     /* Unbound after the composer stopped: no CRTC, but the mask remains. */
-    enc->crtc_id = strcmp(mode_name(), "unbound") == 0 ? 0 : DSI_CRTC;
+    enc->crtc_id = strcmp(mode_name(), "unbound") == 0 ||
+                     strcmp(mode_name(), "encmaskoff") == 0 ? 0 : DSI_CRTC;
     enc->possible_crtcs = 1u << 0;
     /* virtfirst: encoder bound, mask empty. virtfirst2: unbound, mask bit 1
      * (CRTC 203 in that mode's swapped list). Both must resolve to 203. */
@@ -864,6 +872,18 @@ static int card_plane_res(struct drm_mode_get_plane_res *res)
                 &res->count_planes);
         return 0;
     }
+    if (strcmp(mode_name(), "plane64") == 0) {
+        uint32_t ids[64];
+        uint32_t i;
+
+        ids[0] = PRIMARY_PLANE;
+        for (i = 1; i < 64; i++) {
+            ids[i] = 4000 + i;
+        }
+        put_ids(res->plane_id_ptr, res->count_planes, ids, 64,
+                &res->count_planes);
+        return 0;
+    }
     put_ids(res->plane_id_ptr, res->count_planes, planes, 2,
             &res->count_planes);
     return 0;
@@ -898,6 +918,16 @@ static int card_plane(struct drm_mode_get_plane *plane)
         return -1;
     }
 
+    if (strcmp(mode_name(), "plane64") == 0 &&
+        plane->plane_id >= 4001 && plane->plane_id <= 4063) {
+        plane->possible_crtcs = 1u << 0;
+        plane->crtc_id = 0;
+        plane->fb_id = 0;
+        plane->gamma_size = 0;
+        put_ids(plane->format_type_ptr, plane->count_format_types, both, 2,
+                &plane->count_format_types);
+        return 0;
+    }
     if (plane->plane_id != PRIMARY_PLANE && plane->plane_id != OVERLAY_PLANE &&
         !(strcmp(mode_name(), "cursorplane") == 0 && plane->plane_id == 137) &&
         !(strcmp(mode_name(), "twoprimary") == 0 && plane->plane_id == 140)) {
@@ -952,6 +982,7 @@ static int card_plane(struct drm_mode_get_plane *plane)
         const char *mode = mode_name();
         int off = strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
                   strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0 ||
+                  strcmp(mode, "encmaskoff") == 0 ||
                   strcmp(mode, "primaryfirst") == 0;
 
         plane->crtc_id = off ? 0 : DSI_CRTC;
@@ -1061,6 +1092,10 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
             values[0] = 0; /* DRM_PLANE_TYPE_OVERLAY */
             count = 1;
         }
+    } else if (strcmp(mode_name(), "plane64") == 0 &&
+               props->obj_id >= 4001 && props->obj_id <= 4063) {
+        values[0] = 0; /* DRM_PLANE_TYPE_OVERLAY */
+        count = 1;
     } else if (props->obj_id == PRIMARY_PLANE ||
                (props->obj_id == 140 && strcmp(mode_name(), "twoprimary") == 0)) {
         /* "noblob" is a plane whose format list has no modifier table. */
@@ -1303,6 +1338,13 @@ static int card_crtc(struct drm_mode_crtc *crtc)
             crtc->mode_valid = 1;
             fill_mode(&crtc->mode);
         }
+        if (strcmp(mode, "fbswap") == 0) {
+            /* Valid and frameless-no: fb 396, so the fallback scan must
+             * stop here and never reach the panel CRTC behind it. */
+            crtc->mode_valid = 1;
+            fill_mode(&crtc->mode);
+            crtc->fb_id = 396;
+        }
         return 0;
     }
     if (crtc->crtc_id != DSI_CRTC) {
@@ -1317,6 +1359,7 @@ static int card_crtc(struct drm_mode_crtc *crtc)
      */
     if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
         strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0 ||
+        strcmp(mode, "encmaskoff") == 0 ||
         strcmp(mode, "crtcoffnodsi") == 0 ||
         strcmp(mode, "virtfirst") == 0 || strcmp(mode, "virtfirst2") == 0) {
         /* Off CRTC: the kernel still writes the reply fields, so a reused
@@ -1560,10 +1603,11 @@ static int card_ioctl(int fd, unsigned long req, void *arg)
             errno = EINVAL;
             return -1;
         }
-        /* XRGB8888 + modifiers flag + linear modifier, offset 0, and the
-         * composer pitch (width*4 aligned to 256): anything else is a
+        /* XRGB8888 + modifiers flag + linear modifier, offset 0, width
+         * aligned to 64 (the composer surface width, 1088 not the mode's
+         * 1080), and pitch width*4 aligned to 256: anything else is a
          * modeset the phone's driver would refuse. */
-        if (!fb->width || !fb->height ||
+        if (!fb->width || !fb->height || fb->width % 64 ||
             fb->pixel_format != DRM_FORMAT_XRGB8888 ||
             fb->flags != DRM_MODE_FB_MODIFIERS ||
             fb->modifier[0] != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] != 0 ||

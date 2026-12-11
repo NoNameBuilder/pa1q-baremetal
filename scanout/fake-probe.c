@@ -179,7 +179,7 @@ int main(void)
               "ADDFB bpp 24 refused");
         fb.bpp = 32;
         memset(&fb2, 0, sizeof fb2);
-        fb2.width = 1080;
+        fb2.width = 1088;
         fb2.height = 2340;
         fb2.pixel_format = 0x34325258u;
         fb2.handles[0] = 99;

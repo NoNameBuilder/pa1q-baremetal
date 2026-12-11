@@ -1321,6 +1321,67 @@ check_status blob65536 0
 check blob65536 "IN_FORMATS is unreadable" "blob65536: a 65536-format claim in a short blob is unreadable, not walked"
 check blob65536 "painted 0000ff into fb 501" "blob65536: unknown format state still paints"
 
+
+echo "scanout: --- round-7 boundaries"
+check_absent query "(+0)" "query: a single mode prints no (+0) suffix"
+check heap "1 run (contiguous)" "heap: one run is singular"
+check_absent planq "modeset would be refused" "planq: an ok format prints no refusal"
+check_absent sdeunbound "modeset would be refused" "sdeunbound: an unknown format prints no refusal"
+status_of qexact32 FAKE_DRM_MODE=exact32 FAKE_DRM_PAGES=contiguous --
+check_status qexact32 0
+check qexact32 "panel connector 68 on crtc 203" "qexact32: exactly 32 connectors/crtcs is accepted by query"
+status_of props65paint FAKE_DRM_MODE=manyprops FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status props65paint 0
+check props65paint "primary plane 0: unknown (crtc 203: no plane is marked primary and none is bound)" "props65paint: 65 plane props skip every plane in the format check"
+check props65paint "painted 0000ff into fb 501" "props65paint: an unknown format state still paints"
+status_of cursorplanes FAKE_DRM_MODE=cursorplane FAKE_DRM_PAGES=contiguous -- --planes
+check_status cursorplanes 0
+check cursorplanes "plane 137: type 2 (cursor)" "cursorplanes: type 2 is named cursor"
+check sdeplanes "crtc[1] 281: fb 0, mode invalid" "sdeplanes: a non-panel CRTC reports mode invalid"
+check sdeplanes "connector 86: DP-1, encoder 0, 1 possible encoders" "sdeplanes: the DP connector has no attached encoder"
+sleep_start=$(date +%s)
+status_of sleeper FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 2
+sleep_end=$(date +%s)
+check_status sleeper 0
+if [ $((sleep_end - sleep_start)) -ge 2 ]; then
+    echo "scanout: pass: sleeper: --seconds 2 actually held for 2 s"
+else
+    echo "scanout: FAIL: sleeper: held $((sleep_end - sleep_start)) s, wanted >= 2" >&2
+    fail=1
+fi
+status_of trailingplanfile FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --plan-file
+check_status trailingplanfile 2
+check trailingplanfile "unknown argument --plan-file" "trailingplanfile: a bare --plan-file is an unknown argument, not an empty path"
+status_of argmax FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --seconds 4294967295
+check_status argmax 0
+check argmax "panel connector 68 on crtc 203" "argmax: UINT_MAX seconds parses (query ignores it)"
+status_of negbase FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=-4096 -- --paint 0000ff --heap system --seconds 0
+check_status negbase 97
+check negbase "FAKE_DRM_PA is not a number" "negbase: a negative PA is refused, not wrapped"
+status_of atname FAKE_DRM_MODE=atname FAKE_DRM_PAGES=contiguous --
+check_status atname 0
+check_absent atname "(1080x2340@120)" "atname: a name restating the numbers is not printed in parentheses"
+status_of plane64 FAKE_DRM_MODE=plane64 FAKE_DRM_PAGES=contiguous -- --planes
+check_status plane64 0
+check plane64 "64 planes, 2 crtcs" "plane64: exactly 64 planes is accepted"
+status_of encmaskoff FAKE_DRM_MODE=encmaskoff FAKE_DRM_PAGES=contiguous --
+check_status encmaskoff 0
+check encmaskoff "panel connector 68 on crtc 203" "encmaskoff: the possible_crtcs mask resolves the panel CRTC"
+check encmaskoff "(crtc off; the panel's mode would be programmed)" "encmaskoff: an off CRTC borrows the connector mode"
+status_of fbswap FAKE_DRM_MODE=fbswap FAKE_DRM_PAGES=contiguous --
+check_status fbswap 0
+check fbswap "panel connector 68 on crtc 70, fb 396" "fbswap: the first valid CRTC with an fb wins"
+sed 's/^crtc 203$/crtc 0Xcb/' "$out/plan.txt" > "$out/hexXcrtc.txt"
+status_of hexXcrtcplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --plan-file "$out/hexXcrtc.txt" --seconds 0
+check_status hexXcrtcplan 0
+check hexXcrtcplan "painted 0000ff into fb" "hexXcrtcplan: an uppercase 0X hex CRTC id parses base 0"
+check_absent hexXcrtcplan "not a plan file" "hexXcrtcplan: uppercase X is not a leading-zero refusal"
+sed '/^mode /s/$/00/' "$out/plan.txt" > "$out/longmode.txt"
+status_of longmodeplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --plan-file "$out/longmode.txt" --seconds 0
+check_status longmodeplan 1
+check longmodeplan "not a plan file" "longmodeplan: a mode line two hex digits too long is refused"
+check_absent longmodeplan "painted" "longmodeplan: nothing painted from an over-long mode"
+
 if [ "$san_skipped" != 0 ]; then
     echo "scanout: SKIP: ASan/UBSan cases unavailable on this host (surfaced, not silent)"
 fi
