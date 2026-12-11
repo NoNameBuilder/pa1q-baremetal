@@ -22,7 +22,7 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write 2> "$work/build.log"; then
     echo "go: FAIL: host build of go.c failed" >&2
     cat "$work/build.log" >&2
     exit 1

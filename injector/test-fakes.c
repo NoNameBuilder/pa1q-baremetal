@@ -32,6 +32,11 @@
  *   FAKE_INSMOD_OK     execve of an insmod path loads (marker) and exits 0
  *   FAKE_SYSLOG_FILE   file served for SYS_syslog reads
  *   FAKE_SYSLOG_ERR    errno when no syslog file is set (default EPERM)
+ *   FAKE_WRITE_FAULT   "<path substring>:<mode>" fault injection on
+ *                      writes to the first opened path containing the
+ *                      substring: partial (1 byte per write), eintr<N>
+ *                      (first N writes fail EINTR), fail (EIO), zero
+ *                      (return 0). Unset: writes pass through.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -53,6 +58,7 @@ extern int __real_fstat(int fd, struct stat *st);
 extern int __real_close(int fd);
 extern void *__real_mmap(void *addr, size_t len, int prot, int flags,
                          int fd, off_t off);
+extern ssize_t __real_write(int fd, const void *buf, size_t n);
 extern long __real_syscall(long n, ...);
 extern int __real_execve(const char *path, char *const argv[], char *const envp[]);
 
@@ -61,6 +67,30 @@ static const char *root(void) { return getenv("FAKE_ROOT"); }
 /* FAKE_KO_PIN_MODE targets, recorded by __wrap_open. */
 static int ko_rdonly_fd = -1;
 static int ko_writer_fd = -1;
+
+/* FAKE_WRITE_FAULT target, recorded by __wrap_open. */
+static int fault_fd = -1;
+static char fault_mode[16];
+static int fault_budget;
+
+static void fault_arm(int fd, const char *p) {
+    const char *spec = getenv("FAKE_WRITE_FAULT");
+    char needle[256];
+    const char *colon;
+    size_t nlen;
+
+    if (!spec) return;
+    colon = strchr(spec, ':');
+    if (!colon) return;
+    nlen = (size_t)(colon - spec);
+    if (nlen >= sizeof needle) return;
+    memcpy(needle, spec, nlen);
+    needle[nlen] = '\0';
+    if (!strstr(p, needle)) return;
+    snprintf(fault_mode, sizeof fault_mode, "%s", colon + 1);
+    fault_fd = fd;
+    fault_budget = atoi(fault_mode + 5) > 0 ? atoi(fault_mode + 5) : 0;
+}
 
 static void marker_path(char *buf, size_t n) {
     snprintf(buf, n, "%s/.module-loaded", root() ? root() : ".");
@@ -197,6 +227,7 @@ int __wrap_open(const char *path, int flags, ...) {
                 ko_rdonly_fd = -1;
             }
         }
+        if (fd >= 0) fault_arm(fd, p);
         return fd;
     }
 }
@@ -247,7 +278,32 @@ int __wrap_close(int fd) {
         errno = EIO;
         return -1;
     }
-    return __real_close(fd);
+    {
+        int rc = __real_close(fd);
+        if (rc == 0 && fd == fault_fd) fault_fd = -1;
+        return rc;
+    }
+}
+
+ssize_t __wrap_write(int fd, const void *buf, size_t n) {
+    if (fd == fault_fd && fault_fd >= 0) {
+        if (!strcmp(fault_mode, "partial")) {
+            return __real_write(fd, buf, n ? 1 : 0);
+        }
+        if (!strncmp(fault_mode, "eintr", 5)) {
+            if (fault_budget > 0) {
+                fault_budget--;
+                errno = EINTR;
+                return -1;
+            }
+        } else if (!strcmp(fault_mode, "fail")) {
+            errno = EIO;
+            return -1;
+        } else if (!strcmp(fault_mode, "zero")) {
+            return 0;
+        }
+    }
+    return __real_write(fd, buf, n);
 }
 
 void *__wrap_mmap(void *addr, size_t len, int prot, int flags, int fd,

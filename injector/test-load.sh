@@ -25,7 +25,7 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write 2> "$work/build.log"; then
     echo "load: FAIL: host build of load.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -160,6 +160,18 @@ goldens 38 "ENOSYS (no syscall support)"
 goldens 95 "EOPNOTSUPP"
 goldens 999 "other"
 
+# Step 2 (init_module) names its errno through the same errname table;
+# the goldens above only exercise the step-1 finit line.
+goldens2() { # <errno> <errname text>
+    setup_root
+    load_run FAKE_FINIT_ERR=1 FAKE_FINIT_FAILS=1 FAKE_INIT_ERR="$1" "$bin"
+    has "    -> $1 $2" "errname golden at step 2 for errno $1"
+    expect_rc 0 "step-2 errno $1 still reaches the vendor finit step"
+}
+goldens2 13 "EACCES (permission)"
+goldens2 2 "ENOENT"
+goldens2 38 "ENOSYS (no syscall support)"
+
 # --- vendor finit and exec-insmod steps ------------------------------------
 
 setup_root
@@ -214,6 +226,7 @@ check $? "both insmod paths are attempted before the refusal (execs=$pipeexecs)"
 grep -qF "exec path=/system/bin/insmod" "$work/syscalls"
 check $? "the /system/bin insmod fallback is attempted second"
 has "MODULE INJECTION BLOCKED before init: EPERM (permission / DEFEX / SELinux / caps)" "blocked verdict names the first errno"
+has "klog: unavailable (syslog=-1 errno=1)" "syslog EPERM is named when no log is served"
 cap_order "finit init finit" "blocked run never deletes"
 
 setup_root
@@ -251,6 +264,51 @@ has "cannot reopen $kop read-only as written: Input/output error" "reopen mismat
 cap_lines 0 "reopen mismatch makes no syscall attempt"
 rm -f "$kop"
 
+# --- write-loop faults ----------------------------------------------------------
+
+setup_root
+load_run "$bin"
+want_size=$(wc -c < "$kop" | tr -d ' ')
+
+setup_root
+load_run FAKE_WRITE_FAULT="pa1q_el1.ko:partial" "$bin"
+expect_rc 0 "one-byte partial KO writes still load (loop advances)"
+[ "$(wc -c < "$kop" | tr -d ' ')" = "$want_size" ]
+check $? "partial writes produce the full image"
+
+setup_root
+load_run FAKE_WRITE_FAULT="pa1q_el1.ko:eintr1" "$bin"
+expect_rc 0 "an EINTR during the KO write is retried"
+[ "$(wc -c < "$kop" | tr -d ' ')" = "$want_size" ]
+check $? "the EINTR-retried write produces the full image"
+
+setup_root
+load_run FAKE_WRITE_FAULT="pa1q_el1.ko:fail" "$bin"
+expect_rc 1 "a failing KO write refuses before any syscall"
+has "short write to $kop (Input/output error)" "KO write failure is named"
+cap_lines 0 "KO write failure makes no syscall attempt"
+rm -f "$kop"
+
+setup_root
+load_run FAKE_WRITE_FAULT="pa1q_el1.ko:zero" "$bin"
+expect_rc 1 "a zero-byte KO write refuses before any syscall"
+has "short write to $kop (" "zero-byte KO write is named as a short write"
+cap_lines 0 "zero-byte KO write makes no syscall attempt"
+rm -f "$kop"
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 \
+    FAKE_WRITE_FAULT="attr/exec:eintr1" "$bin"
+expect_rc 0 "an EINTR on attr/exec is retried by write_file"
+has "MODULE INJECTION WORKS (insmod as vendor_modprobe)" "EINTR-retried attr/exec reaches insmod"
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 \
+    FAKE_WRITE_FAULT="attr/exec:fail" "$bin"
+expect_rc 1 "a failing attr/exec write refuses the insmod step"
+has "attr/exec setcon failed: Input/output error" "attr/exec write failure names its errno"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "attr/exec failure surfaces as step-4 EIO"
+
 # --- kernel log dump ----------------------------------------------------------
 
 setup_root
@@ -287,6 +345,25 @@ sed -n '/-- kernel log (module-related) --/{n;:top;p;n;/^$/q;b top}' \
     "$log" > "$work/klog-got.txt"
 cmp -s "$work/klog-got.txt" "$work/klog-want.txt"
 check $? "klog keeps the last 25 matching lines oldest-first, case-insensitive, final line without newline"
+
+# Every keyword matches on its own line (the fixture above only carries
+# "module"): pa1q, vermagic, defex (case-insensitive) and sig as a
+# substring of "signature"; a noise line is dropped.
+setup_root
+printf 'pa1q first hit\nvermagic second\nDefex third\nsignature fourth\nnoise only\n' \
+    > "$work/klog-kw.txt"
+printf 'pa1q first hit\nvermagic second\nDefex third\nsignature fourth\n' \
+    > "$work/klog-kw-want.txt"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog-kw.txt" "$bin"
+sed -n '/-- kernel log (module-related) --/{n;:top;p;n;/^$/q;b top}' \
+    "$log" > "$work/klog-kw-got.txt"
+cmp -s "$work/klog-kw-got.txt" "$work/klog-kw-want.txt"
+check $? "klog matches pa1q/vermagic/defex/sig lines and drops noise"
+
+setup_root
+printf 'only noise\nsecond noise\n' > "$work/klog-noise.txt"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog-noise.txt" "$bin"
+has "(no matching lines)" "a log with no keyword line says so"
 
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
