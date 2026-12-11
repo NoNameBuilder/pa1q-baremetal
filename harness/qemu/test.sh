@@ -1963,6 +1963,10 @@ CROSS_LD="$out/no-cross-ld" CROSS_CC="$cross_cc" CC="$cc" QEMU="$qemu" PA1Q_KERN
     expect_boot_refusal "missing cross ld refused" 1 "qemu-boot: missing $out/no-cross-ld"
 PA1Q_KERNEL="$out/no-kernel.macho" STUB_BIN="$out/stub0.bin" \
     expect_boot_refusal "missing kernel refused" 1 "qemu-boot: missing kernel $out/no-kernel.macho"
+# A directory named as the kernel is missing, not present: the -f test,
+# not -e, is what refuses it by name before any cp.
+PA1Q_KERNEL="$out" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "directory kernel refused as missing" 1 "qemu-boot: missing kernel $out"
 STUB_BIN="$out/no-stub.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "missing stub refused" 1 "qemu-boot: missing $out/no-stub.bin (run injector/build.sh)"
 # python3 is the loop's bare-name entry: a PATH holding only dirname (the
@@ -2280,6 +2284,32 @@ FAKEEOF
     [ "$v" = "0x2000" ] || {
         echo "qemu-load: FAIL: the default nvram-bank-size read back '$v', want 0x2000" >&2; exit 1; }
     echo "qemu-load: pass: KEEP=1 keeps dumps; default CMDLINE, 8-CPU tree and NVRAM bank pinned"
+    # The kept small artifacts pin boot.sh's literal seams: the FUNK
+    # bytes at the panic PA, the window prefix as exactly the first
+    # NEED-0x1000 bytes of the window, and the generated tree's
+    # virt-dt plumbing (--memory, --dram-size, panic size, pram reg).
+    printf 'KNUF' > "$out/funk-want.bin"
+    cmp -s "$out/funk-want.bin" "$out/fakeboot/boot/funk.bin" || {
+        echo "qemu-load: FAIL: the kept funk.bin is not exactly KNUF" >&2; exit 1; }
+    _prefix_bytes=$(wc -c < "$out/fakeboot/boot/window-prefix.bin" | tr -d ' ')
+    [ "$_prefix_bytes" = $((0x$need_val - 4096)) ] || {
+        echo "qemu-load: FAIL: window-prefix.bin is $_prefix_bytes bytes, want NEED-4096" >&2; exit 1; }
+    head -c $((0x$need_val - 4096)) "$out/fakeboot/boot/window.bin" > "$out/prefix-want.bin"
+    cmp -s "$out/prefix-want.bin" "$out/fakeboot/boot/window-prefix.bin" || {
+        echo "qemu-load: FAIL: window-prefix.bin is not the first NEED-4096 window bytes" >&2; exit 1; }
+    for _want in "dram-size 0x20000000" "darwinboot-memory-size 0x10000000" \
+                 "embedded-panic-log-size 0x80000"; do
+        _prop=${_want%% *}; _wantv=${_want##* }
+        v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen "$_prop") || {
+            echo "qemu-load: FAIL: adt-check --prop $_prop failed on the kept tree" >&2; exit 1; }
+        [ "$v" = "$_wantv" ] || {
+            echo "qemu-load: FAIL: kept tree $_prop read back '$v', want $_wantv (virt-dt plumbing)" >&2; exit 1; }
+    done
+    v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/pram reg) || {
+        echo "qemu-load: FAIL: adt-check --prop pram/reg failed on the kept tree" >&2; exit 1; }
+    [ "$v" = "0x51000000 0x80000" ] || {
+        echo "qemu-load: FAIL: kept tree pram/reg read back '$v', want the PANIC_PA default region" >&2; exit 1; }
+    echo "qemu-load: pass: funk bytes, window prefix and generated-tree values pinned"
     # Host4 pins on the kept host.elf (the fake QEMU never executes it,
     # so only its link contract and disassembly are observable): entry
     # and LOAD paddr at the host.ld base, the literal pool carrying
@@ -2311,6 +2341,14 @@ FAKEEOF
     _stack_gap=$((0x$_stack_addr - 0x$_l1_addr))
     [ "$_stack_gap" = 8192 ] || {
         echo "qemu-load: FAIL: host.elf stack_top-l1_table is '$_stack_gap', want 8192" >&2; exit 1; }
+    # The host's boot registers are boot.sh's own defines: ARGS_PA and
+    # ENTRY_PA from layout.env must sit in the pool unswapped.
+    _args_pa=$(sed -n 's/^ARGS_PA=//p' "$out/fakeboot/boot/layout.env")
+    _entry_pa=$(sed -n 's/^ENTRY_PA=//p' "$out/fakeboot/boot/layout.env")
+    grep -qE "\.word[[:space:]]+${_args_pa}$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks BOOT_ARGS_PA=${_args_pa}" >&2; exit 1; }
+    grep -qE "\.word[[:space:]]+${_entry_pa}$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks ENTRY_PA=${_entry_pa}" >&2; exit 1; }
     echo "qemu-load: pass: host.elf entry/LOAD/pool/UART/MMU/stack pins"
     # A custom STUB_BIN is copied byte for byte into the work dir the
     # loader device names: loading the default stub instead would leave
@@ -2335,6 +2373,8 @@ FAKEEOF
     # VIDEO_PA exports over an in-window inherited PA1Q_VIDEO.
     VIDEO_PA=0x0 expect_fake_boot "VIDEO_PA=0x0 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     VIDEO_PA=00 expect_fake_boot "VIDEO_PA=00 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    VIDEO_PA=0X0 expect_fake_boot "VIDEO_PA=0X0 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    VIDEO_PA=0x expect_fake_boot "VIDEO_PA=0x is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     VIDEO_PA=0x50000000 PA1Q_VIDEO=0x61000000 expect_fake_boot "good VIDEO_PA overrides inherited PA1Q_VIDEO" 0 "pass: text console painted"
     unset VIDEO_PA PA1Q_VIDEO
     # SMP and ADT_CPUS are separate knobs: the tree names ADT_CPUS CPUs
@@ -2342,6 +2382,16 @@ FAKEEOF
     # ADT_CPUS, while -smp carries SMP. (Pin source so later unsets in
     # this block cannot leak a knob into the next case.)
     SMP=2 expect_fake_boot "SMP=2 alone boots a 2-CPU tree" 0 "pass: text console painted"
+    _smp_argv=$(grep -A1 -xF -- "-smp" "$out/fake-argv.txt" | sed -n '2p')
+    [ "$_smp_argv" = "2" ] || {
+        echo "qemu-load: FAIL: SMP=2 gave -smp argv '$_smp_argv', want 2" >&2; exit 1; }
+    "$out/adt-check" --parse "$out/fakeboot/boot/virt.adt" >"$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: adt-check cannot parse the SMP=2 tree" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu1" "$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: the SMP=2 tree has no cpu1 (ADT_CPUS did not follow SMP)" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu2" "$out/keep-tree.txt" && {
+        echo "qemu-load: FAIL: the SMP=2 tree names a third CPU (ADT_CPUS default is not SMP)" >&2; exit 1; }
+    echo "qemu-load: pass: SMP=2 steers -smp and defaults ADT_CPUS to 2"
     unset SMP
     KEEP=1 ADT_CPUS=2 SMP=8 expect_fake_boot "ADT_CPUS=2 with SMP=8 boots" 0 "pass: text console painted"
     unset KEEP ADT_CPUS SMP
@@ -2355,6 +2405,46 @@ FAKEEOF
     [ "$_smp_argv" = "8" ] || {
         echo "qemu-load: FAIL: -smp argv is '$_smp_argv', want the SMP value 8" >&2; exit 1; }
     echo "qemu-load: pass: ADT_CPUS steers the tree and its check; SMP steers -smp"
+    # The remaining env knobs reach their sinks: CMDLINE into the loaded
+    # window, QEMU_MEM into -m, WINDOW_BASE/WINDOW_SIZE into layout.env,
+    # the loader addr and the dump, PANIC_PA into the funk loader addr,
+    # the panic dump and the tree's pram reg.
+    CMDLINE="-v custommarker" KEEP=1 expect_fake_boot "custom CMDLINE boot" 0 "pass: text console painted"
+    unset CMDLINE KEEP
+    grep -a -qF -- "-v custommarker" "$out/fakeboot/boot/window.bin" || {
+        echo "qemu-load: FAIL: the custom CMDLINE is not in the loaded window" >&2; exit 1; }
+    grep -a -qF -- "serial=0" "$out/fakeboot/boot/window.bin" && {
+        echo "qemu-load: FAIL: the default CMDLINE survived a custom CMDLINE" >&2; exit 1; }
+    echo "qemu-load: pass: a custom CMDLINE reaches the loaded window"
+    QEMU_MEM=777 expect_fake_boot "QEMU_MEM=777 boot" 0 "pass: text console painted"
+    unset QEMU_MEM
+    _mem_argv=$(grep -A1 -xF -- "-m" "$out/fake-argv.txt" | sed -n '2p')
+    [ "$_mem_argv" = "777" ] || {
+        echo "qemu-load: FAIL: QEMU_MEM=777 gave -m argv '$_mem_argv', want 777" >&2; exit 1; }
+    echo "qemu-load: pass: QEMU_MEM steers -m"
+    WINDOW_BASE=0x62000000 WINDOW_SIZE=0x2000000 \
+        expect_fake_boot "custom window boot" 0 "pass: text console painted"
+    unset WINDOW_BASE WINDOW_SIZE
+    grep -qxF "WINDOW_BASE=0x62000000" "$out/fakeboot/boot/layout.env" || {
+        echo "qemu-load: FAIL: layout.env lacks the custom WINDOW_BASE" >&2; exit 1; }
+    grep -qxF "WINDOW_SIZE=0x2000000" "$out/fakeboot/boot/layout.env" || {
+        echo "qemu-load: FAIL: layout.env lacks the custom WINDOW_SIZE" >&2; exit 1; }
+    grep -qxF "loader,file=$out/fakeboot/boot/window-prefix.bin,addr=0x62000000,force-raw=on" "$out/fake-argv.txt" || {
+        echo "qemu-load: FAIL: the window loader addr is not the custom WINDOW_BASE" >&2; exit 1; }
+    sed -n '1p' "$out/fake-cmds.txt" | grep -qF 'pmemsave 0x62000000 ' || {
+        echo "qemu-load: FAIL: the window dump addr is not the custom WINDOW_BASE" >&2; exit 1; }
+    echo "qemu-load: pass: WINDOW_BASE and WINDOW_SIZE reach layout, loader and dump"
+    PANIC_PA=0x52000000 expect_fake_boot "custom PANIC_PA boot" 0 "pass: text console painted"
+    unset PANIC_PA
+    grep -qxF "loader,file=$out/fakeboot/boot/funk.bin,addr=0x52000000,force-raw=on" "$out/fake-argv.txt" || {
+        echo "qemu-load: FAIL: the funk loader addr is not the custom PANIC_PA" >&2; exit 1; }
+    grep -qxF "pmemsave 0x52000000 0x80000 \"$out/fakeboot/boot/panic.bin\"" "$out/fake-cmds.txt" || {
+        echo "qemu-load: FAIL: the panic dump is not at the custom PANIC_PA" >&2; exit 1; }
+    v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/pram reg) || {
+        echo "qemu-load: FAIL: adt-check --prop pram/reg failed on the custom tree" >&2; exit 1; }
+    [ "$v" = "0x52000000 0x80000" ] || {
+        echo "qemu-load: FAIL: custom PANIC_PA tree pram/reg is '$v', want 0x52000000 0x80000" >&2; exit 1; }
+    echo "qemu-load: pass: PANIC_PA steers funk addr, panic dump and pram reg"
     KEEP=1 VIDEO_PA=0 NVRAM_SIZE=0 FAKE_PANIC_MODE=deliberate \
         expect_fake_boot "deliberate headless panic" 0 "deliberate panic text in the embedded log"
     v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen nvram-bank-size) || {
@@ -2433,6 +2523,36 @@ FAKEEOF
     grep -qxF 'cc=${CC:-cc}' "$here/boot.sh" || {
         echo "qemu-load: FAIL: the host-cc default pin is gone from boot.sh" >&2; exit 1; }
     echo "qemu-load: pass: monitor timeout, BOOT_SECONDS and CC defaults pinned"
+    # The rest of boot.sh's env surface is pinned by its exact default
+    # lines: a renamed variable or a :- weakened to - still boots the
+    # default cases above, so only the line itself distinguishes them.
+    # The same goes for set -eu, the tool check's silenced command -v,
+    # the cpu-count strings (NUL included) and the monitor retry shape.
+    for _line in 'set -eu' \
+        'qemu=${QEMU:-qemu-system-aarch64}' \
+        'smp=${SMP:-8}' \
+        'adt_cpus=${ADT_CPUS:-$smp}' \
+        'cmdline=${CMDLINE:-"-v serial=0 debug=0x14e"}' \
+        'video_pa=${VIDEO_PA:-0x50000000}' \
+        'panic_pa=${PANIC_PA:-0x51000000}' \
+        'panic_size=0x80000' \
+        'window_base=${WINDOW_BASE:-0x60000000}' \
+        'window_size=${WINDOW_SIZE:-0x4000000}' \
+        'qemu_mem=${QEMU_MEM:-1024}' \
+        'keep=${KEEP:-0}' \
+        'nvram_size=${NVRAM_SIZE:-}' \
+        '    command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }' \
+        'for _ in range(100):' \
+        '        time.sleep(0.1)'
+    do
+        grep -qxF -- "$_line" "$here/boot.sh" || {
+            echo "qemu-load: FAIL: boot.sh lost its exact line: $_line" >&2; exit 1; }
+    done
+    grep -qxF "running = raw.count(b'running\0')" "$here/boot.sh" || {
+        echo "qemu-load: FAIL: the cpu-check running count lost its NUL" >&2; exit 1; }
+    grep -qxF "waiting = raw.count(b'waiting\0')" "$here/boot.sh" || {
+        echo "qemu-load: FAIL: the cpu-check waiting count lost its NUL" >&2; exit 1; }
+    echo "qemu-load: pass: env defaults, set -eu, tool check, cpu counts and monitor retry pinned"
     # Signal traps: a stalled fake QEMU (monitor socket bound and closed,
     # process asleep) must not outlive boot.sh. The EXIT trap covers an
     # ordinary failure exit; INT/TERM exit 130/143. timeout signals only
