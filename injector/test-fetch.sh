@@ -116,6 +116,7 @@ while IFS= read -r line; do
             # printing the plan's 0x form here would pass a header check
             # the phone's lines could never satisfy.
             case "${FAKE_PREHDR:-}" in
+            missingprefix) printf '[    0.000000] junk peek deadbeef+4\n' >>"$ring" ;;
             emptyaddr) printf '[    0.000000] pa1q: peek +4\n' >>"$ring" ;;
             emptycount) printf '[    0.000000] pa1q: peek a1500000+\n' >>"$ring" ;;
             data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
@@ -384,7 +385,7 @@ check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=40
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
-for bad_addr in nothex 1x2 0x ''; do
+for bad_addr in nothex 1x2 0x '' 1g; do
     _rc=0
     _out=$("$fetch" --plan "$bad_addr" 4096 2>"$work/badaddr.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -392,7 +393,7 @@ for bad_addr in nothex 1x2 0x ''; do
         echo "fetch: FAIL: ADDRESS='$bad_addr' gave rc=$_rc, want rc2 not-hexadecimal" >&2; exit 1
     fi
 done
-for bad_bytes in 0xZZ 12x '' 0x 0X; do
+for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g; do
     _rc=0
     _out=$("$fetch" --plan 0xa1b80000 "$bad_bytes" 2>"$work/badbytes.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -412,10 +413,16 @@ if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
    [ "$(cat "$work/badchunkx.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=0x10 gave rc=$_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+chunkg_rc=0
+chunkg_out=$(CHUNK=1g "$fetch" --plan 0xa1b80000 4096 2>"$work/badchunkg.err") || chunkg_rc=$?
+if [ "$chunkg_rc" -ne 2 ] || [ -n "$chunkg_out" ] ||
+   [ "$(cat "$work/badchunkg.err")" != "fetch: CHUNK must be a decimal number" ]; then
+    echo "fetch: FAIL: CHUNK=1g gave rc=$chunkg_rc, want rc2 decimal refusal" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id' 'su:id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -423,7 +430,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -433,6 +440,9 @@ for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id'; do
 done
 # A hyphenated module path is legitimate and must reach the plan line.
 MODULE=/custom/my-mod.ko check_plan 'insmod /custom/my-mod.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+# Uppercase letters are legitimate in both bare-command classes: run.sh
+# accepts SU=MySu and then hands fetch the same word.
+MODULE=/custom/Mod.ko check_plan 'insmod /custom/Mod.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 # A bare module name (no slash) is likewise a plain path: the class
 # allows it, and only a metacharacter refuses. Requiring a slash
 # here would refuse a module the caller staged by bare name.
@@ -895,6 +905,26 @@ no_tmp_leftovers "the inherited-status read"
 # the default module path fails here (the plan line pins MODULE too).
 SU=customsu FAKE_SU=customsu ADB=$fake "$fetch" 0xa1500000 4096 "$work/customsu.bin" ||
     { echo "fetch: FAIL: a custom SU was not used" >&2; exit 1; }
+# Round-7: an uppercase SU (run.sh accepts it and exports it into fetch)
+# must work, and the success summary ends with exactly one newline.
+SU=SU123 FAKE_SU=SU123 ADB=$fake "$fetch" 0xa1500000 4096 "$work/suupper.bin" \
+    >"$work/suupper.out" 2>"$work/suupper.err" ||
+    { echo "fetch: FAIL: an uppercase SU was not used" >&2; exit 1; }
+printf 'fetch: 4096 bytes from 0xa1500000 -> %s\n' "$work/suupper.bin" >"$work/suupper.want"
+cmp "$work/suupper.want" "$work/suupper.out" ||
+    { echo "fetch: FAIL: the success summary is not byte-exact (one trailing newline)" >&2; exit 1; }
+[ -s "$work/suupper.bin" ] && [ ! -s "$work/suupper.err" ] ||
+    { echo "fetch: FAIL: the uppercase-SU read wrote no output or warned" >&2; exit 1; }
+# Round-7: a junk 'peek' line without the pa1q: prefix is a stray line,
+# not a header: the genuine header after it still validates the read.
+FAKE_PREHDR=missingprefix ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" \
+    >"$work/prehdr.out" 2>"$work/prehdr.err" ||
+    { echo "fetch: FAIL: a prefix-less junk peek line refused a good read" >&2; exit 1; }
+printf '\000\001\002\003' >"$work/prehdr.want"
+cmp "$work/prehdr.want" "$work/prehdr.bin" &&
+    [ "$(cat "$work/prehdr.out")" = "fetch: 4 bytes from 0xa1500000 -> $work/prehdr.bin" ] &&
+    [ ! -s "$work/prehdr.err" ] ||
+    { echo "fetch: FAIL: the prefix-less junk peek read is wrong" >&2; exit 1; }
 [ -s "$work/customsu.bin" ] ||
     { echo "fetch: FAIL: the custom-SU read wrote no output" >&2; exit 1; }
 MODULE=/custom/x.ko FAKE_MODULE=/custom/x.ko ADB=$fake "$fetch" 0xa1500000 4096 "$work/custommod.bin" ||
@@ -1085,6 +1115,16 @@ for failat in 1 2 3 4 5; do
     no_tmp_leftovers "the mktemp failure at call $failat"
 done
 echo "fetch: pass: every mktemp site refuses by name and cleans up"
+# Round-7: the call-2 refusal line is exact (no trailing punctuation):
+# the fake's own line is first, fetch's refusal is second.
+rm -f "$FAKE_MKTEMP_COUNT"
+mkt_rc=0
+FAKE_MKTEMP_FAIL_AT=2 PATH="$work/fakebin5:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/mkt2.bin" \
+    >"$work/mkt2.out" 2>"$work/mkt2.err" || mkt_rc=$?
+{ [ "$mkt_rc" -eq 1 ] && [ ! -s "$work/mkt2.out" ] && [ ! -e "$work/mkt2.bin" ] &&
+  [ "$(sed -n 2p "$work/mkt2.err")" = "fetch: mktemp failed" ]; } ||
+    { echo "fetch: FAIL: the call-2 mktemp refusal is not exact (rc=$mkt_rc)" >&2; exit 1; }
+no_tmp_leftovers "the call-2 mktemp refusal"
 
 # A signal during the device read: the TERM trap must exit through the
 # EXIT cleanup, leaving no intermediates and no output.
@@ -1291,6 +1331,28 @@ rm -f "$sigfake2"
     { echo "fetch: FAIL: SIGINT gave rc=$_rc err='$(cat "$work/sigint.err")' (want silent rc1)" >&2; exit 1; }
 no_tmp_leftovers "the SIGINT read"
 echo "fetch: pass: SIGINT cleans up silently"
+
+# Round-7: SIGQUIT is NOT trapped: the read falls through to the climb
+# refusal (rc1 with that message), never a silent trap exit.
+sigfake3=$out/fake-adb-sig3
+cat >"$sigfake3" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+kill -QUIT "$PPID"
+exit 0
+EOF
+chmod +x "$sigfake3"
+_rc=0
+ADB=$sigfake3 "$fetch" 0xa1500000 4096 "$work/sigquit.bin" >"$work/sigquit.out" 2>"$work/sigquit.err" || _rc=$?
+rm -f "$sigfake3"
+{ [ "$_rc" -eq 1 ] && [ ! -s "$work/sigquit.out" ] && [ ! -e "$work/sigquit.bin" ] &&
+  grep -qF "fetch: peek lines are out of order or incomplete within a chunk" "$work/sigquit.err"; } ||
+    { echo "fetch: FAIL: SIGQUIT gave rc=$_rc (want rc1 climb refusal)" >&2; exit 1; }
+no_tmp_leftovers "the SIGQUIT read"
+echo "fetch: pass: SIGQUIT falls through to the climb refusal"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
