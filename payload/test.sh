@@ -1310,3 +1310,17 @@ rc=0; "$out/check-asan" "$out/pa1q-test.macho" "$out/phone.bin" \
     echo "payload: FAIL: the ASan happy path gave rc $rc or a leak report" >&2
     sed -n '1,6p' "$out/asanhappy.err" >&2; exit 1; }
 echo "payload: pass: check frees copy/window/code/image on the happy path (ASan)"
+
+# Round-15: source pins for lines whose removal is currently
+# equivalent (proven round 15: the phys term is always 0 by the
+# preceding checks, the fabricated maxprot/cmdlen are unread or
+# bounds-preempted, and the macho.c writes land on zeroed
+# memory). Pinned so a refactor cannot silently drop them.
+grep -qxF -- '              PA1Q_DEFAULT_WINDOW - (layout.phys_base - window_base),' "$here/check.c" &&
+grep -qxF -- '        put32(copy + 392 + 4, 8);' "$here/check.c" &&
+grep -qxF -- '        put32(copy + 392 + 56, 5);' "$here/check.c" &&
+grep -qxF -- '    memcpy(command + 8, segment_name, sizeof(segment_name));' "$here/macho.c" &&
+grep -qxF -- '        *bytes = NULL;' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 64, 0);                 // nsects' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-15 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-15 source pins present"
