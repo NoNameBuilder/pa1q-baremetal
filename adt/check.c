@@ -697,6 +697,21 @@ static void check_tree(void) {
         params.product = product15;
         CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
               "31-char model and 15-char product fit");
+        // Fitting is not enough: the 32-byte slot must hold all 31 chars
+        // and a zero at byte 31, or the live model's replace-in-place copy
+        // reads a stale byte as part of the name.
+        CHECK(parse(buffer, size, &tree) == 0, "the 31-char-model tree parses back");
+        {
+            uint8_t want[32];
+            struct prop *model_prop;
+
+            memset(want, 0, sizeof(want));
+            memcpy(want, model31, 31);
+            model_prop = property(&tree, ROOT, "model");
+            CHECK(model_prop != NULL && model_prop->length == 32 &&
+                  memcmp(model_prop->value, want, 32) == 0,
+                  "31-char model fills 31 bytes and leaves byte 31 zero");
+        }
         params.model = model32;
         CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
               "a 32-char model is refused");
@@ -1291,6 +1306,14 @@ static void check_rejections(void) {
     CHECK(pa1q_adt_build(NULL, sizeof(buffer), &params, &written) != 0, "no buffer");
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), NULL, &written) != 0, "no params");
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, NULL) != 0, "no written");
+    // The header promises exactly -1, and a caller distinguishing refusal
+    // kinds reads it: nonzero pins would pass a drifted code.
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), NULL, &written) == -1,
+          "no params is exactly -1");
+    params.memory_size = 0;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == -1,
+          "zero window is exactly -1");
+    params.memory_size = 0x10000000;
     params.random_seed = NULL;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "no seed");
     params.random_seed = seed;
@@ -1308,6 +1331,11 @@ static void check_rejections(void) {
     params.nvram_size = 4104;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "nvram bank 8-aligned but not 16-aligned");
+    // 4080 is 16-aligned and above the 2048-byte fixture, so only the
+    // minimum-size clause (4096) refuses it.
+    params.nvram_size = 4080;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "nvram bank just below the minimum size");
     // 8208 is 16-aligned, so only the size ceiling can refuse it (8193 was
     // refused by alignment too, masking the ceiling clause).
     params.nvram_size = 8208;
@@ -1324,6 +1352,11 @@ static void check_rejections(void) {
     params.memory_size = 0x10100000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "unaligned window");
+    // One byte of misalignment refuses too: a mask narrowed to the low
+    // 21 bits would still catch 0x10100000's bit but not this one's.
+    params.memory_size = 0x10000001ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "window misaligned by one byte");
     // 0x10200000 is a 2 MiB multiple but not a 4 MiB one: the header
     // contract mask is 2 MiB (pa1q_adt.h), so this window builds.
     params.memory_size = 0x10200000;
@@ -1332,6 +1365,11 @@ static void check_rejections(void) {
     params.memory_size = 0x10000000;
     params.memory_size = 0x400000000ull;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0, "window too big");
+    // One 2 MiB block past the 8 GiB ceiling refuses: the 16 GiB case
+    // above is refused by any ceiling at or under it.
+    params.memory_size = 0x200200000ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "window one block past the 8 GiB ceiling");
     params.memory_size = 0x10000000;
 
     // The panic pair, refused by the builder itself (gen.c's CLI prechecks
@@ -1366,6 +1404,34 @@ static void check_rejections(void) {
     params.panic_log_size = 0x80000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
           "the valid panic pair builds");
+    // The builder's own contract is page alignment, not 32 KiB: a panic
+    // address one page past a 32 KiB boundary, and a non-32 KiB multiple
+    // size, both build (virt-dt accepts exactly these).
+    params.panic_log = 0xa1b81000ull;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+          "page-aligned panic address past a 32 KiB boundary builds");
+    params.panic_log = 0xa1b80000ull;
+    params.panic_log_size = 0x11000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+          "a 0x11000 panic size builds");
+    // An address above 4 GiB lands whole in pram/reg's first cell pair:
+    // a 32-bit write would truncate it to the low word.
+    params.panic_log = 0x100000000ull + 0xa1b80000ull;
+    params.panic_log_size = 0x80000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
+          "a panic address above 4 GiB builds");
+    {
+        struct tree panic_tree;
+        struct prop *pram;
+
+        CHECK(parse(buffer, written, &panic_tree) == 0,
+              "the above-4 GiB panic tree parses back");
+        pram = property(&panic_tree, ROOT "/pram", "reg");
+        CHECK(pram != NULL && pram->length == 16 &&
+              rd64(pram->value) == 0x100000000ull + 0xa1b80000ull &&
+              rd64(pram->value + 8) == 0x80000,
+              "pram reg carries the full 64-bit panic address");
+    }
     params.panic_log = 0;
     params.panic_log_size = 0;
 
@@ -1466,6 +1532,110 @@ static void check_rejections(void) {
         soc.redistributor_stride = 0;
         CHECK(!soc_build_fails(&soc, 1),
               "soc whose arm-io span ends exactly at 2^64-1 builds");
+
+        // Round-4 builder positives: refuse-side pins alone let a dropped
+        // write pass, so each soc field the tree carries is read back.
+        {
+            struct tree soc_tree;
+            struct pa1q_adt_params soc_params;
+            struct prop *prop2;
+            uint64_t soc_written = 0;
+
+            memset(&soc_params, 0, sizeof(soc_params));
+            soc_params.memory_size = 0x10000000;
+            soc_params.random_seed = seed;
+            soc_params.cpu_count = 1;
+
+            // clock-frequency is emitted per cpu only when the soc names one.
+            soc = *pa1q_adt_default_soc();
+            soc.clock = 1;
+            soc_params.soc = &soc;
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &soc_params, &soc_written) == 0,
+                  "soc with clock 1 builds");
+            CHECK(parse(buffer, soc_written, &soc_tree) == 0,
+                  "the clock soc tree parses back");
+            prop2 = property(&soc_tree, ROOT "/cpus/cpu0", "clock-frequency");
+            CHECK(prop2 != NULL && prop2->length == 4 && rd32(prop2->value) == 1,
+                  "clock 1 is written to cpu0");
+
+            // psci_hvc is a conduit, not a boolean: 2 must read as hvc in
+            // both homes or the two readers disagree.
+            soc = *pa1q_adt_default_soc();
+            soc.psci_hvc = 2;
+            soc_params.soc = &soc;
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &soc_params, &soc_written) == 0,
+                  "soc with psci_hvc 2 builds");
+            CHECK(parse(buffer, soc_written, &soc_tree) == 0,
+                  "the hvc soc tree parses back");
+            CHECK(string_is(property(&soc_tree, ROOT "/chosen", "psci-method"), "hvc"),
+                  "psci_hvc 2 reads hvc at chosen");
+            CHECK(string_is(property(&soc_tree, ROOT "/psci", "method"), "hvc"),
+                  "psci_hvc 2 reads hvc at psci");
+
+            // Every ranges/reg cell carries its high word: all five soc
+            // addresses/sizes sit above 4 GiB here, so a dropped >>32 in
+            // any one write shows as a zero high cell.
+            soc = *pa1q_adt_default_soc();
+            soc.gic_base = 0x100000000ull;
+            soc.gic_size = 0x100000000ull;
+            soc.gicr_base = 0x200000000ull;
+            soc.gicr_size = 0x100000000ull;
+            soc.arm_io_size = 0x200000000ull;
+            soc.gicr_stride = 0;
+            soc.redistributor_stride = 0;
+            soc_params.soc = &soc;
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &soc_params, &soc_written) == 0,
+                  "soc above 4 GiB builds");
+            CHECK(parse(buffer, soc_written, &soc_tree) == 0,
+                  "the above-4 GiB soc tree parses back");
+            prop2 = property(&soc_tree, ROOT "/arm-io", "ranges");
+            CHECK(prop2 != NULL && prop2->length == 24 &&
+                  rd64(prop2->value + 8) == 0x100000000ull,
+                  "ranges carries the full gic base");
+            CHECK(prop2 != NULL && rd64(prop2->value + 16) == 0x200000000ull,
+                  "ranges carries the full arm-io span");
+            prop2 = property(&soc_tree, ROOT "/arm-io/intc", "reg");
+            CHECK(prop2 != NULL && prop2->length == 32 &&
+                  rd64(prop2->value + 8) == 0x100000000ull,
+                  "intc reg carries the full distributor size");
+            CHECK(prop2 != NULL && rd64(prop2->value + 16) == 0x100000000ull,
+                  "intc reg carries the full redistributor offset");
+            CHECK(prop2 != NULL && rd64(prop2->value + 24) == 0x100000000ull,
+                  "intc reg carries the full redistributor size");
+
+            // The stride property lands when the flag is on, at the soc's
+            // own stride; the phone default (flag on, stride 0x280000) is
+            // covered by the golden tree, these pin the write itself.
+            soc = *pa1q_adt_default_soc();
+            soc.gicr_stride = 2;
+            soc_params.soc = &soc;
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &soc_params, &soc_written) == 0,
+                  "soc with stride 2 builds");
+            CHECK(parse(buffer, soc_written, &soc_tree) == 0,
+                  "the stride soc tree parses back");
+            prop2 = property(&soc_tree, ROOT "/arm-io/intc", "redistributor-stride");
+            CHECK(prop2 != NULL && prop2->length == 8 && rd64(prop2->value) == 2,
+                  "stride 2 is written at intc");
+
+            soc = *pa1q_adt_qemu_soc();
+            soc.redistributor_stride = 1;
+            soc_params.soc = &soc;
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &soc_params, &soc_written) == 0,
+                  "qemu soc with the stride flag on builds");
+            CHECK(parse(buffer, soc_written, &soc_tree) == 0,
+                  "the qemu-stride tree parses back");
+            prop2 = property(&soc_tree, ROOT "/arm-io/intc", "redistributor-stride");
+            CHECK(prop2 != NULL && prop2->length == 8 && rd64(prop2->value) == 0x20000,
+                  "the qemu stride is written at intc");
+
+            // The flag is read as truthy, not as ==1: 2 with a zero stride
+            // refuses like 1 does.
+            soc = *pa1q_adt_default_soc();
+            soc.redistributor_stride = 2;
+            soc.gicr_stride = 0;
+            CHECK(soc_build_fails(&soc, 1),
+                  "soc with stride flag 2 and a zero stride");
+        }
 
 #undef SOC_MUTANT
     }
