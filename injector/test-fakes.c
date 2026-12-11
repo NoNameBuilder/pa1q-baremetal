@@ -46,11 +46,22 @@
  *                      this substring fails EIO (write_text probe).
  *   FAKE_PIPE_READ_EINTR first N reads from a FIFO fail EINTR
  *                      (the vendor child's error pipe).
+ *   FAKE_INSMOD_SIGNAL execve of an insmod path kills the child with
+ *                      this signal (load.c's signalled-child case);
+ *                      FAKE_INSMOD_EXIT exits with this code instead,
+ *                      writing nothing to the error pipe (load.c's
+ *                      nonzero-exit case).
+ *   FAKE_KO_PIN_MODE=reopenfail fails the O_RDONLY KO reopen EIO;
+ *                      =afterfstatfail fails the reopened fd's fstat.
+ *                      The init_module capture line also carries
+ *                      head=<first 16 image bytes, hex> so a shifted
+ *                      image pointer is visible.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,6 +243,12 @@ int __wrap_open(const char *path, int flags, ...) {
         snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
         p = swap;
     }
+    if (getenv("FAKE_KO_PIN_MODE") &&
+        !strcmp(getenv("FAKE_KO_PIN_MODE"), "reopenfail") &&
+        (flags & O_ACCMODE) == O_RDONLY && strstr(p, ".ko")) {
+        errno = EIO;
+        return -1;
+    }
     {
         int is_ko = strstr(p, ".ko") != NULL;
         int fd = (flags & (O_CREAT | O_TMPFILE)) ? __real_open(p, flags, mode)
@@ -282,6 +299,10 @@ int __wrap_fstat(int fd, struct stat *st) {
     int rc;
 
     if (mode && !strcmp(mode, "fstatfail") && fd == ko_writer_fd) {
+        errno = EIO;
+        return -1;
+    }
+    if (mode && !strcmp(mode, "afterfstatfail") && fd == ko_rdonly_fd) {
         errno = EIO;
         return -1;
     }
@@ -443,6 +464,13 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
+    if (getenv("FAKE_INSMOD_SIGNAL") && strstr(path, "insmod")) {
+        raise(env_int("FAKE_INSMOD_SIGNAL", SIGKILL));
+        _exit(126); /* a blocked/ignored signal must not look like success */
+    }
+    if (getenv("FAKE_INSMOD_EXIT") && strstr(path, "insmod")) {
+        _exit(env_int("FAKE_INSMOD_EXIT", 1));
+    }
     if (getenv("FAKE_INSMOD_FAILS") && strstr(path, "insmod")) {
         /* Failing prefix across the child's execve attempts (file-backed
          * like .finit-count): FAKE_INSMOD_ERRNO says with what. */
@@ -515,9 +543,18 @@ long __wrap_syscall(long n, ...) {
         unsigned long len = (unsigned long)a2;
         const char *params = (const char *)a3;
         char head[96];
+        char hex[40] = "";
+        const unsigned char *img = (const unsigned char *)a1;
+        unsigned long i;
+
+        for (i = 0; i < len && i < 16; i++) {
+            snprintf(hex + 2 * i, sizeof hex - 2 * i, "%02x", img[i]);
+        }
         snprintf(head, sizeof head, "init len=%lu params=", len);
         capture_write(head);
         capture_write(params ? params : "(null)");
+        capture_write(" head=");
+        capture_write(hex);
         capture_write("\n");
         if (getenv("FAKE_INIT_ERR")) {
             errno = env_int("FAKE_INIT_ERR", EPERM);

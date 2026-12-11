@@ -25,7 +25,8 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap,--wrap=write,--wrap=read 2> "$work/build.log"; then
+--wrap=mmap,--wrap=write,--wrap=read,--wrap=getuid,--wrap=geteuid \
+    2> "$work/build.log"; then
     echo "load: FAIL: host build of load.c failed" >&2
     cat "$work/build.log" >&2
     exit 1
@@ -137,8 +138,9 @@ first=$(sed -n '1p' "$capture")
 [ "$first" = "finit accmode=0 params= flags=0" ]
 check $? "init-path finit line exact (line [$first])"
 second=$(sed -n '2p' "$capture")
-[ "$second" = "init len=$(wc -c < "$kop" | tr -d ' ') params=" ]
-check $? "init_module carries the embedded image length and empty params (line [$second])"
+want_head=$(od -An -tx1 -N16 "$kop" | tr -d ' \n')
+[ "$second" = "init len=$(wc -c < "$kop" | tr -d ' ') params= head=$want_head" ]
+check $? "init_module carries the embedded image length, empty params and image head (line [$second])"
 
 goldens() { # <errno> <errname text>
     setup_root
@@ -171,6 +173,11 @@ goldens2() { # <errno> <errname text>
 goldens2 13 "EACCES (permission)"
 goldens2 2 "ENOENT"
 goldens2 38 "ENOSYS (no syscall support)"
+goldens2 8 "ENOEXEC (bad image / vermagic)"
+goldens2 129 "EKEYREJECTED (signature)"
+goldens2 17 "EEXIST (already loaded)"
+goldens2 95 "EOPNOTSUPP"
+goldens2 999 "other"
 
 # --- vendor finit and exec-insmod steps ------------------------------------
 
@@ -243,6 +250,58 @@ load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "an unwritable attr/exec still exits 1"
 has "attr/exec setcon failed: Is a directory" "attr/exec failure names its errno"
 
+# The vendor finit child's own errno line: step 1 and step 3 both
+# print "-> 13 EACCES" (step 2 is init EPERM), twice, then step 4 runs.
+setup_root
+load_run FAKE_FINIT_ERR=13 FAKE_INIT_ERR=1 "$bin"
+expect_rc 1 "vendor finit child errno still exits 1"
+n13=$(grep -cF '    -> 13 EACCES (permission)' "$log")
+[ "$n13" = 2 ]
+check $? "finit errno prints at step 1 and in the vendor child (count=$n13)"
+has "MODULE INJECTION BLOCKED before init: EACCES (permission)" "blocked verdict names the step-1 finit errno"
+cap_order "finit init finit" "vendor child makes the third finit attempt"
+
+# A failing setcon (attr/current write) in the step-3 child: no finit
+# attempt is made there, the failure is named, and step 4 still runs.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_WRITE_FAULT="attr/current:fail" "$bin"
+expect_rc 1 "a failing setcon still exits 1"
+has "    setcon failed: Input/output error" "setcon failure names its errno"
+has "[4] exec insmod with exec transition" "setcon failure falls through to step 4"
+cap_lines 2 "setcon failure makes no vendor finit attempt"
+
+# A failing close of the attr/exec fd: write_file reports it, the child
+# setup fails with that EIO, and insmod never execs.
+setup_root
+rm -f "$work/syscalls"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 \
+    FAKE_CLOSEFAIL_SUB="attr/exec" FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
+expect_rc 1 "a failing attr/exec close refuses the insmod step"
+has "    attr/exec setcon failed: Input/output error" "attr/exec close failure names its errno"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "attr/exec close failure surfaces as step-4 EIO"
+grep -qF "exec path=" "$work/syscalls" 2>/dev/null; [ $? -ne 0 ]
+check $? "attr/exec close failure never execs insmod"
+
+# The error-pipe read EINTRs once: the retry still delivers the
+# child's ENOENT, not a collapsed EIO.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 FAKE_PIPE_READ_EINTR=1 "$bin"
+expect_rc 1 "pipe-read EINTR run still exits 1"
+has "    -> failed (ENOENT)" "child errno survives a pipe-read EINTR"
+
+# The insmod child dies by signal, and (separately) exits nonzero
+# without writing the pipe: both read back as step-4 EIO.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_SIGNAL=9 "$bin"
+expect_rc 1 "a signalled insmod child exits 1"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "signalled insmod child reads back as EIO"
+cap_order "finit init finit" "signalled insmod child attempts no delete"
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_EXIT=3 "$bin"
+expect_rc 1 "a nonzero-exit insmod child exits 1"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "nonzero-exit insmod child reads back as EIO"
+
 # --- write_ko symlink pin ---------------------------------------------------
 
 setup_root
@@ -269,18 +328,23 @@ rm -f "$kop"
 setup_root
 load_run "$bin"
 want_size=$(wc -c < "$kop" | tr -d ' ')
+want_sha=$(sha256sum "$kop" | cut -d' ' -f1)
 
 setup_root
 load_run FAKE_WRITE_FAULT="pa1q_el1.ko:partial" "$bin"
 expect_rc 0 "one-byte partial KO writes still load (loop advances)"
 [ "$(wc -c < "$kop" | tr -d ' ')" = "$want_size" ]
 check $? "partial writes produce the full image"
+[ "$(sha256sum "$kop" | cut -d' ' -f1)" = "$want_sha" ]
+check $? "partial writes produce the exact image bytes"
 
 setup_root
 load_run FAKE_WRITE_FAULT="pa1q_el1.ko:eintr1" "$bin"
 expect_rc 0 "an EINTR during the KO write is retried"
 [ "$(wc -c < "$kop" | tr -d ' ')" = "$want_size" ]
 check $? "the EINTR-retried write produces the full image"
+[ "$(sha256sum "$kop" | cut -d' ' -f1)" = "$want_sha" ]
+check $? "the EINTR-retried write produces the exact image bytes"
 
 setup_root
 load_run FAKE_WRITE_FAULT="pa1q_el1.ko:fail" "$bin"
@@ -345,6 +409,58 @@ check $? "a missing enforce file prints no enforce line"
 grep -qF "modules_disabled:" "$log"; [ $? -ne 0 ]
 check $? "a missing modules_disabled file prints no modules_disabled line"
 
+# uname and uid/euid lines, with distinct fake ids so a swapped
+# print is visible.
+setup_root
+load_run FAKE_UID=1000 FAKE_EUID=2000 "$bin"
+expect_rc 0 "uid/euid fixture still loads"
+has "uname: Linux" "uname line prints"
+has "uid=1000 euid=2000" "uid and euid print in their own slots"
+
+# Empty (but present) probe files print empty values: the >= 0 gate
+# admits a zero-length read, unlike the missing-file cases above.
+setup_root
+: > "$root/proc/self/attr/current"
+: > "$root/sys/fs/selinux/enforce"
+: > "$root/proc/sys/kernel/modules_disabled"
+load_run "$bin"
+expect_rc 0 "empty probe files still load"
+grep -qxF "selinux ctx: " "$log"
+check $? "an empty ctx file prints an empty ctx line"
+grep -qxF "selinux enforce: " "$log"
+check $? "an empty enforce file prints an empty enforce line"
+grep -qxF "modules_disabled: " "$log"
+check $? "an empty modules_disabled file prints an empty line"
+
+# KO write/reopen pins: each perturbed field on the reopened fd, a
+# failing writer fstat, a failing reopen and a failing reopened
+# fstat all refuse before any syscall.
+for pinmode in dev ino size reopenfail afterfstatfail; do
+    setup_root
+    load_run FAKE_KO_PIN_MODE=$pinmode "$bin"
+    expect_rc 1 "KO pin mode $pinmode refuses"
+    has "cannot reopen $kop read-only as written: Input/output error" "KO pin mode $pinmode reopen refusal"
+    cap_lines 0 "KO pin mode $pinmode makes no syscall attempt"
+    rm -f "$kop"
+done
+
+setup_root
+load_run FAKE_KO_PIN_MODE=fstatfail "$bin"
+expect_rc 1 "KO writer fstat failure refuses"
+has "cannot prepare $kop: Input/output error" "KO writer fstat failure refusal"
+cap_lines 0 "KO writer fstat failure makes no syscall attempt"
+rm -f "$kop"
+
+# The written KO is forced to 0644 even under a restrictive umask (the
+# open mode alone would leave it 0600 under umask 077).
+setup_root
+rc=0
+(umask 077; env FAKE_ROOT="$root" FAKE_CAPTURE="$capture" "$bin" \
+    > "$log" 2>&1) || rc=$?
+expect_rc 0 "umask 077 run still loads"
+[ "$(stat -c %a "$kop")" = 644 ]
+check $? "the KO is forced to mode 644 under umask 077"
+
 # --- kernel log dump ----------------------------------------------------------
 
 setup_root
@@ -395,6 +511,16 @@ sed -n '/-- kernel log (module-related) --/{n;:top;p;n;/^$/q;b top}' \
     "$log" > "$work/klog-kw-got.txt"
 cmp -s "$work/klog-kw-got.txt" "$work/klog-kw-want.txt"
 check $? "klog matches pa1q/vermagic/defex/sig lines and drops noise"
+
+# A keyword ending exactly at end-of-line matches (the scan bound is
+# inclusive); a line shorter than the keyword does not.
+setup_root
+printf 'trailing module\nmodul\nsig\n' > "$work/klog-end.txt"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog-end.txt" "$bin"
+has "trailing module" "klog keyword at end of line matches"
+has "sig" "klog three-letter keyword whole-line matches"
+grep -qxF "modul" "$log"; [ $? -ne 0 ]
+check $? "klog line shorter than the keyword does not match"
 
 setup_root
 printf 'only noise\nsecond noise\n' > "$work/klog-noise.txt"
