@@ -697,6 +697,8 @@ rc=0
 rc=0
 "$out/adt-check" --prop "$out/proplen0.adt" /device-tree x >"$out/proplen0.out" 2>"$out/proplen0.err" || rc=$?
 [ "$rc" = 1 ] || { echo "adt: FAIL: a zero-length prop gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "$out/proplen0.adt: /device-tree has no x" "$out/proplen0.err" ||
+    { echo "adt: FAIL: a zero-length prop was not refused by name" >&2; exit 1; }
 rc=0
 "$out/adt-check" --reg "$out/reglen0.adt" /device-tree/pram >"$out/reglen0.out" 2>"$out/reglen0.err" || rc=$?
 [ "$rc" = 1 ] || { echo "adt: FAIL: a zero-length reg gave rc $rc, not 1" >&2; exit 1; }

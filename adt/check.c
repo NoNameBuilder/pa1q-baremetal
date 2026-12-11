@@ -401,6 +401,15 @@ static void check_tree(void) {
     prop = property(&tree, ROOT "/chosen/memory-map", "TrustCache");
     CHECK(prop != NULL && prop->length == 16, "the trust cache pair is 16 bytes");
     CHECK(zero_pair_ok(prop), "the trust cache pair is sixteen zero bytes");
+    if (prop != NULL && prop->length == 16) {
+        uint8_t pair[16];
+        struct prop copy = *prop;
+
+        memcpy(pair, prop->value, sizeof(pair));
+        pair[15] = 1;
+        copy.value = pair;
+        CHECK(!zero_pair_ok(&copy), "the trust cache pair's last byte is checked");
+    }
     CHECK(property(&tree, ROOT "/chosen/memory-map", "RAMDisk") == NULL,
           "no ramdisk pair without a ramdisk");
 
@@ -495,6 +504,14 @@ static void check_tree(void) {
               nvram_ok(prop->value, prop->length), "proxy data matches the size");
         CHECK(prop != NULL && nvram_headers_ok(prop->value, prop->length),
               "4 KiB nvram headers name/size/pad are exact");
+        if (prop != NULL && prop->length == 4096) {
+            uint8_t bank[4096];
+
+            memcpy(bank, prop->value, sizeof(bank));
+            bank[15] = 1;
+            CHECK(!nvram_headers_ok(bank, prop->length),
+                  "the nvram header pad reaches byte 15");
+        }
         CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-count")) == 1 &&
               u32_of(property(&tree, ROOT "/chosen", "nvram-current-bank")) == 0,
               "4 KiB bank count/current follow size");
@@ -520,6 +537,28 @@ static void check_tree(void) {
               nvram_ok(prop->value, prop->length) &&
               prop->value[2096 + 1] == 1,
               "the 5872-byte free header checksum folds to 1");
+    }
+
+    // A 5856-byte bank: its free segment (3760 bytes, 235 units) makes
+    // the header byte sum fold to exactly 255. The fold must stop
+    // there (>255, not >=255): stopping at 255 in either the producer
+    // or this oracle loops forever (255 is that fold's fixed point).
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.nvram_size = 5856;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "a 5856-byte nvram bank builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the 5856-byte tree parses back");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 5856 &&
+              nvram_ok(prop->value, prop->length) &&
+              prop->value[2096 + 1] == 255,
+              "the 5856-byte free header checksum folds to exactly 255");
     }
 
     // DRAM cells above 4 GiB: the u64 high half is the part every sub-4 GiB
@@ -1308,6 +1347,10 @@ static void check_rejections(void) {
     params.panic_log = 0xa1b80001ull;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "unaligned panic address");
+    params.panic_log = 0xa1b80000ull + 0x800;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "half-page-offset panic address");
+    params.panic_log = 0xa1b80000ull;
     params.panic_log = 0xa1b80000ull;
     params.panic_log_size = 0x80001;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
