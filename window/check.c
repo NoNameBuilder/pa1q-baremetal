@@ -284,16 +284,17 @@ static void check_window_choice(void) {
           "a window below an exclusion");
     CHECK(base == 0x350000000ull, "the window clears the top exclusion");
 
-    // Two exclusions: the second one, further down, is found after stepping.
-    // Exact, not just disjoint: the first candidate clear of both sits right
-    // below the upper exclusion, and a mutant stepping past it (or stopping
+    // Two exclusions: the second overlaps the first candidate clear of
+    // the upper one (0x350...), so the window must step below it too.
+    // Exact, not just disjoint: the winner ends right at the lower
+    // exclusion's start, and a mutant that never consults it (or stops
     // at the bank base) must fail here.
-    exclude[1].start = 0x349000000ull;
-    exclude[1].end = 0x34A000000ull;
+    exclude[1].start = 0x34A000000ull;
+    exclude[1].end = 0x360000000ull;
     base = 0;
     CHECK(pa1q_choose_window(ram_start, ram_end, size, exclude, 2, &base) == PA1Q_OK,
           "a window below two exclusions");
-    CHECK(base == 0x350000000ull, "the window is the first candidate clear of both exclusions");
+    CHECK(base == 0x33A000000ull, "the window is the first candidate clear of both exclusions");
     CHECK(base + size <= exclude[1].start || base >= exclude[1].end,
           "the window misses the lower exclusion");
     CHECK(base + size <= exclude[0].start || base >= exclude[0].end,
@@ -613,6 +614,9 @@ int main(void) {
     uint32_t ramdisk[1024]; // 4 KiB, not a multiple of the page for the test
     uint32_t trust[512];    // 2 KiB
     uint64_t video[6] = {0x47000000, 1, 4320, 1080, 2340, 32};
+    // Round-14: the expectation is a separate literal, so editing the
+    // input array above cannot move the goalposts with it.
+    static const uint64_t want_video[6] = {0x47000000, 1, 4320, 1080, 2340, 32};
     const char *command_line = "-v serial=0 debug=0x14e";
     const uint64_t window_base = 0x48000000;
     struct pa1q_window layout;
@@ -621,6 +625,10 @@ int main(void) {
 
     memset(ramdisk, 0x5a, sizeof(ramdisk));
     memset(trust, 0x3c, sizeof(trust));
+    // Round-14: the two fixtures must differ, or a swap between them
+    // is invisible to every memcmp below.
+    CHECK(memcmp(ramdisk, trust, sizeof(trust)) != 0,
+          "the ramdisk and trust fixtures differ");
 
     // A good image, parsed.
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
@@ -877,11 +885,16 @@ int main(void) {
         for (video_index = 0; video_index < 6; video_index++) {
             CHECK(get64(args + 0x28 + video_index * 8) == video[video_index],
                   "every Video word is copied from its own index");
+            CHECK(get64(args + 0x28 + video_index * 8) == want_video[video_index],
+                  "every Video word matches the literal expectation");
         }
     }
     CHECK(get64(args + 0x60) == layout.device_tree, "DeviceTree");
     CHECK(get32(args + 0x68) == adt_size, "DeviceTreeLength");
     CHECK(strcmp((const char *)args + 0x6c, command_line) == 0, "CommandLine");
+    // Round-14: the literal, so editing command_line cannot move both sides.
+    CHECK(strcmp((const char *)args + 0x6c, "-v serial=0 debug=0x14e") == 0,
+          "CommandLine is the literal");
     CHECK(get64(args + 0x470) == 0, "BootFlags");
     CHECK(get64(args + 0x478) == PA1Q_DEFAULT_WINDOW, "MemorySizeActual");
 
