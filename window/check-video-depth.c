@@ -118,6 +118,30 @@ int main(void)
           "a width that wraps width*4 is refused");
     CHECK(FRAME_EMPTY(video), "a wrapping width leaves the frame fully empty");
 
+    // The dimension bound is inclusive at the bottom and the top: a
+    // 1x1 frame is a legal (if useless) frame, and a height of exactly
+    // the maximum dimension times a panel row still fits the byte
+    // ceiling. Tightening either bound would refuse both.
+    base_request(&request);
+    request.depth = 32;
+    request.width = 1080;
+    request.height = PA1Q_VIDEO_MAX_DIM;
+    request.row_bytes = 0;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "a height of exactly the maximum dimension is accepted");
+    CHECK(video.bytes == 70778880ull,
+          "the maximum-height frame carries its full byte count");
+
+    base_request(&request);
+    request.depth = 32;
+    request.width = 1;
+    request.height = 1;
+    request.row_bytes = 4;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "a 1x1 frame is accepted");
+    CHECK(video.bytes == 4 && video.row_bytes == 4,
+          "the 1x1 frame is one pixel row");
+
     base_request(&request);
     request.depth = 32;
     request.width = 2;

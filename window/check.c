@@ -292,6 +292,32 @@ static void check_window_choice(void) {
     CHECK(pa1q_choose_window(0, PA1Q_BLOCK + PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW,
                              exclude, 1, &base) == PA1Q_ERR_WINDOW,
           "stepping below block zero stops instead of wrapping");
+
+    // The candidate at block one steps down to base zero: stopping at
+    // candidate==BLOCK (instead of below it) would refuse a window
+    // that starts at the bottom of RAM. (Size is the 16 MiB minimum,
+    // eight blocks; RAM is three window sizes.)
+    exclude[0].start = PA1Q_MIN_WINDOW;
+    exclude[0].end = 3 * PA1Q_MIN_WINDOW;
+    base = 999;
+    CHECK(pa1q_choose_window(0, 3 * PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW, exclude, 1, &base) ==
+              PA1Q_OK &&
+          base == 0,
+          "the search steps down to a window at base zero");
+
+    // Steps are whole blocks: with the top window holding a one-page
+    // exclusion at its end, the first step down (one whole block, not
+    // a page) already clears it, so the chosen base is top-BLOCK; a
+    // page step would clear one page below the top instead.
+    exclude[0].start = 4 * PA1Q_MIN_WINDOW - PA1Q_PAGE;
+    exclude[0].end = 4 * PA1Q_MIN_WINDOW;
+    exclude[1].start = 2 * PA1Q_MIN_WINDOW;
+    exclude[1].end = 2 * PA1Q_MIN_WINDOW + PA1Q_PAGE;
+    base = 0;
+    CHECK(pa1q_choose_window(0, 4 * PA1Q_MIN_WINDOW, PA1Q_MIN_WINDOW, exclude, 2, &base) ==
+              PA1Q_OK &&
+          base == 3 * PA1Q_MIN_WINDOW - PA1Q_BLOCK,
+          "the search steps down in whole blocks to the first clear candidate");
 }
 
 // The late load does not ask for "a 256 MiB window"; it splits each live bank
@@ -1502,6 +1528,439 @@ int main(void) {
                           16ull * 1024 * 1024, video, command_line,
                           window, &shrunk) == PA1Q_OK,
               "the smallest allowed window still lays out");
+    }
+
+    // Round-4 boundary pins: each fixture isolates one clause of the
+    // parsers and the placement guards (a dropped or loosened clause
+    // flips exactly this verdict).
+    {
+        struct pa1q_adt decl;
+        uint8_t *threads;
+        uint64_t u = 0;
+        uint64_t p = 0;
+
+        // A08: an exact-size 7-byte ADT refuses by the node-start guard
+        // without reading the second header word past the buffer (the
+        // sanitizer build traps a read past the exact allocation).
+        {
+            uint8_t *tiny = malloc(7);
+
+            CHECK(tiny != NULL, "a 7-byte ADT buffer");
+            if (tiny != NULL) {
+                memset(tiny, 0, 7);
+                CHECK(pa1q_scan_adt(tiny, 7, &decl) == PA1Q_ERR_ADT,
+                      "a 7-byte ADT is refused cleanly");
+                free(tiny);
+            }
+        }
+
+        // W01: a 32-byte image with no commands is COMMANDS (no entry),
+        // not TRUNCATED (the header fits exactly).
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put32(image + 0x10, 0);
+        put32(image + 0x14, 0);
+        CHECK(pa1q_parse_kernel(image, 32, &kernel) == PA1Q_ERR_COMMANDS,
+              "a 32-byte image with no commands is rejected as COMMANDS");
+
+        // W03/W04: an unknown command is skipped at its length; a
+        // length of exactly 8 is the smallest legal skip, and 12 (not
+        // a multiple of 8) refuses.
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 3);
+        put32(image + 0x14, 8 + 72 + 288);
+        put32(image + 32 + 0, 0x99);
+        put32(image + 32 + 4, 8);
+        segment(image + 40, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        threads = image + 112;
+        memset(threads, 0, 288);
+        put32(threads + 0, 5);
+        put32(threads + 4, 288);
+        put32(threads + 8, 6);
+        put32(threads + 12, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK,
+              "an 8-byte unknown command is skipped");
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 3);
+        put32(image + 0x14, 12 + 72 + 288);
+        put32(image + 32 + 0, 0x99);
+        put32(image + 32 + 4, 12);
+        segment(image + 44, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        threads = image + 116;
+        memset(threads, 0, 288);
+        put32(threads + 0, 5);
+        put32(threads + 4, 288);
+        put32(threads + 8, 6);
+        put32(threads + 12, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_COMMANDS,
+              "a 12-byte unknown command length is rejected");
+
+        // W05: one section needs 152 bytes (72 + 80); a 144-byte
+        // segment command claiming one section refuses as SEGMENT.
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 2);
+        put32(image + 0x14, 144 + 288);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        put32(image + 32 + 4, 144);
+        put32(image + 32 + 64, 1);
+        threads = image + 176;
+        memset(threads, 0, 288);
+        put32(threads + 0, 5);
+        put32(threads + 4, 288);
+        put32(threads + 8, 6);
+        put32(threads + 12, 68);
+        put64(threads + 272, TEXT_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+              "a section in a 144-byte segment command is rejected");
+
+        // W06: zero vmsize with a single file byte refuses as SEGMENT.
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put64(image + 32 + 0x20, 0);
+        put64(image + 32 + 0x30, 1);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+              "a zero-vmsize segment with one file byte is rejected");
+
+        // W08: a segment of exactly PA1Q_MAX_WINDOW with no file bytes
+        // beside a disjoint executable segment parses.
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 3);
+        put32(image + 0x14, 72 + 72 + 288);
+        segment(image + 32, "__BIG", TEXT_VMADDR, PA1Q_MAX_WINDOW, 0, 0, 1);
+        segment(image + 104, "__TEXT", TEXT_VMADDR + PA1Q_MAX_WINDOW, 0x1000, 0x1000, 0x100, 5);
+        threads = image + 176;
+        memset(threads, 0, 288);
+        put32(threads + 0, 5);
+        put32(threads + 4, 288);
+        put32(threads + 8, 6);
+        put32(threads + 12, 68);
+        put64(threads + 272, TEXT_VMADDR + PA1Q_MAX_WINDOW);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+              kernel.count == 2,
+              "a maximum-size fileless segment beside the entry segment parses");
+
+        // W11: a file offset exactly at end of image with no file
+        // bytes is in bounds.
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put64(image + 104 + 0x28, IMAGE_SIZE);
+        put64(image + 104 + 0x30, 0);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK,
+              "a file offset at the image end with no bytes parses");
+
+        // W12: protection 8 alone does not make a segment executable.
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put32(image + 32 + 0x38, 8);
+        put32(image + 32 + 0x3c, 8);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+              "a write-only segment holding the entry is rejected");
+
+        // W13: an entry four bytes into an executable segment parses.
+        build_macho(image, TEXT_VMADDR + 4, DATA_VMADDR);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+              kernel.entry == TEXT_VMADDR + 4,
+              "an entry at segment+4 parses");
+
+        // W14: a base congruent to 2048 (mod 4096) is not page aligned.
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put64(image + 32 + 0x18, TEXT_VMADDR + 2048);
+        put64(image + 32 + 0x20, TEXT_VMSIZE - 0x800);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+              "a base at 2048 mod 4096 is rejected");
+
+        // A01: a chain reaching depth 64 scans; the limit is >64.
+        {
+            struct adt_builder chain;
+            uint32_t depth;
+
+            memset(&chain, 0, sizeof(chain));
+            for (depth = 0; depth <= 64; depth++) {
+                adt_node(&chain, "n", 1, depth < 64 ? 1 : 0);
+            }
+            CHECK(pa1q_scan_adt(chain.bytes, chain.used, &decl) == PA1Q_OK,
+                  "an ADT chain to depth 64 scans");
+        }
+
+        // A04: a memory-map under a non-chosen depth-1 parent is not
+        // the memory map: its RAMDisk is not recorded.
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0, 0};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "other", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK &&
+                  !decl.has_ramdisk,
+                  "a RAMDisk under a non-chosen parent is not recorded");
+        }
+
+        // A05: darwinboot-memory-size on the root node refuses.
+        {
+            struct adt_builder b;
+            uint64_t win = PA1Q_DEFAULT_WINDOW;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 2, 0);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a window size on the root node is rejected");
+        }
+
+        // A06: a second PackedRAMDisk anywhere refuses (the packed
+        // flag is global, not per-node).
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0, 0};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "a", 2, 0);
+            adt_prop(&b, "PackedRAMDisk", pair, 16);
+            adt_node(&b, "b", 2, 0);
+            adt_prop(&b, "PackedRAMDisk", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two PackedRAMDisk properties are rejected");
+        }
+
+        // A07: a depth-1 node naming itself twice (other, then
+        // chosen) refuses as a duplicate name, so the second name
+        // cannot make it the chosen node.
+        {
+            struct adt_builder b;
+            uint64_t win = PA1Q_DEFAULT_WINDOW;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_u32(&b, 3);
+            adt_u32(&b, 0);
+            adt_prop(&b, "name", "other", 6);
+            adt_prop(&b, "name", "chosen", 7);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a duplicate name property is rejected");
+        }
+
+        // B01: a cpu node at depth 64 is counted; the walk limit is
+        // depth > 64, so depth 64 itself must pass.
+        {
+            struct adt_builder b;
+            uint32_t reg = 7;
+            uint32_t depth;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            for (depth = 1; depth < 64; depth++) {
+                adt_node(&b, "n", 1, 1);
+            }
+            adt_node(&b, "cpu0", 4, 0);
+            adt_prop(&b, "device_type", "cpu", 4);
+            adt_prop(&b, "reg", &reg, 4);
+            adt_prop(&b, "state", "waiting", 8);
+            CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == 1,
+                  "a cpu node at depth 64 is counted");
+        }
+
+        // B02: pram at depth 1 beside an empty sibling chain reaching
+        // depth 64 still reads back through the live-soc walk.
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0xa1b80000ull, 0x80000ull};
+            uint64_t pa = 0;
+            uint64_t bytes = 0;
+            uint32_t depth;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "pram", 2, 0);
+            adt_prop(&b, "reg", pair, 16);
+            adt_node(&b, "n", 1, 1);
+            for (depth = 2; depth <= 64; depth++) {
+                adt_node(&b, "n", 1, depth < 64 ? 1 : 0);
+            }
+            CHECK(pa1q_adt_pram(b.bytes, b.used, &pa, &bytes) == PA1Q_OK &&
+                  pa == 0xa1b80000ull && bytes == 0x80000,
+                  "pram beside a depth-64 chain reads back");
+        }
+
+        // B04: a cpu node whose reg is 3 bytes (or whose state is not
+        // the 8-byte shape) is not a cpu slot at all.
+        {
+            struct adt_builder b;
+            uint32_t reg = 3;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "cpu0", 4, 0);
+            adt_prop(&b, "device_type", "cpu", 4);
+            adt_prop(&b, "reg", &reg, 3);
+            adt_prop(&b, "state", "waiting", 8);
+            CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == 0,
+                  "a cpu node with a 3-byte reg is not counted");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "cpu0", 4, 0);
+            adt_prop(&b, "device_type", "cpu", 4);
+            adt_prop(&b, "reg", &reg, 4);
+            adt_prop(&b, "state", "waiting", 7);
+            CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == 0,
+                  "a cpu node with a 7-byte state is not counted");
+        }
+
+        // B06: exactly 64 cpu nodes fill the slot table exactly.
+        {
+            struct adt_builder b;
+            uint32_t depth;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 64);
+            for (depth = 0; depth < 64; depth++) {
+                uint32_t reg = depth;
+
+                adt_node(&b, "cpu0", 4, 0);
+                adt_prop(&b, "device_type", "cpu", 4);
+                adt_prop(&b, "reg", &reg, 4);
+                adt_prop(&b, "state", "waiting", 8);
+            }
+            CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == 64,
+                  "exactly 64 cpu nodes are counted");
+        }
+
+        // B07: a node already naming 0x100000 runs for an mpidr of
+        // 0x10100000 (bit 24 masked off) without its reg being
+        // rewritten by the first-node fallback.
+        {
+            struct adt_builder b;
+            uint32_t reg = 0x100000;
+            uint64_t reg_offset;
+            uint64_t state_offset;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "cpu0", 4, 0);
+            adt_prop(&b, "device_type", "cpu", 4);
+            reg_offset = b.used + 36;
+            adt_prop(&b, "reg", &reg, 4);
+            state_offset = b.used + 36;
+            adt_prop(&b, "state", "waiting", 8);
+            CHECK(pa1q_adt_set_boot_cpu(b.bytes, b.used, 0x10100000ull) == 0,
+                  "the masked mpidr matches the node naming 0x100000");
+            CHECK(get32(b.bytes + reg_offset) == 0x100000,
+                  "a matched node's reg is not rewritten");
+            CHECK(memcmp(b.bytes + state_offset, "running", 7) == 0,
+                  "the matched node is marked running");
+        }
+
+        // B11: embedded-panic-log-size at 8 bytes is not the 4-byte
+        // shape pe_init reads, so the reported size stays zero; the
+        // 4-byte shape reports its value.
+        {
+            struct adt_builder b;
+            uint64_t bytes = 99;
+            uint32_t small = 42;
+            uint64_t big = 42;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "embedded-panic-log-size", &big, 8);
+            CHECK(pa1q_adt_panic_embedded(b.bytes, b.used, &bytes) == PA1Q_OK &&
+                  bytes == 0,
+                  "an 8-byte embedded panic size reports zero");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "embedded-panic-log-size", &small, 4);
+            CHECK(pa1q_adt_panic_embedded(b.bytes, b.used, &bytes) == PA1Q_OK &&
+                  bytes == 42,
+                  "a 4-byte embedded panic size reports its value");
+        }
+
+        // D01: an ADT size of exactly 2^32-1 with a bad-magic image
+        // refuses as NOT_MACHO (parse runs before the size cap's
+        // other side; the cap is >2^32-1, not >=).
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put32(image + 0x00, 0xdeadbeef);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, 0xffffffffull,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base, &u, &p) ==
+                  PA1Q_ERR_NOT_MACHO,
+              "a bad magic precedes the ADT size cap");
+
+        // D04/D05: a ramdisk/trust size equal to the window is not a
+        // space refusal; the ADT-agreement refusal comes first when
+        // the tree names neither.
+        {
+            struct adt_builder minimal;
+            uint64_t minimal_size;
+
+            memset(&minimal, 0, sizeof(minimal));
+            adt_node(&minimal, "device-tree", 1, 1);
+            adt_node(&minimal, "chosen", 1, 1);
+            adt_node(&minimal, "memory-map", 1, 0);
+            minimal_size = minimal.used;
+            build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+            CHECK(pa1q_layout_check(image, IMAGE_SIZE, minimal.bytes, minimal_size,
+                                    PA1Q_DEFAULT_WINDOW, 0,
+                                    PA1Q_DEFAULT_WINDOW, window_base, &u, &p) ==
+                      PA1Q_ERR_ADT,
+                  "a window-sized ramdisk the ADT lacks is an ADT refusal");
+            CHECK(pa1q_layout_check(image, IMAGE_SIZE, minimal.bytes, minimal_size,
+                                    0, PA1Q_DEFAULT_WINDOW,
+                                    PA1Q_DEFAULT_WINDOW, window_base, &u, &p) ==
+                      PA1Q_ERR_ADT,
+                  "a window-sized trust cache the ADT lacks is an ADT refusal");
+        }
+
+        // D07/D08/D09: a 2048-byte ramdisk reports the padded page
+        // size but copies only its 2048 bytes (padding stays zero);
+        // the trust size stays raw.
+        {
+            uint8_t *rd = malloc(2048);
+            uint32_t index;
+            int padding_zero = 1;
+
+            CHECK(rd != NULL, "a 2048-byte ramdisk buffer");
+            if (rd != NULL) {
+                memset(rd, 0x5a, 2048);
+                build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+                status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                     rd, 2048, (uint8_t *)trust, sizeof(trust),
+                                     window_base, PA1Q_DEFAULT_WINDOW, video,
+                                     command_line, window, &layout);
+                CHECK(status == PA1Q_OK &&
+                      layout.ramdisk_size == 4096 && layout.trust_size == 2048,
+                      "the ramdisk size pads to a page, the trust size stays raw");
+                if (status == PA1Q_OK) {
+                    CHECK(memcmp(window + (layout.ramdisk - window_base), rd, 2048) == 0,
+                          "a 2048-byte ramdisk copies exactly 2048 bytes");
+                    for (index = 0; index < 2048; index++) {
+                        if (window[(layout.ramdisk - window_base) + 2048 + index] != 0) {
+                            padding_zero = 0;
+                        }
+                    }
+                    CHECK(padding_zero, "ramdisk padding past the source stays zero");
+                }
+                free(rd);
+            }
+        }
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     }
 
     free(window);
