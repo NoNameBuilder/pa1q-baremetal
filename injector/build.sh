@@ -22,16 +22,20 @@ set -eu
 : "${SYMVERS:?set SYMVERS to the phone's extracted Module.symvers}"
 [ -d "$KERNEL_DIR" ] || { echo "build.sh: KERNEL_DIR $KERNEL_DIR is not a directory" >&2; exit 1; }
 
-here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-aarch64-linux-android26-clang}
 ld=${LD:-ld.lld}
 objcopy=${OBJCOPY:-llvm-objcopy}
 xxd=${XXD:-xxd}
 strip=${STRIP:-llvm-strip}
 
-for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc; do
+# Every external this script runs is checked here, before `here` needs
+# dirname and the stale-pair rm needs rm: a missing tool must refuse by
+# name (rc 1), not as a bare 127 halfway through with stale outputs.
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc cp touch dirname rm; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
+
+here=$(cd "$(dirname "$0")" && pwd)
 
 # A failed rebuild must not leave the previous pair behind: run.sh's
 # freshness check would accept a stale loader built from older sources.

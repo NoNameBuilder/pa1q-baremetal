@@ -93,6 +93,7 @@ EOF
 cat > "$fakes/make" <<'EOF'
 #!/bin/sh
 printf 'make %s\n' "$*" >> "$FAKE_LOG"
+printf 'make-env CC=%s\n' "${CC-UNSET}" >> "$FAKE_LOG"
 if [ "${FAKE_MAKE_FAIL:-0}" = 1 ]; then exit 3; fi
 dir=
 for a in "$@"; do
@@ -117,6 +118,15 @@ exit 0
 EOF
 chmod +x "$fakes/cc" "$fakes/ld.lld" "$fakes/objcopy" "$fakes/xxd" \
          "$fakes/strip" "$fakes/make"
+ln -s cc "$fakes/aarch64-linux-android26-clang"
+real_touch=$(command -v touch)
+touchfakes=$work/touchfakes; mkdir -p "$touchfakes"
+cat > "$touchfakes/touch" <<EOF
+#!/bin/sh
+printf 'touch %s\n' "\$*" >> "\$FAKE_LOG"
+exec $real_touch "\$@"
+EOF
+chmod +x "$touchfakes/touch"
 
 root=$work/root
 inj=$root/injector
@@ -142,7 +152,7 @@ reset_case() {
     printf 'fake script\n' > "$root/stub/blob.ld"
     printf 'fake-crcs\n' > "$sym"
     : > "$log"
-    CASE_PATH=$fakes:$PATH
+    CASE_PATH=$touchfakes:$fakes:$PATH
     FAKE_STUB=good
     FAKE_MAKE_KO=good
     FAKE_CC_FAIL=0
@@ -301,6 +311,81 @@ expect_rc 1 "missing cc tool"
 expect_err "build.sh: missing $work/nope-cc" "missing tool"
 expect_absent "$inj/stub.o" "missing tool stub object"
 note "a missing tool refuses by name"
+
+# Both configured tools bogus: the preflight names cc first (loop order).
+reset_case
+rc=0
+env PATH="$CASE_PATH" CC="$work/nope-cc" LD="$work/nope-ld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 1 "both tools missing"
+expect_err "build.sh: missing $work/nope-cc" "both tools missing names cc first"
+expect_absent "$inj/stub.o" "both tools missing stub object"
+note "both tools missing names cc first"
+
+# An empty exported CC takes the default WITHOUT rewriting the
+# environment make sees: ${CC:-default} reads, ${CC:=default} would
+# assign the default into the exported CC make inherits.
+reset_case
+rc=0
+env PATH="$CASE_PATH" CC= LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "empty CC takes the default tool"
+grep -qxF "make-env CC=" "$log" || bad "empty CC rewrote the exported CC make sees"
+note "empty CC defaults without rewriting the environment"
+
+# The Module.symvers touch runs (modpost keys on its mtime).
+reset_case
+rc=0; run_build || rc=$?
+expect_rc 0 "touch log happy path"
+expect_log "touch $kdir/Module.symvers" "Module.symvers touched for modpost"
+note "the Module.symvers touch runs"
+
+# A loader compile failure: the up-front rm already cleared the stale
+# pair, the handoff module built before the loaders stays, and no
+# loader is left behind (pa1qload builds before pa1qgo).
+reset_case
+printf 'stale\n' > "$inj/pa1qgo"
+printf 'stale\n' > "$inj/pa1qload"
+FAKE_CC_FAIL_LOADER=load
+rc=0; run_build || rc=$?
+expect_rc 3 "loader failure propagation"
+expect_absent "$inj/pa1qgo" "loader failure stale go removed"
+expect_absent "$inj/pa1qload" "loader failure load absent"
+expect_present "$inj/pa1q_handoff.ko" "loader failure keeps the built handoff module"
+note "a loader failure leaves no stale or partial pair"
+
+# rm/dirname are preflighted before they are first used: with a PATH
+# holding every other tool, a missing rm or dirname refuses rc1 by
+# name, not a bare 127 at first use.
+for missing in rm dirname; do
+    reset_case
+    rbin=$work/rbin-$missing; mkdir -p "$rbin"
+    ln -s "$fakes/cc" "$rbin/aarch64-linux-android26-clang"
+    ln -s "$fakes/ld.lld" "$rbin/ld.lld"
+    ln -s "$fakes/objcopy" "$rbin/llvm-objcopy"
+    ln -s "$fakes/xxd" "$rbin/xxd"
+    ln -s "$fakes/strip" "$rbin/llvm-strip"
+    ln -s "$fakes/make" "$rbin/make"
+    for t in gcc g++ od grep wc cp touch dirname rm tr cat; do
+        [ "$t" = "$missing" ] || ln -s "$(command -v "$t")" "$rbin/$t"
+    done
+    printf 'stale\n' > "$inj/pa1qgo"
+    rc=0
+    env PATH="$rbin" KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+        FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+        FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+        "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+    expect_rc 1 "missing $missing preflight"
+    expect_err "build.sh: missing $missing" "missing $missing preflight"
+    expect_absent "$inj/stub.o" "missing $missing stub object"
+done
+note "missing rm/dirname refuse by name in preflight"
 
 # B4 stub failures: compile, empty blob, unresolved branches, dump and
 # grep failures. The dump file never survives a refusal.
@@ -467,30 +552,29 @@ expect_err "build.sh: missing make" "missing make"
 expect_absent "$inj/stub.o" "missing make stub object"
 note "missing make refuses by name"
 
-# A missing touch/cp is not in the tool loop, but set -e still stops
-# the build at the symvers touch/copy with 127: the mtime refresh (and
-# the copy) must never be silently skipped.
+# A missing touch/cp is in the tool loop now: the build refuses rc1
+# by name in preflight, before the symvers touch/copy -- the mtime
+# refresh (and the copy) must never be silently skipped, and never
+# surface as a bare 127 halfway through.
 reset_case
 make_farm touch
 CASE_PATH="$farm:$fakes"
 rc=0; run_build || rc=$?
-expect_rc 127 "missing touch"
+expect_rc 1 "missing touch"
+expect_err "build.sh: missing touch" "missing touch preflight"
 expect_absent "$inj/pa1qgo" "missing touch loader"
-grep -q "touch" "$errlog" ||
-    bad "missing touch refusal does not name touch"
-note "a missing touch refuses at the symvers touch, never silently"
+note "a missing touch refuses by name in preflight, never silently"
 
 reset_case
 make_farm cp
 CASE_PATH="$farm:$fakes"
 rc=0; run_build || rc=$?
-expect_rc 127 "missing cp"
+expect_rc 1 "missing cp"
+expect_err "build.sh: missing cp" "missing cp preflight"
 expect_absent "$inj/pa1qgo" "missing cp loader"
-grep -q "cp" "$errlog" ||
-    bad "missing cp refusal does not name cp"
 grep -q "^make" "$log" &&
     bad "missing cp reached make (the copy was silently skipped)"
-note "a missing cp refuses at the symvers copy, never silently"
+note "a missing cp refuses by name in preflight, never silently"
 
 # Default tool names: with CC/LD/OBJCOPY/XXD/STRIP unset — or empty,
 # which ${VAR:-default} also treats as unset — the aarch64 defaults
