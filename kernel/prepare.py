@@ -291,6 +291,11 @@ def check_kalloc_overlaps(macho):
     """
     addr, size, fileoff = macho.text()
     hmac_addr, hmac_size, hmac_off = macho.section('__TEXT', '__fips_hmacs')
+    # The overlap intervals below hardcode the 32-byte field extent, so a
+    # field of any other size must refuse here, on the no-bootstrap path
+    # too, not only where the seal is written.
+    if hmac_size != 32:
+        raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
     for seg_name, sect_name, _, _ in KALLOC_SECTIONS:
         k_addr, k_size, k_off = macho.section(seg_name, sect_name)
         if k_off < fileoff + size and fileoff < k_off + k_size:
@@ -384,7 +389,11 @@ def main():
                 if stream.write('\n') != 1:
                     raise OSError('short write')
         except OSError as exc:
-            raise SystemExit(f'{path}: cannot write report ({exc})')
+            # The kernel image is already written and correct; no caller
+            # reads the sidecar, so a report failure warns instead of
+            # failing a good image under callers' set -e.
+            print(f'prepare: cannot write report {path}.prepare.json ({exc}); '
+                  'kernel image written', file=sys.stderr)
         if path != args.kernel:
             print(f'prepare: wrote {path} ({len(raw)} bytes, sha256 {report["kernel_sha256"]})')
     print(f'prepare: {views} kalloc views, {changed} still KT_DATA_ONLY')

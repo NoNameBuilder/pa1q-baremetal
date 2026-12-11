@@ -397,6 +397,19 @@ def main():
         dup[at:at + 16] = b'__text' + b'\0' * 10
         expect_refusal(tmp, 'dup.macho', dup, 'duplicate section')
 
+        # Sections key by their LC_SEGMENT_64 name, not by the section's
+        # own segname field: corrupting __kalloc_type's segname field
+        # (at 336+16) must not hide the section from the tool.
+        segname = bytearray(image)
+        segname[352:368] = b'__XXXX' + b'\0' * 10
+        sg_path = os.path.join(tmp, 'segname.macho')
+        open(sg_path, 'wb').write(segname)
+        result = run(sg_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a corrupt section segname field must not hide the section', result)
+        expect(open(sg_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'the segname-corrupt image must still be sealed', result)
+
         # String table shrunk under the symbols: names past its end are
         # malformed, not whatever bytes follow the table in the file. The
         # LC_SYMTAB fields sit at 496+8 (two 232-byte segments after the
@@ -441,6 +454,28 @@ def main():
         struct.pack_into('<I', koverlap, 464, data_off)
         struct.pack_into('<Q', koverlap, 448, DATA_VA)
         expect_refusal(tmp, 'koverlap.macho', koverlap, 'overlaps __kalloc_type\n')
+
+        # Parse containment, VM-hi side alone: __TEXT vmsize shrunk to end
+        # exactly at __fips_hmacs' VA, so the field's 32 bytes lie past the
+        # segment end while every file range still fits. The parse needle
+        # (not the acted-on one) names the refusal.
+        vmhi = bytearray(image)
+        struct.pack_into('<Q', vmhi, 64, 0x2400)
+        expect_refusal(tmp, 'vmhi.macho', vmhi,
+                       'section __TEXT,__fips_hmacs lies outside its segment)')
+
+        # Parse containment, file-lo side alone: __kalloc_var's fileoff
+        # 16 bytes below its segment's fileoff (its file end still fits).
+        # Without the file-lo disjunct the refusal is the later congruence
+        # check under a different message.
+        filelo = bytearray(image)
+        struct.pack_into('<I', filelo, 464, data_off - 16)
+        expect_refusal(tmp, 'filelo.macho', filelo,
+                       'section __DATA_CONST,__kalloc_var lies outside its segment)')
+
+        # A 10-byte file never reaches the header unpack: struct.error must
+        # surface as a clean malformed-Mach-O refusal, not a traceback.
+        expect_refusal(tmp, 'tiny.macho', b'x' * 10, 'truncated or malformed Mach-O')
 
         # sizeofcmds shrunk to 0: commands past the declared area are not
         # genuine, however well-formed they look.
@@ -689,6 +724,16 @@ def main():
         expect_refusal(tmp, 'noboot-kov.macho', nobootkov,
                        '__kalloc_type overlaps the hashed text\n')
 
+        # The 32-byte field size is validated on the no-bootstrap path
+        # too: check_kalloc_overlaps hardcodes 32-byte overlap intervals,
+        # so a 48-byte field (segment filesize grown to contain it) must
+        # refuse there, not exit 0 unsealed.
+        noboot48 = bytearray(noboot)
+        struct.pack_into('<Q', noboot48, 224, 48)
+        struct.pack_into('<Q', noboot48, 80, data_off + 16)
+        expect_refusal(tmp, 'noboot48.macho', noboot48,
+                       '__fips_hmacs is 48 bytes, expected 32')
+
         # An undefined bootstrap symbol does not count: has_symbol
         # requires N_SECT, so an N_UNDF entry (kind 0x01) is not evidence
         # the bootstrap code is in this image. Entry 0 kind byte at +4.
@@ -702,6 +747,24 @@ def main():
                'an undefined bootstrap symbol must not trigger the seal', result)
         expect(open(lb_path, 'rb').read()[hmac_off:hmac_off + 32] == bytes(32),
                'an undefined bootstrap symbol must not be sealed', result)
+
+        # A second, later N_UNDF entry under the bootstrap name must not
+        # shadow the real N_SECT entry: symbols accumulate per name, so
+        # the seal still runs. (An overwriting dict keeps only the undef
+        # entry and skips the seal.)
+        dupboot = bytearray(image)
+        symoff0, nsyms0, stroff0, _strsz0 = struct.unpack_from('<4I', image, 504)
+        dupboot[symoff0 + nsyms0 * 16:symoff0 + nsyms0 * 16] = \
+            struct.pack('<IBBHQ', 1, 0x01, 0, 0, TEXT_VA)
+        struct.pack_into('<I', dupboot, 508, nsyms0 + 1)
+        struct.pack_into('<I', dupboot, 512, stroff0 + 16)
+        db2_path = os.path.join(tmp, 'dupboot.macho')
+        open(db2_path, 'wb').write(dupboot)
+        result = run(db2_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a later N_UNDF namesake must not shadow the bootstrap', result)
+        expect(open(db2_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'the duplicate-name image must still be sealed', result)
 
         # has_symbol masks the n_type type bits (kind & 0x0e == 0x0e, N_SECT):
         # kind 0x03 (N_ABS|N_EXT) is not a section symbol, so no seal; kind
@@ -765,14 +828,17 @@ def main():
         expect_refusal(tmp, 'te-addrov.macho', teaddr,
                        '__fips_hmacs overlaps the hashed text by address')
 
-        # An unwritable sidecar path is refused by name after the image
-        # write, not as a traceback.
+        # An unwritable sidecar warns and succeeds: the kernel image is
+        # already written correctly, no caller reads the sidecar, and a
+        # refusal here would fail a good image under callers' set -e.
         blocked_out = os.path.join(tmp, 'blocked.macho')
         os.mkdir(blocked_out + '.prepare.json')
         result = run(src_path, '--output', blocked_out)
-        expect(result.returncode != 0 and 'cannot write report' in result.stderr
+        expect(result.returncode == 0 and 'cannot write report' in result.stderr
                and 'Traceback' not in result.stderr,
-               'an unwritable sidecar must be refused by name', result)
+               'an unwritable sidecar must warn, not refuse the image', result)
+        expect(open(blocked_out, 'rb').read() == fixed,
+               'the image must be written correctly despite the sidecar failure', result)
 
         # Stride scan near the section end: a view-shaped word just past
         # the section (at +168 of a 160-byte section) is not a skipped
@@ -930,6 +996,33 @@ def main():
         expect(struct.unpack_from('<I', fake5, 40)[0] == KT_CHANGED | KT_CHANGED2,
                'real views must still be cleared under the base stride', result)
 
+        # Scan-guard boundary: a 236-byte section with one symbol adopts
+        # stride 236; the scan position at +192 has its flag word ending
+        # exactly at the section end (+232+4 == 236), so the guard must
+        # still read it and refuse (>= would skip it as out of section).
+        class FakeEdge236:
+            symbols = {'_v0': {(0x1000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 236, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake236 = bytearray(2000)
+        struct.pack_into('<I', fake236, 40, viewflags)
+        struct.pack_into('<I', fake236, 232, viewflags)
+        struct.pack_into('<I', fake236, 1000 + 72, viewflags)
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeEdge236(), fake236, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '__kalloc_type: stride 0xec from 1 symbols skips '
+               'a view at +0xc0; symbol coverage is incomplete',
+               'a view-shaped word ending at the section end must refuse', result)
+
         # view_count counts only symbol kinds with a section index
         # (kind & 0xe): kind 0 carries no section and must not inflate the
         # count, which would halve the inferred stride.
@@ -939,6 +1032,30 @@ def main():
 
         expect(prepare.view_count(FakeKind(), 0x1000, 0x100) == 2,
                'kind-0 symbols must not count as views', result)
+
+        # text() returns the first-listed __text across __TEXT and
+        # __TEXT_EXEC (dict insertion order is parse order): reversing
+        # the listing reverses the pick, so iteration order is pinned.
+        thumb = object.__new__(prepare.MachO)
+        thumb.path = 'both.macho'
+        thumb.data = bytes(0x3000)
+        thumb.cmds_end = 520
+        exec_first = {
+            ('__TEXT_EXEC', '__text'): (0x1000, 0x100, 0x400, 0, 0x1000, 0x400, 0x1000),
+            ('__TEXT', '__text'): (0x2000, 0x2000, 0x800, 0, 0x2000, 0x800, 0x2000),
+        }
+        thumb.sections = exec_first
+        expect(prepare.MachO.text(thumb) == (0x1000, 0x100, 0x400),
+               'the first-listed __text (EXEC) must be the hashed text', result)
+        thumb.sections = dict(reversed(list(exec_first.items())))
+        expect(prepare.MachO.text(thumb) == (0x2000, 0x2000, 0x800),
+               'the first-listed __text (TEXT) must be the hashed text', result)
+
+        # cstr stops at its limit even when no NUL falls inside it: a
+        # name unterminated at the string-table end must not absorb the
+        # bytes that follow the table.
+        expect(prepare.cstr(b'_var_0ZZ\0more', 0, 6) == '_var_0',
+               'cstr must stop at its limit, not at the next NUL', result)
 
         # The stride inference only adopts size//count when count divides
         # size: 191 bytes with 2 symbols must keep the 64-byte base stride
@@ -997,6 +1114,15 @@ def main():
         expect(result.returncode == 0
                and '2 kalloc views' in result.stdout,
                'a zero-size section must be accepted and contribute no views', result)
+
+        # ...unless its fileoff is past EOF: the EOF check precedes the
+        # zero-size return, so a zero-size section claiming fileoff
+        # 0x9999 still refuses by name.
+        zeroeof = bytearray(image)
+        struct.pack_into('<Q', zeroeof, 456, 0)
+        struct.pack_into('<I', zeroeof, 464, 0x9999)
+        expect_refusal(tmp, 'zeroeof.macho', zeroeof,
+                       '__kalloc_var runs past the file')
 
         # An acted-on field starting exactly at cmds_end (520) is past the
         # header, not overlapping it: shrink __text to 16 bytes there.
