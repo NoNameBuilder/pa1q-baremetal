@@ -1185,3 +1185,29 @@ rc=0; LD_PRELOAD="$asan_lib:$out/onebyte.so" \
     echo "payload: FAIL: the ASan 1-byte-fread check gave rc $rc or stderr noise" >&2
     sed -n '1,4p' "$out/asancheck.err" >&2; exit 1; }
 echo "payload: pass: check frees the image on a short read (ASan)"
+
+# check.c round-7: the FAIL line ends with a newline. A printf without
+# the trailing \n still satisfies the grep -qxF line pins above, so pin
+# the byte itself (line count of stdout).
+cp "$out/pa1q-test.macho" "$out/patched.macho"
+patch32 "$out/patched.macho" 24 1
+rc=0; "$out/check" "$out/patched.macho" "$out/phone.bin" \
+    >"$out/failnl.log" 2>"$out/failnl.err" || rc=$?
+[ "$rc" = 1 ] && [ "$(wc -l <"$out/failnl.log")" = 1 ] &&
+    grep -qxF "FAIL: the header flags word is zero" "$out/failnl.log" &&
+    [ ! -s "$out/failnl.err" ] || {
+    echo "payload: FAIL: the FAIL line lost its trailing newline" >&2
+    sed -n '1,3p' "$out/failnl.log" >&2; exit 1; }
+echo "payload: pass: the FAIL line ends with a newline"
+
+# check.c round-7: the happy path frees copy/window/code/image before
+# returning 0. Under ASan a dropped free is a LeakSanitizer report on
+# stderr and rc 1 at exit; pristine is rc 0 with stderr empty. (The
+# short-read pin above exits at the Mach-O read, before these frees.)
+rc=0; "$out/check-asan" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$out/asanhappy.log" 2>"$out/asanhappy.err" || rc=$?
+[ "$rc" = 0 ] && grep -q "^payload: pass" "$out/asanhappy.log" &&
+    [ ! -s "$out/asanhappy.err" ] || {
+    echo "payload: FAIL: the ASan happy path gave rc $rc or a leak report" >&2
+    sed -n '1,6p' "$out/asanhappy.err" >&2; exit 1; }
+echo "payload: pass: check frees copy/window/code/image on the happy path (ASan)"
