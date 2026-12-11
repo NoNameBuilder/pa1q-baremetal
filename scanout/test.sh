@@ -960,6 +960,7 @@ printf '#!/bin/sh\nif [ "$1" = "-dumpmachine" ]; then echo aarch64-linux-gnu; ex
 cat > "$out/buildtest/bin/androidcc" <<'EOF'
 #!/bin/sh
 if [ "$1" = "-dumpmachine" ]; then echo aarch64-linux-android26; exit 0; fi
+if [ "${FAKE_CC_BUILD_FAIL:-0}" = 1 ]; then exit 3; fi
 printf '%s\n' "$*" > "$FAKE_CC_LOG"
 out=
 prev=
@@ -970,6 +971,11 @@ done
 : > "$out"
 EOF
 chmod +x "$out/buildtest/bin/gnucc" "$out/buildtest/bin/androidcc"
+printf '#!/bin/sh\nif [ "$1" = "-dumpmachine" ]; then echo x86_64-linux-android14; exit 0; fi\nexit 99\n' \
+    > "$out/buildtest/bin/x86cc"
+printf '#!/bin/sh\necho dumpmachine-junk-stderr >&2\nexit 1\n' \
+    > "$out/buildtest/bin/faildumpcc"
+chmod +x "$out/buildtest/bin/x86cc" "$out/buildtest/bin/faildumpcc"
 builddest=$(cd "$out/buildtest" && pwd)
 b_rc=0
 CC="$out/buildtest/bin/gnucc" sh "$out/buildtest/build.sh" \
@@ -991,6 +997,33 @@ else
     sed 's/^/    | /' "$out/buildmissing.log" >&2
     fail=1
 fi
+if [ ! -e "$out/buildtest/pa1qscan" ]; then
+    echo "scanout: pass: refusals produce no pa1qscan"
+else
+    echo "scanout: FAIL: a refused build left a pa1qscan behind" >&2
+    fail=1
+fi
+b_rc=0
+CC="$out/buildtest/bin/x86cc" sh "$out/buildtest/build.sh" \
+    > "$out/buildx86.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 1 ] && grep -qF "does not target aarch64-android (dumpmachine: x86_64-linux-android14)" "$out/buildx86.log"; then
+    echo "scanout: pass: buildx86: x86_64-android is refused by name"
+else
+    echo "scanout: FAIL: buildx86: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildx86.log" >&2
+    fail=1
+fi
+b_rc=0
+CC="$out/buildtest/bin/faildumpcc" sh "$out/buildtest/build.sh" \
+    > "$out/buildfaildump.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 1 ] && grep -qF "does not target aarch64-android (dumpmachine: )" "$out/buildfaildump.log" \
+   && ! grep -qF "dumpmachine-junk-stderr" "$out/buildfaildump.log"; then
+    echo "scanout: pass: buildfaildump: a failing dumpmachine refuses, its stderr discarded"
+else
+    echo "scanout: FAIL: buildfaildump: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildfaildump.log" >&2
+    fail=1
+fi
 b_rc=0
 FAKE_CC_LOG="$out/buildtest/cc.log" CC="$out/buildtest/bin/androidcc" \
     sh "$out/buildtest/build.sh" > "$out/buildandroid.log" 2>&1 || b_rc=$?
@@ -1001,6 +1034,35 @@ else
     echo "scanout: FAIL: buildandroid: exit $b_rc" >&2
     sed 's/^/    | /' "$out/buildandroid.log" >&2
     sed 's/^/    | /' "$out/buildtest/cc.log" >&2 2>/dev/null || true
+    fail=1
+fi
+if grep -qxF "scanout: $builddest/pa1qscan" "$out/buildandroid.log"; then
+    echo "scanout: pass: buildandroid: success line names the output"
+else
+    echo "scanout: FAIL: buildandroid: success line missing" >&2
+    fail=1
+fi
+b_rc=0
+FAKE_CC_BUILD_FAIL=1 CC="$out/buildtest/bin/androidcc" \
+    sh "$out/buildtest/build.sh" > "$out/buildccfail.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 3 ] && ! grep -qF "scanout: $builddest/pa1qscan" "$out/buildccfail.log"; then
+    echo "scanout: pass: buildccfail: a failing compile exits with its status, no success line"
+else
+    echo "scanout: FAIL: buildccfail: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/buildccfail.log" >&2
+    fail=1
+fi
+mkdir -p "$out/buildtest/bin2"
+cp "$out/buildtest/bin/androidcc" "$out/buildtest/bin2/aarch64-linux-android26-clang"
+chmod +x "$out/buildtest/bin2/aarch64-linux-android26-clang"
+b_rc=0
+env -u CC PATH="$out/buildtest/bin2:$PATH" FAKE_CC_LOG="$out/buildtest/cc2.log" \
+    sh "$out/buildtest/build.sh" > "$out/builddefault.log" 2>&1 || b_rc=$?
+if [ "$b_rc" = 0 ] && grep -qxF -- "$want_cc" "$out/buildtest/cc2.log"; then
+    echo "scanout: pass: builddefault: CC unset defaults to aarch64-linux-android26-clang"
+else
+    echo "scanout: FAIL: builddefault: exit $b_rc" >&2
+    sed 's/^/    | /' "$out/builddefault.log" >&2
     fail=1
 fi
 
