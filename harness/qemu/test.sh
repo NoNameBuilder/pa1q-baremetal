@@ -1254,6 +1254,9 @@ grep -qxF "load: boot cpu 0 for MPIDR 0x9999" "$out/probe.out" || {
 # Round-4 loader pins: a tab-prefixed base refuses like a space one;
 # BOOT_MPIDR=0 is a real cpu-0 selection, not the octal trap.
 expect_load "bad window base [tab]" 2 "$BADWIN" "$(printf '\t0x60000000')" 0x4000000
+for oct in 013 014 015 012; do
+    expect_load "bad window base [ws$oct]" 2 "$BADWIN" "$(printf "\\$oct"'0x60000000')" 0x4000000
+done
 _mpidr_set=1; _mpidr_val="0"
 expect_load "BOOT_MPIDR 0 selects cpu 0" 0 "" 0x60000000 0x4000000
 grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out" || {
@@ -1652,8 +1655,18 @@ grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out" || {
     exit 1
 }
 echo "qemu-load: pass: an unset BOOT_MPIDR names cpu 0 on a two-cpu tree"
+# Round-10: BOOT_MPIDR=1 on the same tree selects cpu 1, by MPIDR.
+rm -rf "$probe_dir"; mkdir -p "$probe_dir"
+BOOT_MPIDR=1 "$out/load" "$kernel" "$out/cpus2.adt" "$probe_dir" \
+    0x60000000 0x4000000 >"$out/probe.out" 2>"$out/probe.err" || {
+    echo "qemu-load: FAIL: the BOOT_MPIDR=1 cpus2 run was refused" >&2; cat "$out/probe.err" >&2; exit 1; }
+grep -qxF "load: boot cpu 1 for MPIDR 0x1" "$out/probe.out" || {
+    echo "qemu-load: FAIL: BOOT_MPIDR=1 did not name cpu 1" >&2; cat "$out/probe.out" >&2; exit 1; }
+echo "qemu-load: pass: BOOT_MPIDR=1 names cpu 1 on a two-cpu tree"
 _video_set=1; _video_val="0x50000800"
 expect_load "PA1Q_VIDEO with 0x800 low bits refused" 2 "$BADVID" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000001"
+expect_load "PA1Q_VIDEO with bit0 set refused" 2 "$BADVID" 0x60000000 0x4000000
 _video_set=1; _video_val="0x5f65c000"
 expect_load "PA1Q_VIDEO ending just below the window accepted" 0 "" 0x60000000 0x4000000
 # Empty inputs refuse by name; an empty ADT prints no boot-cpu line.
