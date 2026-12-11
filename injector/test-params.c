@@ -205,6 +205,17 @@ int main(void)
     n = handoff_params_format(params, sizeof params, &p);
     check(n > 0 && strstr(params, " cmdline=\"   \" ") != NULL,
           "a whitespace-only cmdline is not quoted whole", params);
+    /* Whitespace at index 0 only: the quote/whitespace scan must start
+     * at the first character, or a leading space slips through whole
+     * unquoted and the kernel splits it away. */
+    p.cmdline = " x";
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " cmdline=\" x\" ") != NULL,
+          "a leading-space cmdline is not quoted whole", params);
+    p.cmdline = " ";
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " cmdline=\" \" ") != NULL,
+          "a single-space cmdline is not quoted whole", params);
     /* NULL must refuse, not crash in strlen; empty would emit "cmdline= "
      * and the kernel would take it as the whole boot-args. */
     p.cmdline = NULL;
@@ -216,6 +227,11 @@ int main(void)
     p.cmdline = "a\"b";
     check(handoff_params_format(params, sizeof params, &p) < 0,
           "a quote in the cmdline is accepted", NULL);
+    /* A quote at index 0 refuses too: the scan covers the first
+     * character, not only the tail. */
+    p.cmdline = "\"-v";
+    check(handoff_params_format(params, sizeof params, &p) < 0,
+          "a leading quote in the cmdline is accepted", NULL);
     /* A quote must refuse even when whitespace would take the quoted path:
      * the quote check is not conditional on the string being unquoted. */
     p.cmdline = "-v a\"b";
@@ -303,6 +319,11 @@ int main(void)
         p.cmdline = long_line;
         check(handoff_params_format(big, sizeof big, &p) > 0,
               "a maximum spaced cmdline does not fit", NULL);
+        /* The quoted token is whole at the limit: its closing quote
+         * survives (a %.1023s outer precision would cut the last
+         * character and the closing quote off). */
+        check(strstr(big, "a\" go=") != NULL,
+              "a maximum spaced cmdline loses its closing quote", big);
         p.cmdline = "-v";
     }
 
@@ -341,6 +362,17 @@ int main(void)
               "a buffer of strlen (one short) is accepted", NULL);
         check(handoff_params_format(params, 0, &p) < 0,
               "a zero-size buffer is accepted", NULL);
+    }
+
+    /* The refusal path writes nothing at or past the caller's size:
+     * a guard byte just past an exactly-sized buffer survives a
+     * refusal (an outer size+1 would NUL it). */
+    {
+        char exact[9];
+
+        memset(exact, 'x', sizeof exact);
+        check(handoff_params_format(exact, 8, &p) < 0 && exact[8] == 'x',
+              "a refusal writes past the caller's buffer size", NULL);
     }
 
     // wdt/go/bar/kick are flags: a value past 1 used to reach the kernel's
@@ -492,6 +524,16 @@ int main(void)
     check(n > 0 && strstr(params, " fb_width=18446744073709551615 ") != NULL,
           "fb_width=ULONG_MAX is not emitted as unsigned decimal", params);
     p.fb_width = 1080;
+    p.fb_height = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_height=18446744073709551615 ") != NULL,
+          "fb_height=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.fb_height = 2340;
+    p.fb_pid = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_pid=18446744073709551615 ") != NULL,
+          "fb_pid=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.fb_pid = 4242;
 
     /* The other unsigned decimal fields print the same way: a %ld
      * spelling renders ULONG_MAX as -1 (fb_row reaches here from
@@ -512,6 +554,35 @@ int main(void)
     check(n > 0 && strstr(params, " fb_depth=18446744073709551615 ") != NULL,
           "fb_depth=ULONG_MAX is not emitted as unsigned decimal", params);
     p.fb_depth = 0;
+
+    /* fb_depth=0 prints as 0, not a zero-pad width: %02lu would still
+     * print 0 for values the loader forms (32 and ULONG_MAX both have
+     * two digits), so only the literal 0 case separates them. */
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_depth=0 cmdline=") != NULL,
+          "fb_depth=0 is not emitted as 0", params);
+
+    /* Letter-bearing hex fields print lowercase: %lX would uppercase
+     * the a-f digits the digit-only fixtures cannot see. */
+    p.image = 0xabcdef1UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, "image=0xabcdef1 ") != NULL,
+          "image hex digits are not lowercase", params);
+    p.image = 0x5UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, "image=0x5 image_len=") != NULL,
+          "a one-digit image is not emitted unpadded", params);
+    p.image = 0x1234;
+    p.window = 0xabcdef2UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, "window=0xabcdef2 ") != NULL,
+          "window hex digits are not lowercase", params);
+    p.window = 0x370000000UL;
+    p.fb = 0xabcdef3UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, "fb=0xabcdef3 ") != NULL,
+          "fb hex digits are not lowercase", params);
+    p.fb = 0x47000000;
 
     if (failures) {
         return 1;
