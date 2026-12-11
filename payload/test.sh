@@ -972,6 +972,16 @@ rc=0; "$fakebin/check-asan" "$fakebin/flags.macho" "$out/phone.bin" \
     sed -n '1,3p' "$fakebin/cfasan.err" >&2; exit 1; }
 echo "payload: pass: check frees its allocations on CHECK failures (ASan clean)"
 
+# Round-13: the fail-label frees window too, on a CHECK that fires
+# after the window allocation (the flipped last code byte).
+rc=0; "$fakebin/check-asan" "$out/pa1q-test.macho" "$out/flipped.bin" \
+    >"$fakebin/cfasan2.out" 2>"$fakebin/cfasan2.err" || rc=$?
+[ "$rc" = 1 ] && grep -qxF "FAIL: the code is at the entry" "$fakebin/cfasan2.out" &&
+    [ ! -s "$fakebin/cfasan2.err" ] || {
+    echo "payload: FAIL: the ASan check on a flipped payload gave rc $rc or stray output" >&2
+    sed -n '1,3p' "$fakebin/cfasan2.err" >&2; exit 1; }
+echo "payload: pass: check frees the window on a post-allocation CHECK failure (ASan clean)"
+
 # --- Round-8/9 macho pins and round-6 check pins ---------------------------
 # macho.c: the header memset covers the whole 16 KiB header buffer.
 grep -qxF '    memset(header, 0, sizeof(header));' "$here/macho.c" || {
@@ -1112,12 +1122,14 @@ rc=0; PA1Q_FCLOSE_LOG="$fakebin/fclose.log" LD_PRELOAD="$fakebin/track.so" \
     [ "$(wc -c <"$fakebin/fclose.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
     echo "payload: FAIL: an empty payload gave rc $rc or an fclose count != 1" >&2
     sed -n '1,2p' "$fakebin/track.err" >&2; exit 1; }
-rm -f "$fakebin/free.log"
-rc=0; PA1Q_FREE_LOG="$fakebin/free.log" PA1Q_TRACK_SIZE=$psize LD_PRELOAD="$fakebin/track.so" \
+rm -f "$fakebin/free.log" "$fakebin/fclose.log"
+rc=0; PA1Q_FREE_LOG="$fakebin/free.log" PA1Q_FCLOSE_LOG="$fakebin/fclose.log" \
+    PA1Q_TRACK_SIZE=$psize LD_PRELOAD="$fakebin/track.so" \
     "$mk" "$out/phone.bin" "$fakebin/track2.macho" \
     >"$fakebin/track2.out" 2>"$fakebin/track2.err" || rc=$?
 [ "$rc" = 1 ] && [ ! -e "$fakebin/track2.macho" ] &&
-    [ "$(wc -c <"$fakebin/free.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
+    [ "$(wc -c <"$fakebin/free.log" 2>/dev/null | tr -d ' ')" = 1 ] &&
+    [ "$(wc -c <"$fakebin/fclose.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
     echo "payload: FAIL: a zero fread gave rc $rc or a free count != 1" >&2
     sed -n '1,2p' "$fakebin/track2.err" >&2; exit 1; }
 echo "payload: pass: mkpayload closes and frees on its error paths"
@@ -1135,6 +1147,20 @@ rc=0; PA1Q_FCLOSE_LOG="$fakebin/fclose2.log" LD_PRELOAD="$fakebin/track.so" \
     echo "payload: FAIL: an empty Mach-O in check gave rc $rc or an fclose count != 1" >&2
     sed -n '1,2p' "$fakebin/cf2.log" >&2; exit 1; }
 echo "payload: pass: check closes the Mach-O on its read error path"
+
+# Round-13: check.c's read_all also closes on its fread error branch
+# (track.so fread reads nothing), not only on the ftell branch above.
+rm -f "$fakebin/fclose3.log"
+rc=0; PA1Q_FCLOSE_LOG="$fakebin/fclose3.log" LD_PRELOAD="$fakebin/track.so" \
+    "$out/check" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$fakebin/cf3.log" 2>"$fakebin/cf3.err" || rc=$?
+[ "$rc" = 1 ] &&
+    grep -qxF "FAIL: the Mach-O reads" "$fakebin/cf3.log" &&
+    [ ! -s "$fakebin/cf3.err" ] &&
+    [ "$(wc -c <"$fakebin/fclose3.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: a zero fread in check gave rc $rc or an fclose count != 1" >&2
+    sed -n '1,2p' "$fakebin/cf3.log" >&2; exit 1; }
+echo "payload: pass: check closes the Mach-O on the fread error path"
 
 # macho.c: the output opens write-only ("wb", not "wb+"): a
 # write-only existing output still wraps whole.
