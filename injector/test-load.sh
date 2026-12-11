@@ -325,6 +325,26 @@ expect_rc 0 "a failing attr/current read does not stop the probe"
 grep -qF "selinux ctx:" "$log"; [ $? -ne 0 ]
 check $? "a failing attr/current read prints no ctx line (error is not EOF)"
 
+# The enforce line: read_file trims CRLF, and a missing enforce file
+# prints nothing (the >= 0 gate), unlike the ctx line above.
+setup_root
+printf '1\r\n' > "$root/sys/fs/selinux/enforce"
+load_run "$bin"
+expect_rc 0 "a CRLF enforce fixture still loads"
+grep -qxF "selinux enforce: 1" "$log"
+check $? "enforce line reads trimmed value (exact line, no stray CR)"
+grep -qxF "modules_disabled: 0" "$log"
+check $? "modules_disabled line reads trimmed value (exact line)"
+
+setup_root
+rm -f "$root/sys/fs/selinux/enforce" "$root/proc/sys/kernel/modules_disabled"
+load_run "$bin"
+expect_rc 0 "missing enforce and modules_disabled files still load"
+grep -qF "selinux enforce:" "$log"; [ $? -ne 0 ]
+check $? "a missing enforce file prints no enforce line"
+grep -qF "modules_disabled:" "$log"; [ $? -ne 0 ]
+check $? "a missing modules_disabled file prints no modules_disabled line"
+
 # --- kernel log dump ----------------------------------------------------------
 
 setup_root
