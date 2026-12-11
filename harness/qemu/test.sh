@@ -1132,6 +1132,31 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/closefail.log")" != "virt-dt: cannot write $
 fi
 echo "qemu-load: pass: a failed fclose after a full write is refused by name"
 
+# Round-8 pins: the panic-size default when only --panic-log is given
+# (size 0 refuses; an assumed 1 MiB default would pass), dram one page
+# under the default panic size (the "too small" refusal, not the
+# panic-region one), interior mask bits 5/6 the round-7 bits miss
+# (memory bit 5, panic addr bit 5, panic size bit 6), and the success
+# path freeing the build buffer (ASan leak check).
+expect_virt_refusal paniconly "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000
+expect_virt_refusal dramjustunder "virt-dt: --dram-size is too small for the default panic region" --dram-size 0xfffff
+expect_virt_refusal membit5 "$MEM_MSG" --memory 0x10000020
+expect_virt_refusal panicalignbit5 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000020 --panic-log-size 0x100000
+expect_virt_refusal panicsizebit6 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x100040
+echo "qemu-load: pass: round-8 virt-dt refusal edges (default size, dram one page under, mask bits 5/6)"
+"$cc" $flags -fsanitize=address -g -o "$out/virt-dt-asan" "$here/virt-dt.c" "$root/adt/adt.c" || {
+    echo "qemu-load: FAIL: the ASan virt-dt build refused" >&2
+    exit 1
+}
+rm -f "$out/asanfree.adt"
+rc=0; "$out/virt-dt-asan" --output "$out/asanfree.adt" >"$out/asanfree.out" 2>"$out/asanfree.err" || rc=$?
+if [ "$rc" != 0 ] || [ -s "$out/asanfree.err" ] || [ ! -s "$out/asanfree.adt" ]; then
+    echo "qemu-load: FAIL: the ASan default run gave rc=$rc or a leak report" >&2
+    sed -n '1,6p' "$out/asanfree.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: virt-dt frees the build buffer on the success path (ASan)"
+
 # QEMU -m 1024: RAM is 0x40000000..0x80000000. Keep the window clear of the
 # fixture at 0x40080000 and of QEMU's own DTB at the top of RAM.
 window_base=0x60000000
