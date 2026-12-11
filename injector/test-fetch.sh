@@ -1531,6 +1531,15 @@ grep -qxF -- '    if [ $((0x$h_addr)) -ne "$exp_addr" ] || [ "$h_count" -ne "$ex
     { echo "fetch: FAIL: a round-19 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-19 pins present"
 
+# Round-20: source pins for four more proven-equivalent lines (CHUNK
+# length, wrap guard, status compare, heads remaining compare).
+grep -qxF -- 'if [ "${#chunk}" -gt 5 ] || [ "$chunk" -lt 1 ] || [ "$chunk" -gt 32768 ]; then' "$fetch" &&
+grep -qxF -- 'if [ "$base" -lt 0 ] && [ "$base" -gt $((-total)) ]; then' "$fetch" &&
+grep -qxF -- 'if [ "$status" -ne 0 ]; then' "$fetch" &&
+grep -qxF -- '    if [ $((total - exp_off)) -lt "$chunk" ]; then' "$fetch" ||
+    { echo "fetch: FAIL: a round-20 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-20 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
