@@ -1518,6 +1518,24 @@ PA1Q_KERNEL="$out/no-kernel.macho" STUB_BIN="$out/stub0.bin" \
     expect_boot_refusal "missing kernel refused" 1 "qemu-boot: missing kernel $out/no-kernel.macho"
 STUB_BIN="$out/no-stub.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "missing stub refused" 1 "qemu-boot: missing $out/no-stub.bin (run injector/build.sh)"
+# python3 is the loop's bare-name entry: a PATH holding only dirname (the
+# one external command boot.sh runs before the loop) refuses it by name.
+# Inline rather than expect_boot_refusal: a PATH prefix on a function
+# would persist into the rest of the suite.
+mkdir -p "$out/nopython3-bin"
+ln -sf "$(command -v dirname)" "$out/nopython3-bin/dirname"
+_oldpath=$PATH
+_rc=0
+PATH="$out/nopython3-bin" CC="$cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" \
+    QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    "$here/boot.sh" >"$out/nopython3.out" 2>"$out/nopython3.err" || _rc=$?
+PATH="$_oldpath"
+if [ "$_rc" != 1 ] || ! grep -qxF "qemu-boot: missing python3" "$out/nopython3.err"; then
+    echo "qemu-load: FAIL: a missing python3 gave rc=$_rc without its refusal" >&2
+    cat "$out/nopython3.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a missing python3 is refused by name"
 # The kernel default is the repo out/ path: an empty PA1Q_KERNEL picks
 # it and names it when absent (skipped where a built kernel sits there).
 _default_kernel="$(cd "$here/../.." && pwd)/out/kernel/pa1q-kernel.macho"
@@ -1611,6 +1629,17 @@ for i, a in enumerate(argv):
 if os.environ.get('FAKE_QEMU_DELAY_BIND'):
     import time
     time.sleep(float(os.environ['FAKE_QEMU_DELAY_BIND']))
+if os.environ.get('FAKE_QEMU_STALL'):
+    # Bind then close the monitor socket and sleep holding nothing: the
+    # client's connect is refused at once, so boot.sh exits while this
+    # process is still alive for its traps to kill.
+    import time
+    stall = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stall.bind(mon)
+    stall.close()
+    open(os.environ['FAKE_QEMU_STALL'], 'w').write(str(os.getpid()))
+    time.sleep(60)
+    sys.exit(0)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(mon)
 srv.listen(1)
@@ -1801,6 +1830,16 @@ FAKEEOF
     [ "$v" = "0x2000" ] || {
         echo "qemu-load: FAIL: the default nvram-bank-size read back '$v', want 0x2000" >&2; exit 1; }
     echo "qemu-load: pass: KEEP=1 keeps dumps; default CMDLINE, 8-CPU tree and NVRAM bank pinned"
+    # A custom STUB_BIN is copied byte for byte into the work dir the
+    # loader device names: loading the default stub instead would leave
+    # different bytes behind.
+    printf 'pa1q-stub-pin\n' > "$out/custom-stub.bin"
+    head -c 100 /dev/zero >> "$out/custom-stub.bin"
+    STUB_BIN="$out/custom-stub.bin" expect_fake_boot "custom STUB_BIN boot" 0 "pass: text console painted"
+    unset STUB_BIN
+    cmp -s "$out/custom-stub.bin" "$out/fakeboot/boot/stub.bin" || {
+        echo "qemu-load: FAIL: the booted stub differs from the custom STUB_BIN" >&2; exit 1; }
+    echo "qemu-load: pass: a custom STUB_BIN is copied byte for byte"
     # The inherited PA1Q_VIDEO is in-window (0x61000000): if boot.sh did
     # not unset it, load.c refuses the overlap and this case fails. (The
     # old 0x50000000 equalled the default, so a missing unset passed.)
@@ -1912,6 +1951,58 @@ FAKEEOF
     grep -qxF 'cc=${CC:-cc}' "$here/boot.sh" || {
         echo "qemu-load: FAIL: the host-cc default pin is gone from boot.sh" >&2; exit 1; }
     echo "qemu-load: pass: monitor timeout, BOOT_SECONDS and CC defaults pinned"
+    # Signal traps: a stalled fake QEMU (monitor socket bound and closed,
+    # process asleep) must not outlive boot.sh. The EXIT trap covers an
+    # ordinary failure exit; INT/TERM exit 130/143. timeout signals only
+    # boot.sh's pid, never the fake's, so a deleted trap shows up as a
+    # leaked fake (or the wrong exit status), not a silent pass. The
+    # signal lands 10s in — well past prepare/compile and the trap
+    # installation — while the monitor still sleeps it off (15s), so the
+    # shell's pending trap runs when the monitor child exits.
+    expect_stall_dead() { # LABEL
+        _label=$1
+        if [ ! -f "$out/stall.pid" ]; then
+            echo "qemu-load: FAIL: $_label case never spawned the fake QEMU" >&2
+            exit 1
+        fi
+        _fake_pid=$(cat "$out/stall.pid")
+        _i=0
+        while kill -0 "$_fake_pid" 2>/dev/null; do
+            _i=$((_i + 1))
+            if [ "$_i" -gt 20 ]; then
+                kill -9 "$_fake_pid" 2>/dev/null || true
+                echo "qemu-load: FAIL: $_label left the fake QEMU running" >&2
+                exit 1
+            fi
+            sleep 0.1
+        done
+        echo "qemu-load: pass: $_label kills the fake QEMU"
+    }
+    rm -rf "$out/fakeboot" "$out/stall.pid"
+    _rc=0
+    FAKE_QEMU_STALL="$out/stall.pid" BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/stall.out" 2>"$out/stall.err" || _rc=$?
+    if [ "$_rc" != 1 ]; then
+        echo "qemu-load: FAIL: a stalled monitor gave rc=$_rc, not 1" >&2
+        cat "$out/stall.err" >&2
+        exit 1
+    fi
+    expect_stall_dead "the EXIT trap after a failed monitor pass"
+    for _sig in "INT 130" "TERM 143"; do
+        _signame=${_sig% *}; _want_rc=${_sig#* }
+        rm -rf "$out/fakeboot" "$out/stall.pid"
+        _rc=0
+        FAKE_QEMU_STALL="$out/stall.pid" BOOT_SECONDS=15 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+            PA1Q_KERNEL="$kernel" timeout --preserve-status -s "$_signame" 10 "$here/boot.sh" \
+            >"$out/stall.out" 2>"$out/stall.err" || _rc=$?
+        if [ "$_rc" != "$_want_rc" ]; then
+            echo "qemu-load: FAIL: SIG$_signame gave rc=$_rc, not $_want_rc" >&2
+            cat "$out/stall.err" >&2
+            exit 1
+        fi
+        expect_stall_dead "the SIG$_signame trap"
+    done
+    unset FAKE_QEMU_STALL
     # OUT unset: boot.sh works in harness/qemu/out by default.
     rm -rf "$here/out/boot"
     _rc=0
