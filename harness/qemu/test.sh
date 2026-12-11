@@ -1321,6 +1321,43 @@ case('video-boundary-pass', 0, 'pass: text console painted 1000 white glyph word
      'on 10000 background words, through row 400',
      video_bytes=painted(range(432000, 433000), 10000), video_pa='0x50000000')
 
+# Malformed timestamps never start a log line: five fraction digits, no
+# space after '[', and an empty integer part each leave zero matches.
+case('badts-5digit', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[    0.50000]: Darwin Kernel Version 23.0.0']))
+case('badts-nospace', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[0.500000]: Darwin Kernel Version 23.0.0']))
+case('badts-noint', 1, 'no kernel early log in the dump',
+     dump_bytes=dump(['[    .500000]: Darwin Kernel Version 23.0.0']))
+
+# A latin1 byte inside a timestamped line survives into early.log.
+case('latin1-line', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=('\n'.join(LINES) + '\n').encode('latin1') +
+                b'[    0.600000]: caf\xe9 note\n' + b'\0' * 128)
+
+# No trailing newline and no zero padding: the final line is read to
+# EOF exactly, required or forbidden.
+case('noeol-required', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=('\n'.join(LINES)).encode('latin1'))
+case('noeol-panic', 1, 'panic(cpu 0): no newline at eof',
+     dump_bytes=('\n'.join(LINES) + '\n[    0.600000]: panic(cpu 0): no newline at eof').encode('latin1'))
+
+# The FUNK warning must match in full: a truncated sighting does not
+# count, and a deliberate-panic run without the warning refuses on
+# that check before its own channel is consulted.
+case('funk-truncated', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l.replace("didn't extract panic log",
+                                 "didn't extract panic lo") for l in LINES]))
+case('deliberate-no-funk', 1, 'never read the FUNK panic region',
+     dump_bytes=dump([l for l in LINES if "didn't extract" not in l]), nvram='0')
+
+# Forbidden needles are substrings: a benign FAIL line passes, an
+# 'Assertion failed' embedded in a longer word still refuses.
+case('benign-fail-line', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=dump(LINES + ['[    0.600000]: some benign FAIL note']))
+case('assert-in-word', 1, 'Assertion failedness: embedded',
+     dump_bytes=dump(LINES + ['[    0.600000]: Assertion failedness: embedded']))
+
 # The checker's operator logs are part of its output: early.log is the log
 # segment exactly as extracted, panic.log the region text from the needle.
 early = open(root + '/ok-normal/early.log').read()
@@ -1339,13 +1376,79 @@ if alog != 'Assertion failed: fake':
     print('qemu-load: FAIL: check-boot panic.log is not the assertion text', file=sys.stderr)
     sys.exit(1)
 print('qemu-load: pass: check-boot writes the region assertion log')
+# early.log is written before the FUNK verdict, so a FUNK refusal still
+# leaves the extracted segment; a clean run writes no panic.log at all.
+if open(root + '/funk-missing/early.log').read() != '\n'.join(
+        [l for l in LINES if "didn't extract" not in l]) + '\n':
+    print('qemu-load: FAIL: check-boot early.log missing on the FUNK-fail path',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot writes early.log on the FUNK-fail path')
+if os.path.exists(root + '/ok-normal/panic.log'):
+    print('qemu-load: FAIL: check-boot wrote a panic.log on a clean run',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot writes no panic.log on a clean run')
+# The café byte from the latin1 case reached early.log as that character.
+if 'caf\xe9' not in open(root + '/latin1-line/early.log').read():
+    print('qemu-load: FAIL: check-boot early.log lost the latin1 byte',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot early.log keeps the latin1 byte')
+# Region needles are tried in tuple order, not position order: with
+# both present the panic.log starts at 'Assertion failed' even when
+# 'panic(' sits earlier in the region.
+case('region-both-order', 1, 'a panic is present in the embedded region',
+     panic=b'panic(early) then Assertion failed: late\0')
+if open(root + '/region-both-order/panic.log').read() != 'Assertion failed: late':
+    print('qemu-load: FAIL: check-boot region needle order is not tuple order',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot tries region needles in tuple order')
+# The printed region text is capped at 4000 chars; panic.log keeps it all.
+_long = b'panic(long) ' + b'y' * 4500 + b'\0'
+case('region-long-print', 1, 'a panic is present in the embedded region',
+     panic=_long)
+if len(open(root + '/region-long-print/panic.log').read()) != 4512:
+    print('qemu-load: FAIL: check-boot panic.log truncated the region text',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot panic.log keeps the full region text')
+# The stdout copy of that text stops at 4000 characters.
+_work = os.path.join(root, 'region-long-print')
+_run = subprocess.run([sys.executable, checker, _work, '0', ''],
+                      capture_output=True, text=True)
+if 'y' * 4500 in _run.stdout or 'panic(long) ' + 'y' * 3988 not in _run.stdout:
+    print('qemu-load: FAIL: check-boot printed region text is not capped at 4000',
+          file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot caps the printed region text at 4000 chars')
+# A missing panic.bin is rc1 by name (the checker opens it directly).
+_work = os.path.join(root, 'missing-panic-bin')
+os.makedirs(_work, exist_ok=True)
+open(_work + '/dump.bin', 'wb').write(dump(LINES))
+_run = subprocess.run([sys.executable, checker, _work, '0', ''],
+                      capture_output=True, text=True)
+if _run.returncode != 1 or 'panic.bin' not in _run.stderr:
+    print('qemu-load: FAIL: check-boot missing panic.bin gave '
+          f'rc={_run.returncode} without naming it', file=sys.stderr)
+    print(_run.stdout + _run.stderr, file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot refuses a missing panic.bin by name')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
 # kernel suffices: the one-page stub gate (empty and oversized) and the
-# two ADT_FILE combinations.
+# two ADT_FILE combinations. Ambient boot knobs are cleared once here:
+# an exported VIDEO_PA/NVRAM_SIZE/KEEP/STUB_BIN from the invoker would
+# otherwise pre-empt or bend every case below (per-case prefixes still
+# set exactly the knob each case means to test).
+unset VIDEO_PA NVRAM_SIZE SMP ADT_CPUS BOOT_SECONDS ADT_FILE PANIC_PA \
+    WINDOW_BASE WINDOW_SIZE QEMU_MEM KEEP STUB_BIN CMDLINE PA1Q_VIDEO
 printf '' > "$out/stub0.bin"
 head -c 4097 /dev/zero > "$out/stubbig.bin"
+head -c 4096 /dev/zero > "$out/stub4096.bin"
+printf 'x' > "$out/stub1.bin"
 printf 'fake kernel\n' > "$out/fake.macho"
 expect_boot_refusal() { # NAME WANT_RC WANT_ERR, env assignments already exported
     _name=$1; _want_rc=$2; _want_err=$3
@@ -1362,6 +1465,41 @@ STUB_BIN="$out/stub0.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "empty stub refused" 1 "qemu-boot: FAIL: $out/stub0.bin is 0 bytes, not 1..4096 (one page)"
 STUB_BIN="$out/stubbig.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "oversized stub refused" 1 "qemu-boot: FAIL: $out/stubbig.bin is 4097 bytes, not 1..4096 (one page)"
+# The gate boundaries themselves pass the gate (the run then dies at
+# prepare.py on the fake kernel, never at the gate): 4096 bytes is one
+# page, 1 byte is a stub. A -gt 4095 or -lt 2 mutation refuses both here.
+for _stub in stub4096 stub1; do
+    _rc=0
+    STUB_BIN="$out/$_stub.bin" PA1Q_KERNEL="$out/fake.macho" \
+        OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+    if [ "$_rc" = 0 ] || grep -qF "not 1..4096" "$out/bootprobe.err"; then
+        echo "qemu-load: FAIL: a $_stub-byte stub was refused at the size gate (rc=$_rc)" >&2
+        cat "$out/bootprobe.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a $_stub-byte stub passes the size gate"
+done
+# Guard precedence and emptiness: the stub gate runs before the ADT_FILE
+# guards, and an empty PANIC_PA is not an explicit PANIC_PA.
+STUB_BIN="$out/stubbig.bin" ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "stub gate precedes the ADT guards" 1 "qemu-boot: FAIL: $out/stubbig.bin is 4097 bytes, not 1..4096 (one page)"
+PANIC_PA= ADT_FILE="$out/virt.adt" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "empty PANIC_PA is not explicit" 2 "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE"
+# The stale work dir is cleared before the ADT guards run: a refusal
+# leaves no planted file (or stale monitor socket) behind.
+mkdir -p "$out/bootprobe/boot"
+printf 'stale' > "$out/bootprobe/boot/stale.txt"
+ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "NVRAM_SIZE guard after the work-dir clear" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
+[ ! -e "$out/bootprobe/boot/stale.txt" ] || {
+    echo "qemu-load: FAIL: a stale boot work dir survived the guard refusal" >&2
+    exit 1
+}
+echo "qemu-load: pass: the stale boot work dir is cleared before the guards"
+# Two missing tools name the first in loop order (host cc before qemu).
+CC="$out/no-cc" QEMU="$out/no-qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    expect_boot_refusal "first missing tool named" 1 "qemu-boot: missing $out/no-cc"
+unset CC QEMU PANIC_PA
 ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "NVRAM_SIZE with ADT_FILE refused" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
 ADT_FILE="$out/virt.adt" PA1Q_KERNEL="$out/fake.macho" \
@@ -1380,6 +1518,15 @@ PA1Q_KERNEL="$out/no-kernel.macho" STUB_BIN="$out/stub0.bin" \
     expect_boot_refusal "missing kernel refused" 1 "qemu-boot: missing kernel $out/no-kernel.macho"
 STUB_BIN="$out/no-stub.bin" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "missing stub refused" 1 "qemu-boot: missing $out/no-stub.bin (run injector/build.sh)"
+# The kernel default is the repo out/ path: an empty PA1Q_KERNEL picks
+# it and names it when absent (skipped where a built kernel sits there).
+_default_kernel="$(cd "$here/../.." && pwd)/out/kernel/pa1q-kernel.macho"
+if [ ! -f "$_default_kernel" ]; then
+    PA1Q_KERNEL= STUB_BIN="$out/stub0.bin" \
+        expect_boot_refusal "default kernel path named" 1 "qemu-boot: missing kernel $_default_kernel"
+else
+    echo "qemu-load: pass: default kernel path case skipped (a built kernel is present)"
+fi
 unset STUB_BIN ADT_FILE NVRAM_SIZE PANIC_PA QEMU CC CROSS_CC CROSS_LD PA1Q_KERNEL
 
 # The inline ADT cpu-count check: a fixed tree naming a different cpu
@@ -1395,6 +1542,17 @@ if [ "$_rc" != 1 ] || ! grep -q 'qemu-boot: FAIL: the ADT has' "$out/bootprobe.e
     exit 1
 fi
 echo "qemu-load: pass: a cpu-count mismatched ADT_FILE is refused by name"
+# The refusal line's counts are running-then-waiting, exactly: count the
+# tree independently and compare the whole line (a swapped format would
+# print the waiting count first and slip past substring greps).
+_rcount=$(python3 -c 'import sys; raw = open(sys.argv[1], "rb").read(); print(raw.count(b"running\0"))' "$out/virt.adt")
+_wcount=$(python3 -c 'import sys; raw = open(sys.argv[1], "rb").read(); print(raw.count(b"waiting\0"))' "$out/virt.adt")
+grep -qxF "qemu-boot: FAIL: the ADT has $_rcount running and $_wcount waiting CPUs, want 1 and 7" "$out/bootprobe.err" || {
+    echo "qemu-load: FAIL: the cpu-count refusal line is not exact (tree $_rcount/$_wcount)" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+}
+echo "qemu-load: pass: the cpu-count refusal line is exact"
 
 # boot.sh compiles its load/virt-dt tools with -Werror: a wrapper cc that
 # turns a warning into a failure only when -Werror reaches it pins the
@@ -1402,6 +1560,7 @@ echo "qemu-load: pass: a cpu-count mismatched ADT_FILE is refused by name"
 cc_abs=$(command -v "$cc")
 cat > "$out/fake-cc" <<EOF
 #!/bin/sh
+if [ -n "\${FAKE_CC_ARGV:-}" ]; then printf '%s\n' "\$@" >> "\$FAKE_CC_ARGV"; fi
 for a in "\$@"; do
     if [ "\$a" = "-Werror" ] && [ -n "\${FAKE_CC_WARN:-}" ]; then
         echo "fake-cc: synthetic warning" >&2
@@ -1411,9 +1570,17 @@ done
 exec $cc_abs "\$@"
 EOF
 chmod +x "$out/fake-cc"
+rm -f "$out/fake-cc-argv.txt"
 _rc=0
-FAKE_CC_WARN=1 CC="$out/fake-cc" PA1Q_KERNEL="$kernel" \
+FAKE_CC_WARN=1 FAKE_CC_ARGV="$out/fake-cc-argv.txt" CC="$out/fake-cc" PA1Q_KERNEL="$kernel" \
     OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+for _flag in "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"; do
+    grep -qxF -- "$_flag" "$out/fake-cc-argv.txt" || {
+        echo "qemu-load: FAIL: boot.sh tool builds lack the $_flag flag" >&2
+        exit 1
+    }
+done
+echo "qemu-load: pass: boot.sh tool builds carry -std=c11 -O2 -Wall -Wextra -Werror"
 if [ "$_rc" != 1 ] || ! grep -qxF "fake-cc: synthetic warning" "$out/bootprobe.err"; then
     echo "qemu-load: FAIL: a warning under -Werror gave rc=$_rc without the warning diagnostic" >&2
     cat "$out/bootprobe.err" >&2
@@ -1435,10 +1602,15 @@ import array, os, re, socket, sys
 argv = sys.argv[1:]
 if os.environ.get('FAKE_QEMU_ARGV'):
     open(os.environ['FAKE_QEMU_ARGV'], 'w').write('\n'.join(argv) + '\n')
+if os.environ.get('FAKE_QEMU_STDERR'):
+    print(os.environ['FAKE_QEMU_STDERR'], file=sys.stderr)
 mon = None
 for i, a in enumerate(argv):
     if a == '-monitor' and argv[i + 1].startswith('unix:'):
         mon = argv[i + 1][5:].split(',')[0]
+if os.environ.get('FAKE_QEMU_DELAY_BIND'):
+    import time
+    time.sleep(float(os.environ['FAKE_QEMU_DELAY_BIND']))
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(mon)
 srv.listen(1)
@@ -1547,6 +1719,36 @@ FAKEEOF
         exit 1
     fi
     echo "qemu-load: pass: fake QEMU argv pins (kernel, loaders, cpu, mem, smp)"
+    # The monitor conversation itself, exactly: window dump at the claim
+    # base with the layout NEED size, the 2 MiB video dump at the default
+    # VIDEO_PA, the panic-size dump at the default PANIC_PA, then quit.
+    # Dropping ,nowait, swapping the -kernel image, losing force-raw on
+    # the stub loader, or resizing any dump changes one of these lines.
+    grep -qxF "unix:$out/fakeboot/boot/mon,server,nowait" "$out/fake-argv.txt" || {
+        echo "qemu-load: FAIL: the monitor entry lost ,nowait or its socket path" >&2
+        exit 1
+    }
+    _kimg=$(grep -A1 -xF -- "-kernel" "$out/fake-argv.txt" | sed -n '2p')
+    [ "$_kimg" = "$out/fakeboot/boot/host.elf" ] || {
+        echo "qemu-load: FAIL: -kernel names '$_kimg', not the built host.elf" >&2
+        exit 1
+    }
+    grep -qxF "loader,file=$out/fakeboot/boot/stub.bin,addr=$stub_addr,force-raw=on" "$out/fake-argv.txt" || {
+        echo "qemu-load: FAIL: the stub loader entry is not exact (force-raw/addr)" >&2
+        exit 1
+    }
+    {
+        printf 'pmemsave 0x60000000 0x%s "%s"\n' "$need_val" "$out/fakeboot/boot/dump.bin"
+        printf 'pmemsave 0x50000000 0x200000 "%s"\n' "$out/fakeboot/boot/video.bin"
+        printf 'pmemsave 0x51000000 0x80000 "%s"\n' "$out/fakeboot/boot/panic.bin"
+        printf 'quit\n'
+    } > "$out/fake-cmds-want.txt"
+    cmp -s "$out/fake-cmds-want.txt" "$out/fake-cmds.txt" || {
+        echo "qemu-load: FAIL: the monitor cmds are not the exact four lines" >&2
+        diff "$out/fake-cmds-want.txt" "$out/fake-cmds.txt" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: monitor entry, -kernel image, stub loader and dump cmds exact"
     # The run's logs land in the work dir as files (prepare/load/qemu
     # stderr), and the default KEEP=0 cleanup removes exactly the four
     # big dumps, nothing else.
@@ -1561,10 +1763,28 @@ FAKEEOF
     grep -qxF "WINDOW_SIZE=0x4000000" "$out/fakeboot/boot/layout.env" || {
         echo "qemu-load: FAIL: the default WINDOW_SIZE is not 0x4000000 in layout.env" >&2; exit 1; }
     echo "qemu-load: pass: default cleanup removes the dumps and keeps the logs"
+    # KEEP is the exact string "1": KEEP=01 cleans up like the default.
+    KEEP=01 expect_fake_boot "KEEP=01 cleans up like the default" 0 "pass: text console painted"
+    for f in window.bin dump.bin video.bin; do
+        [ ! -e "$out/fakeboot/boot/$f" ] || {
+            echo "qemu-load: FAIL: KEEP=01 kept $f (KEEP is not the string 1)" >&2; exit 1; }
+    done
+    grep -qF "kept $out/fakeboot/boot" "$out/fakeboot.all" && {
+        echo "qemu-load: FAIL: KEEP=01 announced kept dumps" >&2; exit 1; }
+    echo "qemu-load: pass: KEEP=01 cleans up (only the exact string 1 keeps)"
+    unset KEEP
     # KEEP=1 keeps every dump and says so; the kept window carries the
     # default CMDLINE, and the generated tree names eight CPUs (the SMP
     # default) and the full-size NVRAM bank.
     KEEP=1 expect_fake_boot "KEEP=1 keeps the dumps" 0 "qemu-boot: kept $out/fakeboot/boot"
+    unset KEEP
+    # The kept kernel is prepare.py's output, not the input copy: the
+    # seal/refill step really ran (its log is kept and nonempty).
+    cmp -s "$out/fakeboot/boot/kernel.macho" "$kernel" && {
+        echo "qemu-load: FAIL: the booted kernel is the unprepared input copy" >&2; exit 1; }
+    [ -s "$out/fakeboot/boot/prepare.log" ] || {
+        echo "qemu-load: FAIL: prepare.log is empty (prepare.py did not run)" >&2; exit 1; }
+    echo "qemu-load: pass: the booted kernel is prepare.py output with its log kept"
     for f in window.bin window-prefix.bin dump.bin video.bin; do
         [ -f "$out/fakeboot/boot/$f" ] || {
             echo "qemu-load: FAIL: KEEP=1 lost $f" >&2; exit 1; }
@@ -1581,12 +1801,39 @@ FAKEEOF
     [ "$v" = "0x2000" ] || {
         echo "qemu-load: FAIL: the default nvram-bank-size read back '$v', want 0x2000" >&2; exit 1; }
     echo "qemu-load: pass: KEEP=1 keeps dumps; default CMDLINE, 8-CPU tree and NVRAM bank pinned"
-    VIDEO_PA=0 PA1Q_VIDEO=0x50000000 expect_fake_boot "VIDEO_PA=0 unsets inherited PA1Q_VIDEO" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    # The inherited PA1Q_VIDEO is in-window (0x61000000): if boot.sh did
+    # not unset it, load.c refuses the overlap and this case fails. (The
+    # old 0x50000000 equalled the default, so a missing unset passed.)
+    VIDEO_PA=0 PA1Q_VIDEO=0x61000000 expect_fake_boot "VIDEO_PA=0 unsets inherited PA1Q_VIDEO" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     grep -q 'video.bin' "$out/fake-cmds.txt" && {
         echo "qemu-load: FAIL: a headless fake boot still dumped a video region" >&2
         exit 1
     }
     echo "qemu-load: pass: headless fake boot dumps no video region"
+    # Every zero spelling disables the framebuffer (0x0, 00), and a good
+    # VIDEO_PA exports over an in-window inherited PA1Q_VIDEO.
+    VIDEO_PA=0x0 expect_fake_boot "VIDEO_PA=0x0 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    VIDEO_PA=00 expect_fake_boot "VIDEO_PA=00 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
+    VIDEO_PA=0x50000000 PA1Q_VIDEO=0x61000000 expect_fake_boot "good VIDEO_PA overrides inherited PA1Q_VIDEO" 0 "pass: text console painted"
+    unset VIDEO_PA PA1Q_VIDEO
+    # SMP and ADT_CPUS are separate knobs: the tree names ADT_CPUS CPUs
+    # (defaulting to SMP) and the cpu-count check holds the tree to
+    # ADT_CPUS, while -smp carries SMP. (Pin source so later unsets in
+    # this block cannot leak a knob into the next case.)
+    SMP=2 expect_fake_boot "SMP=2 alone boots a 2-CPU tree" 0 "pass: text console painted"
+    unset SMP
+    KEEP=1 ADT_CPUS=2 SMP=8 expect_fake_boot "ADT_CPUS=2 with SMP=8 boots" 0 "pass: text console painted"
+    unset KEEP ADT_CPUS SMP
+    "$out/adt-check" --parse "$out/fakeboot/boot/virt.adt" >"$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: adt-check cannot parse the ADT_CPUS=2 tree" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu1" "$out/keep-tree.txt" || {
+        echo "qemu-load: FAIL: the ADT_CPUS=2 tree has no cpu1" >&2; exit 1; }
+    grep -qxF "/device-tree/cpus/cpu2" "$out/keep-tree.txt" && {
+        echo "qemu-load: FAIL: the ADT_CPUS=2 tree names a third CPU (check read SMP)" >&2; exit 1; }
+    _smp_argv=$(grep -A1 -xF -- "-smp" "$out/fake-argv.txt" | sed -n '2p')
+    [ "$_smp_argv" = "8" ] || {
+        echo "qemu-load: FAIL: -smp argv is '$_smp_argv', want the SMP value 8" >&2; exit 1; }
+    echo "qemu-load: pass: ADT_CPUS steers the tree and its check; SMP steers -smp"
     KEEP=1 VIDEO_PA=0 NVRAM_SIZE=0 FAKE_PANIC_MODE=deliberate \
         expect_fake_boot "deliberate headless panic" 0 "deliberate panic text in the embedded log"
     v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen nvram-bank-size) || {
@@ -1596,7 +1843,39 @@ FAKEEOF
     echo "qemu-load: pass: NVRAM_SIZE reaches the generated tree"
     NVRAM_SIZE=0 FAKE_VIDEO_MODE=bands \
         expect_fake_boot "deliberate painted panic" 0 "deliberate panic painted the screen (12000 band words)"
-    FAKE_QEMU_EXIT=3 expect_fake_boot "qemu failure propagates" 1 "qemu-boot: FAIL: qemu exited 3"
+    FAKE_QEMU_EXIT=3 FAKE_QEMU_STDERR="fake-qemu-stderr-marker" \
+        expect_fake_boot "qemu failure propagates" 1 "qemu-boot: FAIL: qemu exited 3"
+    unset FAKE_QEMU_EXIT FAKE_QEMU_STDERR
+    grep -qxF "fake-qemu-stderr-marker" "$out/fakeboot/boot/qemu.stderr" || {
+        echo "qemu-load: FAIL: QEMU stderr did not land in qemu.stderr" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: QEMU stderr lands in qemu.stderr"
+    # Fractional BOOT_SECONDS is parsed as a float, not truncated to int.
+    rm -rf "$out/fakeboot"
+    _rc=0
+    BOOT_SECONDS=0.5 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/fracboot.out" 2>"$out/fracboot.err" || _rc=$?
+    if [ "$_rc" != 0 ]; then
+        echo "qemu-load: FAIL: a BOOT_SECONDS=0.5 run gave rc=$_rc" >&2
+        cat "$out/fracboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: fractional BOOT_SECONDS boots"
+    # The monitor connect retries while QEMU creates its socket: a fake
+    # that binds 6 seconds late still boots (a shrunken retry range
+    # would exhaust first and raise).
+    rm -rf "$out/fakeboot"
+    _rc=0
+    FAKE_QEMU_DELAY_BIND=6 BOOT_SECONDS=0 OUT="$out/fakeboot" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/delayboot.out" 2>"$out/delayboot.err" || _rc=$?
+    unset FAKE_QEMU_DELAY_BIND
+    if [ "$_rc" != 0 ]; then
+        echo "qemu-load: FAIL: a 6s-late monitor bind gave rc=$_rc" >&2
+        cat "$out/delayboot.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a late monitor socket is retried until it binds"
     # The monitor waits BOOT_SECONDS before dumping: a 2-second run must
     # actually take it (the real default is source-pinned below, since a
     # behavioral pin would stall every run for the full 45 seconds).
@@ -1630,7 +1909,9 @@ FAKEEOF
         echo "qemu-load: FAIL: the monitor socket timeout pin is gone from boot.sh" >&2; exit 1; }
     grep -qxF 'boot_seconds=${BOOT_SECONDS:-45}' "$here/boot.sh" || {
         echo "qemu-load: FAIL: the BOOT_SECONDS=45 default pin is gone from boot.sh" >&2; exit 1; }
-    echo "qemu-load: pass: monitor timeout and BOOT_SECONDS default pinned"
+    grep -qxF 'cc=${CC:-cc}' "$here/boot.sh" || {
+        echo "qemu-load: FAIL: the host-cc default pin is gone from boot.sh" >&2; exit 1; }
+    echo "qemu-load: pass: monitor timeout, BOOT_SECONDS and CC defaults pinned"
     # OUT unset: boot.sh works in harness/qemu/out by default.
     rm -rf "$here/out/boot"
     _rc=0
@@ -1644,6 +1925,21 @@ FAKEEOF
     rm -rf "$here/out/boot"
     echo "qemu-load: pass: the default OUT is harness/qemu/out"
     unset FAKE_QEMU_ARGV FAKE_QEMU_CMDS FAKE_QEMU_EXIT FAKE_PANIC_MODE FAKE_VIDEO_MODE VIDEO_PA NVRAM_SIZE PA1Q_VIDEO FAKE_QEMU_CLOSE
+    # load's diagnostics keep their channel: stdout goes to load.log,
+    # stderr stays on boot.sh's stderr (an in-window VIDEO_PA makes
+    # load refuse after layout.env is written).
+    rm -rf "$out/bootprobe"
+    _rc=0
+    VIDEO_PA=0x61000000 OUT="$out/bootprobe" QEMU="$out/fake-qemu" \
+        PA1Q_KERNEL="$kernel" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+    unset VIDEO_PA
+    if [ "$_rc" != 1 ] || ! grep -qxF "load: the framebuffer overlaps the window" "$out/bootprobe.err" \
+            || grep -qF "load: the framebuffer overlaps the window" "$out/bootprobe/boot/load.log"; then
+        echo "qemu-load: FAIL: an in-window VIDEO_PA gave rc=$_rc or load diagnostics moved channel" >&2
+        cat "$out/bootprobe.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: load stderr stays on boot.sh stderr, stdout in load.log"
 
     # The PA1Q_ADT/PA1Q_PANIC_LOG combination is refused by name (rc 2)
     # before anything boots, and a PA1Q_PANIC_LOG run boots with the

@@ -165,7 +165,14 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
     env -u PA1Q_PANIC_LOG -u PA1Q_ADT PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
         CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/test.sh" || fail=1
     if [ -f "$here/injector/stub.bin" ]; then
-        env -u PA1Q_PANIC_LOG -u PA1Q_ADT PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
+        # boot.sh's knobs too: an ambient NVRAM_SIZE=0 would switch it to
+        # the deliberate-panic channel (no BSD-autoconf lines needed to
+        # pass) and VIDEO_PA=0 would silently drop the paint check.
+        env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u VIDEO_PA -u NVRAM_SIZE -u SMP \
+            -u ADT_CPUS -u BOOT_SECONDS -u ADT_FILE -u PANIC_PA \
+            -u WINDOW_BASE -u WINDOW_SIZE -u QEMU_MEM -u KEEP -u STUB_BIN \
+            -u CMDLINE -u PA1Q_VIDEO \
+            PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
             CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/boot.sh" || fail=1
     else
         echo "qemu-boot: skipped (needs injector/stub.bin, built by injector/build.sh)"
