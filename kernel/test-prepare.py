@@ -861,6 +861,16 @@ def main():
         expect_refusal(tmp, 'headerov2.macho', headerov2,
                        'overlaps the Mach-O header')
 
+        # Round-13: a congruent seal field starting one byte before
+        # cmds_end still overlaps the Mach-O header (the threshold is
+        # cmds_end itself, not cmds_end minus a command).
+        secbase = bytes(image).find(b'__fips_hmacs')
+        img519 = bytearray(image)
+        struct.pack_into('<Q', img519, secbase + 32, (TEXT_VA - 0x400) + 519)
+        struct.pack_into('<Q', img519, secbase + 48, 519)
+        expect_refusal(tmp, 'hdr519.macho', img519,
+                       '(__TEXT,__fips_hmacs overlaps the Mach-O header)')
+
         # Kalloc sections congruent but VA-aliased onto the hashed text
         # (segment vmaddr moved with them; file ranges stay disjoint):
         # only the by-address overlap check in fix_seal can refuse this.
@@ -1050,6 +1060,12 @@ def main():
                'an unwritable sidecar must warn, not refuse the image', result)
         expect(open(blocked_out, 'rb').read() == fixed,
                'the image must be written correctly despite the sidecar failure', result)
+        # Round-13: the warning names the OS error exactly.
+        expect(result.stderr ==
+               f"prepare: cannot write report {blocked_out}.prepare.json "
+               f"([Errno 21] Is a directory: '{blocked_out}.prepare.json'); "
+               'kernel image written\n',
+               'sidecar warning must name the OS error', result)
 
         # Stride scan near the section end: a view-shaped word just past
         # the section (at +168 of a 160-byte section) is not a skipped
@@ -1081,6 +1097,34 @@ def main():
         # guard must skip it without reading it as a skipped view or
         # clearing it as a visited one.
         struct.pack_into('<I', fake_data, 168, KT_CHANGED | KT_CHANGED2 | 0x100)
+
+        # Round-13: the var stride scan guard uses the var section's
+        # own flag offset (72), so a view-shaped word straddling the
+        # var end (+152, i.e. visited-view offset +80) is skipped, not
+        # read as a skipped view.
+        class FakeGuard:
+            symbols = {'_v0': {(0x1000, 2)}, '_v1': {(0x1040, 2)},
+                       '_var0': {(0x2000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 128, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 152, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake_guard = bytearray(2000)
+        for off in (40, 104, 1000 + 72, 1000 + 152):
+            struct.pack_into('<I', fake_guard, off, viewflags)
+        raised = ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeGuard(), fake_guard, False)
+        except SystemExit as exc:
+            raised = str(exc)
+            views, changed = -1, -1
+        expect(raised == '' and views == 3 and changed == 3
+               and struct.unpack_from('<I', fake_guard, 1152)[0] == viewflags,
+               'var scan guard must skip a flag word straddling the var end', result)
         struct.pack_into('<I', fake_data, 1000 + 72, viewflags)
         views, changed = prepare.fix_kalloc(FakeMachO(), fake_data, False)
         expect(views == 3, 'stride scan must stay inside the section', result)
@@ -1290,6 +1334,14 @@ def main():
         expect(prepare.MachO.has_symbol(
             boot0, '_source_corecrypto14_bootstrap') is True,
             'an N_SECT symbol at value 0 must count', result)
+
+        # Round-13: the kind mask is 0x0e (the N_TYPE bits), so an
+        # N_SECT|N_PEXT entry (0x1e) counts too.
+        boot1e = object.__new__(prepare.MachO)
+        boot1e.symbols = {'_source_corecrypto14_bootstrap': {(0x2000, 0x1e)}}
+        expect(prepare.MachO.has_symbol(
+            boot1e, '_source_corecrypto14_bootstrap') is True,
+            'a kind-0x1e (N_SECT|N_PEXT) symbol must count', result)
 
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
