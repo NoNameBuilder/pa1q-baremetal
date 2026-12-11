@@ -1919,6 +1919,14 @@ static void check_rejections(void) {
     CHECK(adt_end(&builder) != 0, "the duplicate poisons the node");
     CHECK(adt_size(&builder) == 0, "the duplicate reports no size");
 
+    // similar names differing in the second byte are not duplicates:
+    // "ab" then "ac" both go in (same_name steps one byte at a time).
+    adt_init(&builder, buffer, sizeof(buffer));
+    CHECK(adt_begin(&builder, "r") == 0, "open a node");
+    CHECK(adt_prop(&builder, "ab", "x", 1) == 0, "a first property");
+    CHECK(adt_prop(&builder, "ac", "y", 1) == 0,
+          "a name differing in byte 2 is not a duplicate");
+
     // A string at the u32 wrap point (length 0xffffffff) is refused:
     // accepting it would emit a zero-length property and report success.
     {
@@ -1936,6 +1944,31 @@ static void check_rejections(void) {
             CHECK(adt_end(&builder) != 0, "the wrap-point string poisons the node");
             CHECK(adt_size(&builder) == 0, "the wrap-point string reports no size");
             munmap(huge, 0x100000000ull);
+        }
+    }
+
+    // A string one byte below the wrap point (length 0xfffffffe) is
+    // accepted when the buffer can hold it: the gate is >= 0xffffffff,
+    // not >= 0xfffffffe. The string and the builder buffer share one
+    // mapping (the copy is a forward byte loop; the header zeroing
+    // clobbers the string head, which no longer matters once measured)
+    // so the fixture touches one 4 GiB mapping, not two. The root node
+    // occupies 56 bytes, so the string starts there and the buffer is
+    // sized to the byte: 56 + 36 + align4(0xffffffff).
+    {
+        const uint64_t maplen = 0x100001000ull;
+        char *huge = mmap(NULL, maplen, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+        CHECK(huge != MAP_FAILED, "map the just-below-wrap string");
+        if (huge != MAP_FAILED) {
+            memset(huge + 56, 'a', 0xfffffffeull);
+            huge[56 + 0xfffffffeull] = 0;
+            adt_init(&builder, (uint8_t *)huge, 0x10000005cull);
+            CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
+            CHECK(adt_string(&builder, "x", huge + 56) == 0,
+                  "a just-below-wrap string into a buffer that holds it");
+            munmap(huge, maplen);
         }
     }
 
@@ -1983,6 +2016,19 @@ static void check_rejections(void) {
         CHECK(adt_begin(&builder, "r") == 0, "open a node in a 55-byte buffer");
         CHECK(adt_begin(&builder, "c") != 0,
               "a child header with 7 bytes left is refused before writing");
+        free(exact);
+    }
+    {
+        // A zero-length property whose 36-byte header ends exactly at
+        // the buffer end: the header is zeroed in place, one byte past
+        // it would overrun the exact allocation (seen under ASan).
+        uint8_t *exact = malloc(84);
+
+        CHECK(exact != NULL, "an 84-byte buffer");
+        adt_init(&builder, exact, 84);
+        CHECK(adt_begin(&builder, "r") == 0, "open a node in an 84-byte buffer");
+        CHECK(adt_prop(&builder, "x", NULL, 0) == 0,
+              "a header ending exactly at the buffer end");
         free(exact);
     }
 
