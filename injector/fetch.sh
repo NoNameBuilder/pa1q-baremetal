@@ -263,6 +263,11 @@ exp_off=0
 exp_addr=$base
 heads_bad=0
 while read -r h_addr h_count; do
+    _ha=$(printf '%s' "$h_addr" | sed 's/^0*//')
+    [ -n "$_ha" ] || _ha=0
+    if [ "${#_ha}" -gt 16 ]; then
+        heads_bad=1
+    fi
     exp_count=$chunk
     if [ $((total - exp_off)) -lt "$chunk" ]; then
         exp_count=$((total - exp_off))

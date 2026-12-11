@@ -89,6 +89,7 @@ while IFS= read -r line; do
                 extra0:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n[    0.000001] pa1q: peek a1500004+0\n' >>"$ring" ;;
                 shortcounts:0) printf '[    0.000000] pa1q: peek a1500000+2\n[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
                 shortcounts:1) printf '[    0.000000] pa1q: peek a1500004+2\n[    0.000001] pa1q: 0: ccdd\n' >>"$ring" ;;
+                wrapaddr:0) printf '[    0.000000] pa1q: peek 100000000a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 esac
                 : >"$loaded"
                 echo 1 >"$tryfile"
@@ -387,7 +388,7 @@ check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=40
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
-for bad_addr in nothex 1x2 0x '' 1g; do
+for bad_addr in nothex 1x2 0x '' 1g 0x1z; do
     _rc=0
     _out=$("$fetch" --plan "$bad_addr" 4096 2>"$work/badaddr.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -421,10 +422,16 @@ if [ "$chunkg_rc" -ne 2 ] || [ -n "$chunkg_out" ] ||
    [ "$(cat "$work/badchunkg.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=1g gave rc=$chunkg_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+chunkp_rc=0
+chunkp_out=$(CHUNK=+4096 "$fetch" --plan 0xa1b80000 4096 2>"$work/badchunkp.err") || chunkp_rc=$?
+if [ "$chunkp_rc" -ne 2 ] || [ -n "$chunkp_out" ] ||
+   [ "$(cat "$work/badchunkp.err")" != "fetch: CHUNK must be a decimal number" ]; then
+    echo "fetch: FAIL: CHUNK=+4096 gave rc=$chunkp_rc, want rc2 decimal refusal" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id' 'su:id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -432,7 +439,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1300,7 +1307,32 @@ echo "fetch: pass: climb transition/offset/overrun guards refuse by name"
 refuse_case wrongaddr "$HEADSM" FAKE_STREAM=wrongaddr CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
 refuse_case count4 "$HEADSM" FAKE_STREAM=count4 0xa1500000 2 "$work/refuse4.bin"
 refuse_case shortcounts "$HEADSM" FAKE_STREAM=shortcounts CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
+# A 17-digit header address wraps mod 2^64 to the expected one in
+# shell arithmetic; the length cap refuses it before the compare.
+refuse_case wrapaddr "$HEADSM" FAKE_STREAM=wrapaddr 0xa1500000 4 "$work/refuse4.bin"
 echo "fetch: pass: heads address/count guards refuse by name"
+
+# A spaced output path reads and reports literally end to end.
+_rc=0
+_out=$(ADB=$fake "$fetch" 0xa1500000 4 "$work/spaced out.bin" 2>"$work/spacedout.err") || _rc=$?
+if [ "$_rc" -ne 0 ] || [ "$_out" != "fetch: 4 bytes from 0xa1500000 -> $work/spaced out.bin" ] ||
+   [ -s "$work/spacedout.err" ] ||
+   [ "$(od -An -tu1 "$work/spaced out.bin" | tr -d ' \n')" != "0123" ]; then
+    echo "fetch: FAIL: a spaced output path gave rc=$_rc out='$_out' (want the literal success line and bytes 0123)" >&2; exit 1
+fi
+no_tmp_leftovers "the spaced-output read"
+# The stale sweep removes a spaced output and its .hex sidecar even
+# when the call then refuses on the address.
+printf 'stale' >"$work/spaced stale.bin"
+printf 'stale' >"$work/spaced stale.bin.hex"
+_rc=0
+_out=$(ADB=$fake "$fetch" nothex 4096 "$work/spaced stale.bin" 2>"$work/spacedsweep.err") || _rc=$?
+if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
+   [ "$(cat "$work/spacedsweep.err")" != "fetch: ADDRESS is not hexadecimal" ] ||
+   [ -e "$work/spaced stale.bin" ] || [ -e "$work/spaced stale.bin.hex" ]; then
+    echo "fetch: FAIL: a spaced stale sweep gave rc=$_rc (want rc2 refusal with both files gone)" >&2; exit 1
+fi
+echo "fetch: pass: spaced output paths read and sweep literally"
 
 # M62: the heads-awk failure path must also show the device tail
 # after its exact first line (rerun here: $awk_out above was reused
