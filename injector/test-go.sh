@@ -442,6 +442,94 @@ cap_lines 0 "unreadable-CPU refusal loads nothing"
 [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
 check $? "cpu1 restored after the unreadable-CPU refusal"
 
+# The primary is the first ONLINE cpu from the aggregate file, not
+# cpu0: with cpu2 primary, affinity pins cpu2 and cpu0 is powered off
+# like every other non-primary CPU; cpu2 itself is never written.
+setup_root
+for cpu in 0 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+printf '2\n' > "$root/sys/devices/system/cpu/online"
+aff=$work/affinity
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a cpu2-primary sweep still refuses the returned jump"
+has "pa1qgo: cpu0 off" "cpu0 powered off when cpu2 is primary"
+has "pa1qgo: cpu1 off" "cpu1 powered off when cpu2 is primary"
+has "pa1qgo: cpu3 off" "cpu3 powered off when cpu2 is primary"
+if grep -qF "pa1qgo: cpu2 off" "$log"; then
+    echo "go: FAIL: the primary cpu2 was powered off" >&2; fail=1
+else
+    echo "go: pass: the primary cpu2 is never powered off"
+fi
+affline=$(cat "$aff")
+case "$affline" in
+    "affinity pid=0 size="?*" cpus=2") check 0 "affinity pins pid 0 to cpu2" ;;
+    *) check 1 "affinity pins pid 0 to cpu2 (line [$affline])" ;;
+esac
+for cpu in 0 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu online after the cpu2-primary refusal"
+done
+
+# An aggregate primary at the CPU count cap is unparseable, not a CPU:
+# nothing is pinned, powered off, or loaded.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+printf '64\n' > "$root/sys/devices/system/cpu/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a primary of 64 (the cap) refuses the jump"
+has "pa1qgo: cannot parse /sys/devices/system/cpu/online (64" "cap primary named as unparseable"
+cap_lines 0 "cap-primary refusal loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 untouched after the cap-primary refusal"
+
+# A CPU already off is not ours: skipped by the sweep and NOT brought
+# back online by the restore.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1" "$root/sys/devices/system/cpu/cpu2"
+printf '0\n' > "$root/sys/devices/system/cpu/cpu1/online"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu2/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an already-off cpu1 still refuses the returned jump"
+if grep -qF "pa1qgo: cpu1 off" "$log"; then
+    echo "go: FAIL: an already-off cpu1 was written" >&2; fail=1
+else
+    echo "go: pass: an already-off cpu1 is not written"
+fi
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "0" ]
+check $? "cpu1 stays off after the refusal (not ours to restore)"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu2/online")" = "1" ]
+check $? "cpu2 restored after the refusal"
+
+# An empty per-CPU state file is an unknown state: the sweep refuses
+# and restores the CPUs it already powered off.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1" "$root/sys/devices/system/cpu/cpu2"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+: > "$root/sys/devices/system/cpu/cpu2/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an empty cpu2 state refuses the sweep"
+has "pa1qgo: cannot read /sys/devices/system/cpu/cpu2/online: empty" "empty state named"
+cap_lines 0 "empty-state refusal loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 restored after the empty-state refusal"
+
+# A refused power-off write aborts the sweep and restores the rest.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1" "$root/sys/devices/system/cpu/cpu2"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu2/online"
+chmod 400 "$root/sys/devices/system/cpu/cpu2/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a refused cpu2 power-off aborts the sweep"
+has "pa1qgo: cannot power off cpu2: Permission denied" "power-off refusal named with errno"
+cap_lines 0 "power-off refusal loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 restored after the power-off refusal"
+chmod 644 "$root/sys/devices/system/cpu/cpu2/online"
+
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
     echo "go: PASS"
