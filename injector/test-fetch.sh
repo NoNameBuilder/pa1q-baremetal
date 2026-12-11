@@ -92,7 +92,9 @@ while IFS= read -r line; do
                 wrapaddr:0) printf '[    0.000000] pa1q: peek 100000000a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 leadzero:0) printf '[    0.000000] pa1q: peek 008000000000000101+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 hoff5:0) printf '[    0.000000] pa1q: peek a1500000+0000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                coff8:0) printf '[    0.000000] pa1q: peek a1500000+00000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 doff5:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 00000: aabbccdd\n' >>"$ring" ;;
+                doff6:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 000000: aabbccdd\n' >>"$ring" ;;
                 dlen66:0) { printf '[    0.000000] pa1q: peek a1500000+33\n[    0.000001] pa1q: 0: '; _i=0; while [ "$_i" -lt 33 ]; do printf aa; _i=$((_i + 1)); done; printf '\n'; } >>"$ring" ;;
                 esac
                 : >"$loaded"
@@ -400,7 +402,7 @@ check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=40
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
-for bad_addr in nothex 1x2 0x '' 1g 0x1z; do
+for bad_addr in nothex 1x2 0x '' 1g 0x1z a150_0000; do
     _rc=0
     _out=$("$fetch" --plan "$bad_addr" 4096 2>"$work/badaddr.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -443,7 +445,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -451,7 +453,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su*id' "su'id" 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -831,6 +833,11 @@ ADB=$dying "$fetch" 0xa1500000 4096 "$work/dying2.bin" \
     { echo "fetch: FAIL: a dead read on split streams gave rc=$dying_rc or stdout chatter" >&2; exit 1; }
 grep -qxF "fetch: device output (tail):" "$work/dying2.err" ||
     { echo "fetch: FAIL: the device tail header is not on stderr" >&2; exit 1; }
+# Round-11: the header precedes the tail (line 2 then line 3); the
+# greps above are unordered and would pass a swapped show_device_tail.
+{ [ "$(sed -n 2p "$work/dying2.err")" = "fetch: device output (tail):" ] &&
+  [ "$(sed -n 3p "$work/dying2.err")" = "device line 12" ]; } ||
+    { echo "fetch: FAIL: the device tail header does not precede the tail" >&2; exit 1; }
 grep -q "failed to load" "$work/dying2.err" ||
     { echo "fetch: FAIL: the device tail is not on stderr" >&2; exit 1; }
 no_tmp_leftovers "the split-stream dead read"
@@ -1126,13 +1133,13 @@ chmod +x "$work/fakebin5/mktemp"
 for failat in 1 2 3 4 5; do
     rm -f "$FAKE_MKTEMP_COUNT"
     mkt_rc=0
-    mkt_out=$(FAKE_MKTEMP_FAIL_AT=$failat PATH="$work/fakebin5:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/mkt.bin" 2>&1 >/dev/null) || mkt_rc=$?
-    { [ "$mkt_rc" -eq 1 ] && [ ! -e "$work/mkt.bin" ]; } ||
-        { echo "fetch: FAIL: a mktemp failure at call $failat gave rc=$mkt_rc or left output" >&2; exit 1; }
-    case $mkt_out in
-    *"mktemp failed"*) ;;
-    *) echo "fetch: FAIL: a mktemp failure at call $failat was not refused by name: $mkt_out" >&2; exit 1 ;;
-    esac
+    FAKE_MKTEMP_FAIL_AT=$failat PATH="$work/fakebin5:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/mkt.bin" \
+        >"$work/mkt.out" 2>"$work/mkt.err" || mkt_rc=$?
+    # Round-11: the refusal line is exact at every site (the fake's own
+    # line is first), not merely a substring of the merged output.
+    { [ "$mkt_rc" -eq 1 ] && [ ! -e "$work/mkt.bin" ] &&
+      [ "$(sed -n 2p "$work/mkt.err")" = "fetch: mktemp failed" ]; } ||
+        { echo "fetch: FAIL: a mktemp failure at call $failat gave rc=$mkt_rc or left output or an inexact refusal: $(sed -n 2p "$work/mkt.err")" >&2; exit 1; }
     no_tmp_leftovers "the mktemp failure at call $failat"
 done
 echo "fetch: pass: every mktemp site refuses by name and cleans up"
@@ -1482,6 +1489,15 @@ _out=$(FAKE_STREAM=doff5 ADB=$fake "$fetch" 0xa1500000 4 "$work/doff5.bin" 2>"$w
 no_tmp_leftovers "the 5-digit offset read"
 echo "fetch: pass: a 5-digit data offset still extracts"
 
+# Round-11: one digit past doff5 -- the capture is \+, not {1,5}.
+_rc=0
+_out=$(FAKE_STREAM=doff6 ADB=$fake "$fetch" 0xa1500000 4 "$work/doff6.bin" 2>"$work/doff6.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/doff6.bin" ] &&
+  [ "$(od -An -tx1 "$work/doff6.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the 6-digit offset read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/doff6.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the 6-digit offset read"
+echo "fetch: pass: a 6-digit data offset still extracts"
+
 _rc=0
 _exp66=""; _i=0
 while [ "$_i" -lt 33 ]; do _exp66="${_exp66}aa"; _i=$((_i + 1)); done
@@ -1499,6 +1515,15 @@ _out=$(FAKE_STREAM=hoff5 ADB=$fake "$fetch" 0xa1500000 4 "$work/hoff5.bin" 2>"$w
     { echo "fetch: FAIL: the 7-digit count read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/hoff5.err")' (want rc0 read)" >&2; exit 1; }
 no_tmp_leftovers "the 7-digit count read"
 echo "fetch: pass: a zero-padded 7-digit header count still extracts"
+
+# Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
+_rc=0
+_out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/coff8.bin" ] &&
+  [ "$(od -An -tx1 "$work/coff8.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the 8-digit count read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/coff8.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the 8-digit count read"
+echo "fetch: pass: an 8-digit header count still extracts"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
