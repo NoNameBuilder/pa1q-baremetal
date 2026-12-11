@@ -129,6 +129,7 @@ while IFS= read -r line; do
             emptyaddr) printf '[    0.000000] pa1q: peek +4\n' >>"$ring" ;;
             emptycount) printf '[    0.000000] pa1q: peek a1500000+\n' >>"$ring" ;;
             hexcount) printf '[    0.000000] pa1q: peek a1500000+4a\n' >>"$ring" ;;
+            nopeek) printf '[    0.000000] pa1q: deadbeef+4\n' >>"$ring" ;;
             data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
             esac
             case "${FAKE_HDR:-}" in
@@ -446,7 +447,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -454,7 +455,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1139,7 +1140,8 @@ for failat in 1 2 3 4 5; do
     # Round-11: the refusal line is exact at every site (the fake's own
     # line is first), not merely a substring of the merged output.
     { [ "$mkt_rc" -eq 1 ] && [ ! -e "$work/mkt.bin" ] &&
-      [ "$(sed -n 2p "$work/mkt.err")" = "fetch: mktemp failed" ]; } ||
+      [ "$(sed -n 2p "$work/mkt.err")" = "fetch: mktemp failed" ] &&
+      { [ "$failat" != 1 ] || [ "$(wc -l <"$work/mkt.err")" = 2 ]; }; } ||
         { echo "fetch: FAIL: a mktemp failure at call $failat gave rc=$mkt_rc or left output or an inexact refusal: $(sed -n 2p "$work/mkt.err")" >&2; exit 1; }
     no_tmp_leftovers "the mktemp failure at call $failat"
 done
@@ -1264,7 +1266,7 @@ echo "fetch: pass: the summary names the parsed byte count for hex BYTES"
 # chunk extract nothing (the \+ captures), uppercase payload extracts
 # no data lines, and a junk-suffixed header extracts no header: the
 # first two still read the valid chunk, the rest refuse at the climb.
-for pmode in emptyaddr emptycount hexcount; do
+for pmode in emptyaddr emptycount hexcount nopeek; do
     _rc=0
     _out=$(FAKE_PREHDR=$pmode ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" 2>&1 >/dev/null) || _rc=$?
     { [ "$_rc" -eq 0 ] && [ -s "$work/prehdr.bin" ]; } ||
