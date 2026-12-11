@@ -31,6 +31,13 @@ fi
 # An existing but unreadable file is the same file error (2), not a malformed
 # array (1): without this the awk failure collapses to rc 1 below.
 [ -r "$file" ] || { echo "kernel-args: cannot read $file" >&2; exit 2; }
+# awk treats a slashless operand containing '=' as a variable assignment
+# and '-' as stdin, so a bare board name could read stdin instead of the
+# file ('--' does not stop assignments). Prefixing './' defeats both.
+case $file in
+    */*) awkfile=$file ;;
+    *)   awkfile=./$file ;;
+esac
 
 # One array, `kernel_args = [ "..." , "..." ]`, possibly wrapped over lines.
 # Values are plain boot args, so a quoted string is the whole grammar:
@@ -39,7 +46,10 @@ fi
 # A value carrying whitespace, a shell metacharacter, or a backslash
 # escape other than \" and \\ can never be a plain boot arg (run.sh
 # refuses the same alphabet), so it is malformed here at the source.
-line=$(awk '
+# LC_ALL=C keeps length() a byte count below: the 1023 cap in END is
+# bytes (injector/params.h strlen), and a multibyte character must not
+# let a 1024-byte joined list pass as 512 characters.
+line=$(LC_ALL=C awk '
     function value(s,   inner, out, i, c, nxt) {
         inner = substr(s, RSTART + 1, RLENGTH - 2)
         # The single quote is named by code (39): a literal one would end
@@ -61,6 +71,49 @@ line=$(awk '
     }
     function commas(s,   t) { t = s; return gsub(/,/, "", t) }
     function junk(s,   t) { t = s; gsub(/[[:space:],]/, "", t); return t != "" }
+    # Split a dotted key into segments (globals kn, k1, k2). A quoted
+    # segment is one segment: a dot or spaces inside the quotes are
+    # literal content, not key structure, so "payload.kernel_args" and
+    # " kernel_args " name neither payload.kernel_args nor kernel_args.
+    # kn = 99 marks a malformed key, which matches nothing.
+    function keyparse(s,   i, n, c, q, cur, done, needseg) {
+        kn = 0; k1 = ""; k2 = ""; needseg = 0
+        i = 1; n = length(s)
+        while (i <= n) {
+            while (i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+            if (i > n) { if (needseg) kn = 99; break }
+            needseg = 0
+            c = substr(s, i, 1)
+            cur = ""
+            if (c == "\"" || c == sprintf("%c", 39)) {
+                q = c; i++; done = 0
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    if (q == "\"" && c == "\\" && i < n && (substr(s, i + 1, 1) == "\"" || substr(s, i + 1, 1) == "\\")) { cur = cur substr(s, i + 1, 1); i += 2; continue }
+                    if (c == q) { done = 1; i++; break }
+                    cur = cur c; i++
+                }
+                if (!done) { kn = 99; return }
+            } else {
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    if (c == "." || c == " " || c == "\t") break
+                    if (c == "\"" || c == sprintf("%c", 39)) { kn = 99; return }
+                    cur = cur c; i++
+                }
+                if (cur == "") { kn = 99; return }
+            }
+            kn++
+            if (kn == 1) k1 = cur
+            else if (kn == 2) k2 = cur
+            while (i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+            if (i > n) break
+            if (substr(s, i, 1) == ".") { i++; needseg = 1; continue }
+            kn = 99; return
+        }
+        if (needseg) kn = 99
+        if (kn == 0) kn = 99
+    }
     NR == 1 { sub(/^\xef\xbb\xbf/, "") }
     /^[[:space:]]*\[/ {
         if (!(opening && !opened)) {
@@ -68,10 +121,12 @@ line=$(awk '
             t = $0
             sub(/^[[:space:]]*\[/, "", t)
             sub(/\].*/, "", t)
-            gsub(/"/, "", t)
-            gsub(sprintf("%c", 39), "", t)
             sub(/^[[:space:]]+/, "", t)
             sub(/[[:space:]]+$/, "", t)
+            # A quoted header name is one segment: spaces just inside
+            # the quotes are part of the name, not header whitespace.
+            if (length(t) >= 2 && ((substr(t, 1, 1) == "\"" && substr(t, length(t), 1) == "\"") || (substr(t, 1, 1) == sprintf("%c", 39) && substr(t, length(t), 1) == sprintf("%c", 39))))
+                t = substr(t, 2, length(t) - 2)
             table = t
             any_table = 1
             if (t == "payload") payload_table = 1
@@ -88,14 +143,12 @@ line=$(awk '
         # the dotted payload.kernel_args form name the same arrays.
         key = $0
         sub(/=.*/, "", key)
-        gsub(/"/, "", key)
-        gsub(sprintf("%c", 39), "", key)
-        gsub(/[[:space:]]/, "", key)
-        if (!inside && key == "payload.kernel_args" && !any_table && !done_payload) {
+        keyparse(key)
+        if (!inside && kn == 2 && k1 == "payload" && k2 == "kernel_args" && !any_table && !done_payload) {
             inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
-        } else if (!inside && key == "kernel_args" && !any_table && !done_root) {
+        } else if (!inside && kn == 1 && k1 == "kernel_args" && !any_table && !done_root) {
             inside = 1; opening = 1; opened = 0; after_value = 0; mode = "root"; entry = NR
-        } else if (!inside && key == "kernel_args" && table == "payload" && !done_payload) {
+        } else if (!inside && kn == 1 && k1 == "kernel_args" && table == "payload" && !done_payload) {
             inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
         }
     }
@@ -181,7 +234,7 @@ line=$(awk '
             t2 = s; sub(/^[[:space:]]*/, "", t2)
             if (substr(t2, 1, 1) == "#") { }
             else if (index(s, "]") > 0 || index(s, "\"") > 0 || index(s, sprintf("%c", 39)) > 0) bad = 1
-            else if (s ~ /[^[:space:]]/ && s !~ /=/) bad = 1
+            else if (s ~ /[^[:space:]]/) bad = 1
         }
     }
     END {
@@ -215,7 +268,7 @@ line=$(awk '
         if (done_payload) print payload_out
         else if (done_root && !payload_table) print root_out
     }
-' "$file")
+' "$awkfile")
 
 [ -n "$line" ] || {
     echo "kernel-args: $file has no kernel_args array" >&2

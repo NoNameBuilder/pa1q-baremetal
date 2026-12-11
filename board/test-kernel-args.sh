@@ -843,5 +843,148 @@ printf '[payload]\nkernel_args=["%s"]\n' "$longval" >"$work/longok.toml"
 got=$("$tool" "$work/longok.toml") || { echo "FAIL: 1023-byte joined list rejected" >&2; fail=1; }
 [ "$got" = "$longval" ] || { echo "FAIL: 1023-byte joined list: length ${#got}" >&2; fail=1; }
 
+# Round-3 pins: quoted-key segments are literal, the length cap counts
+# bytes, a bare operand cannot become an awk assignment/stdin, and only
+# a blank/comment may precede the opening bracket.
+expect_ok qshadow '-v' 'quoted dotted-shadow key does not shadow payload' <<'EOF'
+"payload.kernel_args"=["wrong"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok sqshadow '-v' 'single-quoted dotted-shadow key does not shadow payload' <<'EOF'
+'payload.kernel_args'=["wrong"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc qspacekey 1 'spaces inside a quoted key are literal' 'has no kernel_args array' <<'EOF'
+[payload]
+" kernel_args "=["-v"]
+EOF
+
+expect_rc qtrailspace 1 'trailing space inside a quoted key is literal' 'has no kernel_args array' <<'EOF'
+[payload]
+"kernel_args "=["-v"]
+EOF
+
+expect_rc qpayspace 1 'space inside a quoted dotted segment is literal' 'has no kernel_args array' <<'EOF'
+"pay load.kernel_args"=["-v"]
+EOF
+
+expect_rc hdrspacequote 1 'spaces inside a quoted header are literal' 'has no kernel_args array' <<'EOF'
+[" payload "]
+kernel_args=["-v"]
+EOF
+
+expect_rc traildotkey 1 'trailing dot in a quoted key' 'has no kernel_args array' <<'EOF'
+"kernel_args".=["-v"]
+EOF
+
+expect_rc preopenjunk 1 'junk=a=b before the opening bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=
+junk=1
+["-v"]
+EOF
+
+expect_rc preopeneq 1 'bare equals before the opening bracket' 'malformed kernel_args array' <<'EOF'
+kernel_args=
+=
+["-v"]
+EOF
+
+expect_rc unclosedq 1 'unclosed quote before the opening bracket' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=
+"x=
+["-v"]
+EOF
+
+expect_rc doublecomma1 1 'double comma on one line' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v",, "x"]
+EOF
+
+expect_rc squadlead 1 'single quote at the start of a value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["'ab"]
+EOF
+
+expect_ok acceptset 'a*b?c:d/e[f{g}h~i!j%k,l@m^n' 'accept-set complement of the refused alphabet' <<'EOF'
+[payload]
+kernel_args=["a*b?c:d/e[f{g}h~i!j%k,l@m^n"]
+EOF
+
+printf 'kernel_args=["root"]\n\357\273\277[payload]\nkernel_args=["-v"]\n' >"$work/bomline2.toml"
+got=$("$tool" "$work/bomline2.toml") || { echo "FAIL: line-2 BOM file rejected" >&2; fail=1; }
+[ "$got" = 'root' ] || { echo "FAIL: line-2 BOM is not stripped (only a leading BOM is): got '$got'" >&2; fail=1; }
+
+# The output carries its trailing newline (command substitution in
+# expect_ok hides it): exactly one line.
+"$tool" "$work/longok.toml" >"$work/nl.out" 2>/dev/null || { echo "FAIL: newline pin run rejected" >&2; fail=1; }
+[ "$(wc -l <"$work/nl.out" | tr -d ' ')" = 1 ] ||
+    { echo "FAIL: output is not exactly one line" >&2; fail=1; }
+[ "$(tail -c 1 "$work/nl.out" | od -An -tx1 | tr -d ' \n')" = 0a ] ||
+    { echo "FAIL: output does not end with a newline" >&2; fail=1; }
+
+# A slashless operand must name its file, never an awk assignment or
+# stdin: stdin here carries a different list and must stay unread.
+mkdir -p "$work/inj"
+printf '[payload]\nkernel_args=["fromfile"]\n' >"$work/inj/a=b"
+printf '[payload]\nkernel_args=["fromdashfile"]\n' >"$work/inj/-"
+printf '[payload]\nkernel_args=["fromstdin"]\n' >"$work/inj/other.toml"
+rc=0; (cd "$work/inj" && "$tool" 'a=b' <other.toml >out1 2>err1) || rc=$?
+[ "$rc" = 0 ] && grep -qxF 'fromfile' "$work/inj/out1" ||
+    { echo "FAIL: bare a=b operand gave rc $rc or read stdin instead of its file" >&2; fail=1; }
+rc=0; (cd "$work/inj" && "$tool" - <other.toml >out2 2>err2) || rc=$?
+[ "$rc" = 0 ] && grep -qxF 'fromdashfile' "$work/inj/out2" ||
+    { echo "FAIL: bare - operand gave rc $rc or read stdin instead of its file" >&2; fail=1; }
+
+# The 1023 cap counts bytes, not characters, payload and root alike:
+# 511 two-byte chars (1022 bytes) pass, 512 (1024 bytes) refuse.
+ebyte=$(printf '\303\251')
+emb511=""; _i=0
+while [ "$_i" -lt 511 ]; do emb511="$emb511$ebyte"; _i=$((_i + 1)); done
+emb512="$emb511$ebyte"
+printf '[payload]\nkernel_args=["%s"]\n' "$emb512" >"$work/mb512.toml"
+rc=0; "$tool" "$work/mb512.toml" >"$work/mb512.out" 2>"$work/mb512.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: 512 multibyte chars (1024 bytes) payload gave rc $rc, not 1" >&2; fail=1; }
+[ -s "$work/mb512.out" ] && { echo "FAIL: 512 multibyte payload printed a list" >&2; fail=1; }
+grep -q "malformed kernel_args array" "$work/mb512.err" ||
+    { echo "FAIL: 512 multibyte payload was not refused by name" >&2; fail=1; }
+printf '[payload]\nkernel_args=["%s"]\n' "$emb511" >"$work/mb511.toml"
+got=$("$tool" "$work/mb511.toml") || { echo "FAIL: 511 multibyte chars payload rejected" >&2; fail=1; }
+[ "$got" = "$emb511" ] || { echo "FAIL: 511 multibyte payload list changed" >&2; fail=1; }
+printf 'kernel_args=["%s"]\n' "$emb512" >"$work/mbroot512.toml"
+rc=0; "$tool" "$work/mbroot512.toml" >"$work/mbroot512.out" 2>"$work/mbroot512.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: 512 multibyte chars root gave rc $rc, not 1" >&2; fail=1; }
+printf 'kernel_args=["%s"]\n' "$emb511" >"$work/mbroot511.toml"
+got=$("$tool" "$work/mbroot511.toml") || { echo "FAIL: 511 multibyte chars root rejected" >&2; fail=1; }
+[ "$got" = "$emb511" ] || { echo "FAIL: 511 multibyte root list changed" >&2; fail=1; }
+
+# Root length boundaries mirror the payload ones, and the root guard's
+# conditions name their case: a bare [payload] makes an overlong root
+# "has no kernel_args array", not "malformed"; a later dotted payload
+# array overrides the overlong root entirely.
+longval=$(head -c 1024 /dev/zero | tr '\0' 'a')
+printf 'kernel_args=["%s"]\n' "$longval" >"$work/rootlong.toml"
+rc=0; "$tool" "$work/rootlong.toml" >"$work/rootlong.out" 2>"$work/rootlong.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: 1024-byte root list gave rc $rc, not 1" >&2; fail=1; }
+grep -q "malformed kernel_args array" "$work/rootlong.err" ||
+    { echo "FAIL: 1024-byte root list was not refused by name" >&2; fail=1; }
+printf 'kernel_args=["%s"]\n[payload]\ntitle="x"\n' "$longval" >"$work/rootlongbare.toml"
+rc=0; "$tool" "$work/rootlongbare.toml" >"$work/rootlongbare.out" 2>"$work/rootlongbare.err" || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: overlong root under a bare payload gave rc $rc, not 1" >&2; fail=1; }
+grep -q "has no kernel_args array" "$work/rootlongbare.err" ||
+    { echo "FAIL: overlong root under a bare payload was not refused by the has-no name" >&2; fail=1; }
+printf 'kernel_args=["%s"]\npayload.kernel_args=["-v"]\n' "$longval" >"$work/rootlongdotted.toml"
+got=$("$tool" "$work/rootlongdotted.toml") || { echo "FAIL: overlong root with a dotted payload override rejected" >&2; fail=1; }
+[ "$got" = '-v' ] || { echo "FAIL: dotted payload override of an overlong root: got '$got'" >&2; fail=1; }
+longval=$(head -c 1023 /dev/zero | tr '\0' 'a')
+printf 'kernel_args=["%s"]\n' "$longval" >"$work/rootok.toml"
+got=$("$tool" "$work/rootok.toml") || { echo "FAIL: 1023-byte root list rejected" >&2; fail=1; }
+[ "$got" = "$longval" ] || { echo "FAIL: 1023-byte root list changed" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
