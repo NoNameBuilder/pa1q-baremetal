@@ -278,10 +278,14 @@ def main():
                and 'matches' in result.stdout,
                'a changed-only --check must fail on the view count', result)
 
-        # Idempotent: a second run writes the same bytes.
+        # Idempotent: a second run writes the same bytes, warns about
+        # nothing, and rewrites the sidecar with the stored digest.
         result = run(path)
         expect(result.returncode == 0, 'a second prepare must succeed', result)
         expect(open(path, 'rb').read() == fixed, 'prepare must be idempotent', result)
+        expect(result.stderr == '', 'an idempotent rerun must be silent', result)
+        expect(json.load(open(path + '.prepare.json'))['fips_seal']['stored_sha256'] == want.hex(),
+               'an idempotent rerun must rewrite the sidecar', result)
 
         # Refusals.
         static_if, _ = build(with_static_if=True)
@@ -298,7 +302,8 @@ def main():
         # A view whose flags were not parsed (the fallback changed shape).
         broken = bytearray(image)
         struct.pack_into('<I', broken, 0x400 + TEXT_SIZE + 32 + 40, KT_DATA_ONLY)
-        expect_refusal(tmp, 'broken.macho', broken, 'not a parsed kalloc_type_view')
+        expect_refusal(tmp, 'broken.macho', broken,
+                       '__kalloc_type[0]: flags 0x8 are not a parsed kalloc_type_view')
 
         # One CHANGED bit alone is not a parsed view either: the gate is
         # both bits, so loosening it to any-one-bit accepts this fixture.
@@ -375,14 +380,18 @@ def main():
                'the sidecar must be indent-2 JSON ending in a newline', result)
 
         # A missing input is refused by name, not as a traceback.
-        result = run(os.path.join(tmp, 'absent.macho'))
-        expect(result.returncode != 0 and 'cannot read kernel image' in result.stderr
+        absent = os.path.join(tmp, 'absent.macho')
+        result = run(absent)
+        expect(result.returncode != 0
+               and result.stderr.startswith(f'{absent}: cannot read kernel image (')
                and 'Traceback' not in result.stderr,
                'prepare must refuse a missing image cleanly', result)
 
         # An unwritable output is the same class: named, no traceback.
-        result = run(src_path, '--output', os.path.join(tmp, 'no_dir', 'out.macho'))
-        expect(result.returncode != 0 and 'cannot write kernel image' in result.stderr
+        no_out = os.path.join(tmp, 'no_dir', 'out.macho')
+        result = run(src_path, '--output', no_out)
+        expect(result.returncode != 0
+               and result.stderr.startswith(f'{no_out}: cannot write kernel image (')
                and 'Traceback' not in result.stderr,
                'prepare must refuse an unwritable output cleanly', result)
 
@@ -811,7 +820,8 @@ def main():
         struct.pack_into('<Q', incongruent, 80, 0x3000)
         struct.pack_into('<I', incongruent, 232, 0x2410)
         expect_refusal(tmp, 'incongruent.macho', incongruent,
-                       'addr/file offsets disagree')
+                       '(__TEXT,__fips_hmacs is incongruent with its segment: '
+                       'addr/file offsets disagree)')
 
         # A congruent seal field relocated onto the Mach-O header: the
         # digest would overwrite the magic and load commands.
@@ -893,6 +903,10 @@ def main():
         struct.pack_into('<Q', noboot48, 80, data_off + 16)
         expect_refusal(tmp, 'noboot48.macho', noboot48,
                        '__fips_hmacs is 48 bytes, expected 32')
+        noboot16 = bytearray(noboot)
+        struct.pack_into('<Q', noboot16, 224, 16)
+        expect_refusal(tmp, 'noboot16.macho', noboot16,
+                       '__fips_hmacs is 16 bytes, expected 32')
 
         # An undefined bootstrap symbol does not count: has_symbol
         # requires N_SECT, so an N_UNDF entry (kind 0x01) is not evidence
@@ -939,6 +953,18 @@ def main():
                'an N_ABS bootstrap symbol must not trigger the seal', result)
         expect(open(ab_path, 'rb').read()[hmac_off:hmac_off + 32] == bytes(32),
                'an N_ABS bootstrap symbol must not be sealed', result)
+
+        # Kind 0x10 masks to 0 under & 0x0e: not an N_SECT symbol either,
+        # so no seal (a kind>=0x0e gate would seal on this byte).
+        hastype = bytearray(image)
+        hastype[symoff + 4] = 0x10
+        ht_path = os.path.join(tmp, 'hastype.macho')
+        open(ht_path, 'wb').write(hastype)
+        result = run(ht_path)
+        expect(result.returncode == 0 and 'POST seal not needed' in result.stdout,
+               'a kind-0x10 bootstrap symbol must not trigger the seal', result)
+        expect(open(ht_path, 'rb').read()[hmac_off:hmac_off + 32] == bytes(32),
+               'a kind-0x10 bootstrap symbol must not be sealed', result)
 
         sectboot = bytearray(image)
         sectboot[symoff + 4] = 0x0e
@@ -994,7 +1020,8 @@ def main():
         blocked_out = os.path.join(tmp, 'blocked.macho')
         os.mkdir(blocked_out + '.prepare.json')
         result = run(src_path, '--output', blocked_out)
-        expect(result.returncode == 0 and 'cannot write report' in result.stderr
+        expect(result.returncode == 0
+               and f'cannot write report {blocked_out}.prepare.json (' in result.stderr
                and 'Traceback' not in result.stderr,
                'an unwritable sidecar must warn, not refuse the image', result)
         expect(open(blocked_out, 'rb').read() == fixed,
@@ -1060,7 +1087,7 @@ def main():
             prepare.fix_kalloc(FakeMachO3(), bytearray(2000), False)
         except SystemExit as exc:
             raised = str(exc)
-        expect('not a whole number of 64-byte views' in raised,
+        expect('__kalloc_type: 0x64 bytes is not a whole number of 64-byte views' in raised,
                'a non-multiple section size must be refused', result)
 
         # Alias symbols naming each view twice (same value, two names) must
@@ -1656,8 +1683,9 @@ def main():
         expect(open(out375 + '.prepare.json').read().startswith(
             '{\n  "kernel_sha256"'),
             'the sidecar must be indent-2 JSON headed by kernel_sha256', result)
-        expect(f'({len(image)} bytes, sha256 ' in result.stdout,
-               'the wrote line must name the exact byte count', result)
+        expect(f'({len(image)} bytes, sha256 '
+               f'{hashlib.sha256(open(out375, "rb").read()).hexdigest()})' in result.stdout,
+               'the wrote line must name the exact byte count and digest', result)
         expect(want.hex() in result.stdout,
                'the POST line must name the computed HMAC, not the stored one',
                result)
