@@ -1872,6 +1872,17 @@ if count3 != 1:
     sys.exit(1)
 PY
 echo "qemu-load: pass: hex() keeps all three TXFF poll loops"
+# Round-11 static pins (the EL3 path never runs under secure=off, and
+# the kernel installs its own vectors before any fault the oracle
+# checks, so neither is observable at runtime): SCR_EL3 NS bit set,
+# and all sixteen vector slots branch to the exception handler.
+"$objdump" -d "$out/entry.elf" >"$out/entry.dis" || {
+    echo "qemu-load: FAIL: objdump cannot disassemble entry.elf" >&2; exit 1; }
+grep -Eq 'orr[[:space:]]+x0, x0, #0x400[[:space:]]*$' "$out/entry.dis" || {
+    echo "qemu-load: FAIL: entry fixture lost orr x0, x0, #0x400 (SCR_EL3 NS)" >&2; exit 1; }
+[ "$(grep -cE 'b[[:space:]]+[0-9a-f]+ <exception>$' "$out/entry.dis")" = 16 ] || {
+    echo "qemu-load: FAIL: entry fixture vector slots do not all branch to <exception>" >&2; exit 1; }
+echo "qemu-load: pass: entry.elf SCR_EL3/vector pins"
 "$readelf" -h "$out/entry.elf" | grep -q "Entry point address:.*0x40080000" || {
     echo "qemu-load: FAIL: entry.elf entry is not 0x40080000 (link.ld)" >&2; exit 1; }
 "$readelf" -lW "$out/entry.elf" | grep -q "0x0000000040080000 0x0000000040080000" || {
@@ -3328,6 +3339,18 @@ FAKEEOF
         echo "qemu-load: FAIL: host.elf pool lacks the MAIR value 0xff00" >&2; exit 1; }
     grep -Eq 'orr[[:space:]]+x1, x1, #0x1[[:space:]]*$' "$out/host.dis" || {
         echo "qemu-load: FAIL: host.elf SCTLR setup lost orr x1, x1, #0x1 (M bit)" >&2; exit 1; }
+    # Round-11: the rest of the never-executed setup: SCTLR C and I
+    # bits, the TCR and L1 RAM pool words, and UARTCR UARTEN|TXE|RXE.
+    grep -Eq 'orr[[:space:]]+x1, x1, #0x4[[:space:]]*$' "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf SCTLR setup lost orr x1, x1, #0x4 (C bit)" >&2; exit 1; }
+    grep -Eq 'orr[[:space:]]+x1, x1, #0x1000[[:space:]]*$' "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf SCTLR setup lost orr x1, x1, #0x1000 (I bit)" >&2; exit 1; }
+    grep -qE "\.word[[:space:]]+0x0*803519$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks the TCR value 0x803519" >&2; exit 1; }
+    grep -qE "\.word[[:space:]]+0x0*40000705$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks the L1 RAM entry 0x40000705" >&2; exit 1; }
+    grep -qF "mov	w2, #0x301" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf UARTCR lost mov w2, #0x301 (UARTEN|TXE|RXE)" >&2; exit 1; }
     [ "$(grep -c 'tbnz	w11, #5' "$out/host.dis")" = 1 ] || {
         echo "qemu-load: FAIL: host.elf UART poll is not exactly one tbnz w11, #5" >&2; exit 1; }
     grep -q "bl.*<mmu_on>" "$out/host.dis" || {
