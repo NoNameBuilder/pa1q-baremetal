@@ -217,8 +217,10 @@ static int try_exec_insmod(void) {
     } while (0)
         /* attr/exec only takes effect on the next execve(). */
         if (write_file("/proc/self/attr/exec", ctx_vendor) != 0) {
-            say("    attr/exec setcon failed: %s\n", strerror(errno));
-            INSFAIL(errno);
+            int failed = errno;
+
+            say("    attr/exec setcon failed: %s\n", strerror(failed));
+            INSFAIL(failed);
         }
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
@@ -230,8 +232,12 @@ static int try_exec_insmod(void) {
             execve(argv2[0], argv2, envp);
             argv[0] = argv2[0];
         }
-        say("    exec %s: %s\n", argv[0], strerror(errno));
-        INSFAIL(errno);
+        {
+            int failed = errno;
+
+            say("    exec %s: %s\n", argv[0], strerror(failed));
+            INSFAIL(failed);
+        }
     }
 #undef INSFAIL
     close(pipefd[1]);
@@ -294,7 +300,10 @@ static int write_ko(void) {
         close(fd);
         return -1;
     }
-    close(fd);
+    if (close(fd) != 0) {
+        say("cannot prepare %s: %s\n", KO_PATH, strerror(errno));
+        return -1;
+    }
     fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     {
         // A dev+ino+size mismatch has no errno of its own: preset EIO

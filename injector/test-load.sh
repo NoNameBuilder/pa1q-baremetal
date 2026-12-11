@@ -233,6 +233,7 @@ check $? "both insmod paths are attempted before the refusal (execs=$pipeexecs)"
 grep -qF "exec path=/system/bin/insmod" "$work/syscalls"
 check $? "the /system/bin insmod fallback is attempted second"
 has "MODULE INJECTION BLOCKED before init: EPERM (permission / DEFEX / SELinux / caps)" "blocked verdict names the first errno"
+has "    exec /system/bin/insmod: No such file or directory" "both-fail run names the /system/bin insmod in its exec errno line"
 has "klog: unavailable (syslog=-1 errno=1)" "syslog EPERM is named when no log is served"
 cap_order "finit init finit" "blocked run never deletes"
 
@@ -330,6 +331,17 @@ load_run "$bin"
 want_size=$(wc -c < "$kop" | tr -d ' ')
 want_sha=$(sha256sum "$kop" | cut -d' ' -f1)
 
+# Round-8: the KO writer truncates (a longer pre-existing file does
+# not keep its tail).
+setup_root
+head -c 50000 /dev/zero | tr '\0' 'X' > "$kop"
+load_run "$bin"
+expect_rc 0 "a pre-existing longer KO file is truncated and still loads"
+[ "$(wc -c < "$kop" | tr -d ' ')" = "$want_size" ]
+check $? "truncated KO has exact image size"
+[ "$(sha256sum "$kop" | cut -d' ' -f1)" = "$want_sha" ]
+check $? "truncated KO has exact image bytes"
+
 setup_root
 load_run FAKE_WRITE_FAULT="pa1q_el1.ko:partial" "$bin"
 expect_rc 0 "one-byte partial KO writes still load (loop advances)"
@@ -415,6 +427,7 @@ setup_root
 load_run FAKE_UID=1000 FAKE_EUID=2000 "$bin"
 expect_rc 0 "uid/euid fixture still loads"
 has "uname: Linux" "uname line prints"
+has "uname: $(uname -s) $(uname -r) $(uname -m)" "uname prints sysname release machine in order"
 has "uid=1000 euid=2000" "uid and euid print in their own slots"
 
 # Empty (but present) probe files print empty values: the >= 0 gate
@@ -526,6 +539,39 @@ setup_root
 printf 'only noise\nsecond noise\n' > "$work/klog-noise.txt"
 load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_SYSLOG_FILE="$work/klog-noise.txt" "$bin"
 has "(no matching lines)" "a log with no keyword line says so"
+
+# --- round-8 pins: ctx value, reopen errno, insmod-no-module, KO close ---
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_FINIT_FAILS=1 FAKE_INIT_ERR=1 "$bin"
+expect_rc 0 "vendor finit run for ctx-value check still loads"
+[ "$(cat "$root/proc/self/attr/current")" = "u:r:vendor_modprobe:s0" ]
+check $? "set_current writes the exact vendor ctx"
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 "$bin"
+expect_rc 0 "insmod run for ctx-value check still loads"
+[ "$(cat "$root/proc/self/attr/exec")" = "u:r:vendor_modprobe:s0" ]
+check $? "attr/exec writes the exact vendor ctx"
+
+setup_root
+load_run FAKE_KO_PIN_MODE=afterfstatfail FAKE_KO_PIN_ERR=13 "$bin"
+expect_rc 1 "reopened-KO fstat failure with EACCES refuses"
+has "cannot reopen $kop read-only as written: Permission denied" "reopened-KO fstat errno is preserved, not preset EIO"
+cap_lines 0 "reopened-KO fstat EACCES failure makes no syscall attempt"
+
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_EXIT=0 "$bin"
+expect_rc 1 "insmod exit 0 without a loaded module still exits 1"
+has "    -> failed (OK)" "insmod exit 0 with no module is reported as step-4 failure"
+grep -qF "syscall returned success but no /sys/module/pa1q_el1" "$log"; [ $? -ne 0 ]
+check $? "insmod exit 0 with no module is not reported as unexpected syscall success"
+
+setup_root
+load_run FAKE_KO_PIN_MODE=closefail "$bin"
+expect_rc 1 "a failing KO writer close refuses before reopening"
+has "cannot prepare $kop: Input/output error" "KO writer close failure is named"
+cap_lines 0 "KO writer close failure makes no syscall attempt"
 
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
