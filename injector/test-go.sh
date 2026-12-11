@@ -808,6 +808,129 @@ cap_lines 0 "power-off refusal loads nothing"
 check $? "cpu1 restored after the power-off refusal"
 chmod 644 "$root/sys/devices/system/cpu/cpu2/online"
 
+# --- round-6 pins: describe/read bounds, reclaim zero-write, meminfo
+# prefix length, banner precedence, dry-run CPU gating, KO write
+# retries/mode, ENOENT exception, kallsyms first match, restore
+# status sense, vendor finit success -----------------------------------
+
+# describe() must not halve its output buffer: a 120-char ctx still
+# leaves room for " modules_disabled=0" in the failure line.
+setup_root
+head -c 120 /dev/zero | tr '\0' 'x' > "$root/proc/self/attr/current"
+ctx120=$(head -c 120 /dev/zero | tr '\0' 'x')
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "a 120-char ctx load failure refuses"
+has "ctx=$ctx120 modules_disabled=0" "a 120-char ctx is not truncated in the failure line"
+
+# read_text must fill all but the NUL: a 127-char ctx (no newline)
+# reads back whole, not one char short.
+setup_root
+head -c 127 /dev/zero | tr '\0' 'x' > "$root/proc/self/attr/current"
+ctx127=$(head -c 127 /dev/zero | tr '\0' 'x')
+go_run FAKE_FINIT_ERR=22 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "a 127-char ctx load failure refuses"
+has "ctx=$ctx127 modules_disabled=0" "a 127-char ctx reads back whole"
+
+# A zero-length write returns 0 from write(), which write_text must
+# report as EIO, not ok.
+setup_root
+go_run FAKE_WRITE_FAULT=drop_caches:zero "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a zero-length drop_caches write still loads"
+has "pa1qgo: reclaim: drop_caches Input/output error, compact_memory ok" "zero-length write reports EIO"
+
+# The meminfo scan matches "MemAvailable:" (13 chars incl. colon):
+# a MemAvailableFake line is not the real field.
+setup_root
+printf 'MemAvailableFake: 111 kB\n' >> "$root/proc/meminfo"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a decoy MemAvailableFake line still loads"
+if grep -qF "111 kB" "$log"; then
+    echo "go: FAIL: the decoy MemAvailableFake value was printed" >&2; fail=1
+else
+    echo "go: pass: the decoy MemAvailableFake value is not printed"
+fi
+has "MemAvailable: 654321 kB" "the real MemAvailable field is printed"
+
+# Banner precedence: --go beats --bar in the banner text.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --go --bar
+has ", ARMED" "go+bar banner says ARMED, not bar only"
+
+# Dry runs never touch CPUs: no affinity pin, no power-off sweep.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+aff=$work/affinity
+rm -f "$aff"
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a dry run with cpu1 online still loads"
+[ ! -e "$aff" ]
+check $? "a dry run pins no affinity"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "a dry run leaves cpu1 online"
+if grep -qF "pa1qgo: cpu1 off" "$log"; then
+    echo "go: FAIL: a dry run powered cpu1 off" >&2; fail=1
+else
+    echo "go: pass: a dry run does not power cpu1 off"
+fi
+
+# An EINTR on the KO write is retried by write_all: finit still loads.
+setup_root
+go_run FAKE_WRITE_FAULT="pa1q_handoff.ko:eintr1" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "an EINTR during the KO write still loads"
+cap_has "finit" "first load attempt is finit after the EINTR retry"
+
+# The main KO writer creates the file 0644 regardless of umask.
+setup_root
+umask 0
+go_run "$bin" --image "$image" --adt "$adt"
+umask 022
+expect_rc 0 "an umask-0 dry run loads"
+[ "$(stat -c %a "$root/data/local/tmp/pa1q_handoff.ko")" = "644" ]
+check $? "the KO is mode 644 under umask 0"
+
+# init_module ENOENT is terminal like finit ENOENT: no vendor attempt.
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=2 "$bin" --image "$image" --adt "$adt"
+expect_rc 1 "finit EPERM + init ENOENT refuses"
+cap_lines 2 "init ENOENT makes no vendor attempt"
+has "No such file or directory (2)" "init ENOENT is reported by name"
+
+# Kallsyms duplicates: the first trans_pgd_idmap_page line wins.
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080009999 T trans_pgd_idmap_page\n' >> "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a duplicated idmap symbol still loads"
+has "idmap ffff000080000000 clean" "the first idmap address wins"
+
+# A successful restore prints nothing: "could not bring cpuN back"
+# appears only when the online write actually failed.
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a cpu1-3 sweep still refuses the returned jump"
+if grep -qF "could not bring" "$log"; then
+    echo "go: FAIL: a successful restore reported a failure" >&2; fail=1
+else
+    echo "go: pass: a successful restore says nothing"
+fi
+
+# The vendor child's finit succeeds on its second try (FAKE_FINIT_FAILS=1
+# fails only the first): the load reports success, not the init errno.
+setup_root
+go_run FAKE_FINIT_ERR=1 FAKE_FINIT_FAILS=1 FAKE_INIT_ERR=1 \
+    "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a vendor finit retry success loads"
+cap_lines 3 "init, vendor finit, vendor success all captured"
+has "pa1qgo: module loaded" "vendor success is reported loaded"
+
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
     echo "go: PASS"
