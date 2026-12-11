@@ -922,6 +922,134 @@ for opt in --memory --dram-size --cpus --nvram-size --seed --panic-log --panic-l
     expect_usage "miss${opt##--}" --output "$out/missingval.adt" "$opt"
 done
 
+# Round-7 pins: interior mask bits the boundary fixtures cannot see
+# (memory mask bits 1/11/19, panic addr bits 1/9, panic size bits
+# 2/10: a mask narrowed below any one bit still refuses the bit0
+# and bit11 fixtures), a panic base past the DRAM top under the
+# default dram, validation order (panic region before memory
+# before seed; explicit --panic-log 0 before --panic-log-size 0),
+# last-wins duplicates for the size options, and byte-exact
+# success stdout including its single trailing newline.
+MEM_MSG="virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps"
+expect_virt_refusal membit1 "$MEM_MSG" --memory 0x10000002
+expect_virt_refusal membit11 "$MEM_MSG" --memory 0x10000800
+expect_virt_refusal membit19 "$MEM_MSG" --memory 0x10080000
+expect_virt_refusal panicalignbit1 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000002 --panic-log-size 0x100000
+expect_virt_refusal panicalignbit9 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000200 --panic-log-size 0x100000
+expect_virt_refusal panicsizebit2 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10004
+expect_virt_refusal panicsizebit10 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10400
+expect_virt_refusal panictoppast "$PANIC_MSG" --panic-log 0x60001000 --panic-log-size 0x10000
+expect_virt_refusal ordermemseed "$MEM_MSG" --memory 0x10000002 --seed abc
+expect_virt_refusal orderpanicmem "$PANIC_MSG" --panic-log 0x50000002 --panic-log-size 0x100000 --memory 0x10000002
+expect_virt_refusal orderpanicseed "$PANIC_MSG" --panic-log 0x50000002 --panic-log-size 0x100000 --seed abc
+expect_virt_refusal paniczeros "virt-dt: --panic-log 0 is not a panic region" --panic-log 0 --panic-log-size 0
+rm -f "$out/v7default.adt"
+"$out/virt-dt" --output "$out/v7default.adt" >"$out/v7default.out" 2>"$out/v7default.err" || {
+    echo "qemu-load: FAIL: the default virt-dt run was refused" >&2
+    exit 1
+}
+printf 'virt-dt: 10516 bytes, 256 MiB ceiling, 1 cpu, GIC 8000000, timebase 62500000\n' >"$out/v7default.want"
+cmp -s "$out/v7default.want" "$out/v7default.out" || {
+    echo "qemu-load: FAIL: default stdout is not the exact summary line" >&2
+    cat "$out/v7default.out" >&2
+    exit 1
+}
+[ -s "$out/v7default.err" ] && {
+    echo "qemu-load: FAIL: the default run printed a diagnostic" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/v7default.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read default pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x5ff00000 0x100000" ] || {
+    echo "qemu-load: FAIL: default pram/reg is '$reg_out', want 0x5ff00000 0x100000" >&2
+    exit 1
+}
+echo "qemu-load: pass: default stdout and pram read back exact"
+rm -f "$out/v7dupmem.adt" "$out/v7dupdram.adt" "$out/v7duppanic.adt" "$out/v7dupsize.adt"
+"$out/virt-dt" --output "$out/v7dupmem.adt" --memory 0x20000000 --memory 0x10000000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the duplicate --memory run was refused" >&2
+    exit 1
+}
+got=$("$out/adt-check" --prop "$out/v7dupmem.adt" /device-tree/chosen darwinboot-memory-size) || {
+    echo "qemu-load: FAIL: cannot read dupmem darwinboot-memory-size" >&2
+    exit 1
+}
+[ "$got" = "0x10000000" ] || {
+    echo "qemu-load: FAIL: duplicate --memory kept '$got', want the last 0x10000000" >&2
+    exit 1
+}
+"$out/virt-dt" --output "$out/v7dupdram.adt" --dram-size 0x10000000 --dram-size 0x20000000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the duplicate --dram-size run was refused" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/v7dupdram.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read dupdram pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x5ff00000 0x100000" ] || {
+    echo "qemu-load: FAIL: duplicate --dram-size pram/reg is '$reg_out', want 0x5ff00000 0x100000" >&2
+    exit 1
+}
+"$out/virt-dt" --output "$out/v7duppanic.adt" --panic-log 0x50000000 --panic-log 0x51000000 --panic-log-size 0x100000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the duplicate --panic-log run was refused" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/v7duppanic.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read duppanic pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x51000000 0x100000" ] || {
+    echo "qemu-load: FAIL: duplicate --panic-log pram/reg is '$reg_out', want 0x51000000 0x100000" >&2
+    exit 1
+}
+"$out/virt-dt" --output "$out/v7dupsize.adt" --panic-log 0x50000000 --panic-log-size 0x200000 --panic-log-size 0x100000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the duplicate --panic-log-size run was refused" >&2
+    exit 1
+}
+reg_out=$("$out/adt-check" --reg "$out/v7dupsize.adt" /device-tree/pram) || {
+    echo "qemu-load: FAIL: cannot read dupsize pram/reg" >&2
+    exit 1
+}
+[ "$reg_out" = "0x50000000 0x100000" ] || {
+    echo "qemu-load: FAIL: duplicate --panic-log-size pram/reg is '$reg_out', want 0x50000000 0x100000" >&2
+    exit 1
+}
+echo "qemu-load: pass: repeated size options take the last value"
+rm -f "$out/v7cpus3.adt"
+"$out/virt-dt" --output "$out/v7cpus3.adt" --cpus 2 --cpus 3 >"$out/v7cpus3.out" 2>"$out/v7cpus3.err" || {
+    echo "qemu-load: FAIL: the duplicate --cpus run was refused" >&2
+    exit 1
+}
+printf 'virt-dt: 11132 bytes, 256 MiB ceiling, 3 cpus, GIC 8000000, timebase 62500000\n' >"$out/v7cpus3.want"
+cmp -s "$out/v7cpus3.want" "$out/v7cpus3.out" || {
+    echo "qemu-load: FAIL: duplicate --cpus stdout is not the exact 3-cpu summary" >&2
+    cat "$out/v7cpus3.out" >&2
+    exit 1
+}
+python3 - "$out/v7cpus3.adt" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+count = len(re.findall(rb'cpu[0-9]+\x00', data))
+if count != 3 or data.count(b'running\0') != 1 or data.count(b'waiting\0') != 2:
+    print(f'qemu-load: FAIL: the dup-cpus tree has {count} cpu nodes, want 3 (1 running / 2 waiting)', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "qemu-load: pass: a repeated --cpus takes the last value, stdout exact"
+rc=0
+"$out/virt-dt" >"$out/v7usage.out" 2>"$out/v7usage.err" || rc=$?
+if [ "$rc" != 2 ] || [ -s "$out/v7usage.out" ]; then
+    echo "qemu-load: FAIL: no-args virt-dt gave rc $rc or printed to stdout" >&2
+    exit 1
+fi
+printf '%s\n' "$usage_line" >"$out/v7usage.want"
+cmp -s "$out/v7usage.want" "$out/v7usage.err" || {
+    echo "qemu-load: FAIL: no-args usage stderr is not byte-exact" >&2
+    exit 1
+}
+echo "qemu-load: pass: no-args usage stderr is byte-exact"
+
 # An unwritable output path fails at fopen: perror names the path, rc 1.
 rc=0
 "$out/virt-dt" --output "$out/no-such-dir/x.adt" 2>"$out/fopen.log" || rc=$?
