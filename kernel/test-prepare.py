@@ -408,6 +408,8 @@ def main():
                and result.stderr.startswith(f'{absent}: cannot read kernel image (')
                and 'Traceback' not in result.stderr,
                'prepare must refuse a missing image cleanly', result)
+        expect(result.stderr == f"{absent}: cannot read kernel image ([Errno 2] No such file or directory: '{absent}')\n",
+               'a missing image must name the OS error', result)
 
         # An unwritable output is the same class: named, no traceback.
         no_out = os.path.join(tmp, 'no_dir', 'out.macho')
