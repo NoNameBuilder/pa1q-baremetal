@@ -405,6 +405,16 @@ static void check_gaps(void) {
     CHECK(count == 1 && gaps[0].start == 0xffffffffffc00000ull &&
           gaps[0].end == (~(uint64_t)0 & ~(PA1Q_BLOCK - 1)),
           "the last full block at the top of memory is a gap");
+    // The saturation boundary itself: a cursor one past the threshold
+    // must not wrap to a bottom-of-space gap, with or without an
+    // exclusion ending at the very top driving the cursor there.
+    CHECK(pa1q_gaps(~(uint64_t)0 - (PA1Q_BLOCK - 1) + 1, ~(uint64_t)0, 0, 0,
+                    gaps, 8) == 0,
+          "a bank starting one past the saturation threshold is not a gap");
+    exclude[0].start = 0;
+    exclude[0].end = ~(uint64_t)0 - (PA1Q_BLOCK - 1) + 1;
+    CHECK(pa1q_gaps(0, ~(uint64_t)0, exclude, 1, gaps, 8) == 0,
+          "an exclusion ending at the top leaves no wrapped gap");
 
     // Output is capped and bad input is refused.
     count = pa1q_gaps(0, 0x10000000ull, 0, 0, gaps, 0);

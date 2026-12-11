@@ -849,7 +849,10 @@ static int range_is_reserved(uint64_t pa, uint64_t bytes)
 // not this phone's. The gap sorter's table is the same size, so a list it would
 // refuse can never be collected here first.
 #define PA1Q_RESERVED_MAX PA1Q_MAX_EXCLUDE
-#define PA1Q_GAP_MAX 32
+/* At most count+1 gaps exist; a smaller cap silently hid every gap past
+ * the cap from place_window's largest-gap scan (fail-safe, but a real
+ * placement could be missed on a tree with many reserved ranges). */
+#define PA1Q_GAP_MAX (PA1Q_MAX_EXCLUDE + 1)
 
 static struct pa1q_ram_range {
     uint64_t start;

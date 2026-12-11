@@ -197,7 +197,7 @@ struct pa1q_gap {
 // whole 2 MiB blocks. The late load uses this instead of pa1q_choose_window():
 // a phone's /memory is not one range, and the reserved-memory children (the
 // trusted-UI VM, the splash carveout) sit inside it. Returns how many gaps were
-// written, at most `max`; they are not sorted.
+// written, at most `max`, in ascending address order.
 uint32_t pa1q_gaps(uint64_t low, uint64_t high,
                    const struct pa1q_exclude *exclude, uint32_t count,
                    struct pa1q_gap *gaps, uint32_t max);
