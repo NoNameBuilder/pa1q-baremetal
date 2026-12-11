@@ -2080,6 +2080,91 @@ int main(void) {
                   "RAMDisk properties on two memory-map nodes are rejected");
         }
 
+        // Round-15: the sibling duplicate guards. Same-node dups are
+        // caught by the per-node locals; cross-node dups only by the
+        // scan-level state flags. Round-12 pinned RAMDisk cross-node;
+        // these pin the rest.
+        {
+            struct adt_builder b;
+            uint64_t pair1[2] = {0x1000, 16};
+            uint64_t pair2[2] = {0x2000, 32};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 3, 0);
+            adt_prop(&b, "RAMDisk", pair1, 16);
+            adt_prop(&b, "RAMDisk", pair2, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two RAMDisk properties on one memory-map node are rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t pair1[2] = {0x1000, 16};
+            uint64_t pair2[2] = {0x2000, 32};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 2);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "TrustCache", pair1, 16);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "TrustCache", pair2, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "TrustCache properties on two memory-map nodes are rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t pair1[2] = {0x1000, 16};
+            uint64_t pair2[2] = {0x2000, 32};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 3, 0);
+            adt_prop(&b, "TrustCache", pair1, 16);
+            adt_prop(&b, "TrustCache", pair2, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two TrustCache properties on one memory-map node are rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t win = PA1Q_DEFAULT_WINDOW;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 3, 0);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two window-size properties on one chosen node are rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "dram-base", &zero, 8);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "dram-base", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "dram-base properties on two chosen nodes are rejected");
+        }
+        {
+            struct adt_builder b;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 1, 0);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK &&
+                  !decl.has_window_size && decl.window_size == 0 &&
+                  decl.window_offset == 0,
+                  "an ADT with no window size reports zero");
+        }
+
         // A05: darwinboot-memory-size on the root node refuses.
         {
             struct adt_builder b;
