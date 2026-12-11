@@ -325,6 +325,46 @@ if "$out/adt-check" --prop "$out/defaults.adt" /device-tree/defaults sleep-disab
     echo "qemu-load: FAIL: the default tree carries sleep-disabled (vmm_present dropped?)" >&2
     exit 1
 fi
+# The rest of the default chosen/cpu/psci/arm-io values, read back: the
+# nvram bank pair, both PSCI conduit spellings (chosen and /psci read
+# the same smc fallback), the QEMU cpu clock, the arm-io cell counts
+# and the ranges span. A changed constant in any of these passed
+# unnoticed because nothing read them from the virt tree.
+for spec in "nvram-bank-count 0x1" "nvram-current-bank 0x0" \
+            "psci-method 0x636d73"; do
+    set -- $spec
+    got=$("$out/adt-check" --prop "$out/defaults.adt" /device-tree/chosen "$1") || {
+        echo "qemu-load: FAIL: cannot read default chosen/$1" >&2
+        exit 1
+    }
+    [ "$got" = "$2" ] || {
+        echo "qemu-load: FAIL: default chosen/$1 is '$got', want $2" >&2
+        exit 1
+    }
+done
+for spec in "/device-tree/psci method 0x636d73" \
+            "/device-tree/cpus/cpu0 clock-frequency 0x3b9aca00" \
+            "/device-tree/arm-io #address-cells 0x2" \
+            "/device-tree/arm-io #size-cells 0x2"; do
+    set -- $spec
+    got=$("$out/adt-check" --prop "$out/defaults.adt" "$1" "$2") || {
+        echo "qemu-load: FAIL: cannot read default $1/$2" >&2
+        exit 1
+    }
+    [ "$got" = "$3" ] || {
+        echo "qemu-load: FAIL: default $1/$2 is '$got', want $3" >&2
+        exit 1
+    }
+done
+got=$("$out/adt-check" --prop "$out/defaults.adt" /device-tree/arm-io ranges) || {
+    echo "qemu-load: FAIL: cannot read default arm-io/ranges" >&2
+    exit 1
+}
+[ "$got" = "0x0 0x8000000 0x4000000" ] || {
+    echo "qemu-load: FAIL: default arm-io/ranges is '$got', want '0x0 0x8000000 0x4000000'" >&2
+    exit 1
+}
+echo "qemu-load: pass: virt-dt default bank/psci/clock/arm-io values read back"
 python3 - "$out/defaults.adt" <<'PY'
 import sys
 data = open(sys.argv[1], 'rb').read()
@@ -343,7 +383,50 @@ for name in (b'TrustCache', b'RAMDisk'):
     if name in data:
         print(f'qemu-load: FAIL: {name.decode()} leaked into the default tree', file=sys.stderr)
         sys.exit(1)
+
+# Structured string and length reads the shell --prop cannot print
+# (strings are not whole cells): the env/hash/interrupt-controller
+# values, the three compatible strings at exactly one cpu, no
+# redistributor-stride on the stride-less QEMU soc, the single boot
+# cpu running, and both bank/panic sizes as 4-byte cells (the window
+# walker and handoff read only length-4 cells).
+def prop(name):
+    at = data.find(name)
+    if at < 0:
+        print(f'qemu-load: FAIL: {name.decode()} missing from the default tree', file=sys.stderr)
+        sys.exit(1)
+    ln = int.from_bytes(data[at + 32:at + 36], 'little')
+    return data[at + 36:at + 36 + ln], ln
+
+for name, want in ((b'osenvironment', b'main\0'),
+                   (b'crypto-hash-method', b'sha2-384\0'),
+                   (b'interrupt-controller', b'master\0')):
+    val, _ = prop(name)
+    if val != want:
+        print(f'qemu-load: FAIL: default {name.decode()} is {val!r}, want {want!r}',
+              file=sys.stderr)
+        sys.exit(1)
+for val in (b'arm,cortex-a710\0', b'arm,gic-v3\0', b'arm,psci-1.0\0'):
+    if data.count(val) != 1:
+        print(f'qemu-load: FAIL: default tree compatible {val!r} count is '
+              f'{data.count(val)}, want 1', file=sys.stderr)
+        sys.exit(1)
+if b'redistributor-stride' in data:
+    print('qemu-load: FAIL: the default tree carries redistributor-stride '
+          'on the stride-less QEMU soc', file=sys.stderr)
+    sys.exit(1)
+if data.count(b'running\0') != 1 or data.count(b'waiting\0') != 0:
+    print('qemu-load: FAIL: the default tree cpu states are not 1 running / '
+          '0 waiting', file=sys.stderr)
+    sys.exit(1)
+for name in (b'nvram-bank-size', b'embedded-panic-log-size'):
+    _, ln = prop(name)
+    if ln != 4:
+        print(f'qemu-load: FAIL: default {name.decode()} length is {ln}, want 4',
+              file=sys.stderr)
+        sys.exit(1)
 PY
+echo "qemu-load: pass: virt-dt default strings, compatibles and cell lengths read back"
 echo "qemu-load: pass: virt-dt defaults read back from a no-option tree"
 
 # A panic region past the DRAM top used to pass: top - panic_log wrapped to a
@@ -596,6 +679,36 @@ got=$("$out/adt-check" --prop "$out/mem8.adt" /device-tree/chosen darwinboot-mem
     echo "qemu-load: FAIL: mem8 darwinboot-memory-size is '$got', want 0x200000000" >&2
     exit 1
 }
+# The memory mask is 2 MiB (the builder's contract), not 4 MiB: a
+# 2 MiB-step memory builds and reads back whole.
+"$out/virt-dt" --output "$out/mem2m.adt" --memory 0x10200000 >/dev/null || {
+    echo "qemu-load: FAIL: a 2 MiB-step --memory was refused" >&2
+    exit 1
+}
+need_file "$out/mem2m.adt"
+got=$("$out/adt-check" --prop "$out/mem2m.adt" /device-tree/chosen darwinboot-memory-size) || {
+    echo "qemu-load: FAIL: cannot read mem2m darwinboot-memory-size" >&2
+    exit 1
+}
+[ "$got" = "0x10200000" ] || {
+    echo "qemu-load: FAIL: mem2m darwinboot-memory-size is '$got', want 0x10200000" >&2
+    exit 1
+}
+echo "qemu-load: pass: a 2 MiB-step --memory is accepted whole"
+# Below the 64 KiB panic minimum refuses by name, on the size clause
+# alone (aligned, inside DRAM): 32 KiB is the loosened-mask side.
+rc=0
+"$out/virt-dt" --output "$out/panic32k.adt" --dram-size 0x20000000 \
+        --panic-log 0x50000000 --panic-log-size 0x8000 2>"$out/panic32k.log" || rc=$?
+[ "$rc" = 2 ] || {
+    echo "qemu-load: FAIL: a 32 KiB --panic-log-size gave rc $rc, not 2" >&2
+    exit 1
+}
+[ "$(cat "$out/panic32k.log")" = "virt-dt: --panic-log needs a page-aligned region of at least 64 KiB inside DRAM" ] || {
+    echo "qemu-load: FAIL: a 32 KiB --panic-log-size gave the wrong refusal" >&2
+    exit 1
+}
+echo "qemu-load: pass: a 32 KiB --panic-log-size is refused by name"
 "$out/virt-dt" --output "$out/panicmin.adt" --dram-size 0x20000000 \
         --panic-log 0x50000000 --panic-log-size 0x10000 >/dev/null || {
     echo "qemu-load: FAIL: a minimum-size --panic-log was refused" >&2
