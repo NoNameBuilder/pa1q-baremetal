@@ -22,15 +22,20 @@ cat > "$fakes/cc" <<'EOF'
 #!/bin/sh
 printf 'cc %s\n' "$*" >> "$FAKE_LOG"
 if [ "${FAKE_CC_FAIL:-0}" = 1 ]; then exit 3; fi
-if [ "${FAKE_CC_FAIL_LOADER:-0}" = 1 ]; then
-    case "$*" in *load.c|*go.c) exit 3 ;; esac
-fi
 out=
 prev=
 for a in "$@"; do
     if [ "$prev" = -o ]; then out=$a; fi
     prev=$a
 done
+case "${FAKE_CC_FAIL_LOADER:-0}" in
+0) ;;
+1) case "$*" in *load.c|*go.c) exit 3 ;; esac ;;
+load) case "$out" in */pa1qload) exit 3 ;; esac ;;
+load-static) case "$out" in */pa1qload-static) exit 3 ;; esac ;;
+go) case "$out" in */pa1qgo) exit 3 ;; esac ;;
+go-static) case "$out" in */pa1qgo-static) exit 3 ;; esac ;;
+esac
 printf 'fake-cc-output\n' > "$out"
 EOF
 cat > "$fakes/ld.lld" <<'EOF'
@@ -60,12 +65,14 @@ cat > "$fakes/xxd" <<'EOF'
 #!/bin/sh
 printf 'xxd %s\n' "$*" >> "$FAKE_LOG"
 name=
-prev=
+in=
 for a in "$@"; do
     if [ "$prev" = -n ]; then name=$a; fi
+    in=$a
     prev=$a
 done
 printf 'unsigned char %s[] = {0};\nunsigned int %s_len = 0;\n' "$name" "$name"
+printf '/*input-hex:%s*/\n' "$(od -An -tx1 "$in" | tr -d ' \n')"
 EOF
 cat > "$fakes/strip" <<'EOF'
 #!/bin/sh
@@ -77,6 +84,7 @@ for a in "$@"; do
     if [ "$prev" = -o ]; then out=$a; fi
     prev=$a
 done
+if [ "${FAKE_STRIP_EMPTY:-0}" = 1 ]; then : > "$out"; exit 0; fi
 in=
 for a in "$@"; do in=$a; done
 cat "$in" > "$out"
@@ -139,6 +147,7 @@ reset_case() {
     FAKE_CC_FAIL=0
     FAKE_CC_FAIL_LOADER=0
     FAKE_STRIP_FAIL=0
+    FAKE_STRIP_EMPTY=0
     FAKE_MAKE_FAIL=0
 }
 
@@ -149,7 +158,7 @@ run_build() {
         FAKE_STUB="$FAKE_STUB" FAKE_MAKE_KO="$FAKE_MAKE_KO" \
         FAKE_CC_FAIL="$FAKE_CC_FAIL" FAKE_MAKE_FAIL="$FAKE_MAKE_FAIL" \
         FAKE_CC_FAIL_LOADER="$FAKE_CC_FAIL_LOADER" \
-        FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" \
+        FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" FAKE_STRIP_EMPTY="$FAKE_STRIP_EMPTY" \
         "$inj/build.sh" >"$outlog" 2>"$errlog"
 }
 
@@ -193,11 +202,17 @@ cmp -s "$work/expected.out" "$outlog" ||
     { bad "happy stdout is not the exact 3 lines"; cat "$outlog" >&2; }
 expect_log "-DPA1Q_BAR_COLOR=0xFF123456" "stub compile"
 expect_log "-nostdlib -ffreestanding" "stub compile"
+expect_log "-Wall -Wextra -Werror -c -nostdlib -ffreestanding -DPA1Q_BAR_COLOR=0xFF123456 -o $inj/stub.o $inj/../stub/entry.S" "stub compile argv"
 expect_log "-T $inj/../stub/blob.ld -e pa1q_handoff" "stub link"
+expect_log "-T $inj/../stub/blob.ld -e pa1q_handoff -o $inj/stub.elf $inj/stub.o" "stub link argv"
 expect_log "--only-section=.stub" "stub extract"
+expect_log "-O binary --only-section=.stub $inj/stub.elf $inj/stub.bin" "stub extract argv"
 expect_log "-i -n stub_img" "stub header"
+expect_log "-i -n stub_img $inj/stub.bin" "stub header input"
 expect_log "-i -n ko_img" "el1 header"
+expect_log "-i -n ko_img $inj/pa1q_el1.ko" "el1 header input"
 expect_log "-i -n go_img" "handoff header"
+expect_log "-i -n go_img $inj/pa1q_handoff.ko" "handoff header input"
 expect_log "M=$inj" "make module dir"
 expect_log "ARCH=arm64" "make arch"
 expect_log "LLVM=1" "make llvm"
@@ -216,6 +231,21 @@ expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/pa1qgo-static $inj/go.c
     bad "static loader count is not exactly 2"
 cmp -s "$sym" "$kdir/Module.symvers" ||
     bad "SYMVERS was not copied into KERNEL_DIR"
+# The embedded headers carry their own source's bytes, not a swapped
+# input's: the fake xxd stamps the input hex into each header.
+stub_hex=$(od -An -tx1 "$inj/stub.bin" | tr -d ' \n')
+el1_hex=$(od -An -tx1 "$inj/pa1q_el1.ko" | tr -d ' \n')
+ho_hex=$(od -An -tx1 "$inj/pa1q_handoff.ko" | tr -d ' \n')
+grep -qF "$stub_hex" "$inj/stub_img.h" ||
+    bad "stub header does not carry the stub bytes"
+grep -qF "$el1_hex" "$inj/ko_img.h" ||
+    bad "el1 header does not carry the el1 bytes"
+grep -qF "$ho_hex" "$inj/go_img.h" ||
+    bad "handoff header does not carry the handoff bytes"
+grep -qF "$ho_hex" "$inj/ko_img.h" &&
+    bad "el1 header carries the handoff bytes"
+grep -qF "$el1_hex" "$inj/go_img.h" &&
+    bad "handoff header carries the el1 bytes"
 rc=0; run_build || rc=$?
 expect_rc 0 "happy rebuild"
 note "happy build rc0 twice, exact stdout, argv and symvers copy pinned"
@@ -357,6 +387,15 @@ expect_absent "$inj/pa1qgo" "empty ko loader"
 note "an empty .ko refuses by name before embedding"
 
 reset_case
+FAKE_STRIP_EMPTY=1
+rc=0; run_build || rc=$?
+expect_rc 1 "strip emptied ko"
+expect_err "build.sh: pa1q_el1.ko is missing or empty after make/strip" "strip emptied ko"
+expect_absent "$inj/go_img.h" "strip emptied ko go header"
+expect_absent "$inj/pa1qgo" "strip emptied ko loader"
+note "a strip that empties the .ko refuses by name (the full copy is not the guard)"
+
+reset_case
 FAKE_MAKE_KO=none
 rc=0; run_build || rc=$?
 expect_rc 1 "missing ko"
@@ -384,7 +423,7 @@ farm=$work/farm
 make_farm() { # <excluded tool or empty>
     rm -rf "$farm"
     mkdir -p "$farm"
-    for t in dirname rm cp touch grep wc od gcc g++; do
+    for t in dirname rm cp touch grep wc od gcc g++ cat tr; do
         [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
     done
 }
@@ -407,7 +446,7 @@ for spec in "LD nope-ld" "OBJCOPY nope-objcopy" "XXD nope-xxd" "STRIP nope-strip
 done
 note "missing ld/objcopy/xxd/strip refuse by name"
 
-for tool in gcc g++ od; do
+for tool in gcc g++ od grep wc; do
     reset_case
     make_farm "$tool"
     CASE_PATH="$farm:$fakes"
@@ -416,7 +455,7 @@ for tool in gcc g++ od; do
     expect_err "build.sh: missing $tool" "missing $tool"
     expect_absent "$inj/stub.o" "missing $tool stub object"
 done
-note "missing gcc/g++/od refuse by name"
+note "missing gcc/g++/od/grep/wc refuse by name"
 
 reset_case
 make_farm ""
@@ -426,6 +465,79 @@ expect_rc 1 "missing make"
 expect_err "build.sh: missing make" "missing make"
 expect_absent "$inj/stub.o" "missing make stub object"
 note "missing make refuses by name"
+
+# A missing touch/cp is not in the tool loop, but set -e still stops
+# the build at the symvers touch/copy with 127: the mtime refresh (and
+# the copy) must never be silently skipped.
+reset_case
+make_farm touch
+CASE_PATH="$farm:$fakes"
+rc=0; run_build || rc=$?
+expect_rc 127 "missing touch"
+expect_absent "$inj/pa1qgo" "missing touch loader"
+grep -q "touch" "$errlog" ||
+    bad "missing touch refusal does not name touch"
+note "a missing touch refuses at the symvers touch, never silently"
+
+reset_case
+make_farm cp
+CASE_PATH="$farm:$fakes"
+rc=0; run_build || rc=$?
+expect_rc 127 "missing cp"
+expect_absent "$inj/pa1qgo" "missing cp loader"
+grep -q "cp" "$errlog" ||
+    bad "missing cp refusal does not name cp"
+grep -q "^make" "$log" &&
+    bad "missing cp reached make (the copy was silently skipped)"
+note "a missing cp refuses at the symvers copy, never silently"
+
+# Default tool names: with CC/LD/OBJCOPY/XXD/STRIP unset — or empty,
+# which ${VAR:-default} also treats as unset — the aarch64 defaults
+# resolve through PATH. The fake make rides along in the same dir.
+reset_case
+deffakes=$work/deffakes
+mkdir -p "$deffakes"
+cp "$fakes/cc" "$deffakes/aarch64-linux-android26-clang"
+cp "$fakes/ld.lld" "$deffakes/ld.lld"
+cp "$fakes/objcopy" "$deffakes/llvm-objcopy"
+cp "$fakes/xxd" "$deffakes/xxd"
+cp "$fakes/strip" "$deffakes/llvm-strip"
+cp "$fakes/make" "$deffakes/make"
+chmod +x "$deffakes"/*
+make_farm ""
+rc=0
+env -u CC -u LD -u OBJCOPY -u XXD -u STRIP PATH="$deffakes:$farm" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "default tool names unset"
+expect_present "$inj/pa1qgo" "default tool names loader"
+rc=0
+env CC= LD= OBJCOPY= XXD= STRIP= PATH="$deffakes:$farm" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "default tool names empty"
+expect_present "$inj/pa1qgo" "empty tool vars loader"
+note "default tool names resolve with the tool vars unset or empty"
+
+# Each loader compile propagates its own failure: no output is built
+# past a failed one, and the last loader's failure still exits 3.
+for spec in "load pa1qload" "load-static pa1qload-static" "go pa1qgo" "go-static pa1qgo-static"; do
+    reset_case
+    set -- $spec
+    FAKE_CC_FAIL_LOADER=$1
+    rc=0; run_build || rc=$?
+    expect_rc 3 "loader $1 failure"
+    expect_absent "$inj/$2" "loader $1 output"
+    if [ "$1" = go-static ]; then
+        expect_present "$inj/pa1qload" "loader go-static earlier load"
+        expect_present "$inj/pa1qgo" "loader go-static earlier go"
+    fi
+done
+note "each loader compile failure exits with its status, output absent"
 
 # The up-front rm list, whole: every planted stale output is gone even
 # when the very first compile fails.

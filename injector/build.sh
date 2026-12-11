@@ -29,7 +29,7 @@ objcopy=${OBJCOPY:-llvm-objcopy}
 xxd=${XXD:-xxd}
 strip=${STRIP:-llvm-strip}
 
-for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od; do
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
 
