@@ -23,6 +23,14 @@ if [ "$script_header" != "$header" ]; then
     echo "panic-log: FAIL: panic-log.sh uses header=$script_header, want the pinned $header" >&2
     exit 1
 fi
+# run.sh execs the script by path, so the shebang is the interpreter
+# contract: a bash shebang would hide the POSIX-only paths this test
+# cannot reach when the host sh is bash.
+script_shebang=$(sed -n '1p' "$here/panic-log.sh")
+if [ "$script_shebang" != '#!/bin/sh' ]; then
+    echo "panic-log: FAIL: panic-log.sh shebang is '$script_shebang', want '#!/bin/sh'" >&2
+    exit 1
+fi
 
 # Octal escapes are the portable way to write arbitrary bytes from printf.
 le32() {
@@ -228,7 +236,7 @@ expect_refusal() {
     fi
     # The refusal must be by its own name: a replaced or swapped message
     # (or a different gate firing) passes rc+empty-stdout alone.
-    if [ -n "${4:-}" ] && ! grep -qF -- "$4" "$work/refuse.err"; then
+    if [ -n "${4:-}" ] && ! grep -qxF -- "$4" "$work/refuse.err"; then
         echo "panic-log: FAIL: $3 was not refused by name (want: $4)" >&2
         sed -n '1,5p' "$work/refuse.err" >&2
         exit 1
@@ -639,7 +647,7 @@ echo "panic-log: pass: percent and backslash text prints byte-exact"
 # The printed text is evidence, not a preview: a >4000-byte log prints
 # whole (the consumer stores it as panic.txt; a display cap here would
 # truncate the record itself).
-longtext=$(printf 'panic: %s' "$(head -c 5000 /dev/zero | tr '\0' 'x')")
+longtext=$(printf 'panic: %s' "$(head -c 5001 /dev/zero | tr '\0' 'x')")
 make_region "$work/long.bin" "$header" "$longtext"
 printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
     "$header" "${#longtext}" "$longtext" >"$work/long.expected"
@@ -677,6 +685,19 @@ if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
     exit 1
 fi
 echo "panic-log: pass: DBGC version field stays in the read guard"
+
+# The panic-word gate is a plain substring: text ending exactly at
+# "panic" (nothing after it) still passes (*panic*, not *panic?*).
+for ptext in panic 'boom panic'; do
+    make_region "$work/pgate.bin" "$header" "$ptext"
+    printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+        "$header" "${#ptext}" "$ptext" >"$work/pgate.expected"
+    "$here"/panic-log.sh "$work/pgate.bin" >"$work/pgate.out" ||
+        { echo "panic-log: FAIL: text ending at 'panic' was refused" >&2; exit 1; }
+    cmp -s "$work/pgate.expected" "$work/pgate.out" ||
+        { echo "panic-log: FAIL: text ending at 'panic' did not print exact:" >&2; cat "$work/pgate.out" >&2; exit 1; }
+done
+echo "panic-log: pass: panic-word gate accepts text ending at the word"
 
 rm -rf "$work"
 echo "panic-log: pass"
