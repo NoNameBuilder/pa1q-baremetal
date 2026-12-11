@@ -273,12 +273,53 @@ for _line in \
     '        for (video_index = 0; video_index < 6; video_index++) {' \
     '        put32(copy + 20, 72 + 288 + 73);' \
     '        put64(copy + 104 + 272, kernel.base + code_size);' \
-    '        put32(copy + 32 + 60, 1);'
+    '        put32(copy + 32 + 60, 1);' \
+    '    return (uint16_t)(at[0] | ((uint16_t)at[1] << 8));' \
+    '    static const uint8_t seed[64] = {0};' \
+    '    static const uint64_t window_base = 0x40000000ull;' \
+    '    params.memory_size = PA1Q_DEFAULT_WINDOW;' \
+    '        CHECK(memcmp(args + 0x6c, "-v", 3) == 0, "boot_args commandLine is \"-v\"");' \
+    '        CHECK(rd64(args + 0x470) == 0, "boot_args flags are zero");' \
+    '            put32(copy + 16, 3);' \
+    '                     code + 8, code_size - 8) == 0,'
 do
     grep -qxF -- "$_line" "$here/check.c" || {
         echo "payload: FAIL: check.c lost its exact line: $_line" >&2; exit 1; }
 done
 echo "payload: pass: check.c fixture and mutated-copy lines pinned"
+
+# Round-5: a 1-byte fread is a short read, not success: read_all
+# requires the full size, so the Mach-O reads refusal names it.
+cat > "$out/onebyte.c" <<'EOF'
+#include <stdio.h>
+size_t fread(void *p, size_t s, size_t n, FILE *f)
+{ (void)p; (void)s; (void)n; (void)f; return 1; }
+EOF
+"$cc" -shared -fPIC -o "$out/onebyte.so" "$out/onebyte.c"
+_rc=0
+LD_PRELOAD="$out/onebyte.so" \
+    "$out/check" "$out/pa1q-test.macho" "$out/phone.bin" \
+    >"$out/onebyte.log" 2>"$out/onebyte.err" || _rc=$?
+[ "$_rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$out/onebyte.log" &&
+    [ ! -s "$out/onebyte.err" ] || {
+    echo "payload: FAIL: a 1-byte fread gave rc $_rc (want 1, reads line)" >&2
+    sed -n '1,3p' "$out/onebyte.log" "$out/onebyte.err" >&2
+    exit 1
+}
+echo "payload: pass: a short fread refuses as not-read"
+
+# Round-5: read_all closes its file on success: under a
+# 4-descriptor limit the second read still opens.
+_rc=0
+( ulimit -n 4; "$out/check" "$out/pa1q-test.macho" "$out/phone.bin" ) \
+    >"$out/fd4check.log" 2>"$out/fd4check.err" || _rc=$?
+[ "$_rc" = 0 ] && grep -qxF "payload: pass (228 bytes, args at +16384)" "$out/fd4check.log" &&
+    [ ! -s "$out/fd4check.err" ] || {
+    echo "payload: FAIL: a 4-descriptor check gave rc $_rc (want 0, pass line)" >&2
+    sed -n '1,3p' "$out/fd4check.log" "$out/fd4check.err" >&2
+    exit 1
+}
+echo "payload: pass: check closes each input before opening the next"
 
 # mkpayload must refuse a short write by name, not report success with a
 # truncated Mach-O (same /dev/full regression as adtgen and qemu-load).
