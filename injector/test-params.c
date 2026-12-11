@@ -265,6 +265,16 @@ int main(void)
               guard[7] == '\0' && guard[8] == 'A' && guard[31] == 'A',
               "a quoted token overflowing its buffer is not refused cleanly", NULL);
     }
+    /* An exact-fit unquoted token copies length+1 bytes (token plus
+     * NUL) and not one byte more: a length+2 copy zeroes guard[3]. */
+    {
+        char exact[4];
+
+        memset(exact, 'A', sizeof exact);
+        check(handoff_cmdline_token(exact, 3, "-v") == 0 &&
+              strcmp(exact, "-v") == 0 && exact[3] == 'A',
+              "an exact-fit unquoted token writes past its size", NULL);
+    }
 
     // The advertised command-line limit has to fit the whole token string.
     {
@@ -482,6 +492,26 @@ int main(void)
     check(n > 0 && strstr(params, " fb_width=18446744073709551615 ") != NULL,
           "fb_width=ULONG_MAX is not emitted as unsigned decimal", params);
     p.fb_width = 1080;
+
+    /* The other unsigned decimal fields print the same way: a %ld
+     * spelling renders ULONG_MAX as -1 (fb_row reaches here from
+     * go.c's number_dec at full width; image_len/fb_depth are
+     * loader-bounded but share the format). */
+    p.fb_row = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_row=18446744073709551615 ") != NULL,
+          "fb_row=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.fb_row = 4320;
+    p.image_len = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " image_len=18446744073709551615 ") != NULL,
+          "image_len=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.image_len = 4096;
+    p.fb_depth = ~0UL;
+    n = handoff_params_format(params, sizeof params, &p);
+    check(n > 0 && strstr(params, " fb_depth=18446744073709551615 ") != NULL,
+          "fb_depth=ULONG_MAX is not emitted as unsigned decimal", params);
+    p.fb_depth = 0;
 
     if (failures) {
         return 1;
