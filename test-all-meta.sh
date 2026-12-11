@@ -95,9 +95,20 @@ else
     bad "c1 missing order lines: $lw $la $ls $lk $lp"
 fi
 # CC scoping: host suites get cc, payload gets clang, stub gets cross gcc
-grep_line "$work/c1.log" "window/test.sh CC=cc" || bad "c1 window CC not host cc"
+for s in window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh \
+    board/test-check.sh injector/test-params.sh injector/test-fetch.sh \
+    injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh \
+    scanout/test.sh safety/check.sh kernel/test.sh; do
+    grep_line "$work/c1.log" "$s CC=cc " || bad "c1 $s CC not host cc"
+done
 grep_line "$work/c1.log" "payload/test.sh CC=clang HOSTCC=cc" || bad "c1 payload CC/HOSTCC wrong"
 grep_line "$work/c1.log" "test.sh CC=aarch64-linux-gnu-gcc" || bad "c1 stub CC not cross"
+grep_line "$work/c1.log" "OBJCOPY=aarch64-linux-gnu-objcopy LD=aarch64-linux-gnu-ld" || bad "c1 stub LD/OBJCOPY pinning wrong"
+# Full suite sequence, in order (also pins every suite's presence: a
+# deleted invocation changes the sequence and fails here by name).
+seq=$(awk '{print $1}' "$work/c1.log" | paste -sd' ' -)
+want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh test.sh"
+[ "$seq" = "$want" ] || bad "c1 suite sequence wrong: got [$seq]"
 # no PA1Q_KERNEL -> real checks skipped; no PA1Q_DEVICE -> check-kernel skipped;
 # no PA1Q_LIVE_DTB -> check-live-dt skipped; dtc present -> board/check ran
 grep -F "check-real.sh" "$work/c1.log" >/dev/null && bad "c1 check-real ran without PA1Q_KERNEL"
@@ -105,6 +116,10 @@ grep -F "check-kernel.sh" "$work/c1.log" >/dev/null && bad "c1 check-kernel ran 
 grep -F "check-live-dt.sh" "$work/c1.log" >/dev/null && bad "c1 check-live-dt ran without PA1Q_LIVE_DTB"
 grep_line "$work/c1.log" "board/check.sh" || bad "c1 board/check skipped despite dtc"
 grep_line "$work/c1.out" "live-dt: skipped" || bad "c1 live-dt skip line missing"
+grep_line "$work/c1.out" "window: real kernel skipped" || bad "c1 window-real skip line missing"
+grep_line "$work/c1.out" "qemu-load: skipped" || bad "c1 qemu-load skip line missing"
+grep_line "$work/c1.out" "qemu-boot: skipped (needs PA1Q_KERNEL" || bad "c1 qemu-boot skip line missing"
+grep -qxF "all: FAIL" "$work/c1.err" || bad "c1 all: FAIL line not exact"
 note "c1 done"
 
 # --- Case 2: explicit_missing names the tool and fails the run ------------
@@ -115,6 +130,19 @@ grep_line "$work/c2.err" "all: FAIL: HOSTCC=no-such-hostcc-xyz names no tool" ||
 rc=0; QEMU=no-such-qemu-xyz run_meta c2b || rc=$?
 [ "$rc" = 1 ] || bad "c2b QEMU=nope rc=$rc want 1"
 grep_line "$work/c2b.err" "all: FAIL: QEMU=no-such-qemu-xyz names no tool" || bad "c2b explicit_missing wrong"
+# Every other named tool refuses by name too, not only HOSTCC/QEMU.
+for var in CROSS_CC CROSS_LD PAYLOAD_CC DTC LD OBJCOPY; do
+    case "$var" in
+        CROSS_CC) rc=0; CROSS_CC=no-such-cc-xyz run_meta c2x || rc=$? ;;
+        CROSS_LD) rc=0; CROSS_LD=no-such-ld-xyz run_meta c2x || rc=$? ;;
+        PAYLOAD_CC) rc=0; PAYLOAD_CC=no-such-pcc-xyz run_meta c2x || rc=$? ;;
+        DTC) rc=0; DTC=no-such-dtc-xyz run_meta c2x || rc=$? ;;
+        LD) rc=0; LD=no-such-ld2-xyz run_meta c2x || rc=$? ;;
+        OBJCOPY) rc=0; OBJCOPY=no-such-oc-xyz run_meta c2x || rc=$? ;;
+    esac
+    [ "$rc" = 1 ] || bad "c2 $var=nope rc=$rc want 1"
+    grep_line "$work/c2x.err" "all: FAIL: $var=no-such" || { bad "c2 $var explicit_missing silent/wrong"; cat "$work/c2x.err" >&2; }
+done
 note "c2 done"
 
 # --- Case 3: kernel_explicit -- PA1Q_KERNEL named, qemu absent ------------
@@ -134,8 +162,8 @@ PA1Q_KERNEL=$work/fake.macho PA1Q_CPUS=8 PA1Q_MEM=999 PA1Q_DRAM=0xdead PA1Q_PANI
 [ "$rc" = 0 ] || { bad "c4 rc=$rc"; cat "$work/c4.err" >&2; }
 for s in harness/qemu/test.sh harness/qemu/boot.sh; do
     grep_line "$work/c4.log" "$s CC=cc HOSTCC= CROSS_CC=aarch64-linux-gnu-gcc CROSS_LD=aarch64-linux-gnu-ld" || bad "c4 $s CC scoping wrong"
-    grep -F -- "$s" "$work/c4.log" | grep -q "CPUS=1" || bad "c4 $s CPUS not pinned to 1"
-    grep -F -- "$s" "$work/c4.log" | grep -q "MEM=1024" || bad "c4 $s MEM not pinned to 1024"
+    grep -F -- "$s" "$work/c4.log" | grep -q "CPUS=1 " || bad "c4 $s CPUS not pinned to 1"
+    grep -F -- "$s" "$work/c4.log" | grep -q "MEM=1024 " || bad "c4 $s MEM not pinned to 1024"
     grep -F -- "$s" "$work/c4.log" | grep -q "DRAM=0x20000000" || bad "c4 $s DRAM not pinned"
     grep -F -- "$s" "$work/c4.log" | grep -q "PANICLOG=unset" || bad "c4 $s PANIC_LOG leaked"
     grep -F -- "$s" "$work/c4.log" | grep -q "ADT=unset" || bad "c4 $s PA1Q_ADT leaked into qemu suite"
@@ -143,6 +171,14 @@ done
 grep_line "$work/c4.log" "window/check-real.sh CC=cc" || bad "c4 check-real CC wrong"
 grep -F -- "window/check-real.sh" "$work/c4.log" | grep -q "argc=2" || bad "c4 check-real argv wrong"
 grep_line "$work/c4.log" "a1=$work/fake.macho" || bad "c4 check-real a1 wrong"
+grep_line "$work/c4.log" "a2=ambient.adt" || bad "c4 check-real a2 ignores PA1Q_ADT"
+for s in window/check-bootstrap.sh window/check-args.sh; do
+    grep -F -- "$s" "$work/c4.log" | grep -q "argc=2" || bad "c4 $s argv wrong"
+    grep_line "$work/c4.log" "$s CC=cc" || bad "c4 $s CC wrong"
+done
+grep -F "window/check-bootstrap.sh" "$work/c4.log" | grep -qF "a1=$work/fake.macho a2=ambient.adt" || bad "c4 check-bootstrap a1/a2 swapped or wrong"
+grep -F "window/check-args.sh" "$work/c4.log" | grep -qF "a1=$work/fake.macho a2=ambient.adt" || bad "c4 check-args a1/a2 swapped or wrong"
+grep -F "board/check-kernel.sh" "$work/c4.log" >/dev/null && bad "c4 check-kernel ran on PA1Q_KERNEL instead of PA1Q_DEVICE"
 note "c4 done"
 
 # --- Case 5: linux gate passes, phone image -- PATCH pinned to 1 ------------
@@ -160,6 +196,13 @@ grep -F -- "harness/linux/run.sh" "$work/c5.log" | grep -q "BAR=5 GO=0" || bad "
 grep -F -- "harness/linux/run.sh" "$work/c5.log" | grep -q "BAR=0 GO=1" || bad "c5 GO run missing"
 grep -F -- "harness/linux/run.sh" "$work/c5.log" | grep -q "MOD=$work/mod.ko" || bad "c5 module not pinned"
 grep -F -- "harness/linux/run.sh" "$work/c5.log" | grep -q "ADT=$stub_root/adt/out/pa1q.adt" || bad "c5 ADT not resolved adt_path"
+# Every run's full tuple, in order: a wrong BAR/GO/SMP/MEM/PATCH value
+# on any one run fails here, not just on the plain run.
+tuples=$(grep "^harness/linux/run.sh" "$work/c5.log" | sed 's/.*\(BAR=[^ ]* GO=[^ ]* SMP=[^ ]* MEM=[^ ]* PATCH=[^ ]*\).*/\1/' | paste -sd';' -)
+want="BAR=0 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=1 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=2 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=3 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=4 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=5 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=6 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=0 GO=1 SMP=8 MEM=2048 PATCH=1"
+[ "$tuples" = "$want" ] || bad "c5 linux tuples wrong/order: [$tuples]"
+ncc=$(grep "^harness/linux/run.sh" "$work/c5.log" | grep -c "CC=cc HOSTCC= CROSS_CC=aarch64-linux-gnu-gcc")
+[ "$ncc" = 8 ] || bad "c5 linux CC scoping on $ncc/8 runs"
 note "c5 done"
 
 # --- Case 6: linux gate passes, built image -- PATCH pinned to 0, 1 run ----
@@ -222,8 +265,174 @@ build_root; make_bin "qemu-system-aarch64"
 rc=0; run_meta c10 || rc=$?
 [ "$rc" = 0 ] || { bad "c10 rc=$rc"; cat "$work/c10.err" >&2; }
 grep_line "$work/c10.out" "linux-boot: skipped" || bad "c10 linux skip line missing"
-grep_line "$work/c10.out" "all: pass" || bad "c10 no all: pass"
+grep_line "$work/c10.out" "and build-module.sh, or set PA1Q_LINUX_IMAGE; needs" || bad "c10 linux skip continuation missing"
+grep_line "$work/c10.out" "python3, cpio, gzip, xxd and timeout)" || bad "c10 linux skip tool list missing"
+grep -qxF "all: pass" "$work/c10.out" || bad "c10 all: pass line not exact"
 note "c10 done"
+
+# --- Case 11: positive PA1Q_DEVICE / PA1Q_LIVE_DTB branches -----------------
+build_root; make_bin ""
+rc=0; PA1Q_DEVICE=$work/devrepo PA1Q_LIVE_DTB=$work/phone.dtb run_meta c11 || rc=$?
+[ "$rc" = 0 ] || { bad "c11 rc=$rc"; cat "$work/c11.err" >&2; }
+grep_line "$work/c11.log" "board/check-kernel.sh CC=cc " || bad "c11 check-kernel absent/wrong CC with PA1Q_DEVICE"
+grep -F "injector/check-live-dt.sh" "$work/c11.log" | grep -qF "a1=$work/phone.dtb" || bad "c11 check-live-dt argv wrong"
+grep -q "^window/check-real.sh " "$work/c11.log" && bad "c11 check-real ran without PA1Q_KERNEL"
+note "c11 done"
+
+# --- Case 12: default macho resolution + OUT-following adt_path ------------
+build_root; make_bin ""
+mkdir -p "$stub_root/out/kernel" "$stub_root/harness/linux/out" "$stub_root/injector"
+printf 'x\n' > "$stub_root/out/kernel/pa1q-kernel.macho"
+printf 'img\n' > "$stub_root/harness/linux/out/Image"
+printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
+printf 'x\n' > "$stub_root/injector/stub.bin"
+rc=0; OUT=$work/outx run_meta c12 || rc=$?
+[ "$rc" = 0 ] || { bad "c12 rc=$rc"; cat "$work/c12.err" >&2; }
+grep -F "window/check-real.sh" "$work/c12.log" | grep -qF "a1=$stub_root/out/kernel/pa1q-kernel.macho a2=$work/outx/pa1q.adt" || bad "c12 default macho / OUT adt_path wrong"
+grep -F -- "harness/linux/run.sh" "$work/c12.log" | grep -q "MOD=$stub_root/harness/linux/out/pa1q_handoff.ko" || bad "c12 built module not picked"
+note "c12 done"
+
+# --- Aggregation: every suite's failure alone fails the run ------------------
+build_root; make_bin ""
+mkdir -p "$stub_root/harness/linux/out"
+printf 'x\n' > "$stub_root/injector/stub.bin"
+printf 'img\n' > "$stub_root/harness/linux/out/Image"
+printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
+ai=0
+for s in window/test.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh \
+    adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh board/check-kernel.sh \
+    injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh \
+    injector/test-live-dt.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh \
+    kernel/test.sh payload/test.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh \
+    harness/linux/run.sh; do
+    ai=$((ai + 1))
+    rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_DEVICE=$work/dev PA1Q_LIVE_DTB=$work/phone.dtb \
+        STUB_FAIL=$s run_meta agg$ai || rc=$?
+    [ "$rc" = 1 ] || bad "agg STUB_FAIL=$s rc=$rc want 1 (failure not aggregated)"
+done
+note "agg done"
+
+# --- Gate conjuncts: dropping one tool skips its suite by name --------------
+build_root
+mkdir -p "$stub_root/injector"; printf 'x\n' > "$stub_root/injector/stub.bin"
+for t in clang ld.lld llvm-objcopy cc; do
+    make_bin "$t"
+    rc=0; run_meta gd || rc=$?
+    [ "$rc" = 0 ] || bad "payload-drop $t rc=$rc want the rc0 skip"
+    grep -q "^payload/test.sh " "$work/gd.log" && bad "payload-drop $t: payload ran without $t"
+    grep_line "$work/gd.out" "payload: skipped (needs" || bad "payload-drop $t: skip line missing"
+done
+for t in qemu-system-aarch64 aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-objcopy timeout; do
+    make_bin "$t"
+    rc=0; run_meta gd || rc=$?
+    [ "$rc" = 0 ] || bad "stub-drop $t rc=$rc want the rc0 skip"
+    grep -q "^test.sh " "$work/gd.log" && bad "stub-drop $t: stub test ran without $t"
+    grep_line "$work/gd.out" "stub: skipped (needs" || bad "stub-drop $t: skip line missing"
+done
+make_bin "dtc"
+rc=0; run_meta gd || rc=$?
+[ "$rc" = 0 ] || bad "board-drop dtc rc=$rc want the rc0 skip"
+grep -q "^board/check.sh " "$work/gd.log" && bad "board-drop dtc: board/check ran without dtc"
+grep_line "$work/gd.out" "board: skipped (no dtc)" || bad "board-drop dtc: skip line missing"
+note "gate drops done"
+
+# --- QEMU gate: PA1Q_KERNEL named, each tool dropped in turn ----------------
+for t in qemu-system-aarch64 cc aarch64-linux-gnu-gcc aarch64-linux-gnu-ld python3; do
+    make_bin "$t"
+    rc=0; PA1Q_KERNEL=$work/fake.macho run_meta qd || rc=$?
+    [ "$rc" = 1 ] || bad "qemu-drop $t rc=$rc want 1"
+    grep -q "^harness/qemu/test.sh " "$work/qd.log" && bad "qemu-drop $t: qemu suite ran without $t"
+    grep_line "$work/qd.err" "qemu-load: FAIL: PA1Q_KERNEL=$work/fake.macho named but" || bad "qemu-drop $t: refusal not by name"
+done
+note "qemu drops done"
+
+# --- Linux gate: explicit config, each remaining tool dropped ---------------
+printf 'img\n' > "$work/phone.img"; printf 'ko\n' > "$work/mod.ko"
+for t in aarch64-linux-gnu-gcc cc python3 gzip xxd timeout; do
+    make_bin "$t"
+    rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko run_meta ld || rc=$?
+    [ "$rc" = 1 ] || bad "linux-drop $t rc=$rc want 1"
+    grep -q "^harness/linux/run.sh " "$work/ld.log" && bad "linux-drop $t: linux ran without $t"
+    line=$(grep "linux-boot: FAIL: PA1Q_LINUX_IMAGE/PA1Q_MODULE configured but missing:" "$work/ld.err" || true)
+    case "$line" in
+        *"$t"*) ;;
+        *) bad "linux-drop $t: missing list does not name it: $line" ;;
+    esac
+done
+note "linux drops done"
+
+# --- stub.bin gate: absent, and a directory in its place --------------------
+build_root; make_bin ""
+rc=0; PA1Q_KERNEL=$work/fake.macho run_meta sb || rc=$?
+[ "$rc" = 0 ] || { bad "stubbin-absent rc=$rc"; cat "$work/sb.err" >&2; }
+grep -q "^harness/qemu/boot.sh " "$work/sb.log" && bad "stubbin-absent: boot ran without stub.bin"
+grep_line "$work/sb.out" "qemu-boot: skipped (needs injector/stub.bin" || bad "stubbin-absent: skip line missing"
+mkdir -p "$stub_root/injector/stub.bin"
+rc=0; PA1Q_KERNEL=$work/fake.macho run_meta sb || rc=$?
+[ "$rc" = 0 ] || { bad "stubbin-dir rc=$rc"; cat "$work/sb.err" >&2; }
+grep -q "^harness/qemu/boot.sh " "$work/sb.log" && bad "stubbin-dir: boot ran with a directory stub.bin"
+note "stubbin done"
+
+# --- Phone-image extras key on PA1Q_LINUX_IMAGE, module falls back ----------
+build_root; make_bin ""
+printf 'x\n' > "$stub_root/injector/stub.bin"
+printf 'ko\n' > "$stub_root/injector/pa1q_handoff.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img run_meta io || rc=$?
+[ "$rc" = 0 ] || { bad "image-only rc=$rc"; cat "$work/io.err" >&2; }
+n=$(grep -c "^harness/linux/run.sh" "$work/io.log")
+[ "$n" = 8 ] || bad "image-only linux runs=$n want 8 (extras key on the image, not the module)"
+grep -F -- "harness/linux/run.sh" "$work/io.log" | grep -q "MOD=$stub_root/injector/pa1q_handoff.ko" || bad "image-only module default is not the shipped injector ko"
+mkdir -p "$stub_root/harness/linux/out"; printf 'img\n' > "$stub_root/harness/linux/out/Image"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_MODULE=$work/mod.ko run_meta mo || rc=$?
+[ "$rc" = 0 ] || { bad "module-only rc=$rc"; cat "$work/mo.err" >&2; }
+n=$(grep -c "^harness/linux/run.sh" "$work/mo.log")
+[ "$n" = 1 ] || bad "module-only linux runs=$n want 1 (no phone-image extras)"
+grep -F -- "harness/linux/run.sh" "$work/mo.log" | grep -q "PATCH=0" || bad "module-only PATCH not derived 0"
+note "image/module resolution done"
+
+# --- Linux explicit branches: pairing refusals and the fallthrough ----------
+build_root; make_bin ""
+printf 'img\n' > "$work/phone.img"; printf 'ko\n' > "$work/mod.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img run_meta br || rc=$?
+[ "$rc" = 1 ] || bad "branch image+missing-default-module rc=$rc want 1"
+grep_line "$work/br.err" "pairs with $stub_root/injector/pa1q_handoff.ko, which is not a file" || { bad "branch pairing refusal wrong"; cat "$work/br.err" >&2; }
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_MODULE=$work/mod.ko run_meta br || rc=$?
+[ "$rc" = 1 ] || bad "branch module+missing-image rc=$rc want 1"
+grep_line "$work/br.err" "PA1Q_MODULE=$work/mod.ko pairs with $stub_root/harness/linux/out/Image, which is not a file" || { bad "branch module/image pairing refusal wrong"; cat "$work/br.err" >&2; }
+mkdir -p "$stub_root/harness/linux/out"; printf 'img\n' > "$stub_root/harness/linux/out/Image"
+make_bin "qemu-system-aarch64"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_MODULE=$work/mod.ko run_meta br || rc=$?
+[ "$rc" = 1 ] || bad "branch module-only-tools-missing rc=$rc want 1 (silent skip?)"
+grep_line "$work/br.err" "configured but missing:" || { bad "branch module-only fell through wrong"; cat "$work/br.err" >&2; }
+make_bin ""
+rc=0; PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko run_meta br || rc=$?
+[ "$rc" = 1 ] || bad "branch no-kernel-explicit rc=$rc want 1"
+line=$(grep "configured but missing:" "$work/br.err" || true)
+case "$line" in *"PA1Q_KERNEL"*) ;; *) bad "branch no-kernel missing list lacks PA1Q_KERNEL: $line" ;; esac
+grep -q "^harness/linux/run.sh " "$work/br.log" && bad "branch no-kernel: linux ran without a kernel"
+mkdir -p "$work/imgdir"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/imgdir PA1Q_MODULE=$work/mod.ko run_meta br || rc=$?
+[ "$rc" = 1 ] || bad "branch directory-image rc=$rc want 1"
+grep_line "$work/br.err" "PA1Q_LINUX_IMAGE=$work/imgdir is not a file" || { bad "branch directory-image refusal wrong"; cat "$work/br.err" >&2; }
+note "branches done"
+
+# --- Partial-setup components: Image only, ko only, macho only --------------
+build_root; make_bin "qemu-system-aarch64"
+mkdir -p "$stub_root/harness/linux/out"; printf 'img\n' > "$stub_root/harness/linux/out/Image"
+rc=0; run_meta pv || rc=$?
+[ "$rc" = 1 ] || bad "partial Image-only rc=$rc want 1"
+grep_line "$work/pv.err" "partial default setup: harness/linux/out/Image present" || { bad "partial Image-only refusal wrong"; cat "$work/pv.err" >&2; }
+build_root; make_bin "qemu-system-aarch64"
+mkdir -p "$stub_root/harness/linux/out"; printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
+rc=0; run_meta pv || rc=$?
+[ "$rc" = 1 ] || bad "partial ko-only rc=$rc want 1"
+grep_line "$work/pv.err" "partial default setup: harness/linux/out/pa1q_handoff.ko present" || { bad "partial ko-only refusal wrong"; cat "$work/pv.err" >&2; }
+build_root; make_bin "qemu-system-aarch64"
+mkdir -p "$stub_root/out/kernel"; printf 'x\n' > "$stub_root/out/kernel/pa1q-kernel.macho"
+rc=0; run_meta pv || rc=$?
+[ "$rc" = 1 ] || bad "partial macho-only rc=$rc want 1"
+grep_line "$work/pv.err" "PA1Q_KERNEL=$stub_root/out/kernel/pa1q-kernel.macho present" || { bad "partial macho-only refusal wrong"; cat "$work/pv.err" >&2; }
+note "partial variants done"
 
 if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi
 if [ "$fail" = 0 ]; then echo "test-all-meta: pass"; else echo "test-all-meta: FAIL" >&2; exit 1; fi
