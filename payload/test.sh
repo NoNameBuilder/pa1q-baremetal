@@ -1324,3 +1324,23 @@ grep -qxF -- '        *bytes = NULL;' "$here/macho.c" &&
 grep -qxF -- '    put32(command + 64, 0);                 // nsects' "$here/macho.c" ||
     { echo "payload: FAIL: a round-15 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-15 source pins present"
+
+# Round-16: check opens its inputs read-only ("rb"), so mode-0444
+# inputs pass; "rb+" would refuse them needlessly.
+cp "$out/pa1q-test.macho" "$fakebin/rocheck.macho"
+cp "$out/phone.bin" "$fakebin/rocheck.bin"
+chmod 0444 "$fakebin/rocheck.macho" "$fakebin/rocheck.bin"
+check_pass "read-only check inputs" "$fakebin/rocheck.macho" "$fakebin/rocheck.bin" \
+    "payload: pass (228 bytes, args at +16384)"
+chmod 0644 "$fakebin/rocheck.macho" "$fakebin/rocheck.bin"
+
+# Round-16: source pins for five more currently-equivalent lines
+# (each is preempted by an earlier parser refusal or unreachable
+# after its block; pinned against silent refactor loss).
+grep -qxF -- '            past += (8 - (past & 7)) & 7;' "$here/check.c" &&
+grep -qxF -- '        put32(copy + 20, 72 + 288 + 4);' "$here/check.c" &&
+grep -qxF -- '        put32(copy + 392 + 4, 73);' "$here/check.c" &&
+grep -qxF -- '        put64(copy + 392 + 40, 0x4000);' "$here/check.c" &&
+grep -qxF -- '        copy = NULL;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-16 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-16 pins present"
