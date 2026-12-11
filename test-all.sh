@@ -160,15 +160,17 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
    command -v "$cross_ld" >/dev/null 2>&1 &&
    command -v python3 >/dev/null 2>&1; then
     # Pin the qemu suite's own switches: an ambient PA1Q_CPUS/MEM/DRAM
-    # would silently change the machine under test, and an ambient
-    # PA1Q_PANIC_LOG/PA1Q_ADT would trip (or dodge) its refusal pair.
-    env -u PA1Q_PANIC_LOG -u PA1Q_ADT PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
+    # would silently change the machine under test, an ambient
+    # PA1Q_PANIC_LOG/PA1Q_ADT would trip (or dodge) its refusal pair,
+    # and an ambient PA1Q_QEMU_PROBE_DONE=1 would silently skip its
+    # whole probe section.
+    env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
         CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/test.sh" || fail=1
     if [ -f "$here/injector/stub.bin" ]; then
         # boot.sh's knobs too: an ambient NVRAM_SIZE=0 would switch it to
         # the deliberate-panic channel (no BSD-autoconf lines needed to
         # pass) and VIDEO_PA=0 would silently drop the paint check.
-        env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u VIDEO_PA -u NVRAM_SIZE -u SMP \
+        env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE -u VIDEO_PA -u NVRAM_SIZE -u SMP \
             -u ADT_CPUS -u BOOT_SECONDS -u ADT_FILE -u PANIC_PA \
             -u WINDOW_BASE -u WINDOW_SIZE -u QEMU_MEM -u KEEP -u STUB_BIN \
             -u CMDLINE -u PA1Q_VIDEO \

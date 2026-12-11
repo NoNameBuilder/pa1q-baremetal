@@ -12,7 +12,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$here/tmp/test-all-meta
 rm -rf "$work"
 mkdir -p "$work"
-trap 'if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi' EXIT INT TERM
+trap 'if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi' EXIT
+trap 'if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi; exit 130' INT TERM
 fail=0
 bad() { echo "test-all-meta: FAIL: $*" >&2; fail=1; }
 note() { echo "test-all-meta: $*"; }
@@ -23,10 +24,15 @@ make_stub() {
     mkdir -p "$d"
     cat > "$stub_root/$1" <<EOF
 #!/bin/sh
-printf '%s CC=%s HOSTCC=%s CROSS_CC=%s CROSS_LD=%s OBJCOPY=%s LD=%s argc=%s a1=%s a2=%s BAR=%s GO=%s SMP=%s MEM=%s PATCH=%s CPUS=%s DRAM=%s PANICLOG=%s ADT=%s MOD=%s\n' \\
+printf '%s CC=%s HOSTCC=%s CROSS_CC=%s CROSS_LD=%s OBJCOPY=%s LD=%s argc=%s a1=%s a2=%s BAR=%s GO=%s SMP=%s MEM=%s PATCH=%s CPUS=%s DRAM=%s PANICLOG=%s ADT=%s MOD=%s PDONE=%s VIDEO_PA=%s NVRAM_SIZE=%s SMPB=%s ADT_CPUS=%s BOOT_SECONDS=%s ADT_FILE=%s PANIC_PA=%s WINDOW_BASE=%s WINDOW_SIZE=%s QEMU_MEM=%s KEEP=%s STUB_BIN=%s CMDLINE=%s PA1Q_VIDEO=%s\n' \\
     "$1" "\${CC:-}" "\${HOSTCC:-}" "\${CROSS_CC:-}" "\${CROSS_LD:-}" "\${OBJCOPY:-}" "\${LD:-}" "\$#" "\${1:-}" "\${2:-}" \\
     "\${PA1Q_BAR-unset}" "\${PA1Q_GO-unset}" "\${PA1Q_SMP-unset}" "\${PA1Q_MEM-unset}" "\${PA1Q_LINUX_PATCH-unset}" \\
-    "\${PA1Q_CPUS-unset}" "\${PA1Q_DRAM-unset}" "\${PA1Q_PANIC_LOG-unset}" "\${PA1Q_ADT-unset}" "\${PA1Q_MODULE-unset}" >> "\$STUB_LOG"
+    "\${PA1Q_CPUS-unset}" "\${PA1Q_DRAM-unset}" "\${PA1Q_PANIC_LOG-unset}" "\${PA1Q_ADT-unset}" "\${PA1Q_MODULE-unset}" \\
+    "\${PA1Q_QEMU_PROBE_DONE-unset}" "\${VIDEO_PA-unset}" "\${NVRAM_SIZE-unset}" "\${SMP-unset}" \\
+    "\${ADT_CPUS-unset}" "\${BOOT_SECONDS-unset}" "\${ADT_FILE-unset}" "\${PANIC_PA-unset}" \\
+    "\${WINDOW_BASE-unset}" "\${WINDOW_SIZE-unset}" "\${QEMU_MEM-unset}" "\${KEEP-unset}" \\
+    "\${STUB_BIN-unset}" "\${CMDLINE-unset}" "\${PA1Q_VIDEO-unset}" >> "\$STUB_LOG"
+if [ "\${STUB_KILL:-}" = "$1" ]; then kill -TERM \$\$; fi
 if [ "\${STUB_FAIL:-}" = "$1" ]; then exit 3; fi
 exit 0
 EOF
@@ -433,6 +439,94 @@ rc=0; run_meta pv || rc=$?
 [ "$rc" = 1 ] || bad "partial macho-only rc=$rc want 1"
 grep_line "$work/pv.err" "PA1Q_KERNEL=$stub_root/out/kernel/pa1q-kernel.macho present" || { bad "partial macho-only refusal wrong"; cat "$work/pv.err" >&2; }
 note "partial variants done"
+
+# --- Full sequence: every gate on, exact invocation order -------------------
+build_root; make_bin ""
+mkdir -p "$stub_root/injector" "$stub_root/harness/linux/out"
+printf 'x\n' > "$stub_root/injector/stub.bin"
+printf 'img\n' > "$stub_root/harness/linux/out/Image"
+printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_DEVICE=$work/dev PA1Q_LIVE_DTB=$work/phone.dtb run_meta full || rc=$?
+[ "$rc" = 0 ] || { bad "full rc=$rc"; cat "$work/full.err" >&2; }
+seq=$(awk '{print $1}' "$work/full.log" | paste -sd' ' -)
+want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh board/check-kernel.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh harness/linux/run.sh"
+[ "$seq" = "$want" ] || bad "full sequence wrong: got [$seq]"
+note "full sequence done"
+
+# --- Signal death aggregates like any failure, later suites still run -------
+build_root; make_bin ""
+rc=0; STUB_KILL=window/test.sh run_meta sig || rc=$?
+unset STUB_KILL
+[ "$rc" = 1 ] || bad "signal-death rc=$rc want 1"
+grep_line "$work/sig.log" "kernel/test.sh" || bad "signal-death stopped the run at the killed suite"
+grep -qxF "all: FAIL" "$work/sig.err" || bad "signal-death all: FAIL line not exact"
+note "signal death done"
+
+# --- Tools NOT in a gate do not gate it --------------------------------------
+# timeout is in the stub gate but not the qemu gate.
+build_root; make_bin "timeout"
+mkdir -p "$stub_root/injector"; printf 'x\n' > "$stub_root/injector/stub.bin"
+rc=0; PA1Q_KERNEL=$work/fake.macho run_meta ng || rc=$?
+[ "$rc" = 0 ] || { bad "timeout-drop rc=$rc want the rc0 qemu run"; cat "$work/ng.err" >&2; }
+grep_line "$work/ng.log" "harness/qemu/test.sh" || bad "timeout-drop: qemu suite skipped without timeout in its gate"
+grep -q "^test.sh " "$work/ng.log" && bad "timeout-drop: stub suite ran without timeout"
+# The linux gate has no cross-linker conjunct.
+build_root; make_bin "aarch64-linux-gnu-ld"
+printf 'img\n' > "$work/phone.img"; printf 'ko\n' > "$work/mod.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko run_meta ng || rc=$?
+# The qemu gate does name cross-ld, so this run fails there by name --
+# but the linux gate, later in the file, must still run without it.
+[ "$rc" = 1 ] || { bad "crossld-drop rc=$rc want 1 (qemu gate names cross-ld)"; cat "$work/ng.err" >&2; }
+grep_line "$work/ng.err" "qemu-load: FAIL: PA1Q_KERNEL=$work/fake.macho named but" || bad "crossld-drop: qemu refusal not by name"
+grep -q "^harness/linux/run.sh " "$work/ng.log" || bad "crossld-drop: linux suite was gated by cross-ld"
+# The stub gate has no host-cc conjunct (payload, which does, skips).
+build_root; make_bin "cc"
+rc=0; run_meta ng || rc=$?
+[ "$rc" = 0 ] || { bad "hostcc-drop rc=$rc want the rc0 stub run"; cat "$work/ng.err" >&2; }
+grep_line "$work/ng.log" "test.sh CC=aarch64-linux-gnu-gcc" || bad "hostcc-drop: stub suite skipped without host cc"
+grep -q "^payload/test.sh " "$work/ng.log" && bad "hostcc-drop: payload ran without host cc"
+note "not-in-gate drops done"
+
+# --- Positive tool overrides flow through, not just refusals -----------------
+build_root; make_bin ""
+for t in cc-alt clang-alt gcc-alt ld-alt objcopy-alt dtc-alt qemu-alt; do ln -sf /bin/true "$bin/$t"; done
+mkdir -p "$stub_root/injector"; printf 'x\n' > "$stub_root/injector/stub.bin"
+rc=0; HOSTCC=cc-alt PAYLOAD_CC=clang-alt CROSS_CC=gcc-alt CROSS_LD=ld-alt OBJCOPY=objcopy-alt DTC=dtc-alt QEMU=qemu-alt PA1Q_KERNEL=$work/fake.macho run_meta alt || rc=$?
+[ "$rc" = 0 ] || { bad "alt-tools rc=$rc"; cat "$work/alt.err" >&2; }
+grep_line "$work/alt.log" "window/test.sh CC=cc-alt " || bad "alt HOSTCC did not reach host suites"
+grep_line "$work/alt.log" "payload/test.sh CC=clang-alt HOSTCC=cc-alt" || bad "alt PAYLOAD_CC/HOSTCC did not reach payload"
+grep_line "$work/alt.log" "test.sh CC=gcc-alt" || bad "alt CROSS_CC did not reach the stub suite"
+grep_line "$work/alt.log" "board/check.sh" || bad "alt DTC did not open the board gate"
+grep_line "$work/alt.log" "harness/qemu/test.sh" || bad "alt QEMU did not open the qemu gate"
+note "alt tools done"
+
+# --- Ambient env must not leak into the qemu/boot/linux invocations ---------
+build_root; make_bin ""
+mkdir -p "$stub_root/injector" "$stub_root/harness/linux/out"
+printf 'x\n' > "$stub_root/injector/stub.bin"
+printf 'img\n' > "$stub_root/harness/linux/out/Image"
+printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_QEMU_PROBE_DONE=1 PA1Q_PANIC_LOG=0xdead PA1Q_ADT=/ambient \
+    VIDEO_PA=0 NVRAM_SIZE=0 SMP=1 ADT_CPUS=9 BOOT_SECONDS=1 ADT_FILE=x PANIC_PA=1 \
+    WINDOW_BASE=1 WINDOW_SIZE=1 QEMU_MEM=1 KEEP=1 STUB_BIN=/ambient CMDLINE=x PA1Q_VIDEO=1 \
+    PA1Q_CPUS=8 PA1Q_MEM=9 PA1Q_DRAM=1 PA1Q_BAR=6 PA1Q_GO=1 run_meta leak || rc=$?
+[ "$rc" = 0 ] || { bad "leak rc=$rc"; cat "$work/leak.err" >&2; }
+qline=$(grep -F "harness/qemu/test.sh" "$work/leak.log" || true)
+case "$qline" in
+    *"CPUS=1"*"DRAM=0x20000000"*"PANICLOG=unset"*"PDONE=unset"*) ;;
+    *) bad "leak: qemu suite env not pinned: $qline" ;;
+esac
+bline=$(grep -F "harness/qemu/boot.sh" "$work/leak.log" || true)
+case "$bline" in
+    *"PDONE=unset VIDEO_PA=unset NVRAM_SIZE=unset SMPB=unset ADT_CPUS=unset BOOT_SECONDS=unset ADT_FILE=unset PANIC_PA=unset WINDOW_BASE=unset WINDOW_SIZE=unset QEMU_MEM=unset KEEP=unset STUB_BIN=unset CMDLINE=unset PA1Q_VIDEO=unset"*) ;;
+    *) bad "leak: boot suite env not pinned: $bline" ;;
+esac
+lline=$(grep -F "harness/linux/run.sh" "$work/leak.log" || true)
+case "$lline" in
+    *"BAR=0 GO=0 SMP=8 MEM=2048 PATCH=0"*) ;;
+    *) bad "leak: linux env not pinned: $lline" ;;
+esac
+note "env leak done"
 
 if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi
 if [ "$fail" = 0 ]; then echo "test-all-meta: pass"; else echo "test-all-meta: FAIL" >&2; exit 1; fi
