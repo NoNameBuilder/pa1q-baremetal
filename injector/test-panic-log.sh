@@ -499,6 +499,109 @@ EOF
 done
 echo "panic-log: pass: every header field sits in the read-failure guard"
 rm -f "$work/fakebin/od"
+# Round-3 pins: garbage ENDING in a digit must still refuse (a guard
+# pattern missing its trailing * lets '12a3' through to an integer
+# compare), a space-padded genuine wc size must still read (the
+# size value is space-stripped), and a zero-padded zero length is
+# still the no-panic-text refusal (numeric, not string, compare).
+cat >"$work/fakebin/wc" <<'EOF'
+#!/bin/sh
+printf '12a3\n'
+EOF
+chmod +x "$work/fakebin/wc"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/wc.out" 2>"$work/wc.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/wc.out" ] ||
+   ! grep -qxF "panic-log: cannot read $work/plain.bin" "$work/wc.err"; then
+    echo "panic-log: FAIL: a trailing-digit garbage wc gave rc=$_rc (want 2 cannot-read)" >&2
+    sed -n '1,5p' "$work/wc.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: trailing-digit garbage from wc is refused by name rc=2"
+plain_size=$("$real_wc" -c <"$work/plain.bin" | tr -d ' ')
+cat >"$work/fakebin/wc" <<EOF
+#!/bin/sh
+printf '  $plain_size\n'
+EOF
+chmod +x "$work/fakebin/wc"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/wc.out" 2>"$work/wc.err" || _rc=$?
+if [ "$_rc" != 0 ] || ! cmp -s "$work/plain.expected" "$work/wc.out"; then
+    echo "panic-log: FAIL: a padded genuine wc size gave rc=$_rc (want the plain dump)" >&2
+    sed -n '1,5p' "$work/wc.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a space-padded genuine wc size still reads"
+rm -f "$work/fakebin/wc"
+cat >"$work/fakebin/od" <<'EOF'
+#!/bin/sh
+printf '12x3\n'
+EOF
+chmod +x "$work/fakebin/od"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: cannot read header fields of $work/plain.bin" "$work/od.err"; then
+    echo "panic-log: FAIL: a trailing-digit garbage magic od gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: trailing-digit garbage at the magic read is refused rc=2"
+cat >"$work/fakebin/od" <<EOF
+#!/bin/sh
+cfile=$work/od.count
+n=0
+[ -f "\$cfile" ] && n=\$(cat "\$cfile")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$cfile"
+if [ "\$n" -eq 7 ]; then printf '12x3\n'; exit 0; fi
+exec "$real_od" "\$@"
+EOF
+chmod +x "$work/fakebin/od"
+rm -f "$work/od.count"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: cannot read header fields of $work/plain.bin" "$work/od.err"; then
+    echo "panic-log: FAIL: a trailing-digit garbage field od gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: trailing-digit garbage in a header field is refused rc=2"
+cat >"$work/fakebin/od" <<EOF
+#!/bin/sh
+cfile=$work/od.count
+n=0
+[ -f "\$cfile" ] && n=\$(cat "\$cfile")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$cfile"
+if [ "\$n" -eq 5 ]; then printf '00\n'; exit 0; fi
+exec "$real_od" "\$@"
+EOF
+chmod +x "$work/fakebin/od"
+rm -f "$work/od.count"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+if [ "$_rc" != 1 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: the header has no panic text" "$work/od.err"; then
+    echo "panic-log: FAIL: a 00 log length gave rc=$_rc (want 1 no-panic-text)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a zero-padded zero log length takes the no-text refusal"
+rm -f "$work/fakebin/od"
+# A dump named like an od option refuses at the magic read by name:
+# the file argument reaches od bare, so consumers pass a real path.
+cp "$work/plain.bin" "$work/-panic.bin"
+_rc=0
+(cd "$work" && "$here"/panic-log.sh -panic.bin >"$work/dash.out" 2>"$work/dash.err") || _rc=$?
+if [ "$_rc" != 2 ] || [ -s "$work/dash.out" ] ||
+   ! grep -qF "panic-log: cannot read header fields of -panic.bin" "$work/dash.err"; then
+    echo "panic-log: FAIL: a dash-named dump gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/dash.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: a dash-named dump refuses at the magic read rc=2"
 # A failing dd (the log slice) exits 1 silently under set -e: no partial
 # header lines, no text-gate message on garbage.
 printf '#!/bin/sh\nexit 1\n' >"$work/fakebin/dd"
