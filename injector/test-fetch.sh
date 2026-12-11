@@ -1520,6 +1520,17 @@ _out=$(FAKE_STREAM=hoff5 ADB=$fake "$fetch" 0xa1500000 4 "$work/hoff5.bin" 2>"$w
 no_tmp_leftovers "the 7-digit count read"
 echo "fetch: pass: a zero-padded 7-digit header count still extracts"
 
+# Round-19: source pins for five proven-equivalent lines (integer-domain,
+# preset-count, uninitialized-bad, zero-strip and leading-zero compare
+# equivalents); pinned against silent refactor drift.
+grep -qxF -- '[ "$total" -gt 0 ] || { echo "fetch: BYTES must be positive" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- '        if [ $((total - offset)) -lt "$chunk" ]; then' "$fetch" &&
+grep -qxF -- '        exit bad ? 1 : 0' "$fetch" &&
+grep -qxF -- '    _ha=$(printf '"'"'%s'"'"' "$h_addr" | sed '"'"'s/^0*//'"'"')' "$fetch" &&
+grep -qxF -- '    if [ $((0x$h_addr)) -ne "$exp_addr" ] || [ "$h_count" -ne "$exp_count" ]; then' "$fetch" ||
+    { echo "fetch: FAIL: a round-19 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-19 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
