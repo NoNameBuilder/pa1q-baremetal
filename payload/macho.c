@@ -118,6 +118,7 @@ int main(int argc, char **argv)
     }
     if (!ok) {
         fprintf(stderr, "%s: cannot write\n", argv[2]);
+        free(payload);
         return 1;
     }
     free(payload);

@@ -207,6 +207,14 @@ dd if=/dev/zero of="$out/p4096.bin" bs=4096 count=1 2>/dev/null
 check_pass "4096-byte payload" "$out/p4096.macho" "$out/p4096.bin" \
     "payload: pass (4096 bytes, args at +16384)"
 
+# Round-11: one byte past a page -- align_up must still round up
+# (alignment-2 in check.c would land the args inside the payload span).
+dd if=/dev/zero of="$out/p4097.bin" bs=4097 count=1 2>/dev/null
+"$out/mkpayload" "$out/p4097.bin" "$out/p4097.macho" >/dev/null 2>&1 || {
+    echo "payload: FAIL: mkpayload refused a 4097-byte payload" >&2; exit 1; }
+check_pass "4097-byte payload" "$out/p4097.macho" "$out/p4097.bin" \
+    "payload: pass (4097 bytes, args at +16384)"
+
 dd if=/dev/zero of="$out/p65536.bin" bs=65536 count=1 2>/dev/null
 "$out/mkpayload" "$out/p65536.bin" "$out/p65536.macho" >"$out/cf.log" 2>&1 || {
     echo "payload: FAIL: mkpayload refused a 65536-byte payload" >&2; exit 1; }
@@ -935,6 +943,17 @@ cmp -s "$fakebin/asan.macho" "$fakebin/happy.macho" || {
     echo "payload: FAIL: the ASan mkpayload wrapped differently" >&2; exit 1; }
 echo "payload: pass: mkpayload frees the payload (ASan clean)"
 
+# Round-11: the cannot-write path frees the payload too (was a leak:
+# LeakSanitizer reported the read_all buffer on /dev/full).
+rc=0; "$fakebin/mkpayload-asan" "$out/phone.bin" /dev/full \
+    >"$fakebin/asanfull.out" 2>"$fakebin/asanfull.err" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$fakebin/asanfull.out" ] &&
+    [ "$(sed -n '1p' "$fakebin/asanfull.err")" = "/dev/full: cannot write" ] &&
+    [ "$(wc -l <"$fakebin/asanfull.err" | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: the ASan mkpayload /dev/full run gave rc $rc or wrong output" >&2
+    sed -n '1,3p' "$fakebin/asanfull.err" >&2; exit 1; }
+echo "payload: pass: mkpayload frees the payload on the cannot-write path (ASan clean)"
+
 # --- Round-8/9 macho pins and round-6 check pins ---------------------------
 # macho.c: the header memset covers the whole 16 KiB header buffer.
 grep -qxF '    memset(header, 0, sizeof(header));' "$here/macho.c" || {
@@ -1084,6 +1103,20 @@ rc=0; PA1Q_FREE_LOG="$fakebin/free.log" PA1Q_TRACK_SIZE=$psize LD_PRELOAD="$fake
     echo "payload: FAIL: a zero fread gave rc $rc or a free count != 1" >&2
     sed -n '1,2p' "$fakebin/track2.err" >&2; exit 1; }
 echo "payload: pass: mkpayload closes and frees on its error paths"
+
+# Round-11: check.c's read_all closes the file on its ftell error
+# branch too (an empty Mach-O), counted through the same preload.
+: > "$fakebin/empty.macho"; rm -f "$fakebin/fclose2.log"
+rc=0; PA1Q_FCLOSE_LOG="$fakebin/fclose2.log" LD_PRELOAD="$fakebin/track.so" \
+    "$out/check" "$fakebin/empty.macho" "$out/phone.bin" \
+    >"$fakebin/cf2.log" 2>"$fakebin/cf2.err" || rc=$?
+[ "$rc" = 1 ] &&
+    grep -qxF "FAIL: the Mach-O reads" "$fakebin/cf2.log" &&
+    [ ! -s "$fakebin/cf2.err" ] &&
+    [ "$(wc -c <"$fakebin/fclose2.log" 2>/dev/null | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: an empty Mach-O in check gave rc $rc or an fclose count != 1" >&2
+    sed -n '1,2p' "$fakebin/cf2.log" >&2; exit 1; }
+echo "payload: pass: check closes the Mach-O on its read error path"
 
 # macho.c: the output opens write-only ("wb", not "wb+"): a
 # write-only existing output still wraps whole.
