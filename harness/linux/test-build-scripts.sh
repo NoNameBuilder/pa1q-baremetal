@@ -738,8 +738,8 @@ printf 'SYMVERS=%s\n' "${SYMVERS:-}"
 printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
-if [ "${FAKE_BUILD_EMPTY:-}" = handoff ]; then : > "$here/pa1q_handoff.ko"; else head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; fi
-if [ "${FAKE_BUILD_EMPTY:-}" = full ]; then : > "$here/pa1q_handoff.full.ko"; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = handoff ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_MULTIBYTE:-}" ]; then i=0; : > "$here/pa1q_handoff.ko"; while [ $i -lt 2500 ]; do printf '\303\251' >> "$here/pa1q_handoff.ko"; i=$((i+1)); done; else head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
 [ -z "${FAKE_BUILD_FAIL_AFTER:-}" ] || exit 1
 EOF
 chmod +x "$mroot/injector/build.sh"
@@ -1208,6 +1208,151 @@ env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp4:$PATH" "$mroot/
 [ "$rc" != 0 ] || bad "M30g failing handoff cp rc=0"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M30g a half pair landed in OUT"
 note "M30g done rc=$rc"
+
+# M31 round-5: the happy run's stdout is exactly the one success
+# line and stderr is empty (split streams)
+out=$work/mout31r
+rc=0; run_module "$out" >"$work/m31.out" 2>"$work/m31.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M31 happy rc=$rc"; cat "$work/m31.out" "$work/m31.err" >&2; }
+printf '%s\n' "build-module: $out/pa1q_handoff.ko (5000 bytes)" > "$work/m31want"
+cmp -s "$work/m31want" "$work/m31.out" || { bad "M31 stdout is not exactly the success line"; cat "$work/m31.out" >&2; }
+[ ! -s "$work/m31.err" ] || bad "M31 wrote to stderr"
+note "M31 done"
+
+# M32 round-5: the empty-symvers refusal is exactly one stderr
+# line and nothing on stdout (split streams)
+printf '' > "$kbuild/Module.symvers"
+out=$work/mout32
+rc=0; run_module "$out" >"$work/m32.out" 2>"$work/m32.err" || rc=$?
+printf 'symvers\n' > "$kbuild/Module.symvers"
+[ "$rc" = 1 ] || bad "M32 empty symvers rc=$rc want 1"
+printf '%s\n' "build-module: $kbuild has no Module.symvers (missing or empty); run build-kernel.sh first" > "$work/m32want"
+cmp -s "$work/m32want" "$work/m32.err" || { bad "M32 stderr is not exactly the symvers line"; cat "$work/m32.err" >&2; }
+[ ! -s "$work/m32.out" ] || bad "M32 wrote to stdout"
+note "M32 done rc=$rc"
+
+# M33 round-5: the missing-autoconf refusal is exactly one stderr
+# line and nothing on stdout (split streams)
+printf '' > "$kbuild/include/generated/autoconf.h"
+out=$work/mout33
+rc=0; run_module "$out" >"$work/m33.out" 2>"$work/m33.err" || rc=$?
+printf 'autoconf\n' > "$kbuild/include/generated/autoconf.h"
+[ "$rc" = 1 ] || bad "M33 empty autoconf rc=$rc want 1"
+printf '%s\n' "build-module: $kbuild is not prepared (autoconf.h missing or empty); run build-kernel.sh first" > "$work/m33want"
+cmp -s "$work/m33want" "$work/m33.err" || { bad "M33 stderr is not exactly the autoconf line"; cat "$work/m33.err" >&2; }
+[ ! -s "$work/m33.out" ] || bad "M33 wrote to stdout"
+note "M33 done rc=$rc"
+
+# M34 round-5: a missing NDK tool refuses by its exact line on
+# the split stderr, nothing on stdout
+ndk34=$work/ndk34; cp -a "$ndk" "$ndk34"; rm -f "$ndk34/llvm-nm"
+rc=0
+env OUT="$work/mout34" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk34" "$mroot/harness/linux/build-module.sh" >"$work/m34.out" 2>"$work/m34.err" || rc=$?
+[ "$rc" = 1 ] || bad "M34 missing-tool rc=$rc want 1"
+printf '%s\n' "build-module: missing $ndk34/llvm-nm" > "$work/m34want"
+cmp -s "$work/m34want" "$work/m34.err" || { bad "M34 stderr is not exactly the missing line"; cat "$work/m34.err" >&2; }
+[ ! -s "$work/m34.out" ] || bad "M34 wrote to stdout"
+note "M34 done rc=$rc"
+
+# M35 round-5: the containment refusal is exactly one stderr line
+out=$work/mout35r; kb=$out/module/kernel
+mkdir -p "$kb/include/generated"
+printf 'symvers\n' > "$kb/Module.symvers"
+printf 'autoconf\n' > "$kb/include/generated/autoconf.h"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kb" NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m35.out" 2>"$work/m35.err" || rc=$?
+[ "$rc" = 1 ] || bad "M35 containment rc=$rc want 1"
+printf '%s\n' "build-module: KERNEL_BUILD $kb is the scratch tree $out/module; refusing to delete the kernel tree" > "$work/m35want"
+cmp -s "$work/m35want" "$work/m35.err" || { bad "M35 stderr is not exactly the containment line"; cat "$work/m35.err" >&2; }
+[ ! -s "$work/m35.out" ] || bad "M35 wrote to stdout"
+[ "$(cat "$kb/Module.symvers")" = symvers ] || bad "M35 kernel tree destroyed"
+note "M35 done rc=$rc"
+
+# M36 round-5: the unmarked-scratch refusal is exactly one stderr
+# line and the tree is intact
+out=$work/mout36r; mkdir -p "$out/module"
+printf 'valuable\n' > "$out/module/valuable.txt"
+rc=0; run_module "$out" >"$work/m36.out" 2>"$work/m36.err" || rc=$?
+[ "$rc" = 1 ] || bad "M36 unmarked scratch rc=$rc want 1"
+printf '%s\n' "build-module: scratch $out/module was not created by this script (no marker) and is not empty; refusing to delete it" > "$work/m36want"
+cmp -s "$work/m36want" "$work/m36.err" || { bad "M36 stderr is not exactly the scratch line"; cat "$work/m36.err" >&2; }
+[ ! -s "$work/m36.out" ] || bad "M36 wrote to stdout"
+[ "$(cat "$out/module/valuable.txt")" = valuable ] || bad "M36 valuable.txt destroyed"
+note "M36 done rc=$rc"
+
+# M37 round-5: a symlinked scratch path is removed as a link only:
+# the victim directory behind it survives untouched and the build
+# proceeds into a fresh real scratch tree
+out=$work/mout37r; mkdir -p "$out" "$work/victim37"
+printf 'valuable\n' > "$work/victim37/valuable.txt"
+ln -s "$work/victim37" "$out/module"
+rc=0; run_module "$out" >"$work/m37.out" 2>"$work/m37.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M37 symlinked scratch rc=$rc"; cat "$work/m37.out" "$work/m37.err" >&2; }
+[ "$(cat "$work/victim37/valuable.txt")" = valuable ] || bad "M37 victim behind the symlink was wiped"
+[ ! -L "$out/module" ] && [ -f "$out/module/.pa1q-scratch-marker" ] || bad "M37 scratch is not a fresh real tree"
+[ -s "$out/pa1q_handoff.ko" ] || bad "M37 outputs missing"
+note "M37 done"
+
+# M38 round-5: a spaced KERNEL_BUILD builds and is handed to the
+# injector build as KERNEL_DIR verbatim
+cp -a "$kbuild" "$work/kbuild space"
+rm -f "$work/m38.log"
+out=$work/mout38
+rc=0
+env OUT="$out" KERNEL_BUILD="$work/kbuild space" NDK_BIN="$ndk" FAKE_BUILD_ENV_LOG="$work/m38.log" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m38.out" 2>"$work/m38.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M38 spaced KERNEL_BUILD rc=$rc"; cat "$work/m38.out" "$work/m38.err" >&2; }
+grep -qxF "KERNEL_DIR=$work/kbuild space" "$work/m38.log" || bad "M38 KERNEL_DIR is not the spaced path"
+[ -s "$out/pa1q_handoff.ko" ] || bad "M38 outputs missing"
+note "M38 done"
+
+# M39 round-5: both outputs empty refuses by the handoff name
+# first (line order), exactly, on the split stderr
+out=$work/mout39
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_EMPTY=both \
+    "$mroot/harness/linux/build-module.sh" >"$work/m39.out" 2>"$work/m39.err" || rc=$?
+[ "$rc" = 1 ] || bad "M39 both-empty rc=$rc want 1"
+printf '%s\n' "build-module: build left no pa1q_handoff.ko" > "$work/m39want"
+cmp -s "$work/m39want" "$work/m39.err" || { bad "M39 stderr is not exactly the handoff line"; cat "$work/m39.err" >&2; }
+[ ! -s "$work/m39.out" ] || bad "M39 wrote to stdout"
+note "M39 done rc=$rc"
+
+# M40 round-5: the reported size counts bytes (wc -c), not
+# characters: 2500 copies of a 2-byte character report 5000
+out=$work/mout40
+_save_lc=${LC_ALL:-}
+export LC_ALL=C.UTF-8
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_MULTIBYTE=1 \
+    "$mroot/harness/linux/build-module.sh" >"$work/m40.out" 2>"$work/m40.err" || rc=$?
+if [ -n "$_save_lc" ]; then export LC_ALL="$_save_lc"; else unset LC_ALL; fi
+[ "$rc" = 0 ] || { bad "M40 multibyte rc=$rc"; cat "$work/m40.out" "$work/m40.err" >&2; }
+printf '%s\n' "build-module: $out/pa1q_handoff.ko (5000 bytes)" > "$work/m40want"
+cmp -s "$work/m40want" "$work/m40.out" || { bad "M40 stdout does not count bytes"; cat "$work/m40.out" >&2; }
+note "M40 done"
+
+# M41 round-5: a spaced OUT builds and reports the spaced paths
+out="$work/mout with space"
+rc=0; run_module "$out" >"$work/m41.out" 2>"$work/m41.err" || rc=$?
+[ "$rc" = 0 ] || { bad "M41 spaced OUT rc=$rc"; cat "$work/m41.out" "$work/m41.err" >&2; }
+printf '%s\n' "build-module: $out/pa1q_handoff.ko (5000 bytes)" > "$work/m41want"
+cmp -s "$work/m41want" "$work/m41.out" || { bad "M41 stdout is not the spaced success line"; cat "$work/m41.out" >&2; }
+[ -s "$out/pa1q_handoff.ko" ] || bad "M41 outputs missing"
+note "M41 done"
+
+# M42 round-5: an appended byte on the full copy refuses in the
+# full-size branch by its exact line (is 9001, expected 9000)
+out=$work/mout42
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_APPEND=full PATH="$fcp3:$PATH" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m42.out" 2>"$work/m42.err" || rc=$?
+[ "$rc" = 1 ] || bad "M42 appended-full rc=$rc want 1"
+printf '%s\n' "build-module: copied $out/pa1q_handoff.full.ko is 9001 bytes, expected 9000; refusing a truncated copy" > "$work/m42want"
+cmp -s "$work/m42want" "$work/m42.err" || { bad "M42 stderr is not exactly the full-size line"; cat "$work/m42.err" >&2; }
+[ ! -s "$work/m42.out" ] || bad "M42 wrote to stdout"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M42 left a copy behind"
+note "M42 done rc=$rc"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi
