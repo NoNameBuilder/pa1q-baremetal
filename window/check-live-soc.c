@@ -1374,6 +1374,173 @@ int main(void) {
             CHECK(memcmp(tb2 + second_at + 36, second32, 32) == 0);
         }
 
+        // Depth gates: a namesake nested at depth 2 under a wrapper is
+        // not the real arm-io/chosen/psci/pram, and must not be rewritten
+        // (or, for pram, read) as if it were the depth-1 node.
+        {
+            uint8_t zeros24[24] = { 0 };
+            uint8_t zeros32[32] = { 0 };
+            uint64_t nested_at;
+            uint64_t n3;
+
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(1);
+            tnameb("arm-io");
+            tpropb("ranges", zeros24, 24);
+            tw32b(2);
+            tw32b(0);
+            tnameb("intc");
+            tpropb("reg", zeros32, 32);
+            tw32b(1);
+            tw32b(1);
+            tnameb("x");
+            tw32b(2);
+            tw32b(0);
+            tnameb("arm-io");
+            nested_at = tlen3 + 36;
+            tpropb("ranges", zeros24, 24);
+            n3 = tlen3;
+            memset(&live, 0, sizeof(live));
+            live.gic_base = 0x09000000;
+            live.gic_size = 0x00020000;
+            live.gicr_base = 0x090a0000;
+            live.gicr_size = 0x00100000;
+            live.gicr_stride = 0;
+            live.gic_present = 1;
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_set_live_soc(tb2, n3, &live) == PA1Q_OK);
+            CHECK(rd64(tb2 + nested_at + 8) == 0 &&
+                  rd64(tb2 + nested_at + 16) == 0);
+        }
+        {
+            uint8_t seed0[64] = { 0 };
+            uint8_t seedAA[64];
+            uint8_t seedBB[64];
+            uint64_t nested_at;
+            uint64_t n3;
+
+            memset(seedAA, 0xAA, sizeof(seedAA));
+            memset(seedBB, 0xBB, sizeof(seedBB));
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("chosen");
+            tpropb("random-seed", seed0, 64);
+            tw32b(1);
+            tw32b(1);
+            tnameb("x");
+            tw32b(2);
+            tw32b(0);
+            tnameb("chosen");
+            nested_at = tlen3 + 36;
+            tpropb("random-seed", seedAA, 64);
+            n3 = tlen3;
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = -1;
+            live.seed = seedBB;
+            CHECK(pa1q_adt_set_live_soc(tb2, n3, &live) == PA1Q_OK);
+            CHECK(memcmp(tb2 + nested_at, seedAA, 64) == 0);
+        }
+        {
+            static const uint8_t smc4[4] = { 's', 'm', 'c', 0 };
+            uint64_t nested_at;
+            uint64_t n3;
+
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(3);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("chosen");
+            tpropb("psci-method", smc4, 4);
+            tw32b(2);
+            tw32b(0);
+            tnameb("psci");
+            tpropb("method", smc4, 4);
+            tw32b(1);
+            tw32b(1);
+            tnameb("x");
+            tw32b(2);
+            tw32b(0);
+            tnameb("psci");
+            nested_at = tlen3 + 36;
+            tpropb("method", smc4, 4);
+            n3 = tlen3;
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = 1;
+            CHECK(pa1q_adt_set_live_soc(tb2, n3, &live) == PA1Q_OK);
+            CHECK(memcmp(tb2 + nested_at, "smc", 4) == 0);
+        }
+        {
+            // A pram nested under a wrapper is not read: the depth-1
+            // pram (the first) is the value; the nested one is ignored.
+            uint8_t regA[16];
+            uint8_t regB[16];
+            uint64_t n3;
+            uint64_t pa3 = 0;
+            uint64_t bytes3 = 0;
+
+            wr64(regA, 0x1000);
+            wr64(regA + 8, 0x2000);
+            wr64(regB, 0x3000);
+            wr64(regB + 8, 0x4000);
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("pram");
+            tpropb("reg", regA, 16);
+            tw32b(1);
+            tw32b(1);
+            tnameb("x");
+            tw32b(2);
+            tw32b(0);
+            tnameb("pram");
+            tpropb("reg", regB, 16);
+            n3 = tlen3;
+            CHECK(pa1q_adt_pram(tb2, n3, &pa3, &bytes3) == PA1Q_OK &&
+                  pa3 == 0x1000 && bytes3 == 0x2000);
+        }
+        {
+            // Two depth-1 pram siblings: the reader takes the LAST one
+            // (unconditional assign), not the first.
+            uint8_t regA[16];
+            uint8_t regB[16];
+            uint64_t n3;
+            uint64_t pa3 = 0;
+            uint64_t bytes3 = 0;
+
+            wr64(regA, 0x1000);
+            wr64(regA + 8, 0x2000);
+            wr64(regB, 0x3000);
+            wr64(regB + 8, 0x4000);
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("pram");
+            tpropb("reg", regA, 16);
+            tw32b(2);
+            tw32b(0);
+            tnameb("pram");
+            tpropb("reg", regB, 16);
+            n3 = tlen3;
+            CHECK(pa1q_adt_pram(tb2, n3, &pa3, &bytes3) == PA1Q_OK &&
+                  pa3 == 0x3000 && bytes3 == 0x4000);
+        }
+
         // Both conduit properties take all three letters of "hvc".
         {
             static const char *const methods[] = { "psci-method", "method" };
@@ -1398,6 +1565,23 @@ int main(void) {
                     CHECK(dump.have_method &&
                           strcmp(dump.method, "hvc") == 0);
                 }
+            }
+        }
+
+        // Conduit lengths past 4 still take the rewrite (>= 4, not == 4):
+        // an 8-byte psci-method/method is rewritten in place, not refused.
+        {
+            static const char *const grown[] = { "psci-method", "method" };
+
+            for (uint32_t index = 0; index < 2; index++) {
+                CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+                f2 = find_field(tree, size, grown[index], 4);
+                CHECK(f2 != size);
+                grow_field(tree, &size, f2, 4, 8);
+                memset(&live, 0, sizeof(live));
+                live.psci_hvc = 1;
+                CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+                CHECK(memcmp(tree + f2 + 36, "hvc", 4) == 0);
             }
         }
 

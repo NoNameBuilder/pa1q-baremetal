@@ -472,6 +472,19 @@ int main(void) {
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     {
+        // state at length 12 (8 real bytes + 4 inserted): not the
+        // 8-byte state, so the node is not counted.
+        uint64_t at = find_prop(tree, size, "state", 8);
+
+        CHECK(at != size);
+        memmove(tree + at + 36 + 12, tree + at + 36 + 8, size - (at + 36 + 8));
+        memset(tree + at + 36 + 8, 0, 4);
+        wr32(tree + at + 32, 12);
+        size += 4;
+        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
         // device_type at length 3: the value bytes still spell "cpu\0"
         // and the 4-byte alignment advance is unchanged, so only the
         // length>=4 clause can drop this node. A weakened >0 clause
