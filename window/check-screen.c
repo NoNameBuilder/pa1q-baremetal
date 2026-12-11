@@ -197,6 +197,8 @@ static void test_log_cap(void)
           "the log did not drop the oldest lines first");
     check(strcmp(s.lines[PA1Q_SCREEN_LINES - 1], "line 30") == 0,
           "the log lost the newest line");
+    check(strcmp(s.lines[PA1Q_SCREEN_LINES - 2], "line 29") == 0,
+          "the log shift dropped the wrong line");
 }
 
 static void test_unmapped(void)
@@ -338,6 +340,7 @@ static void test_glyph_position(void)
     check(PX(8, 44) == 0xffffffffu && PX(15, 44) == 0xffffffffu,
           "the 0xc3 glyph did not draw at line 2");
     check(PX(16, 44) == PA1Q_STAGE_FB, "the 0xc3 glyph drew bit 4");
+    check(PX(8, 43) == PA1Q_STAGE_FB, "line 2 started one row early (y=43)");
 #undef PX
     check_pixels(&f, PA1Q_STAGE_FB, 0xffffffffu, &bar_count, &ink_count);
     // B: 2 bits x 4 px. 0xc3: 4 bits x 16 rows x 4 px.
@@ -576,6 +579,24 @@ static void test_round6(void)
     check(untouched, "a pitch of 4350 (not a multiple of 4) was drawn into");
     free(f.base);
 
+    // A pitch of 4353 (4k+1) is not a multiple of 4 either: the guard
+    // mask is &3, so residue 1 stays untouched (a &2 mask would draw).
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 4353, 64) == 0, "allocate the 4353-pitch frame");
+    pa1q_screen_begin(&s, f.base, 4353, 64, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    untouched = 1;
+    for (index = 0; index < f.frame_bytes; index++) {
+        if (f.base[index] != FRAME_BYTE) {
+            untouched = 0;
+        }
+    }
+    check(untouched, "a pitch of 4353 (not a multiple of 4) was drawn into");
+    free(f.base);
+
     // The fill is row_bytes*height/4 words: at height 65 the last row
     // is filled too, not dropped by height/4 rounding.
     memset(&s, 0, sizeof s);
@@ -612,6 +633,34 @@ static void test_round6(void)
         check(px[8 * 1088 + 8] == 0xffffffffu, "the panel loop frame first line missing");
         check(px[872 * 1088 + 8] == PA1Q_STAGE_FB,
               "a phantom 25th line drew below the log");
+        free(f.base);
+    }
+
+    // Round-7: the redraw clamp is count>LINES, not >LINES+1: a count
+    // of 25 clamps to 24, so the line aliasing the count field (glyph
+    // 0x19 at y=872) never draws.
+    {
+        unsigned int row;
+        int line;
+
+        memset(&s, 0, sizeof s);
+        make_font(&font);
+        for (row = 0; row < 16; row++) {
+            glyphs[0x19 * 16 + row] = 0xff;
+        }
+        check(frame_init(&f, 4352, 2340) == 0, "allocate the panel clamp frame");
+        pa1q_screen_begin(&s, f.base, 4352, 2340, 1, &font);
+        for (line = 0; line < PA1Q_SCREEN_LINES; line++) {
+            add(&s, "x");
+        }
+        s.count = PA1Q_SCREEN_LINES + 1;
+        s.bar = PA1Q_STAGE_FB;
+        pa1q_screen_redraw(&s);
+        px = (const uint32_t *)f.base;
+        check(s.count == PA1Q_SCREEN_LINES,
+              "a count of 25 was not clamped to the line count");
+        check(px[872 * 1088 + 8] == PA1Q_STAGE_FB,
+              "the count-aliased glyph drew at y=872");
         free(f.base);
     }
 
