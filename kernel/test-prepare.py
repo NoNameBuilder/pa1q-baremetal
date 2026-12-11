@@ -1415,6 +1415,166 @@ def main():
         expect(result.returncode != 0 and not os.path.exists(absent_path),
                'a refused --output run must not create the output', result)
 
+        # Round-5 pins: each crafted shape below is the only input
+        # that reaches one bound, so weakening that bound changes
+        # the refusal (or accepts) by name.
+        symtab_at = 32
+        while struct.unpack_from('<I', image, symtab_at)[0] != 0x2:
+            symtab_at += struct.unpack_from('<I', image, symtab_at + 4)[0]
+        symoff, _nsyms, _stroff, strsize = struct.unpack_from(
+            '<4I', image, symtab_at + 8)
+
+        # LC_SEGMENT_64 claiming 2 sections in a 231-byte command:
+        # 72 + 2*80 > 231 refuses here, before any section is read.
+        img231 = bytearray(image)
+        struct.pack_into('<I', img231, 36, 231)
+        struct.pack_into('<I', img231, 20, 487)
+        expect_refusal(tmp, 'seg231.macho', bytes(img231),
+                       'claims 2 sections in 231 bytes')
+
+        # LC_SYMTAB one byte short of its four fields.
+        img23 = bytearray(image)
+        struct.pack_into('<I', img23, symtab_at + 4, 23)
+        expect_refusal(tmp, 'symtab23.macho', bytes(img23),
+                       'is shorter than its fields')
+
+        # Eight symbols fit the file only at 15 bytes each: the
+        # appended byte makes symoff + 8*16 exactly one past EOF.
+        img8 = bytearray(image)
+        struct.pack_into('<I', img8, symtab_at + 8 + 4, 8)
+        img8 += b'\0'
+        expect_refusal(tmp, 'nsyms8.macho', bytes(img8),
+                       'symbol table runs past the file')
+
+        # A strx at the last declared strtab byte (its NUL) names
+        # the empty string and still seals; only strx past it refuses.
+        imglast = bytearray(image)
+        struct.pack_into('<I', imglast, symoff + 32, strsize - 1)
+        last_path = os.path.join(tmp, 'strxlast.macho')
+        open(last_path, 'wb').write(bytes(imglast))
+        result = run(last_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a name offset at the last strtab byte must still seal', result)
+        expect(open(last_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'the last-byte name offset must leave the seal written', result)
+
+        # Declared strsize one short of the bootstrap NUL: the name
+        # read is bounded by the declared size and still lands whole.
+        cut1_img, _ = build(bootstrap_last=True, strsize_cut=1)
+        cut1_path = os.path.join(tmp, 'strcut1.macho')
+        open(cut1_path, 'wb').write(cut1_img)
+        result = run(cut1_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout
+               and open(cut1_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'a strsize cut at the final NUL must still seal', result)
+
+        # view_count bounds, driven on a fake symbol table: kind is
+        # masked with 0x0e (a 0x0e section symbol is not a view), the
+        # address range is [addr, addr+size) on both ends.
+        class FakeSymbols:
+            def __init__(self, symbols):
+                self.symbols = symbols
+
+        expect(prepare.view_count(FakeSymbols(
+            {'a': {(0x1000, 2)}, 'b': {(0x1040, 1)}, 'c': {(0x1080, 0xe)}}),
+            0x1000, 0x100) == 2,
+            'view_count must mask kind with 0x0e, not 0x0f')
+        expect(prepare.view_count(FakeSymbols(
+            {'a': {(0x1000, 2)}, 'b': {(0x10ff, 2)}}), 0x1000, 0x100) == 2,
+            'view_count must include the last byte of the section')
+        expect(prepare.view_count(FakeSymbols(
+            {'a': {(0xfff, 2)}, 'b': {(0x1000, 2)}}), 0x1000, 0x100) == 1,
+            'view_count must exclude the byte before the section')
+
+        # Stride-scan end guard: with one symbol the inferred stride
+        # is the whole 170-byte section, so the scan reaches +128,
+        # whose flag word at +168 straddles the section end. The
+        # guard must skip it without reading it as a skipped view.
+        class FakeMachO5:
+            symbols = {'_v0': {(0x1000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 170, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake5 = bytearray(2000)
+        struct.pack_into('<I', fake5, 40, viewflags)
+        struct.pack_into('<I', fake5, 168, viewflags)
+        struct.pack_into('<I', fake5, 1000 + 72, viewflags)
+        views, changed, raised = -1, -1, ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeMachO5(), fake5, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and views == 2 and changed == 2
+               and struct.unpack_from('<I', fake5, 168)[0] == viewflags,
+               'the stride scan must not read a flag word straddling the section end')
+
+        # Skipped-view shape requires BOTH changed bits: a word with
+        # only KT_CHANGED2 between visited views is not a view.
+        class FakeMachO6:
+            symbols = {'_v0': {(0x1000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 128, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fake6 = bytearray(2000)
+        struct.pack_into('<I', fake6, 40, viewflags)
+        half_flags = KT_CHANGED2 | KT_DATA_ONLY
+        struct.pack_into('<I', fake6, 104, half_flags)
+        struct.pack_into('<I', fake6, 1000 + 72, viewflags)
+        views, changed, raised = -1, -1, ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeMachO6(), fake6, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and views == 2 and changed == 2
+               and struct.unpack_from('<I', fake6, 104)[0] == half_flags,
+               'a skipped word needs both CHANGED bits to refuse as a view')
+
+        # A renamed kalloc section refuses under the image path, so
+        # the diagnostic names the file the operator handed over.
+        img367 = bytearray(image)
+        at367 = bytes(img367).find(b'__kalloc_type')
+        img367[at367:at367 + 13] = b'__kalloc_typX'
+        path367 = os.path.join(tmp, 'renamed.macho')
+        open(path367, 'wb').write(bytes(img367))
+        result = run(path367)
+        expect(result.returncode != 0 and result.stderr.startswith(
+            path367 + ': no __DATA_CONST,__kalloc_type section'),
+            'a renamed kalloc section must refuse under the image path', result)
+
+        # Sidecar views/cleared are independent counts: with view 0
+        # already clear, views stay 3 while cleared drops to 2. The
+        # same run pins the sidecar's indent-2 head, the wrote
+        # line's exact byte count, and the POST line's HMAC hex.
+        img375 = bytearray(image)
+        struct.pack_into('<I', img375, data_off + 40, KT_CHANGED | KT_CHANGED2)
+        path375 = os.path.join(tmp, 'preclear.macho')
+        out375 = os.path.join(tmp, 'preclear-out.macho')
+        open(path375, 'wb').write(bytes(img375))
+        result = run(path375, '--output', out375)
+        expect(result.returncode == 0, 'the preclear fixture must prepare', result)
+        side375 = json.load(open(out375 + '.prepare.json'))
+        expect(side375['kalloc_views'] == 3
+               and side375['kalloc_data_only_cleared'] == 2,
+               'sidecar must report 3 views and 2 cleared', result)
+        expect(open(out375 + '.prepare.json').read().startswith(
+            '{\n  "kernel_sha256"'),
+            'the sidecar must be indent-2 JSON headed by kernel_sha256', result)
+        expect(f'({len(image)} bytes, sha256 ' in result.stdout,
+               'the wrote line must name the exact byte count', result)
+        expect(want.hex() in result.stdout,
+               'the POST line must name the computed HMAC, not the stored one',
+               result)
+
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
 
