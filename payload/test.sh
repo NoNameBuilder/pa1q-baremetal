@@ -846,3 +846,43 @@ PA1Q_FAIL_MALLOC_SIZE=$psize LD_PRELOAD="$fakebin/nullmalloc.so" \
     echo "payload: FAIL: a failed payload malloc gave rc $rc (want 1, no macho, not-a-payload)" >&2
     sed -n '1,3p' "$fakebin/nullmalloc.log" >&2; exit 1; }
 echo "payload: pass: mkpayload refuses a failed payload malloc by name"
+
+# Round-6: the payload opens read-only ("rb", not "rb+"): a
+# write-protected payload still wraps, byte-identical.
+rm -f "$fakebin/ro.bin"
+cp "$out/phone.bin" "$fakebin/ro.bin"
+chmod 0444 "$fakebin/ro.bin"
+rc=0; "$mk" "$fakebin/ro.bin" "$fakebin/ro.macho" >"$fakebin/ro.out" 2>"$fakebin/ro.err" || rc=$?
+[ "$rc" = 0 ] && [ ! -s "$fakebin/ro.out" ] && [ ! -s "$fakebin/ro.err" ] || {
+    echo "payload: FAIL: a read-only payload gave rc $rc (want 0, silent)" >&2
+    sed -n '1,3p' "$fakebin/ro.err" >&2; exit 1; }
+"$mk" "$out/phone.bin" "$fakebin/happy.macho" >/dev/null 2>&1 || {
+    echo "payload: FAIL: the happy mkpayload run refused" >&2; exit 1; }
+cmp -s "$fakebin/ro.macho" "$fakebin/happy.macho" || {
+    echo "payload: FAIL: a read-only payload wrapped differently" >&2; exit 1; }
+echo "payload: pass: mkpayload reads a read-only payload"
+
+# Round-6: the input closes before the output opens: under a
+# 4-descriptor limit the output fopen still succeeds.
+rc=0
+( ulimit -n 4; "$mk" "$out/phone.bin" "$fakebin/fd4.macho" ) \
+    >"$fakebin/fd4.out" 2>"$fakebin/fd4.err" || rc=$?
+[ "$rc" = 0 ] && [ ! -s "$fakebin/fd4.out" ] && [ ! -s "$fakebin/fd4.err" ] || {
+    echo "payload: FAIL: a 4-descriptor run gave rc $rc (want 0, silent)" >&2
+    sed -n '1,3p' "$fakebin/fd4.err" >&2; exit 1; }
+cmp -s "$fakebin/fd4.macho" "$fakebin/happy.macho" || {
+    echo "payload: FAIL: a 4-descriptor run wrapped differently" >&2; exit 1; }
+echo "payload: pass: mkpayload closes the input before opening the output"
+
+# Round-6: the payload buffer is freed on success (LeakSanitizer).
+"$cc" -fsanitize=address -g -O2 -Wall -Wextra -Werror \
+    -o "$fakebin/mkpayload-asan" "$here/macho.c" || {
+    echo "payload: FAIL: the ASan mkpayload build refused" >&2; exit 1; }
+rc=0; "$fakebin/mkpayload-asan" "$out/phone.bin" "$fakebin/asan.macho" \
+    >"$fakebin/asan.out" 2>"$fakebin/asan.err" || rc=$?
+[ "$rc" = 0 ] && [ ! -s "$fakebin/asan.out" ] && [ ! -s "$fakebin/asan.err" ] || {
+    echo "payload: FAIL: the ASan mkpayload gave rc $rc (want 0, silent)" >&2
+    sed -n '1,3p' "$fakebin/asan.err" >&2; exit 1; }
+cmp -s "$fakebin/asan.macho" "$fakebin/happy.macho" || {
+    echo "payload: FAIL: the ASan mkpayload wrapped differently" >&2; exit 1; }
+echo "payload: pass: mkpayload frees the payload (ASan clean)"
