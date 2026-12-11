@@ -78,6 +78,14 @@ if data.find(bytes(range(64))) < 0:
     print('adt: FAIL: chosen/random-seed does not hold the --seed bytes', file=sys.stderr)
     sys.exit(1)
 PY
+# Round-5: the whole-file find above matches one byte early (the prop
+# length's zero), so a seed shifted by one still passes it. Read the
+# chosen/random-seed property scoped and exact instead.
+seed_prop=$("$out/adt-check" --prop "$out/pa1q.adt" /device-tree/chosen random-seed) ||
+    { echo "adt: FAIL: chosen/random-seed cannot be read back" >&2; exit 1; }
+[ "$seed_prop" = "0x706050403020100 0xf0e0d0c0b0a0908 0x1716151413121110 0x1f1e1d1c1b1a1918 0x2726252423222120 0x2f2e2d2c2b2a2928 0x3736353433323130 0x3f3e3d3c3b3a3938" ] ||
+    { echo "adt: FAIL: chosen/random-seed is '$seed_prop', want the --seed bytes in place" >&2; exit 1; }
+echo "adt: pass: random-seed reads back scoped and exact"
 # The --trust tree must actually carry the pair, and the plain tree must
 # not. Read back through --prop as the two zero cells the builder emits:
 # a raw substring grep could not tell a pair from a stray name anywhere
@@ -347,7 +355,7 @@ echo "adt: pass: short and non-hex seeds are refused by name"
 # One bad digit per nibble position: an all-bad seed is refused by either
 # half's check alone, so the positions are broken one at a time here.
 seedrest=${seed128#?}
-for badseed in "g$seedrest" "0g${seedrest#?}"; do
+for badseed in "g$seedrest" "0g${seedrest#?}" '`'"$seedrest" "G$seedrest" "@$seedrest"; do
     rm -f "$out/cli-seednib.adt"
     rc=0
     "$out/adtgen" --output "$out/cli-seednib.adt" --seed "$badseed" \
