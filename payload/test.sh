@@ -78,6 +78,10 @@ echo "payload: pass: mkpayload refuses empty and oversize payloads"
 # The build's own stdout line, exact: the code and Mach-O byte counts.
 grep -qxF "payload: 228 bytes of code, 16612 bytes Mach-O" "$out/build.log" || {
     echo "payload: FAIL: build.sh printed the wrong summary line" >&2; exit 1; }
+# That summary is the ONLY stdout line: the tool loop must stay quiet
+# (command -v output discarded), or stdout consumers see tool paths.
+[ "$(wc -l <"$out/build.log" | tr -d ' ')" = 1 ] || {
+    echo "payload: FAIL: build.sh stdout is not only its summary line" >&2; exit 1; }
 
 # Intermediate dumps are build scratch, not outputs.
 if [ -e "$out/phone.dump" ] || [ -e "$out/phone.hex" ]; then
@@ -152,6 +156,28 @@ objcopy_case repeatline '\001\000\000\000\000\000\000\000\000\000\000\000@\000\0
 # The link address mid-payload, not at the start: the check searches
 # the whole flattened dump, unanchored.
 objcopy_case midlink 'ABCDEFGH@\000\000\000\001\000\000\000' "payload: FAIL: the payload holds its link address"
+# A nibble-shifted lookalike is NOT a link address: hex 1234500010000006
+# ends in the suffix shape at offset 5, but no byte-aligned
+# 00 01 00 00 00 subsequence exists, so the build must accept it
+# (the suffix needs six hex chars = three whole low bytes).
+make_objcopy "$fakebin/objcopy-nibble" '\022\064\120\000\020\000\000\006'
+rm -rf "$fakebin/out-nibble"
+rc=0
+OBJCOPY="$fakebin/objcopy-nibble" OUT="$fakebin/out-nibble" "$here/build.sh" \
+    >"$fakebin/nibble.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ -s "$fakebin/out-nibble/pa1q-test.macho" ] || {
+    echo "payload: FAIL: a nibble-shifted non-linkaddr payload was refused (rc $rc)" >&2
+    sed -n '1,3p' "$fakebin/nibble.log" >&2; exit 1; }
+echo "payload: pass: a nibble-shifted lookalike does not trip the linkaddr guard"
+# The branch refusal writes nothing to stdout (grep -q): the match
+# text stays in the dump file, stderr carries the refusal alone.
+rm -rf "$fakebin/out-branchstdout"
+rc=0
+OBJCOPY="$fakebin/objcopy-branch" OUT="$fakebin/out-branchstdout" "$here/build.sh" \
+    >"$fakebin/branch.stdout" 2>"$fakebin/branch.stderr" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$fakebin/branch.stdout" ] &&
+    grep -qxF "payload: FAIL: the payload has an unresolved branch" "$fakebin/branch.stderr" || {
+    echo "payload: FAIL: branch refusal gave rc $rc or polluted stdout" >&2; exit 1; }
 
 # Stateful PATH fakes for od/tr/grep, which build.sh calls by bare name.
 # $1 dir, $2 tool, $3 fail-on-call (0 = always fail)
@@ -298,6 +324,16 @@ env -u OUT "$here/build.sh" >"$fakebin/defaultout.log" 2>&1 || rc=$?
     echo "payload: FAIL: a build without OUT gave rc $rc or made no out/pa1q-test.macho" >&2
     sed -n '1,3p' "$fakebin/defaultout.log" >&2; exit 1; }
 echo "payload: pass: a build without OUT writes out/pa1q-test.macho"
+
+# An explicitly empty OUT defaults the same way (`:-`, not `-`):
+# `${OUT-...}` would mkdir '' and refuse.
+rm -f "$here/out/pa1q-test.macho"
+rc=0
+OUT= "$here/build.sh" >"$fakebin/emptyout.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ -s "$here/out/pa1q-test.macho" ] || {
+    echo "payload: FAIL: a build with empty OUT gave rc $rc or made no out/pa1q-test.macho" >&2
+    sed -n '1,3p' "$fakebin/emptyout.log" >&2; exit 1; }
+echo "payload: pass: a build with empty OUT writes out/pa1q-test.macho"
 
 # HOSTCC defaults to the host cc: with CC an absolute clang and no
 # bare clang in PATH, the host compiler still resolves by its own name.
