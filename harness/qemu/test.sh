@@ -2301,6 +2301,19 @@ grep -qxF "qemu-boot: FAIL: the ADT has $_rcount running and $_wcount waiting CP
     exit 1
 }
 echo "qemu-load: pass: the cpu-count refusal line is exact"
+# The refusal is the whole run: exactly that one stderr line, and the
+# loader never ran (an exit-0 checker would print the line, continue
+# into load/QEMU, and still fail rc1 later under a different name).
+[ "$(wc -l <"$out/bootprobe.err" | tr -d ' ')" = 1 ] || {
+    echo "qemu-load: FAIL: the cpu-count refusal is not the only stderr line" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+}
+[ ! -e "$out/bootprobe/boot/load.log" ] || {
+    echo "qemu-load: FAIL: the loader ran past a refused cpu count" >&2
+    exit 1
+}
+echo "qemu-load: pass: a refused cpu count stops before the loader, one line only"
 
 # boot.sh compiles its load/virt-dt tools with -Werror: a wrapper cc that
 # turns a warning into a failure only when -Werror reaches it pins the
@@ -2352,6 +2365,8 @@ if os.environ.get('FAKE_QEMU_ARGV'):
     open(os.environ['FAKE_QEMU_ARGV'], 'w').write('\n'.join(argv) + '\n')
 if os.environ.get('FAKE_QEMU_STDERR'):
     print(os.environ['FAKE_QEMU_STDERR'], file=sys.stderr)
+if os.environ.get('FAKE_QEMU_STDOUT'):
+    print(os.environ['FAKE_QEMU_STDOUT'])
 mon = None
 for i, a in enumerate(argv):
     if a == '-monitor' and argv[i + 1].startswith('unix:'):
@@ -2656,6 +2671,14 @@ FAKEEOF
     cmp -s "$out/custom-stub.bin" "$out/fakeboot/boot/stub.bin" || {
         echo "qemu-load: FAIL: the booted stub differs from the custom STUB_BIN" >&2; exit 1; }
     echo "qemu-load: pass: a custom STUB_BIN is copied byte for byte"
+    # Empty CROSS_CC/CROSS_LD/STUB_BIN default (:-, not -): an empty
+    # tool name would refuse as `qemu-boot: missing ` before any boot.
+    CROSS_CC= expect_fake_boot "empty CROSS_CC defaults to the cross gcc" 0 "pass: text console painted"
+    unset CROSS_CC
+    CROSS_LD= expect_fake_boot "empty CROSS_LD defaults to the cross ld" 0 "pass: text console painted"
+    unset CROSS_LD
+    STUB_BIN= expect_fake_boot "empty STUB_BIN defaults to the injector stub" 0 "pass: text console painted"
+    unset STUB_BIN
     # The inherited PA1Q_VIDEO is in-window (0x61000000): if boot.sh did
     # not unset it, load.c refuses the overlap and this case fails. (The
     # old 0x50000000 equalled the default, so a missing unset passed.)
@@ -2701,6 +2724,10 @@ FAKEEOF
     [ "$_smp_argv" = "8" ] || {
         echo "qemu-load: FAIL: -smp argv is '$_smp_argv', want the SMP value 8" >&2; exit 1; }
     echo "qemu-load: pass: ADT_CPUS steers the tree and its check; SMP steers -smp"
+    # ADT_CPUS is parsed base-0 on both sides: virt-dt (strtoull base 0)
+    # and the inline checker (int(x, 0)) both take the 0x spelling.
+    ADT_CPUS=0x2 expect_fake_boot "ADT_CPUS=0x2 boots a 2-CPU tree" 0 "pass: text console painted"
+    unset ADT_CPUS
     # The remaining env knobs reach their sinks: CMDLINE into the loaded
     # window, QEMU_MEM into -m, WINDOW_BASE/WINDOW_SIZE into layout.env,
     # the loader addr and the dump, PANIC_PA into the funk loader addr,
@@ -2751,13 +2778,23 @@ FAKEEOF
     NVRAM_SIZE=0 FAKE_VIDEO_MODE=bands \
         expect_fake_boot "deliberate painted panic" 0 "deliberate panic painted the screen (12000 band words)"
     FAKE_QEMU_EXIT=3 FAKE_QEMU_STDERR="fake-qemu-stderr-marker" \
+        FAKE_QEMU_STDOUT="fake-qemu-stdout-marker" \
         expect_fake_boot "qemu failure propagates" 1 "qemu-boot: FAIL: qemu exited 3"
-    unset FAKE_QEMU_EXIT FAKE_QEMU_STDERR
+    unset FAKE_QEMU_EXIT FAKE_QEMU_STDERR FAKE_QEMU_STDOUT
     grep -qxF "fake-qemu-stderr-marker" "$out/fakeboot/boot/qemu.stderr" || {
         echo "qemu-load: FAIL: QEMU stderr did not land in qemu.stderr" >&2
         exit 1
     }
     echo "qemu-load: pass: QEMU stderr lands in qemu.stderr"
+    grep -qxF "fake-qemu-stdout-marker" "$out/fakeboot/boot/qemu.stderr" || {
+        echo "qemu-load: FAIL: QEMU stdout did not land in qemu.stderr" >&2
+        exit 1
+    }
+    grep -qF "fake-qemu-stdout-marker" "$out/fakeboot.out" && {
+        echo "qemu-load: FAIL: QEMU stdout leaked onto the boot stdout" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: QEMU stdout lands in qemu.stderr, not the boot stdout"
     # Fractional BOOT_SECONDS is parsed as a float, not truncated to int.
     rm -rf "$out/fakeboot"
     _rc=0
