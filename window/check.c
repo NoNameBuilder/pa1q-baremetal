@@ -1669,6 +1669,66 @@ int main(void) {
         CHECK(status == PA1Q_ERR_SPACE,
               "a DeviceTree VA whose end wraps past 2^64 is rejected");
     }
+
+    // The nearest reachable fit: base 2^64-0x5000 puts the tree delta
+    // at 0x2000 (as above), so with an adt_size of 0x2ffc the tree ends
+    // 4 bytes below 2^64 and fits. Exact equality at the guard is
+    // unreachable: base and the delta are page multiples and a scanned
+    // adt_size is a multiple of 4 (pa1q_scan_adt requires offset==size),
+    // so the end can never land on ~0 exactly -- but this pair with the
+    // 0x3000 case above brackets the guard to within 4 bytes.
+    {
+        static const uint8_t pad2[0x3100];
+        struct adt_builder edge;
+        uint8_t *threads;
+        uint64_t pair[2] = {0, 0};
+        uint64_t zero = 0;
+        uint64_t memwin = PA1Q_DEFAULT_WINDOW;
+        uint64_t edge_size;
+        uint64_t pad_len = sizeof(pad2);
+        uint64_t edge_base = 0xffffffffffffb000ull;
+        uint64_t u = 0;
+        uint64_t p = 0;
+        uint32_t pass;
+
+        for (pass = 0; pass < 2; pass++) {
+            memset(&edge, 0, sizeof(edge));
+            adt_node(&edge, "device-tree", 1, 1);
+            adt_node(&edge, "chosen", 5, 1);
+            adt_prop(&edge, "darwinboot-memory-size", &memwin, 8);
+            adt_prop(&edge, "dram-base", &zero, 8);
+            adt_prop(&edge, "dram-size", &zero, 8);
+            adt_prop(&edge, "pad", pad2, (uint32_t)pad_len);
+            adt_node(&edge, "memory-map", 3, 0);
+            adt_prop(&edge, "RAMDisk", pair, 16);
+            adt_prop(&edge, "TrustCache", pair, 16);
+            if (edge.used <= 0x2ffc) { break; }
+            pad_len -= edge.used - 0x2ffc;
+        }
+        edge_size = edge.used;
+        CHECK(edge_size == 0x2ffc, "the edge fixture tree is exactly 0x2ffc bytes");
+
+        memset(image, 0, IMAGE_SIZE);
+        put32(image + 0x00, 0xfeedfacf);
+        put32(image + 0x04, 0x0100000c);
+        put32(image + 0x0c, 2);
+        put32(image + 0x10, 2);
+        put32(image + 0x14, 72 + 288);
+        segment(image + 32, "__TEXT", edge_base, 0x1000,
+                0x1000, 0x1000, 5);
+        threads = image + 32 + 72;
+        memset(threads, 0, 288);
+        put32(threads + 0x00, 5);
+        put32(threads + 0x04, 288);
+        put32(threads + 0x08, 6);
+        put32(threads + 0x0c, 68);
+        put64(threads + 272, edge_base);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, edge.bytes, edge_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                0x1000000, 0x80000000ull,
+                                &u, &p) == PA1Q_OK,
+              "a DeviceTree VA ending 4 bytes below 2^64 fits");
+    }
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
 
     // The late load may shrink the window to a hole in the live memory map. The
