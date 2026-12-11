@@ -409,6 +409,8 @@ def main():
         result = run(segflags_path)
         expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
                'a segment with nonzero segflags must seal', result)
+        expect(result.stderr == '',
+               'a successful run writes nothing to stderr', result)
 
         # A view flag word with the top bit set round-trips unsigned:
         # clearing KT_DATA_ONLY keeps bit 31 (a signed read would go
@@ -1257,6 +1259,58 @@ def main():
         # not overlap the field.
         expect(kov_raised(FakeKov((0x3020, 0x40, 0xa00))) == '',
                'var address == seal-field address end must not refuse', result)
+
+        # Round-6 pins: a leading NUL is the empty string; a var file
+        # starting one byte before the seal-field end refuses; exact
+        # file adjacency of the two kalloc sections is legal while a
+        # one-byte address overlap refuses; a 40-byte image fails on
+        # the first command length (not the header read) and a
+        # 520-byte image fails at the symbol table (not the command
+        # walk); a 7-byte load command refuses (the loader's floor).
+        expect(prepare.cstr(b'\0abc', 0, 4) == '',
+               'a string starting with NUL is the empty string', result)
+        expect(kov_raised(FakeKov((0x6000, 0x40, 0x81f)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'a var starting one byte before the seal-field end must refuse', result)
+
+        class FakeRanges:
+            symbols = {}
+
+            def __init__(self, var_ext):
+                self.extents = {
+                    ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x900),
+                    ('__DATA_CONST', '__kalloc_var'): var_ext,
+                }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        def ranges_raised(var_ext):
+            data = bytearray(0x3000)
+            word = KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY
+            struct.pack_into('<I', data, 0x900 + 40, word)
+            struct.pack_into('<I', data, 0x900 + 64 + 40, word)
+            struct.pack_into('<I', data, var_ext[2] + 72, word)
+            try:
+                prepare.fix_kalloc(FakeRanges(var_ext), data, False)
+            except SystemExit as exc:
+                return str(exc)
+            return ''
+
+        expect(ranges_raised((0x6000, 80, 0x8b0)) == '',
+               'a var file end at the type file start must not refuse', result)
+        expect(ranges_raised((0x507f, 80, 0xa00))
+               == '__kalloc_var overlaps __kalloc_type by address',
+               'a var starting one byte before the type address end must refuse', result)
+
+        expect_refusal(tmp, 'trunc40.macho', image[:40],
+                       'has length 232, past sizeofcmds 488')
+        expect_refusal(tmp, 'trunc520.macho', image[:520],
+                       'symbol table runs past the file')
+        short_cmd = bytearray(image)
+        struct.pack_into('<I', short_cmd, 36, 7)
+        expect_refusal(tmp, 'shortcmd.macho', bytes(short_cmd),
+                       'has length 7, past sizeofcmds 488')
 
         # The seal field itself may end exactly where the text begins,
         # by file offset or by address: fix_seal's adjacency checks
