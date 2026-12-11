@@ -32,9 +32,11 @@ cc=${CC:-cc}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
 qemu=${QEMU:-qemu-system-aarch64}
+objdump=${OBJDUMP:-aarch64-linux-gnu-objdump}
+readelf=${READELF:-readelf}
 kernel=${PA1Q_KERNEL:-"$root/out/kernel/pa1q-kernel.macho"}
 
-for tool in "$cc" "$cross_cc" "$cross_ld" "$qemu" python3; do
+for tool in "$cc" "$cross_cc" "$cross_ld" "$qemu" "$objdump" "$readelf" python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-load: missing $tool" >&2; exit 1; }
 done
 if [ ! -f "$kernel" ]; then
@@ -2278,6 +2280,38 @@ FAKEEOF
     [ "$v" = "0x2000" ] || {
         echo "qemu-load: FAIL: the default nvram-bank-size read back '$v', want 0x2000" >&2; exit 1; }
     echo "qemu-load: pass: KEEP=1 keeps dumps; default CMDLINE, 8-CPU tree and NVRAM bank pinned"
+    # Host4 pins on the kept host.elf (the fake QEMU never executes it,
+    # so only its link contract and disassembly are observable): entry
+    # and LOAD paddr at the host.ld base, the literal pool carrying
+    # WINDOW_VA (not WINDOW_SIZE) and STUB_PA, the L1 device entry's
+    # AF bit, the UART TXFF poll, the mmu_on call, and the 8 KiB stack
+    # above the L1 table.
+    hostelf="$out/fakeboot/boot/host.elf"
+    [ -f "$hostelf" ] || {
+        echo "qemu-load: FAIL: KEEP=1 lost host.elf" >&2; exit 1; }
+    "$readelf" -h "$hostelf" | grep -q "Entry point address:.*0x40080000" || {
+        echo "qemu-load: FAIL: host.elf entry is not 0x40080000 (host.ld)" >&2; exit 1; }
+    "$readelf" -lW "$hostelf" | grep -q "0x0000000040080000 0x0000000040080000" || {
+        echo "qemu-load: FAIL: host.elf LOAD paddr is not 0x40080000" >&2; exit 1; }
+    "$objdump" -d "$hostelf" >"$out/host.dis" || {
+        echo "qemu-load: FAIL: objdump cannot disassemble host.elf" >&2; exit 1; }
+    _winbase=$(sed -n 's/^WINDOW_BASE=//p' "$out/fakeboot/boot/layout.env")
+    grep -qE "\.word[[:space:]]+${_winbase}$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks WINDOW_VA=${_winbase}" >&2; exit 1; }
+    grep -qE "\.word[[:space:]]+0x$(printf '%x' "$stub_addr")$" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf pool lacks STUB_PA from the stub loader addr" >&2; exit 1; }
+    grep -qF "mov	x1, #0x401" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf L1 device entry lost its AF bit (0x401)" >&2; exit 1; }
+    [ "$(grep -c 'tbnz	w11, #5' "$out/host.dis")" = 1 ] || {
+        echo "qemu-load: FAIL: host.elf UART poll is not exactly one tbnz w11, #5" >&2; exit 1; }
+    grep -q "bl.*<mmu_on>" "$out/host.dis" || {
+        echo "qemu-load: FAIL: host.elf never calls mmu_on" >&2; exit 1; }
+    _stack_addr=$("$readelf" -sW "$hostelf" | awk '$8=="stack_top"{print $2}')
+    _l1_addr=$("$readelf" -sW "$hostelf" | awk '$8=="l1_table"{print $2}')
+    _stack_gap=$((0x$_stack_addr - 0x$_l1_addr))
+    [ "$_stack_gap" = 8192 ] || {
+        echo "qemu-load: FAIL: host.elf stack_top-l1_table is '$_stack_gap', want 8192" >&2; exit 1; }
+    echo "qemu-load: pass: host.elf entry/LOAD/pool/UART/MMU/stack pins"
     # A custom STUB_BIN is copied byte for byte into the work dir the
     # loader device names: loading the default stub instead would leave
     # different bytes behind.
