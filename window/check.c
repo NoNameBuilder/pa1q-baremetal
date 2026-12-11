@@ -1016,6 +1016,8 @@ int main(void) {
               "sizeofcmds filling the file exactly accepts");
         CHECK(pa1q_parse_kernel(image, 31 + 72 + 288, &kernel) == PA1Q_ERR_COMMANDS,
               "sizeofcmds one byte past the file is rejected");
+        CHECK(pa1q_parse_kernel(image, 31, &kernel) == PA1Q_ERR_TRUNCATED,
+              "a 31-byte kernel image is truncated");
     }
 
     // A zero command length refuses as COMMANDS (the length<8 clause, not
@@ -1264,6 +1266,23 @@ int main(void) {
                           window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
                           window, &layout) == PA1Q_ERR_ADT,
               "half a DRAM pair is rejected");
+    }
+    {
+        struct adt_builder b;
+        uint64_t win = PA1Q_DEFAULT_WINDOW;
+        uint64_t zero = 0;
+        uint64_t du = 0;
+        uint64_t dp = 0;
+
+        memset(&b, 0, sizeof(b));
+        adt_node(&b, "device-tree", 1, 1);
+        adt_node(&b, "chosen", 3, 1);
+        adt_prop(&b, "darwinboot-memory-size", &win, 8);
+        adt_prop(&b, "dram-size", &zero, 8);
+        adt_node(&b, "memory-map", 1, 0);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, b.bytes, b.used, 0, 0, 0,
+                                window_base, &du, &dp) == PA1Q_ERR_ADT,
+              "a dram-size without dram-base is rejected");
     }
 
     // An ADT naming none of ramdisk/trust/dram/window: the layout succeeds
@@ -1898,6 +1917,60 @@ int main(void) {
             CHECK(pa1q_scan_adt(chain.bytes, chain.used, &decl) == PA1Q_OK,
                   "an ADT chain to depth 64 scans");
         }
+        {
+            struct adt_builder chain;
+            uint32_t depth;
+
+            memset(&chain, 0, sizeof(chain));
+            for (depth = 0; depth <= 65; depth++) {
+                adt_node(&chain, "n", 1, depth < 65 ? 1 : 0);
+            }
+            CHECK(pa1q_scan_adt(chain.bytes, chain.used, &decl) == PA1Q_ERR_ADT,
+                  "an ADT chain to depth 65 is rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t pair[3] = {0, 0, 0};
+            uint8_t buf12[12];
+
+            memset(buf12, 0, sizeof(buf12));
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair, 20);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 20-byte RAMDisk property is rejected");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "TrustCache", pair, 20);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 20-byte TrustCache property is rejected");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "darwinboot-memory-size", buf12, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte memory size property is rejected");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "dram-base", buf12, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte dram-base property is rejected");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "dram-size", buf12, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte dram-size property is rejected");
+        }
 
         // A04: a memory-map under a non-chosen depth-1 parent is not
         // the memory map: its RAMDisk is not recorded.
@@ -1980,6 +2053,23 @@ int main(void) {
             CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == 1,
                   "a cpu node at depth 64 is counted");
         }
+        {
+            struct adt_builder b;
+            uint32_t reg = 7;
+            uint32_t depth;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            for (depth = 1; depth < 65; depth++) {
+                adt_node(&b, "n", 1, 1);
+            }
+            adt_node(&b, "cpu0", 4, 0);
+            adt_prop(&b, "device_type", "cpu", 4);
+            adt_prop(&b, "reg", &reg, 4);
+            adt_prop(&b, "state", "waiting", 8);
+            CHECK(pa1q_adt_cpu_count(b.bytes, b.used) == PA1Q_ERR_ADT,
+                  "a cpu node at depth 65 is rejected");
+        }
 
         // B02: pram at depth 1 beside an empty sibling chain reaching
         // depth 64 still reads back through the live-soc walk.
@@ -2001,6 +2091,24 @@ int main(void) {
             CHECK(pa1q_adt_pram(b.bytes, b.used, &pa, &bytes) == PA1Q_OK &&
                   pa == 0xa1b80000ull && bytes == 0x80000,
                   "pram beside a depth-64 chain reads back");
+        }
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0xa1b80000ull, 0x80000ull};
+            uint64_t pa = 0;
+            uint64_t bytes = 0;
+            uint32_t depth;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "pram", 2, 0);
+            adt_prop(&b, "reg", pair, 16);
+            adt_node(&b, "n", 1, 1);
+            for (depth = 2; depth <= 65; depth++) {
+                adt_node(&b, "n", 1, depth < 65 ? 1 : 0);
+            }
+            CHECK(pa1q_adt_pram(b.bytes, b.used, &pa, &bytes) == PA1Q_ERR_ADT,
+                  "pram beside a depth-65 chain is rejected");
         }
 
         // B04: a cpu node whose reg is 3 bytes (or whose state is not

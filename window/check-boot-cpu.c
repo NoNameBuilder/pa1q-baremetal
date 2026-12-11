@@ -523,6 +523,23 @@ int main(void) {
     CHECK(bad_states(tree, size) == 0);
     params.cpu_count = 8;
 
+    // The waiting copy writes all 8 bytes: a stale byte 7 on a non-boot
+    // node must not survive, or the node's state reads back as neither
+    // "waiting" nor "running" to the 8-byte compare XNU splits on.
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        uint64_t at = find_prop(tree, size, "state", 8);
+
+        CHECK(at != size);
+        tree[at + 36 + 7] = 'X';
+        CHECK(bad_states(tree, size) == 1);
+        CHECK(pa1q_adt_set_boot_cpu(tree, size, 1) == 1);
+        CHECK(bad_states(tree, size) == 0);
+        CHECK(running_reg(tree, size, &running) == 1);
+        CHECK(running == 1);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+
     if (failures != 0) { return 1; }
     printf("boot-cpu: pass\n");
     return 0;

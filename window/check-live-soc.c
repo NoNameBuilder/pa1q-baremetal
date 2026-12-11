@@ -941,6 +941,35 @@ int main(void) {
             CHECK(memcmp(before, tree, size) == 0);
         }
 
+        {
+            uint8_t fresh[64];
+
+            memset(fresh, 0xa7, sizeof(fresh));
+            CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+            f = find_field(tree, size, "random-seed", 64);
+            CHECK(f != size);
+            grow_field(tree, &size, f, 64, 68);
+            memcpy(before, tree, size);
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = -1;
+            live.seed = fresh;
+            CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+            CHECK(memcmp(before, tree, size) == 0);
+        }
+
+        {
+            CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+            f = find_field(tree, size, "model", 32);
+            CHECK(f != size);
+            grow_field(tree, &size, f, 32, 36);
+            memcpy(before, tree, size);
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = -1;
+            live.model = "Qualcomm Technologies, Inc. Sun SoC";
+            CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+            CHECK(memcmp(before, tree, size) == 0);
+        }
+
         // embedded-panic-log-size at the wrong length is not collected:
         // the reader still succeeds and reports 0.
         params.panic_log = 0xa1b80000;
@@ -1295,6 +1324,54 @@ int main(void) {
             live.psci_hvc = -1;
             CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
             CHECK(memcmp(before, tb2, n) == 0);
+        }
+
+        // Two arm-io siblings, the second with a 32-byte ranges: the
+        // intc under the FIRST arm-io (24-byte ranges) is rewritten and
+        // the call passes, while the second ranges stays byte for byte.
+        {
+            uint8_t zeros24[24] = { 0 };
+            uint8_t zeros32[32] = { 0 };
+            uint8_t second32[32];
+            uint64_t intc_at;
+            uint64_t second_at;
+            uint64_t n2;
+
+            memset(second32, 0x5a, sizeof(second32));
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(2);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(1);
+            tnameb("arm-io");
+            tpropb("ranges", zeros24, 24);
+            tw32b(2);
+            tw32b(0);
+            tnameb("intc");
+            intc_at = tlen3 + 36;
+            tpropb("reg", zeros32, 32);
+            tw32b(2);
+            tw32b(0);
+            tnameb("arm-io");
+            second_at = tlen3;
+            tpropb("ranges", second32, 32);
+            n2 = tlen3;
+            memset(&live, 0, sizeof(live));
+            live.gic_base = 0x09000000;
+            live.gic_size = 0x00020000;
+            live.gicr_base = 0x090a0000;
+            live.gicr_size = 0x00100000;
+            live.gicr_stride = 0;
+            live.gic_present = 1;
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_set_live_soc(tb2, n2, &live) == PA1Q_OK);
+            CHECK(rd64(tb2 + intc_at) == 0);
+            CHECK(rd64(tb2 + intc_at + 8) == live.gic_size);
+            CHECK(rd64(tb2 + intc_at + 16) ==
+                  live.gicr_base - live.gic_base);
+            CHECK(rd64(tb2 + intc_at + 24) == live.gicr_size);
+            CHECK(memcmp(tb2 + second_at + 36, second32, 32) == 0);
         }
 
         // Both conduit properties take all three letters of "hvc".
