@@ -190,6 +190,71 @@ static uint64_t build_adt(struct adt_builder *b) {
     return build_adt_ex(b, 1, 1, 0, 1);
 }
 
+// Manual ADT writer for fixtures the 32 KiB builder cannot hold and for
+// trees build_adt_ex cannot shape (renamed chosen, no window size).
+static uint64_t mprop(uint8_t *buf, uint64_t used, const char *name,
+                      const uint8_t *val, uint32_t len) {
+    uint8_t field[32];
+
+    memset(field, 0, sizeof(field));
+    memcpy(field, name, strlen(name) < 32 ? strlen(name) : 32);
+    memcpy(buf + used, field, 32);
+    put32(buf + used + 32, len);
+    if (val != 0) { memcpy(buf + used + 36, val, len); }
+    else { memset(buf + used + 36, 0, len); }
+    used += 36 + len;
+    while ((used & 3) != 0) { buf[used++] = 0; }
+    return used;
+}
+
+static uint64_t mnode(uint8_t *buf, uint64_t used, const char *name,
+                      uint32_t props, uint32_t children) {
+    put32(buf + used, props);
+    put32(buf + used + 4, children);
+    return mprop(buf, used + 8, "name", (const uint8_t *)name, (uint32_t)strlen(name) + 1);
+}
+
+static uint64_t build_manual_adt(uint8_t *buf, const char *chosen_name,
+                                 int with_window, int with_dram, uint32_t padlen,
+                                 int endmark,
+                                 uint64_t *dram_base_off, uint64_t *dram_size_off,
+                                 uint64_t *ramdisk_off, uint64_t *trust_off) {
+    uint64_t zero = 0;
+    uint64_t window = PA1Q_DEFAULT_WINDOW;
+    uint64_t pair[2] = {0, 0};
+    uint8_t mark[4] = {1, 2, 3, 0xee};
+    uint32_t chosen_props = 1 + (with_window ? 1 : 0) + (with_dram ? 2 : 0) + (padlen ? 1 : 0);
+    uint64_t used = 0;
+
+    if (dram_base_off != 0) { *dram_base_off = 0; }
+    if (dram_size_off != 0) { *dram_size_off = 0; }
+    if (ramdisk_off != 0) { *ramdisk_off = 0; }
+    if (trust_off != 0) { *trust_off = 0; }
+    used = mnode(buf, used, "device-tree", 1, 1);
+    used = mnode(buf, used, chosen_name, chosen_props, 1);
+    if (with_window) {
+        used = mprop(buf, used, "darwinboot-memory-size", (const uint8_t *)&window, 8);
+    }
+    if (with_dram) {
+        if (dram_base_off != 0) { *dram_base_off = used + 36; }
+        used = mprop(buf, used, "dram-base", (const uint8_t *)&zero, 8);
+        if (dram_size_off != 0) { *dram_size_off = used + 36; }
+        used = mprop(buf, used, "dram-size", (const uint8_t *)&zero, 8);
+    }
+    if (padlen != 0) {
+        used = mprop(buf, used, "pad", 0, padlen);
+    }
+    used = mnode(buf, used, "memory-map", endmark ? 4 : 3, 0);
+    if (ramdisk_off != 0) { *ramdisk_off = used + 36; }
+    used = mprop(buf, used, "RAMDisk", (const uint8_t *)pair, 16);
+    if (trust_off != 0) { *trust_off = used + 36; }
+    used = mprop(buf, used, "TrustCache", (const uint8_t *)pair, 16);
+    if (endmark) {
+        used = mprop(buf, used, "endmark", mark, 4);
+    }
+    return used;
+}
+
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 static void check_window_choice(void) {
@@ -209,6 +274,8 @@ static void check_window_choice(void) {
     CHECK(pa1q_choose_window(0xa8000000ull, 0xb8000000ull, size, 0, 0, &base) == PA1Q_OK,
           "a bank exactly the window size holds a window");
     CHECK(base == 0xa8000000ull, "the window starts at the bank's base");
+    CHECK(pa1q_choose_window(0, 0x40000000ull, PA1Q_MIN_WINDOW + 1, 0, 0, &base) == PA1Q_ERR_WINDOW,
+          "a size one byte past a block multiple is refused");
 
     // An exclusion that covers the top 512 MiB pushes the window below it.
     exclude[0].start = 0x360000000ull;
@@ -647,6 +714,7 @@ int main(void) {
     CHECK(layout.trust_size == sizeof(trust),
           "the trust size stays raw, not the ramdisk size");
     CHECK(layout.used == expect_used, "used is 16 KiB aligned");
+    CHECK(layout.tree_size == adt_size, "the layout reports the tree size");
     {
         uint64_t check_used = 0;
         uint64_t check_phys = 0;
@@ -2034,6 +2102,209 @@ int main(void) {
             }
         }
         build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    }
+
+    // Round-6 pins. A chosen node whose name is "chosenX" with no NUL
+    // (length 7, last byte 'X') is not chosen: the name comparison
+    // reaches the terminator byte, and the darwinboot-memory-size
+    // under it is then outside the chosen path, so the scan refuses.
+    {
+        uint8_t manual[4096];
+        uint64_t window_decl = PA1Q_DEFAULT_WINDOW;
+        uint64_t pair[2] = {0, 0};
+        uint64_t manual_size = mnode(manual, 0, "device-tree", 1, 1);
+        uint64_t used = 0;
+        uint64_t phys = 0;
+
+        put32(manual + manual_size, 2);
+        put32(manual + manual_size + 4, 1);
+        manual_size += 8;
+        manual_size = mprop(manual, manual_size, "name", (const uint8_t *)"chosenX", 7);
+        manual_size = mprop(manual, manual_size, "darwinboot-memory-size",
+                            (const uint8_t *)&window_decl, 8);
+        manual_size = mnode(manual, manual_size, "memory-map", 3, 0);
+        manual_size = mprop(manual, manual_size, "RAMDisk", (const uint8_t *)pair, 16);
+        manual_size = mprop(manual, manual_size, "TrustCache", (const uint8_t *)pair, 16);
+
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, manual, manual_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &used, &phys) == PA1Q_ERR_ADT,
+              "a chosenX node is not the chosen node");
+    }
+
+    // A zero window size in the full layout substitutes the declared
+    // size, in both the reported layout and the boot_args MemorySize.
+    {
+        uint64_t standalone_size = build_adt(&adt);
+
+        memset(window, 0xa5, PA1Q_DEFAULT_WINDOW);
+        status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, standalone_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base, 0,
+                             video, command_line, window, &layout);
+        CHECK(status == PA1Q_OK, "a zero window size lays out at the declared size");
+        if (status == PA1Q_OK) {
+            CHECK(layout.window_size == PA1Q_DEFAULT_WINDOW,
+                  "a zero window size reports the declared size");
+            CHECK(get64(window + (layout.args - window_base) + 0x478) == PA1Q_DEFAULT_WINDOW,
+                  "the boot_args memory size follows the declared size");
+        }
+    }
+
+    // Sixty-four segments: the parser cap. The layout loop must stop at
+    // the count, not read one segment past the array.
+    {
+        uint8_t *command = big_image + 32;
+        uint8_t *thread;
+
+        memset(big_image, 0, IMAGE_SIZE);
+        put32(big_image + 0x00, 0xfeedfacf);
+        put32(big_image + 0x04, 0x0100000c);
+        put32(big_image + 0x08, 0);
+        put32(big_image + 0x0c, 2);
+        put32(big_image + 0x10, 65);
+        put32(big_image + 0x14, 64 * 72 + 288);
+        command += segment(command, "__TEXT", TEXT_VMADDR, TEXT_VMSIZE,
+                           TEXT_FILEOFF, TEXT_FILESIZE, 5);
+        for (uint32_t index = 1; index < 62; index++) {
+            command += segment(command, "__PAD", TEXT_VMADDR + TEXT_VMSIZE + (index - 1) * 0x1000,
+                               0x1000, 0, 0, 1);
+        }
+        command += segment(command, "__DATA", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x1000,
+                           DATA_VMSIZE, DATA_FILEOFF, DATA_FILESIZE, 3);
+        command += segment(command, "__LINKEDIT", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x1000 + DATA_VMSIZE,
+                           LINK_VMSIZE, 0, 0, 1);
+        thread = command;
+        memset(thread, 0, 288);
+        put32(thread + 0x00, 5);
+        put32(thread + 0x04, 288);
+        put32(thread + 0x08, 6);
+        put32(thread + 0x0c, 68);
+        put64(thread + 272, ENTRY_VMADDR);
+        status = pa1q_layout(big_image, IMAGE_SIZE, adt.bytes, adt_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+        CHECK(status == PA1Q_OK, "a 64-segment image lays out");
+    }
+
+    // A tree past 64 KiB: boot_args carries its full length, not the
+    // low 16 bits of it.
+    {
+        uint8_t *manual = malloc(80000);
+        uint64_t base_size = build_manual_adt(manual, "chosen", 1, 1, 0, 0, 0, 0, 0, 0);
+        uint32_t padlen = (uint32_t)(((70000 - base_size - 36) / 4) * 4);
+        uint64_t manual_size = build_manual_adt(manual, "chosen", 1, 1, padlen, 0, 0, 0, 0, 0);
+
+        CHECK(manual != 0 && manual_size > 65536, "the padded tree passes 64 KiB");
+        status = pa1q_layout(image, IMAGE_SIZE, manual, manual_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+        CHECK(status == PA1Q_OK, "a 64 KiB-plus tree lays out");
+        if (status == PA1Q_OK) {
+            CHECK(get32(window + (layout.args - window_base) + 0x68) == manual_size,
+                  "the boot_args tree length is the full padded size");
+        }
+        free(manual);
+    }
+
+    // The tree copy reaches the last byte: a trailing property whose
+    // final value byte is a sentinel (no patch touches it) lands at
+    // the tree end in the window.
+    {
+        uint8_t manual[4096];
+        uint64_t manual_size = build_manual_adt(manual, "chosen", 1, 1, 0, 1, 0, 0, 0, 0);
+
+        memset(window, 0xa5, PA1Q_DEFAULT_WINDOW);
+        status = pa1q_layout(image, IMAGE_SIZE, manual, manual_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+        CHECK(status == PA1Q_OK, "a tree ending in a sentinel byte lays out");
+        if (status == PA1Q_OK) {
+            CHECK(window[(layout.tree - window_base) + manual_size - 1] == 0xee,
+                  "the copied tree reaches its last byte");
+        }
+    }
+
+    // A dram pair without darwinboot-memory-size: only the dram fields
+    // are patched, every other tree byte is the input byte.
+    {
+        uint8_t manual[4096];
+        uint8_t expected[4096];
+        uint64_t dram_base_off = 0;
+        uint64_t dram_size_off = 0;
+        uint64_t ramdisk_off = 0;
+        uint64_t trust_off = 0;
+        uint64_t manual_size = build_manual_adt(manual, "chosen", 0, 1, 0, 0,
+                                                &dram_base_off, &dram_size_off,
+                                                &ramdisk_off, &trust_off);
+
+        status = pa1q_layout(image, IMAGE_SIZE, manual, manual_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
+        CHECK(status == PA1Q_OK, "a dram-pair tree without a window size lays out");
+        if (status == PA1Q_OK) {
+            memcpy(expected, manual, manual_size);
+            put64(expected + dram_base_off, window_base);
+            put64(expected + dram_size_off, PA1Q_DEFAULT_WINDOW);
+            put64(expected + ramdisk_off, layout.ramdisk);
+            put64(expected + ramdisk_off + 8, layout.ramdisk_size);
+            put64(expected + trust_off, layout.trust);
+            put64(expected + trust_off + 8, layout.trust_size);
+            CHECK(memcmp(window + (layout.tree - window_base), expected, manual_size) == 0,
+                  "only the declared fields are patched without a window size");
+        }
+    }
+
+    // The DeviceTree VA guard measured from physBase, not the window
+    // base: a kernel base just under the physBase threshold (but past
+    // the window-base threshold, which sits `offset` lower) is
+    // accepted. Exact equality with the physBase threshold cannot be
+    // built: align16k + PAGE + adt_size is a multiple of 4 and the
+    // threshold sum is 2^64-1, so the reachable fixture is the
+    // largest base below it with a matching block offset.
+    {
+        static uint8_t edge[IMAGE_SIZE];
+        struct adt_builder edge_adt;
+        uint64_t edge_adt_size = build_adt(&edge_adt);
+        uint64_t edge_base = 0;
+        uint64_t used = 0;
+        uint64_t phys = 0;
+        uint8_t *thread;
+
+        for (uint64_t off = PA1Q_BLOCK - PA1Q_PAGE; off >= PA1Q_PAGE; off -= PA1Q_PAGE) {
+            uint64_t delta = align_up(off + 0x1000, 16384) - off + PA1Q_PAGE;
+            uint64_t top = ~(uint64_t)0 - delta - edge_adt_size;
+            uint64_t eps = ((top & (PA1Q_BLOCK - 1)) - off) & (PA1Q_BLOCK - 1);
+
+            if (eps != 0 && eps < off) { edge_base = top - eps; break; }
+            if (off == PA1Q_PAGE) { break; }
+        }
+        CHECK(edge_base != 0, "a below-threshold VA fixture exists");
+        memset(edge, 0, IMAGE_SIZE);
+        put32(edge + 0x00, 0xfeedfacf);
+        put32(edge + 0x04, 0x0100000c);
+        put32(edge + 0x08, 0);
+        put32(edge + 0x0c, 2);
+        put32(edge + 0x10, 2);
+        put32(edge + 0x14, 72 + 288);
+        segment(edge + 32, "__TEXT", edge_base, 0x1000, 0x1000, 0x1000, 5);
+        thread = edge + 32 + 72;
+        memset(thread, 0, 288);
+        put32(thread + 0x00, 5);
+        put32(thread + 0x04, 288);
+        put32(thread + 0x08, 6);
+        put32(thread + 0x0c, 68);
+        put64(thread + 272, edge_base);
+        CHECK(pa1q_layout_check(edge, IMAGE_SIZE, edge_adt.bytes, edge_adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &used, &phys) == PA1Q_OK,
+              "a DeviceTree VA just below the physBase threshold is accepted");
     }
 
     free(window);
