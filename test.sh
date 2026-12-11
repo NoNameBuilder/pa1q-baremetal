@@ -124,6 +124,10 @@ grep -Eq 'cbz[[:space:]]+x4, 3c <' "$out/stub.dis" ||
     pin_fail "the no-framebuffer skip (cbz x4 to the window clean) is missing"
 grep -Eq 'cbz[[:space:]]+x3, 50 <' "$out/stub.dis" ||
     pin_fail "the already-clean skip (cbz x3 past the window clean) is missing"
+# A frame too small for one bar pair rounds the count to zero; that skip
+# must land on the window clean too, not past it.
+grep -Eq 'cbz[[:space:]]+x9, 3c <' "$out/stub.dis" ||
+    pin_fail "the empty-bar skip (cbz x9 to the window clean) is missing"
 # The clean loop must iterate while the cursor is below the end
 # (b.cc/b.lo), not exit after the first line.
 grep -Eq 'b\.cc[[:space:]]+98 <' "$out/stub.dis" ||
@@ -136,6 +140,8 @@ grep -Eq 'movk[[:space:]]+x9, #0x3050, lsl #16' "$out/stub.dis" ||
     pin_fail "the SCTLR high half (movk #0x3050) is missing in the stub blob"
 grep -Eq 'ubfx[[:space:]]+x10, x10, #16, #4' "$out/stub.dis" ||
     pin_fail "the DminLine extraction (ubfx #16, #4) is missing in the stub blob"
+grep -Eq 'mrs[[:space:]]+x10, ctr_el0' "$out/stub.dis" ||
+    pin_fail "the DminLine source (mrs x10, ctr_el0) is missing in the stub blob"
 # The bar pair count rounds down to a whole pair (bic #7, rendered as
 # and ~7): a #15 mask paints one pair short on panel sizes the
 # harness geometries cannot tell apart.
@@ -168,21 +174,90 @@ grep -Eq 'movk[[:space:]]+w10, #0xff12, lsl #16' "$out/stub-colour.dis" ||
     pin_fail "the production bar colour high half (#0xff12) is missing"
 order=$(awk '/<pa1q_handoff>:/ { inh = 1 } /<pa1q_clean>:/ { inh = 0 }
     inh && /ic[[:space:]]+iallu/ { ic = NR }
+    inh && /dsb[[:space:]]+sy/ { if (!dsb1) dsb1 = NR; dsb2 = NR }
+    inh && /isb/ { if (!isb1) isb1 = NR; isb2 = NR }
     inh && /msr[[:space:]]+sctlr_el1/ { msr = NR }
     inh && /tlbi[[:space:]]+vmalle1/ { tlbi = NR }
-    END { print ic, msr, tlbi }' "$out/stub.dis")
+    END { print ic, msr, tlbi, dsb1, isb1, dsb2, isb2 }' "$out/stub.dis")
 set -- $order
-case "$1" in *[!0-9]*|'') pin_fail "ic iallu not found inside pa1q_handoff" ;; esac
-case "$2" in *[!0-9]*|'') pin_fail "msr sctlr_el1 not found inside pa1q_handoff" ;; esac
-case "$3" in *[!0-9]*|'') pin_fail "tlbi vmalle1 not found inside pa1q_handoff" ;; esac
+[ $# = 7 ] || pin_fail "ic/dsb/isb/msr/tlbi order line is incomplete in pa1q_handoff"
+for _n in "$@"; do
+    case "$_n" in *[!0-9]*|'') pin_fail "a barrier/order instruction is missing inside pa1q_handoff" ;; esac
+done
 { [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ]; } ||
     pin_fail "ic iallu / msr sctlr_el1 / tlbi vmalle1 are out of order in pa1q_handoff"
+{ [ "$1" -lt "$4" ] && [ "$4" -lt "$5" ] && [ "$5" -lt "$2" ]; } ||
+    pin_fail "ic iallu must be followed by dsb sy then isb before msr sctlr_el1 in pa1q_handoff"
+{ [ "$3" -lt "$6" ] && [ "$6" -lt "$7" ]; } ||
+    pin_fail "tlbi vmalle1 must be followed by dsb sy then isb in pa1q_handoff"
 # The blob is the .stub section alone: its size must be the section's size,
 # so dropping --only-section (whole-ELF binary) cannot pass silently.
 stub_sec=$("$objdump" -h "$out/stub.elf" | awk '$2 == ".stub" { print $3 }')
 [ -n "$stub_sec" ] || pin_fail "no .stub section found in stub.elf"
 [ "$stub_bytes" = "$((0x$stub_sec))" ] ||
     pin_fail "stub.bin ($stub_bytes bytes) is not the .stub section ($stub_sec bytes)"
+
+# injector/enter.S is the module's last C call and no other oracle compiles
+# it: the QEMU runs below exercise the stub, never the TTBR0/TCR swap or the
+# jump-struct loads that feed it. Compile and disassemble it here and pin
+# every load offset, the bic mask, the barrier encodings and count, and the
+# documented order ttbr0 < tcr < isb < tlbi < dsb < isb < br.
+"$cc" $flags -o "$out/enter.o" "$here/injector/enter.S" ||
+    pin_fail "enter.o does not compile"
+"$objdump" -d "$out/enter.o" > "$out/enter.dis" ||
+    pin_fail "cannot disassemble enter.o"
+for pat in 'msr[[:space:]]+ttbr0_el1, x0' 'mrs[[:space:]]+x9, tcr_el1' \
+           'and[[:space:]]+x9, x9, #0xffffffffffffffc0' \
+           'orr[[:space:]]+x9, x9, x1' 'msr[[:space:]]+tcr_el1, x9' \
+           'mov[[:space:]]+x9, x2' 'ldp[[:space:]]+x0, x1, \[x9\]' \
+           'ldp[[:space:]]+x2, x3, \[x9, #16\]' \
+           'ldp[[:space:]]+x4, x5, \[x9, #32\]' \
+           'ldr[[:space:]]+x6, \[x9, #48\]' 'ldr[[:space:]]+x7, \[x9, #56\]' \
+           'mov[[:space:]]+sp, x6' 'br[[:space:]]+x7'
+do
+    grep -Eq "$pat" "$out/enter.dis" || pin_fail "enter.o is missing: $pat"
+done
+[ "$(grep -c 'd508871f' "$out/enter.dis")" = 1 ] ||
+    pin_fail "enter.o tlbi vmalle1 count is not exactly 1"
+[ "$(grep -c 'd5033f9f' "$out/enter.dis")" = 1 ] ||
+    pin_fail "enter.o dsb sy count is not exactly 1"
+[ "$(grep -c 'd5033fdf' "$out/enter.dis")" = 2 ] ||
+    pin_fail "enter.o isb count is not exactly 2"
+eorder=$(awk '/msr[[:space:]]+ttbr0_el1/ && !ttbr { ttbr = NR }
+    /msr[[:space:]]+tcr_el1/ && !tcr { tcr = NR }
+    /isb/ { if (!isb1) isb1 = NR; isb2 = NR }
+    /tlbi[[:space:]]+vmalle1/ && !tlbi { tlbi = NR }
+    /dsb[[:space:]]+sy/ && !dsb { dsb = NR }
+    /br[[:space:]]+x7/ && !br { br = NR }
+    END { print ttbr, tcr, isb1, tlbi, dsb, isb2, br }' "$out/enter.dis")
+set -- $eorder
+[ $# = 7 ] || pin_fail "pa1q_enter order line is incomplete"
+for _n in "$@"; do
+    case "$_n" in *[!0-9]*|'') pin_fail "a pa1q_enter instruction is missing" ;; esac
+done
+{ [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$3" -lt "$4" ] && \
+  [ "$4" -lt "$5" ] && [ "$5" -lt "$6" ] && [ "$6" -lt "$7" ]; } ||
+    pin_fail "ttbr0 < tcr < isb < tlbi < dsb < isb < br order is broken in pa1q_enter"
+
+# stub/handoff.inc is the ABI both sides are built from, so the harness
+# cannot desync it by running: pin its offsets and harness addresses to the
+# values the consumers assert (window/check-args.c boot_args offsets,
+# harness/link.ld sections, the VA-0 trap descriptor in harness/host.S).
+for kv in "BA_REVISION 0x000" "BA_VERSION 0x002" "BA_VIRTUALBASE 0x008" \
+          "BA_PHYSICALBASE 0x010" "BA_MEMORYSIZE 0x018" \
+          "BA_TOP_OF_KERNEL_DATA 0x020" "BA_VIDEO 0x028" \
+          "BA_MACHINETYPE 0x058" "BA_DEVICETREE 0x060" \
+          "BA_DEVICETREELENGTH 0x068" "BA_COMMANDLINE 0x06c" \
+          "BA_BOOTFLAGS 0x470" "BA_MEMORYSIZEACTUAL 0x478" "BA_SIZE 0x480" \
+          "WINDOW_PA 0x48000000" "ARGS_PA 0x48070000" "FB_PA 0x47000000" \
+          "VA_OFFSET 0x40000000" "SCRATCH_PA 0x4A000000" "FB_WIDTH 128" \
+          "FB_HEIGHT 128" "FB_ROW_BYTES 0x00000200"
+do
+    _name=${kv%% *}; _val=${kv##* }
+    grep -Eq "^\.equ ${_name},[[:space:]]*${_val}([[:space:]]|$)" \
+        "$here/stub/handoff.inc" ||
+        pin_fail "$_name drifted in handoff.inc (want $_val)"
+done
 
 # -smp 1 is the contract's "one core running"; QEMU parks nothing else for us,
 # so parking is the injector's job, not the stub's.
