@@ -49,7 +49,7 @@ fi
 dir=
 for a in "$@"; do case $prev in -C) dir=$a;; esac; prev=$a; done
 case " $* " in *" Image "*) ;;
-*) exit 0;; esac
+*) [ -n "${FAKE_MAKE_FAIL_OLD:-}" ] && exit 3; exit 0;; esac
 [ -n "${FAKE_MAKE_NOIMAGE:-}" ] && exit 0
 [ -n "${FAKE_MAKE_FAIL:-}" ] && exit 3
 mkdir -p "$dir/arch/arm64/boot"
@@ -261,6 +261,31 @@ for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do
 done
 [ ! -e "$work/out15/kernel" ] || bad "K15 created a build tree on a refused run"
 note "K15 done"
+
+# K55 round-10: with llvm-ar AND llvm-nm both missing, the kernel NDK
+# guard names llvm-ar first (guard-loop order), exactly, and creates
+# no build tree; K15c removes them only singly.
+ndk55=$work/ndk55; cp -a "$ndk" "$ndk55"; rm -f "$ndk55/llvm-ar" "$ndk55/llvm-nm"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out55" NDK_BIN="$ndk55" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k55.out" 2>"$work/k55.err" || rc=$?
+[ "$rc" = 1 ] || bad "K55 ar+nm missing rc=$rc want 1"
+printf '%s\n' "build-kernel: missing $ndk55/llvm-ar" > "$work/k55want"
+cmp -s "$work/k55want" "$work/k55.err" || { bad "K55 stderr is not exactly the llvm-ar line"; cat "$work/k55.err" >&2; }
+[ ! -s "$work/k55.out" ] || bad "K55 wrote to stdout"
+[ ! -e "$work/out55/kernel" ] || bad "K55 created a build tree on a refused run"
+note "K55 done rc=$rc"
+
+# K56 round-10: a failing olddefconfig stops the build (no ||true):
+# only the olddefconfig make runs, and the stale Image is invalidated
+rm -f "$work/k56make.log"
+out=$work/out56; mkdir -p "$out"; printf 'stale\n' > "$out/Image"
+rc=0; run_kernel "$out" env FAKE_MAKE_FAIL_OLD=1 FAKE_MAKE_LOG="$work/k56make.log" >"$work/k56.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "K56 olddefconfig-fail rc=$rc want nonzero"
+[ "$(sed -n '1p' "$work/k56make.log")" = "-C $out/kernel ARCH=arm64 LLVM=1 olddefconfig" ] || bad "K56 olddefconfig argv drifted"
+[ "$(wc -l <"$work/k56make.log" | tr -d ' ')" = 1 ] || bad "K56 Image make ran after a failed olddefconfig"
+[ ! -e "$out/Image" ] || bad "K56 stale Image survived a failed olddefconfig"
+note "K56 done rc=$rc"
 
 # K16 rerun over the registered K1 worktree removes and recreates it
 rc=0; run_kernel "$work/out1" env >"$work/k16.log" 2>&1 || rc=$?
@@ -1203,6 +1228,17 @@ rc=0; run_module "$out" >"$work/m30c.log" 2>&1 || rc=$?
 [ "$(stat -c %Y "$out/module/injector/keepmtime.txt")" = 123456789 ] || bad "M30c copied mtime was not preserved"
 rm -f "$mroot/injector/keepmtime.txt"
 note "M30c done"
+
+# M47 round-10: the tree copy is cp -a: a hardlinked pair in the
+# injector tree stays one inode in the scratch tree (cp -rp breaks it)
+printf 'keep\n' > "$mroot/injector/keephard-a.txt"
+ln "$mroot/injector/keephard-a.txt" "$mroot/injector/keephard-b.txt"
+out=$work/mout47
+rc=0; run_module "$out" >"$work/m47.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M47 rc=$rc"; cat "$work/m47.log" >&2; }
+[ "$out/module/injector/keephard-a.txt" -ef "$out/module/injector/keephard-b.txt" ] || bad "M47 hardlinked pair was split by the tree copy"
+rm -f "$mroot/injector/keephard-a.txt" "$mroot/injector/keephard-b.txt"
+note "M47 done"
 
 # M30d round-4: a directory named like a stale object does not stop
 # the cleanup (the rm list is silenced and tolerated)
