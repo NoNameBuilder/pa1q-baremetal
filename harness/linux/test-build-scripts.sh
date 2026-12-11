@@ -38,6 +38,10 @@ done
 cat > "$ndk/make" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${FAKE_MAKE_LOG:-/dev/null}"
+if [ -n "${FAKE_MAKE_ARGC_LOG:-}" ]; then
+    printf 'argc=%s\n' "$#" >> "$FAKE_MAKE_ARGC_LOG"
+    for a in "$@"; do printf 'arg:%s\n' "$a" >> "$FAKE_MAKE_ARGC_LOG"; done
+fi
 if [ -n "${FAKE_PATH_LOG:-}" ]; then
     _p0=$(printf '%s' "$PATH" | cut -d: -f1)
     if [ -x "$_p0/clang" ]; then echo yes >> "$FAKE_PATH_LOG"; else echo no >> "$FAKE_PATH_LOG"; fi
@@ -461,6 +465,62 @@ rc=0; PATH="$fakeg:$PATH" run_kernel "$work/out1" env FAKE_GIT_FAIL='worktree li
 grep -qxF "build-kernel: cannot list worktrees of $src" "$work/k29c.log" || { bad "K29c wrong refusal"; cat "$work/k29c.log" >&2; }
 note "K29 done"
 
+# K30 round-4: happy stdout is exactly the worktree HEAD line and
+# the two success lines, first run and rerun alike (an unsilenced
+# rev-parse leaks a bare `.git` line; an unquiet worktree grep
+# prints its match on the rerun)
+out=$work/out30
+rc=0; run_kernel "$out" env >"$work/k30a.out" 2>"$work/k30a.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K30a rc=$rc"; cat "$work/k30a.out" "$work/k30a.err" >&2; }
+[ "$(wc -l <"$work/k30a.out" | tr -d ' ')" = 3 ] || bad "K30a stdout is not exactly three lines"
+[ "$(sed -n '2p' "$work/k30a.out")" = "build-kernel: $out/Image (1049600 bytes)" ] || bad "K30a stdout line 2 wrong"
+[ "$(sed -n '3p' "$work/k30a.out")" = "build-kernel: module tree $out/kernel" ] || bad "K30a stdout line 3 wrong"
+rc=0; run_kernel "$out" env >"$work/k30b.out" 2>"$work/k30b.err" || rc=$?
+[ "$rc" = 0 ] || { bad "K30b rerun rc=$rc"; cat "$work/k30b.out" "$work/k30b.err" >&2; }
+[ "$(wc -l <"$work/k30b.out" | tr -d ' ')" = 3 ] || bad "K30b rerun stdout is not exactly three lines"
+note "K30 done"
+
+# K31 round-4: the source spelled through a symlink still refuses an
+# OUT physically inside the real source tree (src_abs is physical)
+ln -s "$src" "$work/srclink31"
+rc=0
+env PA1Q_KERNEL_SRC="$work/srclink31" OUT="$src/evil31" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k31.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K31 symlinked-src containment rc=$rc want 1"
+grep -qF "inside the source tree" "$work/k31.log" || { bad "K31 wrong refusal"; cat "$work/k31.log" >&2; }
+[ ! -e "$src/evil31" ] || bad "K31 created a tree inside the source"
+note "K31 done rc=$rc"
+
+# K32 round-4: an OUT spelled through a symlink builds twice (the
+# registered-worktree match is on the physical build path)
+mkdir -p "$work/real32"
+ln -s "$work/real32" "$work/link32"
+out=$work/link32/out32
+rc=0; run_kernel "$out" env >"$work/k32a.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K32a symlinked OUT rc=$rc"; cat "$work/k32a.log" >&2; }
+rc=0; run_kernel "$out" env >"$work/k32b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K32b symlinked OUT rerun rc=$rc"; cat "$work/k32b.log" >&2; }
+note "K32 done"
+
+# K33 round-4: JOBS is one quoted make argument, spaces and all
+rm -f "$work/k33.log"
+rc=0
+env PA1Q_KERNEL_SRC="$src" OUT="$work/out33" NDK_BIN="$ndk" JOBS='2 3' \
+    FAKE_MAKE_ARGC_LOG="$work/k33.log" \
+    "$root/harness/linux/build-kernel.sh" >"$work/k33run.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K33 spaced JOBS rc=$rc"; cat "$work/k33run.log" >&2; }
+grep -qxF 'arg:-j2 3' "$work/k33.log" || bad "K33 -j argument was split at the space"
+note "K33 done"
+
+# K34 round-4: an empty Image refuses as no Image (-s, not -e), by the
+# no-Image name rather than the bad-magic one (BADMAGIC keeps the
+# zero-byte write truly empty instead of magic-padded to 60 bytes)
+out=$work/out34
+rc=0; run_kernel "$out" env FAKE_IMAGE_BYTES=0 FAKE_IMAGE_BADMAGIC=1 >"$work/k34.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "K34 empty Image rc=$rc want 1"
+grep -qxF "build-kernel: make left no Image at $out/kernel/arch/arm64/boot/Image" "$work/k34.log" || { bad "K34 wrong refusal"; cat "$work/k34.log" >&2; }
+note "K34 done rc=$rc"
+
 # --- module script under a fake root ---
 mroot=$work/mroot
 mkdir -p "$mroot/harness/linux" "$mroot/injector" "$mroot/window" "$mroot/stub"
@@ -854,6 +914,97 @@ rc=0
 [ "$rc" = 0 ] || { bad "M29 relative NDK rc=$rc"; cat "$work/m29run.log" >&2; }
 grep -qxF "PATH0=$work/relcwd/relnk" "$work/m29.log" || bad "M29 PATH0 is not the absolutized NDK"
 note "M29 done"
+
+# M30a round-4: OUT spelled through a symlink still refuses a
+# KERNEL_BUILD physically inside the real module scratch tree
+# (scratch_abs is physical)
+out=$work/mout30real; kb=$out/module/kernel
+mkdir -p "$kb/include/generated"
+printf 'symvers\n' > "$kb/Module.symvers"
+printf 'autoconf\n' > "$kb/include/generated/autoconf.h"
+ln -s "$out" "$work/mlink30"
+rc=0
+env OUT="$work/mlink30" KERNEL_BUILD="$kb" NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m30a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M30a symlinked-OUT containment rc=$rc want 1"
+grep -qF "refusing to delete the kernel tree" "$work/m30a.log" || { bad "M30a wrong refusal"; cat "$work/m30a.log" >&2; }
+[ "$(cat "$kb/Module.symvers")" = symvers ] || bad "M30a kernel tree destroyed"
+note "M30a done rc=$rc"
+
+# M30b round-4: a KERNEL_BUILD in the sibling module-evil directory
+# is outside the scratch tree and builds (the containment pattern
+# needs the slash after the scratch name)
+out=$work/mout31; kb=$out/module-evil
+mkdir -p "$kb/include/generated"
+printf 'symvers\n' > "$kb/Module.symvers"
+printf 'autoconf\n' > "$kb/include/generated/autoconf.h"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kb" NDK_BIN="$ndk" "$mroot/harness/linux/build-module.sh" >"$work/m30b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30b sibling kernel tree rc=$rc"; cat "$work/m30b.log" >&2; }
+[ -s "$out/pa1q_handoff.ko" ] || bad "M30b outputs missing"
+note "M30b done"
+
+# M30c round-4: the tree copy preserves mtimes (cp -a, not cp -r)
+printf 'keep\n' > "$mroot/injector/keepmtime.txt"
+touch -d @123456789 "$mroot/injector/keepmtime.txt"
+out=$work/mout32
+rc=0; run_module "$out" >"$work/m30c.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30c rc=$rc"; cat "$work/m30c.log" >&2; }
+[ "$(stat -c %Y "$out/module/injector/keepmtime.txt")" = 123456789 ] || bad "M30c copied mtime was not preserved"
+rm -f "$mroot/injector/keepmtime.txt"
+note "M30c done"
+
+# M30d round-4: a directory named like a stale object does not stop
+# the cleanup (the rm list is silenced and tolerated)
+mkdir -p "$mroot/injector/stale.o"
+out=$work/mout33
+rc=0; run_module "$out" >"$work/m30d.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30d directory stale.o rc=$rc"; cat "$work/m30d.log" >&2; }
+[ -s "$out/pa1q_handoff.ko" ] || bad "M30d outputs missing"
+rmdir "$mroot/injector/stale.o"
+note "M30d done"
+
+# M30e round-4: the .cmd sweep is depth 1 only; a dotfile .cmd in a
+# subdirectory of the copied tree survives it
+mkdir -p "$mroot/injector/subdir"
+printf 'stale\n' > "$mroot/injector/subdir/.deep.cmd"
+out=$work/mout34
+rc=0; run_module "$out" >"$work/m30e.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30e rc=$rc"; cat "$work/m30e.log" >&2; }
+[ -e "$out/module/injector/subdir/.deep.cmd" ] || bad "M30e depth-2 .cmd was swept"
+rm -rf "$mroot/injector/subdir"
+note "M30e done"
+
+# M30f round-4: the staged symvers tracks the kernel tree's: a second
+# build with different symvers content refreshes the staged copy
+printf 'symvers-one\n' > "$kbuild/Module.symvers"
+out=$work/mout35
+rc=0; run_module "$out" >"$work/m30f.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30f first rc=$rc"; cat "$work/m30f.log" >&2; }
+[ "$(cat "$out/Module.symvers")" = symvers-one ] || bad "M30f staged symvers is not the first content"
+printf 'symvers-two\n' > "$kbuild/Module.symvers"
+rc=0; run_module "$out" >"$work/m30f2.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "M30f second rc=$rc"; cat "$work/m30f2.log" >&2; }
+[ "$(cat "$out/Module.symvers")" = symvers-two ] || bad "M30f staged symvers was not refreshed"
+printf 'symvers\n' > "$kbuild/Module.symvers"
+note "M30f done"
+
+# M30g round-4: the handoff .ko copies first: a cp failure on it
+# leaves neither output in OUT (no half a pair)
+fcp4=$work/fcp4; mkdir -p "$fcp4"
+cat > "$fcp4/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*/pa1q_handoff.ko) exit 1 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$fcp4/cp"
+out=$work/mout36
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp4:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m30g.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] || bad "M30g failing handoff cp rc=0"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M30g a half pair landed in OUT"
+note "M30g done rc=$rc"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi
