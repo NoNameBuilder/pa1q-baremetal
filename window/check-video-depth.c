@@ -205,6 +205,16 @@ int main(void)
           "a zero address takes the none path");
     CHECK(FRAME_EMPTY(video), "a none frame is left fully empty");
 
+    // The none guard keys on the address alone: an explicit depth
+    // must not turn a zero address into a frame at base 0.
+    memset(&request, 0, sizeof(request));
+    request.depth = 32;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_NONE,
+          "a zero address with an explicit depth takes the none path");
+    CHECK(FRAME_EMPTY(video),
+          "a zero-address explicit-depth frame is left fully empty");
+
     base_request(&request);
     request.depth = 32;
     request.height = 0;
@@ -320,6 +330,12 @@ int main(void)
         handmade.bytes = 0;
         CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0) == 0,
               "a zero-byte frame overlaps nothing");
+        // A reserve larger than the window base saturates low to 0,
+        // so a frame ending below the window base still overlaps.
+        handmade.base = 0x500;
+        handmade.bytes = 0x400;
+        CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0x20000) == 1,
+              "a saturated-low window still overlaps a frame below its base");
     }
 
     // Half-open high edge: a frame starting exactly at the window end
