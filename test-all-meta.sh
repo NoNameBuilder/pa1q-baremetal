@@ -35,6 +35,9 @@ printf '%s CC=%s HOSTCC=%s CROSS_CC=%s CROSS_LD=%s OBJCOPY=%s LD=%s argc=%s a1=%
     "\${BOOT_MPIDR-unset}" "\${LINUX_BOOT_SECONDS-unset}" "\${GO_SECONDS-unset}" >> "\$STUB_LOG"
 if [ "\${STUB_KILL:-}" = "$1" ]; then kill -TERM \$\$; fi
 if [ "\${STUB_FAIL:-}" = "$1" ]; then exit 3; fi
+if [ -n "\${STUB_FAIL_BAR:-}" ] && [ -n "\${STUB_FAIL_GO:-}" ] && [ "\${PA1Q_BAR:-}" = "\${STUB_FAIL_BAR}" ] && [ "\${PA1Q_GO:-}" = "\${STUB_FAIL_GO}" ]; then exit 3; fi
+if [ -n "\${STUB_FAIL_BAR:-}" ] && [ -z "\${STUB_FAIL_GO:-}" ] && [ "\${PA1Q_BAR:-}" = "\${STUB_FAIL_BAR}" ]; then exit 3; fi
+if [ -z "\${STUB_FAIL_BAR:-}" ] && [ -n "\${STUB_FAIL_GO:-}" ] && [ "\${PA1Q_GO:-}" = "\${STUB_FAIL_GO}" ]; then exit 3; fi
 exit 0
 EOF
     chmod +x "$stub_root/$1"
@@ -213,6 +216,31 @@ want="BAR=0 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=1 GO=0 SMP=8 MEM=2048 PATCH=1;BAR=2 
 ncc=$(grep "^harness/linux/run.sh" "$work/c5.log" | grep -c "CC=cc HOSTCC= CROSS_CC=aarch64-linux-gnu-gcc")
 [ "$ncc" = 8 ] || bad "c5 linux CC scoping on $ncc/8 runs"
 note "c5 done"
+
+# --- Linux failure isolation: each run's ||fail=1 alone ----------------------
+# Failing only the BAR=5 (or GO=1, or plain) run must fail the whole run:
+# a dropped ||fail=1 on that one invocation is masked when the stub fails
+# every linux run, so each tuple is failed in isolation here.
+build_root; make_bin ""
+printf 'img\n' > "$work/phone.img"; printf 'ko\n' > "$work/mod.ko"
+for bar in 1 2 3 4 5 6; do
+    rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img \
+        PA1Q_MODULE=$work/mod.ko STUB_FAIL_BAR=$bar run_meta iso || rc=$?
+    [ "$rc" = 1 ] || bad "iso BAR=$bar rc=$rc want 1 (its ||fail=1 dropped?)"
+    n=$(grep -c "^harness/linux/run.sh" "$work/iso.log")
+    [ "$n" = 8 ] || bad "iso BAR=$bar linux runs=$n want 8 (later runs masked/stopped)"
+done
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko \
+    STUB_FAIL_GO=1 run_meta iso || rc=$?
+[ "$rc" = 1 ] || bad "iso GO=1 rc=$rc want 1 (its ||fail=1 dropped?)"
+n=$(grep -c "^harness/linux/run.sh" "$work/iso.log")
+[ "$n" = 8 ] || bad "iso GO=1 linux runs=$n want 8"
+rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_LINUX_IMAGE=$work/phone.img PA1Q_MODULE=$work/mod.ko \
+    STUB_FAIL_BAR=0 STUB_FAIL_GO=0 run_meta iso || rc=$?
+[ "$rc" = 1 ] || bad "iso plain rc=$rc want 1 (its ||fail=1 dropped?)"
+n=$(grep -c "^harness/linux/run.sh" "$work/iso.log")
+[ "$n" = 8 ] || bad "iso plain linux runs=$n want 8"
+note "linux isolation done"
 
 # --- Case 6: linux gate passes, built image -- PATCH pinned to 0, 1 run ----
 build_root; make_bin ""
@@ -584,6 +612,167 @@ if [ "${META_SIGNAL_PROBE:-}" != 1 ] && command -v timeout >/dev/null 2>&1; then
     rm -rf "$probe"
     note "signal traps done"
 fi
+
+# --- Real test.sh PASS logic, over a fake qemu --------------------------------
+# test.sh is stubbed above (as a suite of test-all), so its own verdict
+# logic -- anchored PASS line, no FAIL line beside it, qemu exit 0, every
+# case attempted, final exit status -- gets no coverage there. Run the
+# real script with fake cc/ld/qemu: the fakes only create the -o outputs
+# and print a canned serial log, so each verdict mutant dies by name.
+ft=$work/faketools; mkdir -p "$ft"
+for tool in cc ld; do
+    cat > "$ft/$tool" <<'EOF'
+#!/bin/sh
+out=""; prev=""
+for a in "$@"; do if [ "$prev" = "-o" ]; then out=$a; fi; prev=$a; done
+if [ -n "$out" ]; then mkdir -p "$(dirname "$out")"; : > "$out"; fi
+exit 0
+EOF
+    chmod +x "$ft/$tool"
+done
+cat > "$ft/qemu" <<'EOF'
+#!/bin/sh
+printf '%b' "${FAKE_SERIAL:-}"
+if [ -n "${FAKE_QEMU_FAIL_KERNEL:-}" ]; then
+    case " $* " in *"$FAKE_QEMU_FAIL_KERNEL"*) exit "${FAKE_QEMU_EXIT:-0}" ;; esac
+    exit 0
+fi
+exit "${FAKE_QEMU_EXIT:-0}"
+EOF
+chmod +x "$ft/qemu"
+cat > "$ft/objcopy" <<'EOF'
+#!/bin/sh
+out=""
+for a in "$@"; do out=$a; done
+printf '\037\165\010\325\037\207\010\325' > "$out"
+exit 0
+EOF
+chmod +x "$ft/objcopy"
+cat > "$ft/objdump" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+    *entry-colour*)
+        cat <<'INNER'
+0000000000000000 <pa1q_handoff>:
+   0: 528a8bd4 mov w10, #0x3456
+   4: 72a7f8a1 movk w10, #0xff12, lsl #16
+INNER
+        exit 0 ;;
+    *enter.o*)
+        cat <<'INNER'
+0000000000000000 <pa1q_enter>:
+   0: d5110000 msr ttbr0_el1, x0
+   4: d5380009 mrs x9, tcr_el1
+   8: 92401d29 and x9, x9, #0xffffffffffffffc0
+   c: aa0103e9 orr x9, x9, x1
+  10: d5114a09 msr tcr_el1, x9
+  14: d5033fdf isb
+  18: d508871f tlbi vmalle1
+  1c: d5033f9f dsb sy
+  20: d5033fdf isb
+  24: aa0203e9 mov x9, x2
+  28: a8c97be0 ldp x0, x1, [x9]
+  2c: a8d17be2 ldp x2, x3, [x9, #16]
+  30: a8e57be4 ldp x4, x5, [x9, #32]
+  34: f9400326 ldr x6, [x9, #48]
+  38: f9400be7 ldr x7, [x9, #56]
+  3c: aa0603fe mov sp, x6
+  40: d61f00e0 br x7
+INNER
+        exit 0 ;;
+    esac
+done
+for a in "$@"; do
+    if [ "$a" = "-h" ]; then
+        printf 'stub.elf: file format elf64-littleaarch64\n\nSections:\nIdx Name Size VMA LMA File off Algn\n  0 .stub 00000008 0000000000000000 0000000000000000 00001000 2**3\n'
+        exit 0
+    fi
+done
+cat <<'INNER'
+stub.elf: file format elf64-littleaarch64
+
+0000000000000000 <pa1q_handoff>:
+   0: d508751f ic ialluis
+   4: d5033f9f dsb sy
+   8: d5033fdf isb
+   c: d5114000 msr sctlr_el1, x0
+  10: d508871f tlbi vmalle1
+  14: d5033f9f dsb sy
+  18: d5033fdf isb
+  1c: 910003e9 mov x9, #0x800
+  20: f2a9c109 movk x9, #0x3050, lsl #16
+  24: d3481d4a ubfx x10, x10, #16, #4
+  28: d538000a mrs x10, ctr_el0
+  2c: 92401d29 and x9, x9, #0xfffffffffffffff8
+  30: aa0003e9 mov x9, spur
+  34: 529b884a mov w10, spurcolour
+  38: 91001469 add x9, x4, x5, lsr #4
+  3c: 91002469 add x9, x2, x3
+  40: ca010109 bic x8, x8, x11
+  44: 8b0a0108 add x8, x8, x10
+  48: eb090109 cmp x8, x9
+  4c: aa0403e8 mov x8, x4
+  50: aa0203e8 mov x8, x2
+  54: 1000009e adr x30, 3c <pa1q_clean>
+  58: 1000015e adr x30, 50 <pa1q_clean>
+  5c: b4000034 cbz x4, 3c <pa1q_clean>
+  60: b4000063 cbz x3, 50 <pa1q_clean>
+  64: b40000c9 cbz x9, 3c <pa1q_clean>
+  68: 14000006 b 10 <pa1q_clean>
+  6c: 1400000a b 20 <pa1q_clean>
+  70: 540006ac b.cc 98 <pa1q_clean>
+  74: aa0403eb mov x11, x4
+  78: a8c27baa stp w10, w10, [x11], #8
+  7c: d280008b mov x11, #0x4
+  80: 9ac09c4a lsl x10, x11, x10
+0000000000000090 <pa1q_clean>:
+  90: d50b7e28 dc civac, x8
+  94: d5033f9f dsb sy
+  98: d5033fdf isb
+  9c: d5033f9f dsb sy
+  a0: d61f0000 br x30
+INNER
+exit 0
+EOF
+chmod +x "$ft/objdump"
+export FAKE_SERIAL FAKE_QEMU_EXIT FAKE_QEMU_FAIL_KERNEL
+ft_run() { # ft_run <case-name>; FAKE_* preset by caller
+    rm -rf "$work/ft-out"
+    rc=0
+    OUT="$work/ft-out" CC="$ft/cc" LD="$ft/ld" OBJCOPY="$ft/objcopy" \
+        OBJDUMP="$ft/objdump" QEMU="$ft/qemu" "$here/test.sh" \
+        >"$work/$1.out" 2>"$work/$1.err" || rc=$?
+}
+
+FAKE_SERIAL='PA1Q PASS: all good\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftok
+[ "$rc" = 0 ] || bad "ftok rc=$rc want 0"
+grep_line "$work/ftok.out" "baremetal: pass" || bad "ftok final pass line missing"
+n=$(grep -c "pass (qemu exit 0)" "$work/ftok.out")
+[ "$n" = 5 ] || bad "ftok cases passed=$n want 5"
+
+FAKE_SERIAL='PA1Q PASS: all good\n' FAKE_QEMU_EXIT=3 FAKE_QEMU_FAIL_KERNEL= ft_run ftexit
+[ "$rc" = 1 ] || bad "ftexit rc=$rc want 1 (qemu exit status ignored?)"
+grep_line "$work/ftexit.err" "baremetal: FAIL (stub, qemu exit 3)" || bad "ftexit FAIL line wrong/missing"
+grep_line "$work/ftexit.err" "baremetal: FAIL" || bad "ftexit final FAIL line missing"
+
+FAKE_SERIAL='no verdict here\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftnoanchor
+[ "$rc" = 1 ] || bad "ftnoanchor rc=$rc want 1 (PASS anchor dropped?)"
+
+FAKE_SERIAL='PA1Q PASS: x\nPA1Q FAIL: y\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftfail
+[ "$rc" = 1 ] || bad "ftfail rc=$rc want 1 (FAIL-line guard dropped?)"
+
+FAKE_SERIAL='xx PA1Q PASS: x\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftunanchored
+[ "$rc" = 1 ] || bad "ftunanchored rc=$rc want 1 (PASS anchor ^ dropped?)"
+
+# Only the stub case fails: the other four must still run and pass, and
+# the run must still fail overall (fail accumulation, no early exit).
+FAKE_SERIAL='PA1Q PASS: x\n' FAKE_QEMU_EXIT=3 FAKE_QEMU_FAIL_KERNEL=pa1q-stub.elf ft_run ftfirst
+[ "$rc" = 1 ] || bad "ftfirst rc=$rc want 1 (first failure masked by later passes?)"
+n=$(grep -c "pass (qemu exit 0)" "$work/ftfirst.out")
+[ "$n" = 4 ] || bad "ftfirst cases passed=$n want 4 (later cases stopped?)"
+grep_line "$work/ftfirst.err" "baremetal: FAIL (stub, qemu exit 3)" || bad "ftfirst stub FAIL line wrong/missing"
+note "real test.sh fake-qemu done"
 
 if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi
 if [ "$fail" = 0 ]; then echo "test-all-meta: pass"; else echo "test-all-meta: FAIL" >&2; exit 1; fi
