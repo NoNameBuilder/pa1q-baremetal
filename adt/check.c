@@ -1646,6 +1646,8 @@ static void check_rejections(void) {
     // The builder itself. Each failure poisons its builder, so start fresh.
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_prop(&builder, "orphan", "x", 1) != 0, "a property needs a node");
+    CHECK(adt_begin(&builder, "device-tree") != 0,
+          "an orphan property poisons the builder");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
@@ -1698,6 +1700,8 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_u32(&builder, "abcdefghijklmnopqrstuvwxyz012345", 1) != 0,
           "a 32-byte property name is too long");
+    CHECK(adt_end(&builder) != 0, "a bad property name poisons the node");
+    CHECK(adt_size(&builder) == 0, "a bad property name reports no size");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
@@ -1755,6 +1759,16 @@ static void check_rejections(void) {
               "a child header past the buffer is refused before writing");
         free(exact);
     }
+    {
+        uint8_t *exact = malloc(55);
+
+        CHECK(exact != NULL, "a 55-byte buffer");
+        adt_init(&builder, exact, 55);
+        CHECK(adt_begin(&builder, "r") == 0, "open a node in a 55-byte buffer");
+        CHECK(adt_begin(&builder, "c") != 0,
+              "a child header with 7 bytes left is refused before writing");
+        free(exact);
+    }
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "abcdefghijklmnopqrstuvwxyz012345") != 0,
@@ -1765,12 +1779,15 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "child") == 0, "open a child");
     CHECK(adt_end(&builder) == 0, "close the child");
     CHECK(adt_u32(&builder, "late", 1) != 0, "no properties after children");
+    CHECK(adt_end(&builder) != 0, "a post-child property poisons the node");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_u32(&builder, "value", 1) == 0, "a property");
     CHECK(adt_end(&builder) == 0, "close the root");
     CHECK(adt_size(&builder) != 0, "a closed tree has a size");
+    CHECK(adt_end(&builder) != 0, "ending a closed tree is refused");
+    CHECK(adt_size(&builder) == 0, "a double end reports no size");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "reopen a node");
@@ -1824,6 +1841,8 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
     CHECK(adt_prop(&builder, "x", NULL, 4) != 0,
           "a NULL value with a length is refused");
+    CHECK(adt_end(&builder) != 0, "a NULL value poisons the node");
+    CHECK(adt_size(&builder) == 0, "a NULL value reports no size");
 
     adt_init(&builder, buffer, sizeof(buffer));
     CHECK(adt_begin(&builder, "device-tree") == 0, "open a node");
@@ -1847,6 +1866,7 @@ static void check_rejections(void) {
         CHECK(adt_begin(&builder, "n") == 0, "nesting to the depth limit");
     }
     CHECK(adt_begin(&builder, "n") != 0, "one past the depth limit is refused");
+    CHECK(adt_end(&builder) != 0, "the depth refusal poisons the builder");
 
     // Decoder caps, exactly: 32 nodes / 24 props parse, one more refuses;
     // a 96-char path survives untruncated (MAX_PATH is 192). Raw trees:
