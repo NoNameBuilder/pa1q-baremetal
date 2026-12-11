@@ -348,6 +348,19 @@ def main():
                '--output must write the sidecar report', result)
         expect(not os.path.exists(src_path + '.prepare.json'),
                '--output must not write a sidecar next to the input', result)
+        # The input opens read-only ("rb", not "r+b"): a write-protected
+        # source still prepares via --output, byte-identical.
+        ro_path = os.path.join(tmp, 'ro-source.macho')
+        ro_out = os.path.join(tmp, 'ro-prepared.macho')
+        open(ro_path, 'wb').write(image)
+        os.chmod(ro_path, 0o444)
+        result = run(ro_path, '--output', ro_out)
+        expect(result.returncode == 0, 'a read-only source must prepare', result)
+        expect(open(ro_path, 'rb').read() == image,
+               'a read-only source must stay unchanged', result)
+        expect(open(ro_out, 'rb').read() == fixed,
+               '--output from a read-only source must write the prepared bytes', result)
+        os.chmod(ro_path, 0o644)
         out_sidecar = json.load(open(out_path + '.prepare.json'))
         expect(out_sidecar['kernel_sha256'] == hashlib.sha256(fixed).hexdigest()
                and out_sidecar['kalloc_views'] == 3
@@ -604,6 +617,17 @@ def main():
         # surface as a clean malformed-Mach-O refusal, not a traceback.
         expect_refusal(tmp, 'tiny.macho', b'x' * 10, 'truncated or malformed Mach-O')
 
+        # The struct.error refusal names the image path: a 10-byte slice
+        # of the real image refuses under its own path, not a bare
+        # malformed-Mach-O line.
+        tiny_path = os.path.join(tmp, 'tinyhdr.macho')
+        open(tiny_path, 'wb').write(bytes(image[:10]))
+        result = run(tiny_path)
+        expect(result.returncode != 0 and result.stderr.startswith(
+            tiny_path + ': truncated or malformed Mach-O')
+            and 'Traceback' not in result.stderr,
+            'a struct.error refusal must name the image path', result)
+
         # sizeofcmds shrunk to 0: commands past the declared area are not
         # genuine, however well-formed they look.
         badsize = bytearray(image)
@@ -795,6 +819,15 @@ def main():
         struct.pack_into('<Q', headerov, 216, TEXT_VA - 0x400)
         struct.pack_into('<I', headerov, 232, 0)
         expect_refusal(tmp, 'headerov.macho', headerov, 'overlaps the Mach-O header')
+
+        # A congruent seal field at fileoff 100, inside the load-command
+        # area but past the 32-byte header: the header-overlap bound is
+        # cmds_end, not the header size.
+        headerov2 = bytearray(image)
+        struct.pack_into('<Q', headerov2, 216, TEXT_VA - 0x400 + 100)
+        struct.pack_into('<I', headerov2, 232, 100)
+        expect_refusal(tmp, 'headerov2.macho', headerov2,
+                       'overlaps the Mach-O header')
 
         # Kalloc sections congruent but VA-aliased onto the hashed text
         # (segment vmaddr moved with them; file ranges stay disjoint):
