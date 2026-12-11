@@ -120,7 +120,7 @@ class MachO:
                     if size:
                         sectflags = struct.unpack_from('<I', data, base + 64)[0]
                         if (addr < seg_vmaddr or addr + size > seg_vmaddr + seg_vmsize or
-                                (sectflags & 0xff) not in (0x1, 0x12) and
+                                (sectflags & 0xff) not in (0x1, 0xc, 0x12) and
                                 (fileoff < seg_fileoff or
                                  fileoff + size > seg_fileoff + seg_filesize)):
                             raise SystemExit(f'{path}: truncated or malformed Mach-O '

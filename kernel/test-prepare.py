@@ -1654,6 +1654,17 @@ def main():
         expect_refusal(tmp, 'zerofill12.macho', zf,
                        'lies outside its segment file range')
 
+        # Round-18: S_GB_ZEROFILL (0xc) is zerofill too (XNU
+        # loader.h; LLVM isVirtualSection), so the parse exemption
+        # covers it exactly like 0x1/0x12: refusal stays at the
+        # acted-on file-range check, not the parse message.
+        gbz = bytearray(image)
+        struct.pack_into('<I', gbz, 248, 0xc)
+        struct.pack_into('<Q', gbz, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', gbz, 232, 0x2500)
+        expect_refusal(tmp, 'gbzerofill.macho', gbz,
+                       'lies outside its segment file range')
+
         # The section-type mask decides the parse exemption: attributes
         # above byte 0 (0x80000001) must not change its zerofill type,
         # so this refuses as acted-on outside the segment file range,
@@ -1728,6 +1739,15 @@ def main():
         badx = bytearray(image)
         struct.pack_into('<I', badx, symoff, strsize)
         expect_refusal(tmp, 'strxend.macho', badx, 'is past the')
+
+        # Round-18: the refusal names both numbers in order (name
+        # offset first, table size second), pinned with distinct
+        # values so a swap cannot pass.
+        badmsg = bytearray(image)
+        struct.pack_into('<I', badmsg, symoff, strsize + 5)
+        expect_refusal(tmp, 'strxmsg.macho', badmsg,
+                       f'(symbol 0 name offset {strsize + 5} is past the '
+                       f'{strsize}-byte string table)')
 
         # Symbol table ending exactly at EOF is accepted (bound is >),
         # pinned on its own truncated-to-fit copy.
