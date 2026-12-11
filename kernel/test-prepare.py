@@ -1889,6 +1889,177 @@ def main():
                        'no symbol table; cannot tell whether the POST seal is needed '
                        '(stripped image?)')
 
+        # Round-10 pins: bounds one step loose in the audits, each
+        # pinned at its exact edge by name.
+        imgK13, _t = build(kind=13)
+        expect_refusal(tmp, 'kind13.macho', imgK13,
+                       ': not a 64-bit MH_EXECUTE Mach-O')
+
+        expect_refusal(tmp, 'cmd39.macho', image[:39],
+                       '(load command at 32 runs past the file)')
+
+        imgE2 = bytearray(image)
+        struct.pack_into('<Q', imgE2, secbase9 + 32, (TEXT_VA - 0x400) + 0x2500)
+        struct.pack_into('<I', imgE2, secbase9 + 48, 0x2500)
+        struct.pack_into('<I', imgE2, secbase9 + 64, 2)
+        expect_refusal(tmp, 'exempt2.macho', imgE2,
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
+
+        sf1, _t = build(strtab_first=True)
+        expect_refusal(tmp, 'symoffeof.macho', sf1[:-1],
+                       '(symbol table runs past the file)')
+        expect_refusal(tmp, 'stroff.macho', image[:-1],
+                       '(symbol table runs past the file)')
+
+        thumb = object.__new__(prepare.MachO)
+        thumb.path = 'thumb.macho'
+        thumb.data = bytes(100)
+        thumb.cmds_end = 0
+        thumb.sections = {('__TEXT', '__fips_hmacs'):
+                          (0x1000 + 50, 10, 91, 0, 0x1000, 41, 1000)}
+        raised = ''
+        try:
+            thumb.section('__TEXT', '__fips_hmacs')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect('(__TEXT,__fips_hmacs runs past the file)' in raised,
+               'a section ending one byte past the file must refuse by name', result)
+
+        thumb2 = object.__new__(prepare.MachO)
+        thumb2.path = 'thumb2.macho'
+        thumb2.data = bytes(600)
+        thumb2.cmds_end = 520
+        thumb2.sections = {('__TEXT', '__fips_hmacs'):
+                           (0x1000 + 519, 32, 519, 0, 0x1000, 0, 10000)}
+        raised = ''
+        try:
+            thumb2.section('__TEXT', '__fips_hmacs')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect('(__TEXT,__fips_hmacs overlaps the Mach-O header)' in raised,
+               'a section starting one byte before cmds_end must refuse as header overlap',
+               result)
+
+        imgCG = bytearray(image)
+        struct.pack_into('<I', imgCG, secbase9 + 48, 0x23f0)
+        struct.pack_into('<Q', imgCG, 80, 0x3000)
+        expect_refusal(tmp, 'congr.macho', imgCG,
+                       '(__TEXT,__fips_hmacs is incongruent with its segment: '
+                       'addr/file offsets disagree)')
+
+        class FakeRanges10:
+            symbols = {'_v0': {(0x5000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x900),
+                ('__DATA_CONST', '__kalloc_var'): (0x6000, 80, 0x97f),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fakeR10 = bytearray(0xA00)
+        struct.pack_into('<I', fakeR10, 0x900 + 40, viewflags)
+        struct.pack_into('<I', fakeR10, 0x97f + 72, viewflags)
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeRanges10(), fakeR10, True)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '__kalloc_var overlaps __kalloc_type',
+               'a var starting one byte inside the type file range must overlap-refuse',
+               result)
+
+        class FakeSize10:
+            symbols = {'_a': {(0x1000, 2)}, '_b': {(0x1040, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 129, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeSize10(), bytearray(2000), True)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '__kalloc_type: 0x81 bytes is not a whole number of '
+               '64-byte views',
+               'a 129-byte section must refuse as not a whole number of views', result)
+
+        class FakeSkip10:
+            symbols = {'_v0': {(0x1000, 2)}}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x1000, 128, 0),
+                ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        fakeS10 = bytearray(2000)
+        struct.pack_into('<I', fakeS10, 40, viewflags)
+        struct.pack_into('<I', fakeS10, 104, KT_CHANGED | KT_CHANGED2)
+        struct.pack_into('<I', fakeS10, 1000 + 72, viewflags)
+        raised = ''
+        try:
+            prepare.fix_kalloc(FakeSkip10(), fakeS10, False)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '__kalloc_type: stride 0x80 from 1 symbols skips a view '
+               'at +0x40; symbol coverage is incomplete',
+               'a both-CHANGED word at a skipped view must refuse by name', result)
+
+        cw_data = bytearray(2000)
+        struct.pack_into('<I', cw_data, 40, viewflags)
+        struct.pack_into('<I', cw_data, 120, viewflags)
+        struct.pack_into('<I', cw_data, 1000 + 72, viewflags)
+        cw_before = bytes(cw_data)
+        views, changed = prepare.fix_kalloc(FakeMachO(), cw_data, True)
+        expect(views == 3 and changed == 3 and bytes(cw_data) == cw_before,
+               'a --check kalloc pass must count without writing a byte', result)
+
+        seal_data = bytearray(0x5000)
+        seal_dict = prepare.fix_seal(FakeSeal9((0x9000, 32, 0x600)), seal_data, True)
+        expect(seal_dict['matched'] is False and bytes(seal_data) == bytes(0x5000),
+               'a --check seal pass must verify without writing a byte', result)
+
+        imgP1 = bytearray(image)
+        struct.pack_into('<Q', imgP1, 136, (TEXT_VA - 0x400) - 0x1000)
+        struct.pack_into('<Q', imgP1, 144, 1)
+        expect_refusal(tmp, 'size1.macho', imgP1,
+                       '(section __TEXT,__text lies outside its segment)')
+
+        pathSW = os.path.join(tmp, 'sidewarn.macho')
+        open(pathSW, 'wb').write(image)
+        os.mkdir(pathSW + '.prepare.json')
+        result = run(pathSW)
+        expect(result.returncode == 0
+               and result.stderr.endswith('; kernel image written\n')
+               and 'POST HMAC matches' in result.stdout,
+               'a blocked sidecar must warn with the image-written suffix and pass',
+               result)
+
+        result = run('--help')
+        expect(result.returncode == 0
+               and 'marks every view KT_DATA_ONLY with an empty\n'
+                   '   kt_signature' in result.stdout,
+               '--help must keep the raw docstring line break (no formatter wrap)',
+               result)
+
+        imgO10, _t = build(with_static_if=True)
+        imgO10 = bytearray(imgO10)
+        struct.pack_into('<I', imgO10, data_off + 40, KT_DATA_ONLY)
+        pathO10 = os.path.join(tmp, 'order10.macho')
+        open(pathO10, 'wb').write(bytes(imgO10))
+        result = run(pathO10)
+        expect(result.returncode != 0
+               and '__kalloc_type[0]: flags 0x8 are not a parsed kalloc_type_view'
+               in result.stderr
+               and 'static_if' not in result.stderr,
+               'the kalloc flags refusal must precede the static_if refusal', result)
+
     print('prepare-test: pass: 3 views, seal, idempotence, --output, sidecar and refusal fixtures')
     return 0
 
