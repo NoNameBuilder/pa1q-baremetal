@@ -1713,7 +1713,7 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
            "--fb-height %u\n",
            (int)getpid(), (unsigned long)(uintptr_t)surface.pixels,
            (int)getpid(), (unsigned long)(uintptr_t)surface.pixels,
-           surface.pitch, mode.hdisplay, mode.vdisplay);
+           surface.pitch, surface.width, surface.height);
     {
         uint64_t pa = 0;
 

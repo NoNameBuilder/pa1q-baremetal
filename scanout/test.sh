@@ -222,6 +222,14 @@ check heap "10183680 bytes, 1088x2340 pitch 4352" "heap: composer geometry"
 check heap "(contiguous)" "heap: one physical run"
 check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
     "heap: the exact pa1qgo arguments"
+# The live-mapping line names the same held buffer: its --fb-width is
+# the surface width (1088), not the mode hdisplay (1080).
+if ! grep "^pa1qscan: live mapping" "$out/heap.log" | grep -qF -- "--fb-width 1088 --fb-height 2340"; then
+    echo "scanout: FAIL: heap: live mapping width disagrees with the jump line" >&2
+    fail=1
+else
+    echo "scanout: pass: heap: live mapping width matches the buffer"
+fi
 check heap "showing for 0 s" "heap: the timed path runs"
 check heap "the CRTC is released" "heap: says how to get the display back"
 check heap "SET_MASTER taken" "heap: master is taken before SETCRTC (fake enforces it)"
@@ -443,6 +451,14 @@ status_of nomodplan FAKE_DRM_MODE=nomod FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/nomod.txt"
 check_status nomodplan 0
 check nomodplan "the modeset would be refused" "nomodplan: the plan records the refusal"
+# The recorded mode line is lowercase hex (%02x): the replay parser
+# accepts either case, but the recorded-plan format is pinned bytewise.
+if grep -qE '^mode [0-9a-f]+$' "$out/nomod.txt"; then
+    echo "scanout: pass: nomodplan: mode line is lowercase hex"
+else
+    echo "scanout: FAIL: nomodplan: mode line is not lowercase hex" >&2
+    fail=1
+fi
 status_of nomodreplay FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/nomod.txt"
 check_status nomodreplay 1
@@ -774,6 +790,7 @@ status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0
 check list "qcom,display" "list: qcom,display"
 check list "qcom,camera" "list: qcom,camera"
+check_absent list "(none)" "list: a nonempty heap dir does not print (none)"
 # Every heap file is listed exactly once, as a whole word: "system" as a
 # substring would also match inside "qcom,system", and duplicates would pass
 # a substring check while doubling a name on the phone.
@@ -992,6 +1009,12 @@ status_of noenc2 FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous --
 check_status noenc2 0
 check noenc2 "panel connector 68 on crtc 203, fb 394, mode 1080x2340@120" "noenc2: the live CRTC is found past the idle one"
 check_absent noenc2 "(crtc off;" "noenc2: the live mode is used, not borrowed"
+# Direct heap paint with the panel CRTC last in the resource list: the
+# index search must include the final entry, not skip it.
+status_of noenc2heap FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status noenc2heap 0
+check noenc2heap "(contiguous)" "noenc2heap: paint accepts the last-listed CRTC"
 status_of threemodes FAKE_DRM_MODE=threemodes FAKE_DRM_PAGES=contiguous --
 check_status threemodes 0
 check threemodes "connector 68 DSI-1 connected mode 1080x2340@120 (1080x2340x120xcmdHS) (+2)" "threemodes: two further modes are counted"
@@ -1235,6 +1258,68 @@ else
     san_skipped=1
     echo "scanout: SKIP: no ASan/UBSan runtime on this host; the sanitizer cases did not run" >&2
 fi
+
+echo "scanout: --- round-6 resource and picking boundaries"
+
+status_of exact32 FAKE_DRM_MODE=exact32 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status exact32 0
+check exact32 "painted 0000ff into fb 501" "exact32: 32 connectors/32 crtcs is accepted"
+
+status_of enczero FAKE_DRM_MODE=enczero FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status enczero 0
+check enczero "painted 0000ff into fb 501" "enczero: encoder_id 0 still paints via the live CRTC"
+
+status_of twodsi FAKE_DRM_MODE=twodsi FAKE_DRM_PAGES=contiguous --
+check_status twodsi 0
+check twodsi "panel connector 68 on crtc 203" "twodsi: the first panel connector wins"
+
+status_of crtcoffnodsi FAKE_DRM_MODE=crtcoffnodsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status crtcoffnodsi 1
+check crtcoffnodsi "no CRTC with a valid mode" "crtcoffnodsi: an encoder-less DSI with every CRTC off is refused"
+
+status_of twofb FAKE_DRM_MODE=twofb FAKE_DRM_PAGES=contiguous --
+check_status twofb 0
+check twofb "fb 394" "twofb: the first mode's fb id is taken"
+
+status_of fbzero FAKE_DRM_MODE=fbzero FAKE_DRM_PAGES=contiguous --
+check_status fbzero 0
+check fbzero "panel connector 68 on crtc 203, fb 0" "fbzero: a valid CRTC with no fb is still picked"
+
+status_of ghostcrtc FAKE_DRM_MODE=ghostcrtc FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status ghostcrtc 1
+check ghostcrtc "no CRTC with a valid mode" "ghostcrtc: an encoder crtc_id outside the resource list is refused"
+
+status_of prop32 FAKE_DRM_MODE=prop32 FAKE_DRM_PAGES=contiguous --
+check_status prop32 0
+check prop32 "panel connector 68 on crtc 203" "prop32: exactly 32 connector props is accepted"
+
+status_of cursorplane FAKE_DRM_MODE=cursorplane FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status cursorplane 0
+check cursorplane "primary plane 138" "cursorplane: the primary plane is found past cursor and overlay planes"
+
+status_of blobheadonly FAKE_DRM_MODE=blobheadonly FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobheadonly 0
+check blobheadonly "IN_FORMATS is unreadable" "blobheadonly: a header-only blob claiming 65 formats is unreadable, not walked"
+check blobheadonly "painted 0000ff into fb 501" "blobheadonly: unknown format state still paints"
+
+status_of blob63 FAKE_DRM_MODE=blob63 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blob63 0
+check blob63 "painted 0000ff into fb 501" "blob63: XRGB at format 63 is accepted"
+check blob63 "plane 138: XRGB8888 linear" "blob63: format 63 is reported linear-ok"
+
+status_of props64 FAKE_DRM_MODE=props64 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status props64 0
+check props64 "plane 138: XRGB8888 linear" "props64: exactly 64 plane props is accepted"
+
+status_of twoprimary FAKE_DRM_MODE=twoprimary FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status twoprimary 0
+check twoprimary "primary plane 138:" "twoprimary: the first primary plane wins"
+check_absent twoprimary "primary plane 140:" "twoprimary: the second primary is not chosen"
+
+status_of blob65536 FAKE_DRM_MODE=blob65536 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blob65536 0
+check blob65536 "IN_FORMATS is unreadable" "blob65536: a 65536-format claim in a short blob is unreadable, not walked"
+check blob65536 "painted 0000ff into fb 501" "blob65536: unknown format state still paints"
 
 if [ "$san_skipped" != 0 ]; then
     echo "scanout: SKIP: ASan/UBSan cases unavailable on this host (surfaced, not silent)"
