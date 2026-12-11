@@ -2048,6 +2048,25 @@ int main(void) {
                   "a RAMDisk under a non-chosen parent is not recorded");
         }
 
+        // Round-12: two memory-map nodes under chosen, each with its
+        // own RAMDisk, refuse as a cross-node duplicate (per-node
+        // checks pass; only the scan-level has_ramdisk guard sees it).
+        {
+            struct adt_builder b;
+            uint64_t pair1[2] = {0x1000, 16};
+            uint64_t pair2[2] = {0x2000, 32};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 2);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair1, 16);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair2, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "RAMDisk properties on two memory-map nodes are rejected");
+        }
+
         // A05: darwinboot-memory-size on the root node refuses.
         {
             struct adt_builder b;
