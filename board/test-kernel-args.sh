@@ -587,6 +587,52 @@ expect_ok dottedkey '-v' 'dotted payload key' <<'EOF'
 payload.kernel_args=["-v"]
 EOF
 
+# Round-8: the wrap-to-next-line opening applies to the dotted and
+# root branches too, not only the payload-table branch (wrapeq).
+expect_ok dottedwrap '-v' 'dotted array opening on the next line' <<'EOF'
+payload.kernel_args=
+["-v"]
+EOF
+
+expect_ok rootwrap '-v' 'root array opening on the next line' <<'EOF'
+kernel_args=
+["-v"]
+EOF
+
+# Round-8: a lone comma is malformed in the dotted and root branches
+# too, refused by name rather than reported as absent.
+expect_rc dottedcomma 1 'dotted lone comma' 'malformed kernel_args array' <<'EOF'
+payload.kernel_args=[,]
+EOF
+
+expect_rc rootcomma 1 'root lone comma' 'malformed kernel_args array' <<'EOF'
+kernel_args=[,]
+EOF
+
+# Round-8: a multi-segment key under [payload] is not the payload
+# array; the table holds no kernel_args array.
+expect_rc paymulti 1 'payload-table multi-segment key' 'has no kernel_args array' <<'EOF'
+[payload]
+kernel_args.x=["-v"]
+EOF
+
+# Round-8: an over-long closed payload list followed by an unclosed
+# array refuses as unterminated, not plain malformed (END order).
+{
+    printf 'payload.kernel_args=["'
+    printf 'a%.0s' $(seq 1024)
+    printf '"]\nkernel_args=["-v"\n'
+} >"$work/endorder.toml"
+rc=0; "$tool" "$work/endorder.toml" >"$work/endorder.out" 2>"$work/endorder.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: over-long closed list plus unclosed array gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/endorder.out" ]; then
+    echo "FAIL: over-long closed list plus unclosed array printed a list" >&2; fail=1
+fi
+grep -q "(unterminated array)" "$work/endorder.err" ||
+    { echo "FAIL: over-long closed list plus unclosed array was not refused as unterminated" >&2; fail=1; }
+
 expect_rc triple 1 'triple-quoted value' 'malformed kernel_args array' <<'EOF'
 [payload]
 kernel_args=["""-v"""]
