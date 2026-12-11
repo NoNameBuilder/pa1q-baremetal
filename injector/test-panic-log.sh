@@ -622,5 +622,61 @@ else
     echo "panic-log: pass: a read-only dump prints as nobody (the gate is -r, not -w)"
 fi
 
+# Log text prints verbatim: a backslash-bearing slice must not be
+# escape-read (%b or a dash echo would fold \n/\t into control bytes)
+# and a % bearing slice must not be format-read (printf -- "$text"
+# would eat %s/%d and halve %%).
+pctext='panic: 50% done at C:\path\file \n \t %s %d %% end'
+make_region "$work/pct.bin" "$header" "$pctext"
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$header" "${#pctext}" "$pctext" >"$work/pct.expected"
+"$here"/panic-log.sh "$work/pct.bin" >"$work/pct.out" ||
+    { echo "panic-log: FAIL: a backslash/percent log was refused" >&2; exit 1; }
+cmp -s "$work/pct.expected" "$work/pct.out" ||
+    { echo "panic-log: FAIL: backslash/percent text did not print verbatim:" >&2; cat "$work/pct.out" >&2; exit 1; }
+echo "panic-log: pass: percent and backslash text prints byte-exact"
+
+# The printed text is evidence, not a preview: a >4000-byte log prints
+# whole (the consumer stores it as panic.txt; a display cap here would
+# truncate the record itself).
+longtext=$(printf 'panic: %s' "$(head -c 5000 /dev/zero | tr '\0' 'x')")
+make_region "$work/long.bin" "$header" "$longtext"
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
+    "$header" "${#longtext}" "$longtext" >"$work/long.expected"
+"$here"/panic-log.sh "$work/long.bin" >"$work/long.out" ||
+    { echo "panic-log: FAIL: a long log was refused" >&2; exit 1; }
+cmp -s "$work/long.expected" "$work/long.out" ||
+    { echo "panic-log: FAIL: long log stdout is not exact (truncated?):" >&2; wc -c "$work/long.out" >&2; exit 1; }
+echo "panic-log: pass: a long log prints whole"
+
+# The DBGC branch does not exempt the version field from the read
+# guard: an od failure on that field (call 2) refuses rc=2 even
+# though the DBGC line never prints the version value.
+make_region "$work/zapped2.bin" "$header" "$text"
+printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
+    dd of="$work/zapped2.bin" bs=1 conv=notrunc 2>/dev/null
+cat >"$work/fakebin/od" <<EOF
+#!/bin/sh
+cfile=$work/od.count
+n=0
+[ -f "\$cfile" ] && n=\$(cat "\$cfile")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$cfile"
+[ "\$n" -eq 2 ] && exit 1
+exec "$real_od" "\$@"
+EOF
+chmod +x "$work/fakebin/od"
+rm -f "$work/od.count"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/zapped2.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
+rm -f "$work/fakebin/od"
+if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
+   ! grep -qxF "panic-log: cannot read header fields of $work/zapped2.bin" "$work/od.err"; then
+    echo "panic-log: FAIL: DBGC with od failing at call 2 gave rc=$_rc (want 2 cannot-read-header-fields)" >&2
+    sed -n '1,5p' "$work/od.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: DBGC version field stays in the read guard"
+
 rm -rf "$work"
 echo "panic-log: pass"
