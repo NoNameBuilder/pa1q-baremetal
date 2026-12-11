@@ -179,6 +179,83 @@ make_path_fake grep2 grep 2 2
 path_case grep2 grep2 "payload: FAIL: cannot check the payload (grep exit 2)"
 echo "payload: pass: build.sh guards refuse by name under fake tools"
 
+# Round-2 pins: the rest of the tool loop by name, exact tool argv via
+# logging delegate fakes, and nested OUT creation.
+missing_case() { # $1 var name, $2 missing value
+    rc=0
+    env "$1=$2" OUT="$fakebin/out-miss-$1" "$here/build.sh" \
+        >"$fakebin/miss-$1.log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] && grep -qxF "payload: missing $2" "$fakebin/miss-$1.log" || {
+        echo "payload: FAIL: missing $1 gave rc $rc or the wrong message" >&2
+        sed -n '1,3p' "$fakebin/miss-$1.log" >&2; exit 1; }
+    [ ! -e "$fakebin/out-miss-$1" ] || {
+        echo "payload: FAIL: missing $1 still created the output directory" >&2; exit 1; }
+}
+missing_case LD "$fakebin/no-such-ld"
+missing_case OBJCOPY "$fakebin/no-such-objcopy"
+missing_case HOSTCC "$fakebin/no-such-hostcc"
+
+farm=$fakebin/farm
+make_farm() { # <excluded bare tool>
+    rm -rf "$farm"
+    mkdir -p "$farm"
+    for t in dirname mkdir rm wc clang ld.lld llvm-objcopy cc od tr grep; do
+        [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
+    done
+}
+for tool in od tr grep; do
+    make_farm "$tool"
+    rc=0
+    PATH="$farm" OUT="$fakebin/out-no-$tool" "$here/build.sh" \
+        >"$fakebin/no-$tool.log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] && grep -qxF "payload: missing $tool" "$fakebin/no-$tool.log" || {
+        echo "payload: FAIL: missing $tool gave rc $rc or the wrong message" >&2
+        sed -n '1,3p' "$fakebin/no-$tool.log" >&2; exit 1; }
+    [ ! -e "$fakebin/out-no-$tool" ] || {
+        echo "payload: FAIL: missing $tool still created the output directory" >&2; exit 1; }
+done
+echo "payload: pass: every build.sh tool-loop entry refuses by name"
+
+: > "$fakebin/argv.log"
+cat > "$fakebin/logcc" <<EOF
+#!/bin/sh
+echo "cc \$@" >> "$fakebin/argv.log"
+exec $(command -v clang) "\$@"
+EOF
+cat > "$fakebin/logld" <<EOF
+#!/bin/sh
+echo "ld \$@" >> "$fakebin/argv.log"
+exec $(command -v ld.lld) "\$@"
+EOF
+cat > "$fakebin/logobjcopy" <<EOF
+#!/bin/sh
+echo "objcopy \$@" >> "$fakebin/argv.log"
+exec $(command -v llvm-objcopy) "\$@"
+EOF
+cat > "$fakebin/loghostcc" <<EOF
+#!/bin/sh
+echo "hostcc \$@" >> "$fakebin/argv.log"
+exec $(command -v cc) "\$@"
+EOF
+chmod +x "$fakebin/logcc" "$fakebin/logld" "$fakebin/logobjcopy" "$fakebin/loghostcc"
+rc=0
+CC="$fakebin/logcc" LD="$fakebin/logld" OBJCOPY="$fakebin/logobjcopy" \
+    HOSTCC="$fakebin/loghostcc" OUT="$fakebin/deep/a/b" "$here/build.sh" \
+    >"$fakebin/argv.log.out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "payload: FAIL: logging-fake build gave rc $rc" >&2;
+    sed -n '1,5p' "$fakebin/argv.log.out" >&2; exit 1; }
+[ -s "$fakebin/deep/a/b/pa1q-test.macho" ] || {
+    echo "payload: FAIL: nested OUT build made no Mach-O" >&2; exit 1; }
+grep -qF "cc --target=aarch64-linux-gnu -Wall -Wextra -Werror -c -nostdlib -ffreestanding -fno-pic -o $fakebin/deep/a/b/phone.o $here/phone.S" "$fakebin/argv.log" || {
+    echo "payload: FAIL: assembler argv changed" >&2; cat "$fakebin/argv.log" >&2; exit 1; }
+grep -qF "ld -Ttext=0x100000000 -o $fakebin/deep/a/b/phone.elf $fakebin/deep/a/b/phone.o" "$fakebin/argv.log" || {
+    echo "payload: FAIL: linker argv changed" >&2; cat "$fakebin/argv.log" >&2; exit 1; }
+grep -qF "objcopy -O binary $fakebin/deep/a/b/phone.elf $fakebin/deep/a/b/phone.bin" "$fakebin/argv.log" || {
+    echo "payload: FAIL: objcopy argv changed" >&2; cat "$fakebin/argv.log" >&2; exit 1; }
+grep -qF "hostcc -O2 -Wall -Wextra -Werror -o $fakebin/deep/a/b/mkpayload $here/macho.c" "$fakebin/argv.log" || {
+    echo "payload: FAIL: host compiler argv changed" >&2; cat "$fakebin/argv.log" >&2; exit 1; }
+echo "payload: pass: tool argv exact, nested OUT created"
+
 # --- mkpayload pins ---------------------------------------------------------
 mk="$out/mkpayload"
 
