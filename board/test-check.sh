@@ -990,5 +990,128 @@ if [ "$rc" != 3 ] ||
     fail=1
 fi
 
+# Round-4 pins: the OUT-as-file refusal is the ONLY line (a raw
+# mkdir error ahead of it still passes a line-presence grep).
+if [ "$(wc -l <"$work/outfile.log" | tr -d ' ')" != 1 ]; then
+    echo "board-check-test: FAIL: OUT as a file left more than the one named refusal" >&2
+    fail=1
+fi
+
+# A failed overlay compile removes the stale dtb from a reused OUT.
+rm -rf "$work/brokensrc" "$work/broken-out"
+mkdir -p "$work/brokensrc" "$work/broken-out"
+cp "$here/check.sh" "$work/brokensrc/check.sh"
+printf 'STALE\n' >"$work/broken-out/pa1q-overlay.dtb"
+printf '/dts-v1/;\n/ { broken syntax here };\n' >"$work/brokensrc/pa1q-overlay.dts"
+rc=0
+OUT="$work/broken-out" "$work/brokensrc/check.sh" >"$work/broken.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || [ -e "$work/broken-out/pa1q-overlay.dtb" ] ||
+    ! grep -qxF "board: FAIL (the overlay does not compile)" "$work/broken.log"; then
+    echo "board-check-test: FAIL: a broken overlay gave rc $rc or left its stale dtb" >&2
+    fail=1
+fi
+
+# A decompile that writes nothing must hit the cannot-count guard,
+# never an unguarded integer compare on every need.
+cat >"$work/dtc-checknowrite.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *pa1q-overlay.check.dts) exit 0 ;; esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-checknowrite.sh"
+rc=0
+OUT="$work/checknowrite-out" DTC="$work/dtc-checknowrite.sh" "$here/check.sh" \
+    >"$work/checknowrite.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || grep -qF "integer expected" "$work/checknowrite.log" ||
+    ! grep -qF "cannot count" "$work/checknowrite.log"; then
+    echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count guard" >&2
+    fail=1
+fi
+
+# Firmware success stdout is exactly the two progress lines.
+rc=0
+OUT="$work/fwstdout-out" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/fwstdout.out" 2>"$work/fwstdout.err" || rc=$?
+if [ "$rc" != 0 ] || [ -s "$work/fwstdout.err" ] ||
+    [ "$(wc -l <"$work/fwstdout.out" | tr -d ' ')" != 2 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/fwstdout.out"; then
+    echo "board-check-test: FAIL: firmware success stdout/stderr shape changed (rc $rc)" >&2
+    fail=1
+fi
+
+# A name-less first FDT must not mask the genuine tree behind it.
+{
+    cat "$work/panel-wrongname.dtb"
+    cat "$work/panel.dtb"
+} >"$work/wrongname-genuine.bin"
+wrongname_bytes=$(wc -c <"$work/panel-wrongname.dtb" | tr -d ' ')
+rc=0
+OUT="$work/wrongname-genuine-out" "$here/check.sh" --firmware "$work/wrongname-genuine.bin" \
+    >"$work/wrongname-genuine.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: firmware at offset $wrongname_bytes ($panel_bytes bytes) carries the same panel" "$work/wrongname-genuine.log"; then
+    echo "board-check-test: FAIL: a name-less first FDT masked the genuine tree (rc $rc)" >&2
+    fail=1
+fi
+
+# With two rates missing the refusal names the FIRST missing rate in
+# check order (0x18 before 0x0a).
+cat >"$work/panel-miss2.dts" <<'EOF'
+/dts-v1/;
+/ {
+    panel {
+        qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";
+        qcom,mdss-dsi-panel-width = <0x438>;
+        qcom,mdss-dsi-panel-height = <0x924>;
+    };
+    panel0 { qcom,mdss-dsi-panel-framerate = <0x78>; };
+    panel1 { qcom,mdss-dsi-panel-framerate = <0x50>; };
+    panel2 { qcom,mdss-dsi-panel-framerate = <0x3c>; };
+    panel3 { qcom,mdss-dsi-panel-framerate = <0x30>; };
+    panel4 { qcom,mdss-dsi-panel-framerate = <0x1e>; };
+};
+EOF
+"$dtc" -I dts -O dtb -o "$work/panel-miss2.dtb" "$work/panel-miss2.dts" 2>/dev/null ||
+    { echo "board-check-test: FAIL: cannot build the two-missing-rates fixture" >&2; fail=1; }
+rc=0
+OUT="$work/miss2-out" "$here/check.sh" --firmware "$work/panel-miss2.dtb" \
+    >"$work/miss2.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: firmware panel has no 0x18 Hz mode" "$work/miss2.log"; then
+    echo "board-check-test: FAIL: two missing rates gave rc $rc without naming 0x18 first" >&2
+    fail=1
+fi
+
+# The stale firmware dts is removed before the final decompile: a
+# reused OUT whose dtc writes nothing must not keep the old tree.
+OUT="$work/fwreuse-out" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/fwreuse1.log" 2>&1 ||
+    { echo "board-check-test: FAIL: the firmware-reuse first run was refused" >&2; fail=1; }
+cat >"$work/dtc-fwinitnowrite.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *pa1q-firmware.dts) exit 0 ;; esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-fwinitnowrite.sh"
+rc=0
+OUT="$work/fwreuse-out" DTC="$work/dtc-fwinitnowrite.sh" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/fwreuse2.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || [ -e "$work/fwreuse-out/pa1q-firmware.dts" ]; then
+    echo "board-check-test: FAIL: a stale firmware.dts survived a no-write final decompile (rc $rc)" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"
