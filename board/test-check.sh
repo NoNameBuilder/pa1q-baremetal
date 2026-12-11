@@ -5,13 +5,13 @@
 #
 #   ./test-check.sh
 #
-# OUT names the work directory (default out/). Skips without dtc.
+# OUT names the work directory (default out/). The dtc-independent pins
+# (usage forms, missing-dtc precedence) always run; the rest skips
+# without dtc.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
 dtc=${DTC:-dtc}
-command -v "$dtc" >/dev/null 2>&1 ||
-    { echo "board-check-test: skipped (no $dtc)"; exit 0; }
 work=$out/test-check
 rm -rf "$work"
 mkdir -p "$work"
@@ -19,9 +19,18 @@ trap 'rm -rf "$work"' EXIT INT TERM
 
 fail=0
 
+# A stub dtc satisfies check.sh's command -v gate without invoking dtc:
+# the usage cases exit before any dtc call, so they can run (and fail)
+# on a host with no dtc at all.
+cat >"$work/stub-dtc.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$work/stub-dtc.sh"
+
 # A typoed mode must refuse, never print the overlay-only pass.
 rc=0
-OUT="$work/check-out" "$here/check.sh" --firmwere "$work/x" >"$work/typo.log" 2>&1 || rc=$?
+OUT="$work/check-out" DTC="$work/stub-dtc.sh" "$here/check.sh" --firmwere "$work/x" >"$work/typo.log" 2>&1 || rc=$?
 if [ "$rc" != 2 ]; then
     echo "board-check-test: FAIL: a typoed mode gave rc $rc, not 2" >&2
     fail=1
@@ -47,6 +56,34 @@ grep -qF "board: missing dtc-missing-pa1q" "$work/nodtc.log" ||
 if grep -qF "board: pass" "$work/nodtc.log"; then
     echo "board-check-test: FAIL: a missing dtc still printed the pass" >&2
     fail=1
+fi
+
+# --firmware alone (one argument) is the usage error, not the
+# needs-a-file refusal: the argc case runs before the firmware branch.
+rc=0
+OUT="$work/alone-out" DTC="$work/stub-dtc.sh" "$here/check.sh" --firmware >"$work/alone.log" 2>&1 || rc=$?
+if [ "$rc" != 2 ] || ! grep -qxF "board: usage: check.sh [--firmware FILE]" "$work/alone.log"; then
+    echo "board-check-test: FAIL: --firmware alone gave rc $rc, not the rc2 usage refusal" >&2
+    fail=1
+fi
+
+# Missing dtc masks a typoed mode (rc 1 missing, not rc 2 usage): the
+# dtc check runs before the argc case, pinned so reordering is visible.
+rc=0
+OUT="$work/prec-out" DTC=dtc-missing-pa1q "$here/check.sh" --firmwere "$work/x" >"$work/prec.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: missing dtc-missing-pa1q" "$work/prec.log"; then
+    echo "board-check-test: FAIL: missing-dtc+typo gave rc $rc without the missing refusal" >&2
+    fail=1
+fi
+
+# Everything below needs a real dtc to build fixtures. Skipping here is
+# rc 0 only because test-all.sh runs this suite unconditionally and
+# gates board/check.sh itself on dtc presence; the pins above already
+# ran, so a dtc-less host no longer skips the usage/precedence checks.
+if ! command -v "$dtc" >/dev/null 2>&1; then
+    echo "board-check-test: skipped (no $dtc) after the dtc-independent pins"
+    [ "$fail" -eq 0 ] || exit 1
+    exit 0
 fi
 
 # A partition-shaped file: junk, a bogus FDT whose claimed 59-byte span
@@ -116,8 +153,8 @@ while IFS='|' read -r old new what; do
     sed -i "s#$old#$new#g" "$work/badone/pa1q-overlay.dts"
     rc=0
     OUT="$work/badone-out" "$work/badone/check.sh" >"$work/bad-$badn.log" 2>&1 || rc=$?
-    if [ "$rc" = 0 ] || grep -qF "board: pass" "$work/bad-$badn.log"; then
-        echo "board-check-test: FAIL: a wrong $what overlay printed the overlay-only pass (rc $rc)" >&2
+    if [ "$rc" != 1 ] || grep -qF "board: pass" "$work/bad-$badn.log"; then
+        echo "board-check-test: FAIL: a wrong $what overlay gave rc $rc (want exactly 1) or printed the overlay-only pass" >&2
         fail=1
     fi
     grep -qF "FAIL: $what:" "$work/bad-$badn.log" ||
@@ -136,11 +173,13 @@ qcom,mdss-dsi-panel-framerate = <0x0a>;|qcom,mdss-dsi-panel-framerate = <0x0b>;|
 qcom,mdss-dsc-slice-width = <0x21c>;|qcom,mdss-dsc-slice-width = <0x21d>;|DSC slice width 540
 qcom,mdss-dsc-slice-height = <0x3c>;|qcom,mdss-dsc-slice-height = <0x3d>;|DSC slice height 60
 qcom,lm-split = <0x21c 0x21c>;|qcom,lm-split = <0x21c 0x21d>;|DSC split 540/540
+qcom,mdss-dsc-encoders = <0x02>;|qcom,mdss-dsc-encoders = <0x01>;|DSC encoders 2
 qcom,mdss-dsi-panel-type = "dsi_cmd_mode";|qcom,mdss-dsi-panel-type = "dsi_vid_mode";|command mode
 qcom,platform-reset-gpio = <0x07 0x62 0x00>;|qcom,platform-reset-gpio = <0x07 0x63 0x00>;|panel reset gpio 98
 qcom,mdss-dsi-bl-max-level = <0xfff>;|qcom,mdss-dsi-bl-max-level = <0xffe>;|backlight max 0xfff
 qcom,mdss-brightness-default-level = <0x9f6>;|qcom,mdss-brightness-default-level = <0x9f7>;|backlight default 0x9f6
 compatible = "stm_spi";|compatible = "stm_spi_x";|touch compatible stm_spi
+trusted-touch-io-bases = <0xa90000>;|trusted-touch-io-bases = <0xac0000>;|touch SE4 io base
 gpio_spi_cs = <0x07 0x33 0x00>;|gpio_spi_cs = <0x07 0x34 0x00>;|touch CS gpio 51
 gpio_irq = <0x07 0xa2 0x2001>;|gpio_irq = <0x07 0xa3 0x2001>;|touch irq gpio 162
 max_coords = <0x1000 0x1000>;|max_coords = <0x1001 0x1000>;|touch 4096x4096
@@ -327,6 +366,10 @@ if [ "$rc" != 1 ] || ! grep -qxF "board: FAIL (the overlay does not compile)" "$
     echo "board-check-test: FAIL: a syntax-broken overlay gave rc $rc without the compile refusal" >&2
     fail=1
 fi
+# The dtc log itself reaches the operator (cat dtc.log), not just the
+# FAIL line: a compile refusal with no dtc text would hide the cause.
+grep -qF "syntax error" "$work/badsyntax.log" ||
+    { echo "board-check-test: FAIL: a syntax-broken overlay printed no dtc error text" >&2; fail=1; }
 real_dtc=$(command -v "$dtc") || { echo "board-check-test: FAIL: cannot resolve $dtc" >&2; exit 1; }
 cat >"$work/dtc-decfail.sh" <<EOF
 #!/bin/sh
@@ -342,15 +385,6 @@ rc=0
 OUT="$work/decfail-out" DTC="$work/dtc-decfail.sh" "$here/check.sh" >"$work/decfail.log" 2>&1 || rc=$?
 if [ "$rc" != 1 ] || ! grep -qxF "board: FAIL (the compiled overlay does not decompile)" "$work/decfail.log"; then
     echo "board-check-test: FAIL: a decompile failure gave rc $rc without the decompile refusal" >&2
-    fail=1
-fi
-
-# Missing dtc masks a typoed mode (rc 1 missing, not rc 2 usage): the
-# dtc check runs before the argc case, pinned so reordering is visible.
-rc=0
-OUT="$work/prec-out" DTC=dtc-missing-pa1q "$here/check.sh" --firmwere "$work/x" >"$work/prec.log" 2>&1 || rc=$?
-if [ "$rc" != 1 ] || ! grep -qxF "board: missing dtc-missing-pa1q" "$work/prec.log"; then
-    echo "board-check-test: FAIL: missing-dtc+typo gave rc $rc without the missing refusal" >&2
     fail=1
 fi
 
@@ -407,6 +441,279 @@ rc=0
 OUT="$work/nowrite-out" DTC="$work/dtc-nowrite.sh" "$here/check.sh" >"$work/nowrite.log" 2>&1 || rc=$?
 if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/nowrite.log" || grep -qF "board: pass" "$work/nowrite.log"; then
     echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count refusal" >&2
+    fail=1
+fi
+
+# Scratch-copy helper for the single-fact pins below.
+mk_scratch() { # NAME
+    rm -rf "$work/$1-src"
+    mkdir -p "$work/$1-src"
+    cp "$here/check.sh" "$work/$1-src/check.sh"
+    cp "$here/pa1q-overlay.dts" "$work/$1-src/pa1q-overlay.dts"
+}
+
+# Over-count is a failure too (want 7, found 8): an eighth correct
+# width line must refuse by the exact want/found line, rc 1.
+mk_scratch overcount
+awk '{ print; if (!d && index($0, "qcom,mdss-dsi-panel-name")) { print "\t\t\t\t\t\textra-width { qcom,mdss-dsi-panel-width = <0x438>; };"; d = 1 } }' \
+    "$work/overcount-src/pa1q-overlay.dts" >"$work/overcount-src/tmp.dts"
+mv "$work/overcount-src/tmp.dts" "$work/overcount-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/overcount-out" "$work/overcount-src/check.sh" >"$work/overcount.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: panel width 1080: want 7 of 'qcom,mdss-dsi-panel-width = <0x438>;', found 8" "$work/overcount.log"; then
+    echo "board-check-test: FAIL: an over-count width gave rc $rc without the exact want/found refusal" >&2
+    fail=1
+fi
+
+# Under-count spells the exact suffix too (found 6, not just a prefix).
+mk_scratch undercount
+awk 'BEGIN { d = 0 } { if (!d && index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { sub(/<0x438>/, "<0x439>"); d = 1 } print }' \
+    "$work/undercount-src/pa1q-overlay.dts" >"$work/undercount-src/tmp.dts"
+mv "$work/undercount-src/tmp.dts" "$work/undercount-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/undercount-out" "$work/undercount-src/check.sh" >"$work/undercount.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: panel width 1080: want 7 of 'qcom,mdss-dsi-panel-width = <0x438>;', found 6" "$work/undercount.log"; then
+    echo "board-check-test: FAIL: an under-count width gave rc $rc without the exact want/found refusal" >&2
+    fail=1
+fi
+
+# Needs accumulate: two wrong facts print both FAILs (no early exit).
+mk_scratch twodefect
+awk 'BEGIN { d = 0 } { if (!d && index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { sub(/<0x438>/, "<0x439>"); d = 1 } print }' \
+    "$work/twodefect-src/pa1q-overlay.dts" >"$work/twodefect-src/tmp.dts"
+mv "$work/twodefect-src/tmp.dts" "$work/twodefect-src/pa1q-overlay.dts"
+awk 'BEGIN { d = 0 } { if (!d && index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) { sub(/<0x924>/, "<0x925>"); d = 1 } print }' \
+    "$work/twodefect-src/pa1q-overlay.dts" >"$work/twodefect-src/tmp.dts"
+mv "$work/twodefect-src/tmp.dts" "$work/twodefect-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/twodefect-out" "$work/twodefect-src/check.sh" >"$work/twodefect.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: panel width 1080: want 7 of 'qcom,mdss-dsi-panel-width = <0x438>;', found 6" "$work/twodefect.log" ||
+    ! grep -qxF "FAIL: panel height 2340: want 7 of 'qcom,mdss-dsi-panel-height = <0x924>;', found 6" "$work/twodefect.log"; then
+    echo "board-check-test: FAIL: a two-defect overlay did not print both FAILs (rc $rc)" >&2
+    fail=1
+fi
+
+# A wrong overlay still runs the firmware walk (fail does not skip it):
+# the FAIL line and the carries line both print, rc 1, no pass.
+mk_scratch wrongfw
+sed -i 's/qcom,mdss-dsi-panel-width = <0x438>;/qcom,mdss-dsi-panel-width = <0x439>;/g' \
+    "$work/wrongfw-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/wrongfw-out" "$work/wrongfw-src/check.sh" --firmware "$work/partition.bin" \
+    >"$work/wrongfw.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qF "FAIL: panel width 1080:" "$work/wrongfw.log" ||
+    ! grep -qF "carries the same panel" "$work/wrongfw.log" ||
+    grep -qF "board: pass" "$work/wrongfw.log"; then
+    echo "board-check-test: FAIL: wrong overlay + genuine firmware gave rc $rc (want FAIL + carries, rc 1, no pass)" >&2
+    fail=1
+fi
+
+# Association blindness, supplies: swapping the vdd/vci voltage pairs
+# keeps every global count, so only the per-entry walk can refuse.
+mk_scratch supplyswap
+sed -i \
+    -e 's/qcom,supply-min-voltage = <0xf4240>;/qcom,supply-min-voltage = <0xaaaaa0>;/' \
+    -e 's/qcom,supply-max-voltage = <0x10c8e0>;/qcom,supply-max-voltage = <0xaaaaa1>;/' \
+    -e 's/qcom,supply-min-voltage = <0x2dc6c0>;/qcom,supply-min-voltage = <0xf4240>;/' \
+    -e 's/qcom,supply-max-voltage = <0x2dc6c0>;/qcom,supply-max-voltage = <0x10c8e0>;/' \
+    -e 's/qcom,supply-min-voltage = <0xaaaaa0>;/qcom,supply-min-voltage = <0x2dc6c0>;/' \
+    -e 's/qcom,supply-max-voltage = <0xaaaaa1>;/qcom,supply-max-voltage = <0x2dc6c0>;/' \
+    "$work/supplyswap-src/pa1q-overlay.dts"
+grep -qF 'qcom,supply-name = "vdd";' "$work/supplyswap-src/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: supply-swap fixture not built" >&2; exit 1; }
+rc=0
+OUT="$work/supplyswap-out" "$work/supplyswap-src/check.sh" >"$work/supplyswap.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qF "FAIL: supply entries:" "$work/supplyswap.log" ||
+    grep -qF "board: pass" "$work/supplyswap.log"; then
+    echo "board-check-test: FAIL: a vdd/vci voltage swap passed the supply counts (rc $rc)" >&2
+    fail=1
+fi
+
+# Association blindness, timings: one timing width wrong, the correct
+# width moved onto the parent panel node keeps the count at 7; only
+# the per-timing-block walk refuses.
+mk_scratch timecomp
+awk 'BEGIN { d = 0 } { if (!d && index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { sub(/<0x438>/, "<0x439>"); d = 1 } print }' \
+    "$work/timecomp-src/pa1q-overlay.dts" >"$work/timecomp-src/tmp.dts"
+mv "$work/timecomp-src/tmp.dts" "$work/timecomp-src/pa1q-overlay.dts"
+awk '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) { print "\t\t\t\t\t\tqcom,mdss-dsi-panel-width = <0x438>;"; n = 1 } }' \
+    "$work/timecomp-src/pa1q-overlay.dts" >"$work/timecomp-src/tmp.dts"
+mv "$work/timecomp-src/tmp.dts" "$work/timecomp-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/timecomp-src/pa1q-overlay.dts")" = 7 ] ||
+    { echo "board-check-test: FAIL: timing-compensation fixture lost the width count" >&2; exit 1; }
+rc=0
+OUT="$work/timecomp-out" "$work/timecomp-src/check.sh" >"$work/timecomp.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qF "FAIL: timing blocks:" "$work/timecomp.log" ||
+    grep -qF "board: pass" "$work/timecomp.log"; then
+    echo "board-check-test: FAIL: a compensated timing width passed the width count (rc $rc)" >&2
+    fail=1
+fi
+
+# A directory as the --firmware file is the needs-a-file refusal, not
+# a walk over wc/grep noise.
+rc=0
+OUT="$work/dirfw-out" "$here/check.sh" --firmware "$work" >"$work/dirfw.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: --firmware needs a file" "$work/dirfw.log"; then
+    echo "board-check-test: FAIL: a directory --firmware gave rc $rc without the needs-a-file refusal" >&2
+    fail=1
+fi
+
+# An unreadable --firmware file refuses by name (rc 1), never the
+# misleading no-FDT line. Non-root only: uid 0 reads a 000 file.
+if [ "$(id -u)" != 0 ]; then
+    cp "$work/partition.bin" "$work/unreadable.bin"
+    chmod 000 "$work/unreadable.bin"
+    rc=0
+    OUT="$work/unreadable-out" "$here/check.sh" --firmware "$work/unreadable.bin" \
+        >"$work/unreadable.log" 2>&1 || rc=$?
+    chmod 644 "$work/unreadable.bin"
+    if [ "$rc" != 1 ] ||
+        ! grep -qxF "board: --firmware needs a readable file" "$work/unreadable.log" ||
+        grep -qF "no FDT carries" "$work/unreadable.log"; then
+        echo "board-check-test: FAIL: an unreadable --firmware gave rc $rc (want rc 1 readable refusal, no no-FDT line)" >&2
+        fail=1
+    fi
+fi
+
+# OUT naming an existing regular file refuses by name, not raw mkdir.
+: >"$work/outfile"
+rc=0
+OUT="$work/outfile" "$here/check.sh" >"$work/outfile.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "board: cannot create OUT directory: $work/outfile" "$work/outfile.log"; then
+    echo "board-check-test: FAIL: OUT as a file gave rc $rc without the cannot-create refusal" >&2
+    fail=1
+fi
+
+# The default OUT is <board>/out (unset OUT, cwd elsewhere), and an
+# explicitly empty OUT/DTC take the defaults (colon form).
+mk_scratch defout
+rc=0
+(cd "$work" && env -u OUT "$work/defout-src/check.sh" >"$work/defout.log" 2>&1) || rc=$?
+if [ "$rc" != 0 ] || ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/defout.log" ||
+    [ ! -f "$work/defout-src/out/pa1q-overlay.dtb" ]; then
+    echo "board-check-test: FAIL: the default OUT gave rc $rc or wrote outside <board>/out" >&2
+    fail=1
+fi
+rc=0
+OUT= DTC= "$here/check.sh" >"$work/emptyenv.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] || ! grep -qF "board: pass" "$work/emptyenv.log"; then
+    echo "board-check-test: FAIL: empty OUT/DTC gave rc $rc, not the defaulted pass" >&2
+    fail=1
+fi
+
+# Streams: usage and missing-dtc go to stderr only; the pass line is
+# stdout only. (FAIL need lines stay on stdout by current design.)
+OUT="$work/stream-out" DTC="$work/stub-dtc.sh" "$here/check.sh" --firmwere x \
+    >"$work/stream-usage.out" 2>"$work/stream-usage.err" || true
+if [ -s "$work/stream-usage.out" ] ||
+    ! grep -qxF "board: usage: check.sh [--firmware FILE]" "$work/stream-usage.err"; then
+    echo "board-check-test: FAIL: the usage line is not stderr-only" >&2
+    fail=1
+fi
+OUT="$work/stream-out" DTC=dtc-missing-pa1q "$here/check.sh" \
+    >"$work/stream-nodtc.out" 2>"$work/stream-nodtc.err" || true
+if [ -s "$work/stream-nodtc.out" ] ||
+    ! grep -qxF "board: missing dtc-missing-pa1q" "$work/stream-nodtc.err"; then
+    echo "board-check-test: FAIL: the missing-dtc line is not stderr-only" >&2
+    fail=1
+fi
+OUT="$work/stream-out" "$here/check.sh" \
+    >"$work/stream-pass.out" 2>"$work/stream-pass.err" || true
+if ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/stream-pass.out" ||
+    [ -s "$work/stream-pass.err" ]; then
+    echo "board-check-test: FAIL: the pass line is not stdout-only" >&2
+    fail=1
+fi
+
+# Quiet walks: the happy firmware log carries no dd records chatter
+# and no suppressed dtc Error text from the bogus candidate.
+if grep -qE "records in|Error" "$work/firmware.log"; then
+    echo "board-check-test: FAIL: the happy firmware log has dd/dtc walk noise" >&2
+    fail=1
+fi
+
+# First genuine FDT wins even when a second genuine follows: offset
+# stays at the first (14 = junk only).
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel.dtb"
+    cat "$work/panel.dtb"
+} >"$work/twogenuine.bin"
+rc=0
+OUT="$work/twogenuine-out" "$here/check.sh" --firmware "$work/twogenuine.bin" \
+    >"$work/twogenuine.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: firmware at offset 14 ($panel_bytes bytes) carries the same panel" "$work/twogenuine.log"; then
+    echo "board-check-test: FAIL: two genuine FDTs gave rc $rc without the offset-14 selection" >&2
+    fail=1
+fi
+
+# Two missing rates refuse on the first missing (0x78), not the last.
+sed -e 's/qcom,mdss-dsi-panel-framerate = <0x78>/qcom,mdss-dsi-panel-framerate = <0x7f>/' \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0x50>/qcom,mdss-dsi-panel-framerate = <0x7f>/' \
+    "$work/panel.dts" >"$work/panel-twomiss.dts"
+grep -qF 'qcom,mdss-dsi-panel-framerate = <0x7f>' "$work/panel-twomiss.dts" ||
+    { echo "board-check-test: FAIL: two-missing-rate fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-twomiss.dtb" "$work/panel-twomiss.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the two-missing-rate DTB fixture" >&2
+    exit 1
+}
+refuse_case twomisshz panel-twomiss.dtb "FAIL: firmware panel has no 0x78 Hz mode"
+
+# Width/height/rate all wrong refuse on width: the height and rate
+# greps run only behind the earlier gates.
+sed -e 's/qcom,mdss-dsi-panel-width = <0x438>/qcom,mdss-dsi-panel-width = <0x439>/' \
+    -e 's/qcom,mdss-dsi-panel-height = <0x924>/qcom,mdss-dsi-panel-height = <0x925>/' \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0x78>/qcom,mdss-dsi-panel-framerate = <0x7f>/' \
+    "$work/panel.dts" >"$work/panel-badall.dts"
+grep -qF 'qcom,mdss-dsi-panel-width = <0x439>' "$work/panel-badall.dts" ||
+    { echo "board-check-test: FAIL: bad-all fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-badall.dtb" "$work/panel-badall.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the bad-all DTB fixture" >&2
+    exit 1
+}
+refuse_case badall panel-badall.dtb "FAIL: firmware panel is not 1080 wide"
+
+# The final firmware decompile failing (dtc rc 3) aborts under set -e:
+# rc 3, no carries line, and stderr suppressed so the log stays clean.
+cat >"$work/dtc-fwfail.sh" <<EOF
+#!/bin/sh
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then
+        case \$a in *pa1q-firmware.dts) exit 3 ;; esac
+    fi
+    prev=\$a
+done
+exec "$real_dtc" "\$@"
+EOF
+chmod +x "$work/dtc-fwfail.sh"
+rc=0
+OUT="$work/fwfail-out" DTC="$work/dtc-fwfail.sh" "$here/check.sh" --firmware "$work/partition.bin" \
+    >"$work/fwfail.log" 2>&1 || rc=$?
+if [ "$rc" != 3 ] ||
+    grep -qF "carries the same panel" "$work/fwfail.log" ||
+    grep -qE "records in|Error" "$work/fwfail.log"; then
+    echo "board-check-test: FAIL: a failing firmware decompile gave rc $rc (want 3, no carries line, clean log)" >&2
+    fail=1
+fi
+
+# Reused OUT with a no-write decompile: the stale check.dts from the
+# first good run must be removed, not counted into a false pass.
+OUT="$work/reuse-out" "$here/check.sh" >"$work/reuse1.log" 2>&1 ||
+    { echo "board-check-test: FAIL: the reused-OUT first run was refused" >&2; fail=1; }
+rc=0
+OUT="$work/reuse-out" DTC="$work/dtc-nowrite.sh" "$here/check.sh" >"$work/reuse2.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/reuse2.log" ||
+    grep -qF "board: pass" "$work/reuse2.log"; then
+    echo "board-check-test: FAIL: a reused OUT counted a stale decompiled overlay (rc $rc)" >&2
     fail=1
 fi
 

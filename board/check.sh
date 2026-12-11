@@ -27,7 +27,8 @@ case $# in
 2) [ "$1" = "--firmware" ] || { echo "board: usage: check.sh [--firmware FILE]" >&2; exit 2; } ;;
 *) echo "board: usage: check.sh [--firmware FILE]" >&2; exit 2 ;;
 esac
-mkdir -p "$out"
+mkdir -p "$out" 2>/dev/null ||
+    { echo "board: cannot create OUT directory: $out" >&2; exit 1; }
 
 rm -f "$out/pa1q-overlay.dtb" "$out/pa1q-overlay.check.dts"
 "$dtc" -I dts -O dtb -o "$out/pa1q-overlay.dtb" "$dts" 2>"$out/dtc.log" || {
@@ -71,6 +72,7 @@ done
 need 'qcom,mdss-dsc-slice-width = <0x21c>;' 7 "DSC slice width 540"
 need 'qcom,mdss-dsc-slice-height = <0x3c>;' 7 "DSC slice height 60"
 need 'qcom,lm-split = <0x21c 0x21c>;' 7 "DSC split 540/540"
+need 'qcom,mdss-dsc-encoders = <0x02>;' 7 "DSC encoders 2"
 need 'qcom,mdss-dsi-panel-type = "dsi_cmd_mode";' 1 "command mode"
 
 # Panel reset line: TLMM gpio 98, active low.
@@ -80,8 +82,9 @@ need 'qcom,platform-reset-gpio = <0x07 0x62 0x00>;' 1 "panel reset gpio 98"
 need 'qcom,mdss-dsi-bl-max-level = <0xfff>;' 1 "backlight max 0xfff"
 need 'qcom,mdss-brightness-default-level = <0x9f6>;' 1 "backlight default 0x9f6"
 
-# Touch: STMicroelectronics on QUPv3 SE4, CS 51, irq 162, reset 161.
+# Touch: STMicroelectronics on QUPv3 SE4 (io base 0xa90000), CS 51, irq 162.
 need 'compatible = "stm_spi";' 1 "touch compatible stm_spi"
+need 'trusted-touch-io-bases = <0xa90000>;' 1 "touch SE4 io base"
 need 'gpio_spi_cs = <0x07 0x33 0x00>;' 1 "touch CS gpio 51"
 need 'gpio_irq = <0x07 0xa2 0x2001>;' 1 "touch irq gpio 162"
 need 'max_coords = <0x1000 0x1000>;' 1 "touch 4096x4096"
@@ -99,9 +102,76 @@ need 'qcom,supply-max-voltage = <0x1b7740>;' 2 "1.8 V rails max"
 need 'qcom,supply-max-voltage = <0x2dc6c0>;' 1 "vci 3.0 V max"
 need 'spi-max-frequency = <0x989680>;' 1 "touch spi frequency"
 
+# Count-greps cannot see which node a fact belongs to: swapping the
+# vdd/vci voltage pairs, or moving one timing width onto the parent
+# panel node, keeps every count above. Walk the decompiled tree by
+# brace depth instead: each block carrying a panel width must also
+# carry its own height/rate/DSC facts, and each block carrying a
+# supply name must carry that rail's own min/max pair.
+assoc=$(awk '
+    function clear(dd) {
+        w[dd] = h[dd] = f[dd] = sw[dd] = sh[dd] = lm[dd] = en[dd] = 0
+        sn[dd] = ""; smn[dd] = ""; smx[dd] = ""
+    }
+    function closeblk(  ok) {
+        if (w[d]) {
+            tnb++
+            ok = h[d] && f[d] && sw[d] && sh[d] && lm[d] && en[d]
+            if (!ok) tbad++
+        }
+        if (sn[d] != "") {
+            snb++
+            if (sn[d] == "\"vddio\"" || sn[d] == "\"tvdd\"")
+                ok = (smn[d] == "<0x1b7740>" && smx[d] == "<0x1b7740>")
+            else if (sn[d] == "\"vdd\"")
+                ok = (smn[d] == "<0xf4240>" && smx[d] == "<0x10c8e0>")
+            else if (sn[d] == "\"vci\"")
+                ok = (smn[d] == "<0x2dc6c0>" && smx[d] == "<0x2dc6c0>")
+            else ok = 0
+            if (!ok) sbad++
+        }
+        d--
+    }
+    BEGIN { d = 0; tnb = 0; tbad = 0; snb = 0; sbad = 0 }
+    {
+        if ($0 ~ /\{[ \t]*$/) { d++; clear(d); next }
+        if ($0 ~ /\};[ \t]*$/) { if (d > 0) closeblk(); next }
+        if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) w[d] = 1
+        if (index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) h[d] = 1
+        if (index($0, "qcom,mdss-dsi-panel-framerate = <")) f[d] = 1
+        if (index($0, "qcom,mdss-dsc-slice-width = <0x21c>;")) sw[d] = 1
+        if (index($0, "qcom,mdss-dsc-slice-height = <0x3c>;")) sh[d] = 1
+        if (index($0, "qcom,lm-split = <0x21c 0x21c>;")) lm[d] = 1
+        if (index($0, "qcom,mdss-dsc-encoders = <0x02>;")) en[d] = 1
+        if (index($0, "qcom,supply-name")) {
+            match($0, /"[^"]*"/); sn[d] = substr($0, RSTART, RLENGTH)
+        }
+        if (index($0, "qcom,supply-min-voltage = <")) {
+            match($0, /<[^>]*>/); smn[d] = substr($0, RSTART, RLENGTH)
+        }
+        if (index($0, "qcom,supply-max-voltage = <")) {
+            match($0, /<[^>]*>/); smx[d] = substr($0, RSTART, RLENGTH)
+        }
+    }
+    END { print tnb, tbad, snb, sbad }
+' "$out/pa1q-overlay.check.dts" || true)
+tnb=$(printf %s "$assoc" | cut -d" " -f1)
+tbad=$(printf %s "$assoc" | cut -d" " -f2)
+snb=$(printf %s "$assoc" | cut -d" " -f3)
+sbad=$(printf %s "$assoc" | cut -d" " -f4)
+if [ "$tnb" != 7 ] || [ "$tbad" != 0 ]; then
+    echo "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found $tnb ($tbad incomplete)"
+    fail=1
+fi
+if [ "$snb" != 4 ] || [ "$sbad" != 0 ]; then
+    echo "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found $snb ($sbad mismatched)"
+    fail=1
+fi
+
 if [ "${1:-}" = "--firmware" ]; then
     src=${2:-}
     [ -f "$src" ] || { echo "board: --firmware needs a file" >&2; exit 1; }
+    [ -r "$src" ] || { echo "board: --firmware needs a readable file" >&2; exit 1; }
 
     # The panel string also appears as a filename in a filesystem image inside the
     # same partition, so a string hit is not enough. Walk every FDT magic instead,
