@@ -96,6 +96,10 @@ fi
     pin_fail "dsb sy (d5033f9f) count is not exactly 4 in the stub blob"
 [ "$(grep -c 'd5033fdf' "$out/stub.dis")" = 3 ] ||
     pin_fail "isb (d5033fdf) count is not exactly 3 in the stub blob"
+# Round-11: the handoff jump is br x1 (the panel never returns; blr
+# would write x30 dead). Encoding-only difference, pinned by text.
+grep -Eq 'br[[:space:]]+x1[[:space:]]*$' "$out/stub.dis" ||
+    pin_fail "the handoff branch (br x1) is missing"
 [ "$(grep -Ec 'b[[:space:]]+[0-9a-f]+ <pa1q_clean>' "$out/stub.dis")" = 2 ] ||
     pin_fail "exactly two branches must target pa1q_clean"
 grep -Eq 'add[[:space:]]+x9, x4, x5, lsr #4' "$out/stub.dis" ||
