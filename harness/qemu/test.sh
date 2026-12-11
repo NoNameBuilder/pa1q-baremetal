@@ -1334,6 +1334,349 @@ grep -qxF "NEED=0x1600000" "$probe_dir/bigout/layout.env" || {
 }
 echo "qemu-load: pass: need and used+BLOCK exactly filling the window are accepted"
 
+# Round-5/6 loader pins. find_symbol's bounds and walk order, read_file's
+# allocation and short-read failures, parse_size's errno reset, the
+# layout.env line order, and both output-write failures: a clause deleted
+# from any of these used to pass the happy run above.
+symdir=$out/symvars
+rm -rf "$symdir"
+mkdir -p "$symdir"
+python3 - "$kernel" "$symdir" <<'PYEOF'
+import struct, sys, os
+src, outdir = sys.argv[1], sys.argv[2]
+base = bytearray(open(src, 'rb').read())
+size = len(base)
+ncmds, sizeofcmds = struct.unpack_from('<2I', base, 16)
+name = b'_ExceptionVectorsBase'
+symtab_at = None
+off = 32
+for _ in range(ncmds):
+    cmd, ln = struct.unpack_from('<2I', base, off)
+    if cmd == 0x2:
+        assert symtab_at is None, 'two LC_SYMTAB commands'
+        symtab_at = off
+    off += ln
+assert symtab_at is not None, 'no LC_SYMTAB'
+symoff, nsyms, stroff, strsize = struct.unpack_from('<4I', base, symtab_at + 8)
+entry_at = entry_strx = entry_val = None
+for s in range(nsyms):
+    e = symoff + s * 16
+    strx = struct.unpack_from('<I', base, e)[0]
+    if (strx < strsize and
+            base[stroff + strx:stroff + strx + len(name)] == name and
+            base[stroff + strx + len(name)] == 0):
+        assert entry_at is None, 'duplicate vector symbol'
+        entry_at, entry_strx = e, strx
+        entry_val = struct.unpack_from('<Q', base, e + 8)[0]
+assert entry_at is not None, 'no vector symbol'
+cmds_end = 32 + sizeofcmds
+def save(tag, data):
+    open(os.path.join(outdir, tag + '.macho'), 'wb').write(bytes(data))
+d = bytearray(base); struct.pack_into('<I', d, symtab_at + 8, 0x7fff0000); save('symoff', d)
+d = bytearray(base); struct.pack_into('<I', d, symtab_at + 16, 0x7fff0000); save('stroff', d)
+d = bytearray(base); d[stroff + entry_strx + len(name)] = ord('X'); save('byte21', d)
+d = bytearray(base); d[stroff + entry_strx + len(name) - 1] = ord('X'); save('byte20', d)
+d = bytearray(base); struct.pack_into('<I', d, symtab_at, 0); save('idzero', d)
+d = bytearray(base); struct.pack_into('<I', d, symtab_at, 0)
+struct.pack_into('<2I', d, cmds_end, 0x2, 24)
+struct.pack_into('<4I', d, cmds_end + 8, symoff, nsyms, stroff, strsize); save('dup5808', d)
+d = bytearray(base)
+d[40:40 + sizeofcmds] = bytes(base[32:32 + sizeofcmds])
+struct.pack_into('<2I', d, 32, 0x26, 8)
+struct.pack_into('<I', d, 16, ncmds + 1)
+struct.pack_into('<I', d, 20, sizeofcmds + 8); save('shift8', d)
+d = bytearray(base)
+new_strx = strsize - (len(name) + 1)
+struct.pack_into('<I', d, entry_at, new_strx)
+d[stroff + new_strx:stroff + new_strx + len(name) + 1] = name + b'\0'; save('streateof', d)
+d = bytearray(base)
+struct.pack_into('<I', d, symtab_at + 8, size - 16)
+struct.pack_into('<I', d, symtab_at + 12, 1)
+struct.pack_into('<I', d, size - 16, entry_strx)
+struct.pack_into('<Q', d, size - 16 + 8, entry_val); save('nsyms1', d)
+d = bytearray(base)
+next_at = symtab_at + 24
+plant = cmds_end + 24; plantstr = plant + 16
+d[stroff + entry_strx] = ord('X')
+struct.pack_into('<I', d, plant, 0)
+struct.pack_into('<Q', d, plant + 8, entry_val)
+struct.pack_into('<I', d, next_at, 0x2); d[plantstr:plantstr + len(name) + 1] = name + b'\0'
+struct.pack_into('<4I', d, next_at + 8, plant, 1, plantstr, len(name) + 1); save('fake5352', d)
+d = bytearray(base); struct.pack_into('<Q', d, entry_at + 8, 0xffffffffffffefff); save('valeff', d)
+d = bytearray(base); struct.pack_into('<Q', d, entry_at + 8, 0xffffffffffffe000); save('vale00', d)
+d = bytearray(base)
+off = 32
+for _ in range(ncmds):
+    cmd, ln = struct.unpack_from('<2I', d, off)
+    if cmd == 0x19 and bytes(d[off + 8:off + 24]).rstrip(b'\0') == b'__LINKEDIT':
+        assert struct.unpack_from('<Q', d, off + 32)[0] == 0x694000
+        struct.pack_into('<Q', d, off + 32, 0x733000)
+    off += ln
+save('linkedit733', d)
+PYEOF
+VAL="VECTOR_SYMBOL=0xfffffff007449000"
+VALEND="VECTOR_END=0xfffffff00744a000"
+expect_vector() { # NAME FILE WANT_SYMBOL WANT_END
+    rm -rf "$probe_dir"
+    mkdir -p "$probe_dir"
+    _rc=0
+    "$out/load" "$2" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+        >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+    if [ "$_rc" != 0 ]; then
+        echo "qemu-load: FAIL: $1 gave rc=$_rc" >&2
+        cat "$out/probe.err" >&2
+        exit 1
+    fi
+    grep -qxF -- "$3" "$probe_dir/layout.env" && grep -qxF -- "$4" "$probe_dir/layout.env" || {
+        echo "qemu-load: FAIL: $1 vector lines wrong (want $3 / $4)" >&2
+        cat "$probe_dir/layout.env" >&2
+        exit 1
+    }
+    echo "qemu-load: pass: $1"
+}
+expect_vector "a wild symoff refuses the symbol search" "$symdir/symoff.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "a wild stroff refuses the symbol search" "$symdir/stroff.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "a string with no NUL after the name does not match" "$symdir/byte21.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "the last name byte must match" "$symdir/byte20.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "a zeroed LC_SYMTAB id leaves no vector" "$symdir/idzero.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "commands past the count are not walked" "$symdir/dup5808.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "the first LC_SYMTAB miss ends the search" "$symdir/fake5352.macho" "VECTOR_SYMBOL=0x0" "VECTOR_END=0x0"
+expect_vector "commands shifted by a pad still find the vector" "$symdir/shift8.macho" "$VAL" "$VALEND"
+expect_vector "a name ending flush at the string table end matches" "$symdir/streateof.macho" "$VAL" "$VALEND"
+expect_vector "a one-symbol table at the file end matches" "$symdir/nsyms1.macho" "$VAL" "$VALEND"
+expect_vector "a vector at the top-of-memory boundary fits its page" "$symdir/valeff.macho" "VECTOR_SYMBOL=0xffffffffffffefff" "VECTOR_END=0xffffffffffffffff"
+expect_vector "a vector one page lower ends one page lower" "$symdir/vale00.macho" "VECTOR_SYMBOL=0xffffffffffffe000" "VECTOR_END=0xfffffffffffff000"
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+"$out/load" "$symdir/linkedit733.macho" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >/dev/null 2>"$out/probe.err" || {
+    echo "qemu-load: FAIL: the 0x733000 LINKEDIT kernel was refused" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+}
+grep -qxF "USED=0x1400000" "$probe_dir/layout.env" &&
+grep -qxF "NEED=0x1600000" "$probe_dir/layout.env" || {
+    echo "qemu-load: FAIL: the 0x733000 LINKEDIT USED/NEED are wrong" >&2
+    cat "$probe_dir/layout.env" >&2
+    exit 1
+}
+echo "qemu-load: pass: a 0x733000 LINKEDIT aligns up to the same USED"
+# layout.env line order: USED is line 3, NEED line 4, not just present.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the line-order probe run was refused" >&2
+    exit 1
+}
+[ "$(sed -n '3p' "$probe_dir/layout.env")" = "USED=0x1360000" ] &&
+[ "$(sed -n '4p' "$probe_dir/layout.env")" = "NEED=0x1400000" ] || {
+    echo "qemu-load: FAIL: layout.env lines 3/4 are not USED/NEED" >&2
+    cat "$probe_dir/layout.env" >&2
+    exit 1
+}
+echo "qemu-load: pass: layout.env USED and NEED are lines 3 and 4"
+# Decimal spellings of the window args land on the same bases.
+expect_load "decimal window base and size accepted" 0 "" 1610612736 67108864
+grep -qxF "WINDOW_BASE=0x60000000" "$probe_dir/layout.env" &&
+grep -qxF "WINDOW_SIZE=0x4000000" "$probe_dir/layout.env" || {
+    echo "qemu-load: FAIL: decimal window args gave wrong layout.env bases" >&2
+    exit 1
+}
+echo "qemu-load: pass: decimal window args give the hex layout bases"
+# No BOOT_MPIDR on a two-cpu tree still names cpu 0 for MPIDR 0.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+env -u BOOT_MPIDR "$out/load" "$kernel" "$out/cpus2.adt" "$probe_dir" \
+    0x60000000 0x4000000 >"$out/probe.out" 2>"$out/probe.err" || {
+    echo "qemu-load: FAIL: the unset-MPIDR cpus2 run was refused" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+}
+grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out" || {
+    echo "qemu-load: FAIL: the unset-MPIDR run did not name cpu 0 for MPIDR 0" >&2
+    cat "$out/probe.out" >&2
+    exit 1
+}
+echo "qemu-load: pass: an unset BOOT_MPIDR names cpu 0 on a two-cpu tree"
+_video_set=1; _video_val="0x50000800"
+expect_load "PA1Q_VIDEO with 0x800 low bits refused" 2 "$BADVID" 0x60000000 0x4000000
+_video_set=1; _video_val="0x5f65c000"
+expect_load "PA1Q_VIDEO ending just below the window accepted" 0 "" 0x60000000 0x4000000
+# Empty inputs refuse by name; an empty ADT prints no boot-cpu line.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+: >"$probe_dir/empty"
+_rc=0
+"$out/load" "$probe_dir/empty" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: the layout rejects the inputs (-1)" "$out/probe.err"; then
+    echo "qemu-load: FAIL: an empty kernel gave rc=$_rc (want 1, layout refusal -1)" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an empty kernel is refused by the layout check"
+_rc=0
+"$out/load" "$kernel" "$probe_dir/empty" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: the tree names no cpu" "$out/probe.err" || [ -s "$out/probe.out" ]; then
+    echo "qemu-load: FAIL: an empty ADT gave rc=$_rc or boot-cpu chatter" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an empty ADT is refused with no boot-cpu line"
+# Allocation and short-read failures in read_file, by name.
+cat >"$out/loadfault.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+void *malloc(size_t n)
+{
+    const char *at = getenv("PA1Q_LOAD_FAIL_MALLOC");
+    static void *(*real_malloc)(size_t);
+    if (at != NULL && at[0] == '1' && n > (1u << 20)) { errno = ENOMEM; return NULL; }
+    if (real_malloc == NULL) real_malloc = dlsym(RTLD_NEXT, "malloc");
+    return real_malloc(n);
+}
+void *calloc(size_t nmemb, size_t size)
+{
+    const char *at = getenv("PA1Q_LOAD_FAIL_CALLOC");
+    static void *(*real_calloc)(size_t, size_t);
+    if (at != NULL && at[0] == '1' && nmemb * size > (1u << 20)) { errno = ENOMEM; return NULL; }
+    if (real_calloc == NULL) real_calloc = dlsym(RTLD_NEXT, "calloc");
+    return real_calloc(nmemb, size);
+}
+size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
+{
+    const char *at = getenv("PA1Q_LOAD_FAIL_FREAD");
+    static size_t (*real_fread)(void *, size_t, size_t, FILE *);
+    if (at != NULL && at[0] == '1' && nmemb > (1u << 20)) { errno = EIO; return 0; }
+    if (real_fread == NULL) real_fread = dlsym(RTLD_NEXT, "fread");
+    return real_fread(ptr, size, nmemb, stream);
+}
+__attribute__((constructor)) static void set_errno_erange(void)
+{
+    const char *at = getenv("PA1Q_LOAD_ERRNO_ERANGE");
+    if (at != NULL && at[0] == '1') errno = ERANGE;
+}
+EOF
+"$cc" -shared -fPIC -o "$out/loadfault.so" "$out/loadfault.c" -ldl || {
+    echo "qemu-load: FAIL: cannot build the loader fault preload" >&2
+    exit 1
+}
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+_rc=0
+env PA1Q_LOAD_FAIL_MALLOC=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
+    "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || [ "$(cat "$out/probe.err")" != "malloc: Cannot allocate memory" ]; then
+    echo "qemu-load: FAIL: a failed kernel malloc gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a failed kernel malloc is refused by name"
+_rc=0
+env PA1Q_LOAD_FAIL_CALLOC=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
+    "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || [ "$(cat "$out/probe.err")" != "calloc: Cannot allocate memory" ]; then
+    echo "qemu-load: FAIL: a failed window calloc gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a failed window calloc is refused by name"
+_rc=0
+env PA1Q_LOAD_FAIL_FREAD=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
+    "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "$kernel: Input/output error" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a short kernel read gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a short kernel read is refused by name"
+_rc=0
+env PA1Q_LOAD_ERRNO_ERANGE=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
+    "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 0 ] || ! grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out"; then
+    echo "qemu-load: FAIL: a preset ERANGE errno broke a clean parse (rc=$_rc)" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a preset ERANGE errno does not poison the window parse"
+# A 1024-char cmdline fails the layout and writes nothing.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+longcmd=$(printf 'A%.0s' $(seq 1 1024))
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 "$longcmd" \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: the layout failed (-1)" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a 1024-char cmdline gave rc=$_rc (want 1, layout failure -1)" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+[ ! -e "$probe_dir/window.bin" ] && [ ! -e "$probe_dir/layout.env" ] || {
+    echo "qemu-load: FAIL: a layout-failed load left outputs behind" >&2
+    exit 1
+}
+echo "qemu-load: pass: a 1024-char cmdline fails the layout writing nothing"
+# Both output writes refuse by name: window.bin onto /dev/full, and
+# layout.env as a directory or onto /dev/full.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+ln -s /dev/full "$probe_dir/window.bin"
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: cannot write $probe_dir/window.bin" "$out/probe.err"; then
+    echo "qemu-load: FAIL: window.bin onto /dev/full gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: window.bin onto /dev/full is refused by name"
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir/layout.env"
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "$probe_dir/layout.env: Is a directory" "$out/probe.err"; then
+    echo "qemu-load: FAIL: layout.env as a directory gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: layout.env as a directory fails by name"
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+ln -s /dev/full "$probe_dir/layout.env"
+_rc=0
+"$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: cannot write $probe_dir/layout.env" "$out/probe.err"; then
+    echo "qemu-load: FAIL: layout.env onto /dev/full gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: layout.env onto /dev/full is refused by name"
+# The window buffer is calloc-zeroed: under MALLOC_PERTURB_ a plain
+# malloc would leave pattern bytes past the used region.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+MALLOC_PERTURB_=170 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" \
+    0x60000000 0x4000000 >/dev/null 2>&1 || {
+    echo "qemu-load: FAIL: the MALLOC_PERTURB_ probe run was refused" >&2
+    exit 1
+}
+[ "$(od -An -v -tu1 -j 50331648 -N 16 "$probe_dir/window.bin" | awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}')" = 0 ] || {
+    echo "qemu-load: FAIL: the window past the used region is not zeroed" >&2
+    exit 1
+}
+echo "qemu-load: pass: the window buffer is zeroed past the used region"
+
 # The entry fixture branches to the physical entry the layout produced, with
 # x0 = the physical boot_args pointer, exactly like the injector's stub.
 "$cross_cc" -c -nostdlib -ffreestanding -fno-pic -fno-stack-protector \
