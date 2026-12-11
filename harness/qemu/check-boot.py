@@ -12,11 +12,17 @@ starts = [m.start() for m in re.finditer(rb'\[ +[0-9]+\.[0-9]{6}\]: ', raw)]
 if not starts:
     print('qemu-boot: FAIL: no kernel early log in the dump', file=sys.stderr)
     sys.exit(1)
-start = starts[0]
-end = raw.find(b'\0' * 64, start)
-if end < 0:
-    end = len(raw)
-log = raw[start:end].decode('latin1', 'replace')
+# Every timestamped line in the dump, not just up to the first zero run:
+# a 64-byte zero gap inside the ring used to truncate the scan here, and
+# a panic below it passed unnoticed (the twin scanner in test.sh was
+# fixed for exactly this; keep the two in step).
+lines = []
+for start in starts:
+    end = raw.find(b'\n', start)
+    if end < 0:
+        end = len(raw)
+    lines.append(raw[start:end].decode('latin1', 'replace'))
+log = '\n'.join(lines) + '\n'
 open(work + '/early.log', 'w').write(log)
 print(log)
 

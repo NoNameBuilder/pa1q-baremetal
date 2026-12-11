@@ -1211,6 +1211,20 @@ def video(bands=0, white=0, total=131072):
         words[i] = 0xffffffff
     return words.tobytes()
 
+def solid(color, n, total=131072):
+    words = array.array('I', bytes(total))
+    for i in range(n):
+        words[i] = color
+    return words.tobytes()
+
+def painted(white_at, black_n, total=600000):
+    words = array.array('I', bytes(total * 4))
+    for i in range(black_n):
+        words[i] = 0xff000000
+    for i in white_at:
+        words[i] = 0xffffffff
+    return words.tobytes()
+
 def case(name, want_rc, needle, dump_bytes=None, panic=b'\0' * 4096,
          video_bytes=None, video_pa='0', nvram=''):
     work = os.path.join(root, name)
@@ -1258,6 +1272,55 @@ case('deliberate-video-12000', 0, 'deliberate panic painted the screen (12000 ba
 case('normal-video-low', 1, 'the text console stopped painting',
      video_bytes=video(white=10), video_pa='0x50000000')
 
+# A zero gap inside the ring must not truncate the scan: a panic below
+# it refuses, and a required line below it still satisfies the run.
+_gap = ('\n'.join(LINES) + '\n').encode('latin1') + b'\0' * 64
+case('gap64-panic-below', 1, 'panic(cpu 0): below the gap',
+     dump_bytes=_gap + b'[    0.600000]: panic(cpu 0): below the gap\n')
+_pre_gap = [l for l in LINES if 'bsd_autoconf' not in l]
+case('gap64-required-below', 0, 'pass: kalloc, FIPS POST and BSD autoconf reached',
+     dump_bytes=('\n'.join(_pre_gap) + '\n').encode('latin1') + b'\0' * 64 +
+                b'[    0.500000]: bsd_autoconf: calling kminit\n')
+
+# Deliberate panic exits on its own channel before the normal-run
+# required checks: a headless pass with no required lines at all.
+case('deliberate-headless-minimal', 0, 'deliberate panic text in the embedded log',
+     dump_bytes=dump(["[    0.100000]: didn't extract panic log"]),
+     panic=b'log NVRAM size is 0 bytes, possibly due to bad config\0',
+     nvram='0')
+case('deliberate-headless-0x0', 0, 'deliberate panic text in the embedded log',
+     panic=b'log NVRAM size is 0 bytes, possibly due to bad config\0',
+     nvram='0x0')
+
+for _name, _needle in (('missing-darwin', 'Darwin Kernel Version'),
+                       ('missing-corecrypto', 'corecrypto_kext_start completed successfully'),
+                       ('missing-bsd', 'bsd_autoconf: calling kminit')):
+    case(_name, 1, "missing '%s'" % _needle,
+         dump_bytes=dump([l for l in LINES if _needle not in l]))
+
+case('region-assert', 1, 'a panic is present in the embedded region',
+     panic=b'xx Assertion failed: fake\0')
+
+# Every deliberate band color counts, at the boundary both ways.
+case('deliberate-video-green', 0, '(12000 band words)',
+     video_bytes=solid(0xff40ff40, 12000), video_pa='0x50000000', nvram='0')
+case('deliberate-video-blue', 0, '(12000 band words)',
+     video_bytes=solid(0xff4080ff, 12000), video_pa='0x50000000', nvram='0')
+case('deliberate-video-green-11999', 1, '(11999 band words)',
+     video_bytes=solid(0xff40ff40, 11999), video_pa='0x50000000', nvram='0')
+
+# Each normal-video clause isolated: exactly one threshold violated
+# refuses; all three at their boundaries passes with the exact counts.
+case('video-white-only-low', 1, 'the text console stopped painting',
+     video_bytes=painted(range(500000, 500500), 20000), video_pa='0x50000000')
+case('video-black-only-low', 1, 'the text console stopped painting',
+     video_bytes=painted(range(500000, 502000), 5000), video_pa='0x50000000')
+case('video-row-only-low', 1, 'the text console stopped painting',
+     video_bytes=painted(range(0, 2000), 20000), video_pa='0x50000000')
+case('video-boundary-pass', 0, 'pass: text console painted 1000 white glyph words '
+     'on 10000 background words, through row 400',
+     video_bytes=painted(range(432000, 433000), 10000), video_pa='0x50000000')
+
 # The checker's operator logs are part of its output: early.log is the log
 # segment exactly as extracted, panic.log the region text from the needle.
 early = open(root + '/ok-normal/early.log').read()
@@ -1271,6 +1334,11 @@ if plog != 'panic(fake_symbol) yy':
     print('qemu-load: FAIL: check-boot panic.log is not the region text', file=sys.stderr)
     sys.exit(1)
 print('qemu-load: pass: check-boot writes the region panic log')
+alog = open(root + '/region-assert/panic.log').read()
+if alog != 'Assertion failed: fake':
+    print('qemu-load: FAIL: check-boot panic.log is not the assertion text', file=sys.stderr)
+    sys.exit(1)
+print('qemu-load: pass: check-boot writes the region assertion log')
 PY
 
 # boot.sh guards that must fire before the kernel is prepared, so a fake
