@@ -33,6 +33,7 @@ static int read_all(const char *path, uint8_t **bytes, size_t *length)
     if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {
         fclose(file);
         free(*bytes);
+        *bytes = NULL;
         return -1;
     }
     fclose(file);
@@ -44,7 +45,7 @@ static int read_all(const char *path, uint8_t **bytes, size_t *length)
     do {                                                                              \
         if (!(condition)) {                                                           \
             printf("FAIL: %s\n", what);                                               \
-            return 1;                                                                 \
+            goto fail;                                                                \
         }                                                                             \
     } while (0)
 
@@ -101,7 +102,8 @@ int main(int argc, char **argv)
      * offset checks below: an all-zero array matched a deleted copy loop
      * in pa1q_layout, which zeroes boot_args before copying. */
     uint64_t video[6] = {0x50000000ull, 0, 4320, 1080, 2400, 32};
-    uint8_t *window;
+    uint8_t *window = NULL;
+    uint8_t *copy = NULL;
     int status;
 
     if (argc != 3) {
@@ -223,7 +225,7 @@ int main(int argc, char **argv)
         /* Slack past the image: the sizeofcmds-past-file case below puts a
          * third command in it, so deleting that one bound still parses
          * cleanly instead of tripping a later clause with the same code. */
-        uint8_t *copy = malloc(image_size + 4096);
+        copy = malloc(image_size + 4096);
 
         CHECK(copy != NULL, "a mutation copy");
         memset(copy + image_size, 0, 4096);
@@ -328,6 +330,7 @@ int main(int argc, char **argv)
               "the code follows the offset entry");
 
         free(copy);
+        copy = NULL;
     }
 
     printf("payload: pass (%zu bytes, args at +%llu)\n", code_size,
@@ -336,4 +339,11 @@ int main(int argc, char **argv)
     free(code);
     free(image);
     return 0;
+
+fail:
+    free(copy);
+    free(window);
+    free(code);
+    free(image);
+    return 1;
 }

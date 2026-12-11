@@ -954,6 +954,24 @@ rc=0; "$fakebin/mkpayload-asan" "$out/phone.bin" /dev/full \
     sed -n '1,3p' "$fakebin/asanfull.err" >&2; exit 1; }
 echo "payload: pass: mkpayload frees the payload on the cannot-write path (ASan clean)"
 
+# Round-12: check frees its allocations on CHECK failures too: a
+# header-flags-patched Mach-O fails after image+code are read, and
+# the ASan build must exit 1 with only the FAIL line (no leak report).
+"$cc" -fsanitize=address -g -O2 -Wall -Wextra -Werror \
+    -o "$fakebin/check-asan" "$here/check.c" "$here/../window/pa1q_window.c" \
+    "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" || {
+    echo "payload: FAIL: the ASan check build refused" >&2; exit 1; }
+cp "$out/pa1q-test.macho" "$fakebin/flags.macho"
+patch32 "$fakebin/flags.macho" 24 1
+rc=0; "$fakebin/check-asan" "$fakebin/flags.macho" "$out/phone.bin" \
+    >"$fakebin/cfasan.out" 2>"$fakebin/cfasan.err" || rc=$?
+[ "$rc" = 1 ] &&
+    grep -qxF "FAIL: the header flags word is zero" "$fakebin/cfasan.out" &&
+    [ ! -s "$fakebin/cfasan.err" ] || {
+    echo "payload: FAIL: the ASan check on a flags-patched Mach-O gave rc $rc or stray output" >&2
+    sed -n '1,3p' "$fakebin/cfasan.err" >&2; exit 1; }
+echo "payload: pass: check frees its allocations on CHECK failures (ASan clean)"
+
 # --- Round-8/9 macho pins and round-6 check pins ---------------------------
 # macho.c: the header memset covers the whole 16 KiB header buffer.
 grep -qxF '    memset(header, 0, sizeof(header));' "$here/macho.c" || {
