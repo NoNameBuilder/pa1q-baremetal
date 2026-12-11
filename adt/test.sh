@@ -372,6 +372,110 @@ if data.find(bytes(range(64))) < 0:
 PY
 echo "adt: pass: an uppercase seed decodes to the same 64 bytes"
 
+# Round-4 gen pins: the seed length is exact (a trailing 129th digit is a
+# refusal, not ignored), a later --soc overrides an earlier one, --model and
+# --product land whole in the tree, and regeneration into an existing file
+# truncates it (the injector regenerates into a stale-named output).
+rm -f "$out/cli-seed129.adt"
+rc=0
+"$out/adtgen" --output "$out/cli-seed129.adt" --seed "${seed128}0" \
+    2>"$out/cli-seed129.err" || rc=$?
+[ "$rc" = 2 ] || { echo "adt: FAIL: a 129-digit --seed gave rc $rc, not 2" >&2; exit 1; }
+grep -qxF "adtgen: --seed needs 128 hex digits" "$out/cli-seed129.err" ||
+    { echo "adt: FAIL: a 129-digit --seed was not refused by name" >&2; exit 1; }
+[ ! -e "$out/cli-seed129.adt" ] ||
+    { echo "adt: FAIL: a 129-digit --seed left a tree" >&2; exit 1; }
+echo "adt: pass: a 129-digit seed is refused by name"
+
+"$out/adtgen" --output "$out/soc-default.adt" --seed "$seed128" >/dev/null
+"$out/adtgen" --output "$out/soc-override.adt" --soc qemu --soc pa1q \
+    --seed "$seed128" >/dev/null
+cmp -s "$out/soc-default.adt" "$out/soc-override.adt" ||
+    { echo "adt: FAIL: --soc qemu --soc pa1q kept the qemu tree" >&2; exit 1; }
+echo "adt: pass: a later --soc overrides an earlier one"
+
+"$out/adtgen" --output "$out/modelx.adt" --model ModelX --seed "$seed128" >/dev/null
+"$out/adtgen" --output "$out/prody.adt" --product ProdY --seed "$seed128" >/dev/null
+python3 - "$out/modelx.adt" "$out/prody.adt" <<'PY'
+import sys
+model = open(sys.argv[1], 'rb').read()
+product = open(sys.argv[2], 'rb').read()
+if b"ModelX\0" not in model:
+    print('adt: FAIL: --model ModelX did not land whole in the tree', file=sys.stderr)
+    sys.exit(1)
+if b"ProdY\0" not in product:
+    print('adt: FAIL: --product ProdY did not land whole in the tree', file=sys.stderr)
+    sys.exit(1)
+PY
+echo "adt: pass: --model and --product land whole in the tree"
+
+dd if=/dev/zero of="$out/prefill.adt" bs=20000 count=1 2>/dev/null
+"$out/adtgen" --output "$out/prefill.adt" --seed "$seed128" >"$out/prefill.out"
+_prefill_size=$(wc -c <"$out/prefill.adt" | tr -d ' ')
+_prefill_want=$(sed -n 's/^adtgen: \([0-9][0-9]*\) bytes.*/\1/p' "$out/prefill.out")
+[ "$_prefill_size" = "$_prefill_want" ] ||
+    { echo "adt: FAIL: regeneration into a 20000-byte file left $_prefill_size bytes, summary says $_prefill_want" >&2; exit 1; }
+"$out/adt-check" --parse "$out/prefill.adt" >/dev/null ||
+    { echo "adt: FAIL: a regenerated tree does not parse clean" >&2; exit 1; }
+echo "adt: pass: regeneration truncates an existing output"
+
+# The no-seed path refuses a missing /dev/urandom by name at rc 1, and a
+# failed tree allocation likewise: both used to be reachable only unverified.
+cat >"$out/failurandom.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+typedef FILE *(*fopen_fn)(const char *, const char *);
+FILE *fopen(const char *path, const char *mode)
+{
+    static fopen_fn real_fopen;
+    if (path != NULL && strcmp(path, "/dev/urandom") == 0) {
+        errno = ENOENT;
+        return NULL;
+    }
+    if (real_fopen == NULL) {
+        real_fopen = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
+    }
+    return real_fopen(path, mode);
+}
+EOF
+"$cc" -shared -fPIC -o "$out/failurandom.so" "$out/failurandom.c" -ldl
+rm -f "$out/urandom.adt"
+rc=0
+LD_PRELOAD="$out/failurandom.so" \
+    "$out/adtgen" --output "$out/urandom.adt" 2>"$out/urandom.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a missing /dev/urandom gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "adtgen: /dev/urandom: No such file or directory" "$out/urandom.err" ||
+    { echo "adt: FAIL: a missing /dev/urandom was not refused by name" >&2
+      cat "$out/urandom.err" >&2; exit 1; }
+[ ! -e "$out/urandom.adt" ] ||
+    { echo "adt: FAIL: a missing /dev/urandom left a tree" >&2; exit 1; }
+echo "adt: pass: a missing /dev/urandom is refused by name at rc 1"
+
+cat >"$out/nullmalloc-gen.c" <<'EOF'
+#include <stddef.h>
+#include <stdlib.h>
+#include <errno.h>
+extern void *__libc_malloc(size_t);
+void *malloc(size_t n)
+{
+    if (n == 65536) { errno = ENOMEM; return NULL; }
+    return __libc_malloc(n);
+}
+EOF
+"$cc" -shared -fPIC -o "$out/nullmalloc-gen.so" "$out/nullmalloc-gen.c"
+rc=0
+LD_PRELOAD="$out/nullmalloc-gen.so" \
+    "$out/adtgen" --output "$out/nullmalloc.adt" --seed "$seed128" \
+    2>"$out/nullmalloc.err" || rc=$?
+[ "$rc" = 1 ] || { echo "adt: FAIL: a failed tree malloc gave rc $rc, not 1" >&2; exit 1; }
+grep -qxF "adtgen: malloc: Cannot allocate memory" "$out/nullmalloc.err" ||
+    { echo "adt: FAIL: a failed tree malloc was not refused by name" >&2
+      cat "$out/nullmalloc.err" >&2; exit 1; }
+echo "adt: pass: a failed tree malloc is refused by name at rc 1"
+
 # --panic-log alone defaults its size to 0x40000 in both records.
 "$out/adtgen" --output "$out/panicalone.adt" --memory 0x10000000 \
     --panic-log 0xa1b80000 --seed "$seed128"
