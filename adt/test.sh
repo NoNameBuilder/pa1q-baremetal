@@ -293,6 +293,15 @@ cpus64_size=$(wc -c <"$out/cpus64.adt" | tr -d ' ')
 grep -qxF "adtgen: $cpus64_size bytes, 256 MiB window, 64 cpus, seed 00010203..., no trust cache, no ramdisk" "$out/cpus64.out" ||
     { echo "adt: FAIL: --cpus 64 summary drifted" >&2; exit 1; }
 echo "adt: pass: --cpus 64 builds at the gen.c ceiling"
+# Node names are decimal: cpu63 present, cpu3f (hex) absent. The raw
+# scan stands in for the decoder, which caps at 32 nodes.
+python3 - "$out/cpus64.adt" <<'PYEOF' ||
+import sys
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if b"cpu63\0" in data and b"cpu3f\0" not in data else 1)
+PYEOF
+    { echo "adt: FAIL: --cpus 64 node names are not decimal (cpu63)" >&2; exit 1; }
+echo "adt: pass: --cpus 64 node names are decimal"
 # The summary names trust and ramdisk independently: each flag alone
 # flips only its own half of the ", " pair.
 "$out/adtgen" --output "$out/trustonly.adt" --memory 0x10000000 --trust \

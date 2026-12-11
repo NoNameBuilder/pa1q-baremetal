@@ -289,6 +289,10 @@ static void check_tree(void) {
           prop_index(&tree, ROOT "/chosen", "dram-base") <
           prop_index(&tree, ROOT "/chosen", "dram-size"),
           "dram-base precedes dram-size in chosen");
+    CHECK(prop_index(&tree, ROOT "/chosen", "nvram-bank-count") >= 0 &&
+          prop_index(&tree, ROOT "/chosen", "nvram-bank-count") <
+          prop_index(&tree, ROOT "/chosen", "nvram-current-bank"),
+          "nvram-bank-count precedes nvram-current-bank in chosen");
     CHECK(prop_index(&tree, ROOT, "model") >= 0 &&
           prop_index(&tree, ROOT, "model") < prop_index(&tree, ROOT, "target-type"),
           "root model precedes target-type");
@@ -439,6 +443,10 @@ static void check_tree(void) {
           "arm-io address cells");
     CHECK(u32_of(property(&tree, ROOT "/arm-io", "#size-cells")) == 2,
           "arm-io size cells");
+    CHECK(prop_index(&tree, ROOT "/arm-io", "#address-cells") >= 0 &&
+          prop_index(&tree, ROOT "/arm-io", "#address-cells") <
+          prop_index(&tree, ROOT "/arm-io", "#size-cells"),
+          "arm-io address cells precede size cells");
 
     prop = property(&tree, ROOT "/arm-io", "ranges");
     CHECK(prop != NULL && prop->length == 24, "arm-io ranges is three cells");
@@ -464,6 +472,10 @@ static void check_tree(void) {
     CHECK(string_is(property(&tree, ROOT "/product", "product-name"), "SM-S931B"),
           "product name");
     CHECK(string_is(property(&tree, ROOT "/product", "model"), "SM-S931B"), "product model");
+    CHECK(prop_index(&tree, ROOT "/product", "product-name") >= 0 &&
+          prop_index(&tree, ROOT "/product", "product-name") <
+          prop_index(&tree, ROOT "/product", "model"),
+          "product-name precedes model in product");
 
     // The panic region pair: chosen/embedded-panic-log-size must equal the
     // pram reg size the same build emits. The fixture build() above never
@@ -520,6 +532,23 @@ static void check_tree(void) {
             bank[15] = 1;
             CHECK(!nvram_headers_ok(bank, prop->length),
                   "the nvram header pad reaches byte 15");
+            // Outside the three CHRP headers (0-47, 2096-2111) the bank
+            // is the zero_bytes fill: stack residue there is invisible to
+            // the header/adler checks, which are self-consistent over it.
+            {
+                int bank_dirty = 0;
+                uint32_t off;
+
+                for (off = 48; off < prop->length; off++) {
+                    if (off >= 2096 && off < 2112) {
+                        continue;
+                    }
+                    if (bank[off] != 0) {
+                        bank_dirty = 1;
+                    }
+                }
+                CHECK(!bank_dirty, "proxy bank is zero outside its headers");
+            }
         }
         CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-count")) == 1 &&
               u32_of(property(&tree, ROOT "/chosen", "nvram-current-bank")) == 0,
@@ -611,6 +640,28 @@ static void check_tree(void) {
               "empty bank size is zero");
         prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
         CHECK(prop != NULL && prop->length == 0, "empty proxy data is present, zero bytes");
+    }
+
+    // nvram_empty wins over a nonzero size: the empty check precedes
+    // bank-size selection, so size 4096 with empty set still emits the
+    // zero-byte bank, not a 4096-byte one.
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.nvram_empty = 1;
+        params.nvram_size = 4096;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "empty-with-size nvram builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the empty-with-size tree parses back");
+        CHECK(u32_of(property(&tree, ROOT "/chosen", "nvram-bank-size")) == 0,
+              "empty wins over nvram_size");
+        prop = property(&tree, ROOT "/chosen", "nvram-proxy-data");
+        CHECK(prop != NULL && prop->length == 0,
+              "empty-with-size proxy data is zero bytes");
     }
 
     // Round-5: nvram_empty is a truthiness flag, not a ==1 comparison:
@@ -920,6 +971,10 @@ static void check_cpus(void) {
           prop_index(&tree, ROOT "/cpus/cpu0", "state") <
           prop_index(&tree, ROOT "/cpus/cpu0", "reg"),
           "cpu state precedes reg");
+    CHECK(prop_index(&tree, ROOT "/cpus/cpu0", "device_type") >= 0 &&
+          prop_index(&tree, ROOT "/cpus/cpu0", "device_type") <
+          prop_index(&tree, ROOT "/cpus/cpu0", "compatible"),
+          "cpu device_type precedes compatible");
 
     // The phone has eight cores, and XNU treats one running node as the boot
     // CPU and starts the rest through PSCI. This is the same split the QEMU
@@ -1523,6 +1578,12 @@ static void check_rejections(void) {
     params.panic_log_size = 0x2000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
           "panic region wrapping past 2^64");
+    // One page at that address ends exactly at 2^64: the wrap bound is
+    // size > 0xfff there, so 0x1000 refuses (a +1 threshold would build
+    // a pram reg that wraps to zero).
+    params.panic_log_size = 0x1000;
+    CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) != 0,
+          "panic region ending exactly at 2^64");
     params.panic_log = 0xa1b80000ull;
     params.panic_log_size = 0x80000;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &written) == 0,
@@ -1639,6 +1700,19 @@ static void check_rejections(void) {
                    "soc whose arm-io span is shorter than the GIC span");
         SOC_MUTANT(arm_io_size, ~0ull - 0x1000ull, 1,
                    "soc whose arm-io end wraps past 2^64");
+        // Threshold-exact: gic_base 0x1000 with arm_io_size
+        // 0xfffffffffffff000 puts gic_base+arm_io_size exactly at 2^64,
+        // so the wrap check (> ~0 - gic_base) refuses; a +1 threshold
+        // would build. The far-past case above refuses under both.
+        soc = *pa1q_adt_default_soc();
+        soc.gic_base = 0x1000;
+        soc.gic_size = 0x1000;
+        soc.gicr_base = 0x2000;
+        soc.gicr_size = 0x1000;
+        soc.arm_io_size = 0xfffffffffffff000ull;
+        soc.redistributor_stride = 0;
+        CHECK(soc_build_fails(&soc, 1),
+              "soc whose arm-io end lands exactly on 2^64");
         SOC_MUTANT(gicr_stride, 0, 1, "soc with stride on but a zero stride");
         // The stride gates apply only when the flag is on: the phone SoC
         // (flag off) with a zero stride must still build.
