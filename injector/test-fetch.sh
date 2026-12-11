@@ -73,6 +73,23 @@ while IFS= read -r line; do
             # the missing chunk.
             if [ "${FAKE_SKIP2:-0}" = 1 ] && [ "$tries" -ge 1 ]; then
                 echo 1 >"$tryfile"
+            elif [ -n "${FAKE_STREAM:-}" ]; then
+                # Crafted per-chunk streams for the climb/heads guards:
+                # fixed lines by try index, no generated payload.
+                case "${FAKE_STREAM}:$tries" in
+                trans6:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n[    0.000001] pa1q: 4: eeff\n' >>"$ring" ;;
+                trans6:1) printf '[    0.000000] pa1q: peek a1500004+4\n[    0.000001] pa1q: 0: 00112233\n' >>"$ring" ;;
+                skipoff:0) printf '[    0.000000] pa1q: peek a1500000+6\n[    0.000001] pa1q: 0: aabb\n[    0.000001] pa1q: 4: ccdd\n[    0.000001] pa1q: 4: eeff\n' >>"$ring" ;;
+                dupoff:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabb\n[    0.000001] pa1q: 0: ccdd\n' >>"$ring" ;;
+                overlong:0) printf '[    0.000000] pa1q: peek a1500000+2\n[    0.000001] pa1q: 0: aabb\n[    0.000001] pa1q: 2: ccdd\n' >>"$ring" ;;
+                wrongaddr:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                wrongaddr:1) printf '[    0.000000] pa1q: peek a1509999+4\n[    0.000001] pa1q: 0: 00112233\n' >>"$ring" ;;
+                count4:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                shortcounts:0) printf '[    0.000000] pa1q: peek a1500000+2\n[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
+                shortcounts:1) printf '[    0.000000] pa1q: peek a1500004+2\n[    0.000001] pa1q: 0: ccdd\n' >>"$ring" ;;
+                esac
+                : >"$loaded"
+                echo 1 >"$tryfile"
             else
             # Payload byte = low byte of (absolute address + offset): the
             # bytes are memory contents, so an unaligned peek starts at
@@ -98,15 +115,24 @@ while IFS= read -r line; do
             # The real module prints the header address with %lx (no 0x);
             # printing the plan's 0x form here would pass a header check
             # the phone's lines could never satisfy.
+            case "${FAKE_PREHDR:-}" in
+            emptyaddr) printf '[    0.000000] pa1q: peek +4\n' >>"$ring" ;;
+            emptycount) printf '[    0.000000] pa1q: peek a1500000+\n' >>"$ring" ;;
+            data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
+            esac
             case "${FAKE_HDR:-}" in
             emptyaddr) printf '[    0.000000] pa1q: peek +%s\n' "$hn" >>"$ring" ;;
             upper) _up=$(printf %s "${at#0x}" | tr 'a-f' 'A-F'); printf '[    0.000000] pa1q: peek %s+%s\n' "$_up" "$hn" >>"$ring" ;;
+            junk) printf '[    0.000000] pa1q: peek %s+%s junk\n' "${at#0x}" "$hn" >>"$ring" ;;
             *) printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$hn" >>"$ring" ;;
             esac
             if [ "${FAKE_EMPTY:-0}" = 1 ]; then
                 printf '[    0.000001] pa1q: 0000: \n' >>"$ring"
             fi
-            awk -v page="$page" -v n="$ln" 'BEGIN { for (off = 0; off < n; off += 32) { s = ""; for (j = 0; j < 32 && off + j < n; j++) s = s sprintf("%02x", (page + off + j) % 256); printf "[    0.000001] pa1q: %04x: %s\n", off, s } }' >>"$ring"
+            if [ "${FAKE_MIDEMPTYOFF:-0}" = 1 ]; then
+                printf '[    0.000001] pa1q: : eeff\n' >>"$ring"
+            fi
+            awk -v page="$page" -v n="$ln" -v up="${FAKE_UPPERPAYLOAD:-0}" 'BEGIN { for (off = 0; off < n; off += 32) { s = ""; for (j = 0; j < 32 && off + j < n; j++) s = s sprintf(up ? "%02X" : "%02x", (page + off + j) % 256); printf "[    0.000001] pa1q: %04x: %s\n", off, s } }' >>"$ring"
             : >"$loaded"
             echo 1 >"$tryfile"
             if [ "${FAKE_DUPCHUNK:-0}" = 1 ]; then : >"$keepfile"; fi
@@ -1096,6 +1122,129 @@ _out=$(FAKE_EMPTYOFF=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/off.bin" 2>&1 >
 exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$_out" "an empty-offset data line was not refused by the climb"
 no_tmp_leftovers "the empty-offset read"
 echo "fetch: pass: empty/uppercase headers and trailing-junk lines refuse at the climb"
+
+# Round-4 fetch pins: CLI validators (hex BYTES letters, junk decimal
+# BYTES, non-decimal CHUNK, multi-zero CHUNK strip) and the summary
+# line naming the parsed byte count, not the raw argument.
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=171' 0xa1500000 0xAB
+_rc=0
+_out=$("$fetch" --plan 0xa1500000 1a 2>"$work/bytesjunk.err" >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 2 ] && [ -z "$_out" ] && [ "$(cat "$work/bytesjunk.err")" = "fetch: BYTES is not a number" ]; } ||
+    { echo "fetch: FAIL: BYTES=1a gave rc=$_rc err='$(cat "$work/bytesjunk.err")' (want rc2 BYTES-not-a-number)" >&2; exit 1; }
+_rc=0
+_out=$(CHUNK=ABC "$fetch" --plan 0xa1500000 4096 2>"$work/chunkabc.err" >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 2 ] && [ -z "$_out" ] && [ "$(cat "$work/chunkabc.err")" = "fetch: CHUNK must be a decimal number" ]; } ||
+    { echo "fetch: FAIL: CHUNK=ABC gave rc=$_rc err='$(cat "$work/chunkabc.err")' (want rc2 CHUNK-decimal)" >&2; exit 1; }
+chunklines=$(CHUNK=0004096 "$fetch" --plan 0xa1500000 8192 2>/dev/null | grep -c 'peek_bytes=4096')
+[ "$chunklines" = 2 ] ||
+    { echo "fetch: FAIL: CHUNK=0004096 BYTES=8192 planned $chunklines chunks (want 2)" >&2; exit 1; }
+echo "fetch: pass: CLI validators refuse BYTES/CHUNK junk by name and strip CHUNK zeros"
+_rc=0
+_out=$(ADB=$fake "$fetch" 0xa1500000 0x4 "$work/hexbytes.bin" 2>/dev/null) || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/hexbytes.bin" ]; } ||
+    { echo "fetch: FAIL: BYTES=0x4 summary gave rc=$_rc out='$_out'" >&2; exit 1; }
+echo "fetch: pass: the summary names the parsed byte count for hex BYTES"
+
+# Sed capture strictness: spurious empty-field lines around a valid
+# chunk extract nothing (the \+ captures), uppercase payload extracts
+# no data lines, and a junk-suffixed header extracts no header: the
+# first two still read the valid chunk, the rest refuse at the climb.
+for pmode in emptyaddr emptycount; do
+    _rc=0
+    _out=$(FAKE_PREHDR=$pmode ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" 2>&1 >/dev/null) || _rc=$?
+    { [ "$_rc" -eq 0 ] && [ -s "$work/prehdr.bin" ]; } ||
+        { echo "fetch: FAIL: FAKE_PREHDR=$pmode gave rc=$_rc out='$_out' (want the valid chunk read)" >&2; exit 1; }
+    _sz=$(wc -c <"$work/prehdr.bin" | tr -d ' ')
+    [ "$_sz" = 4 ] ||
+        { echo "fetch: FAIL: FAKE_PREHDR=$pmode wrote $_sz bytes (want 4)" >&2; exit 1; }
+    no_tmp_leftovers "the $pmode pre-header read"
+done
+echo "fetch: pass: spurious empty-field pre-header lines extract nothing"
+refuse_case() { # NAME, exact first stderr line, env assignments..., fetch args...
+    _name=$1; _want=$2; shift 2
+    _envs=
+    while [ $# -gt 0 ]; do
+        case $1 in *=*) _envs="$_envs $1"; shift ;; *) break ;; esac
+    done
+    _rc=0
+    _out=$(env $_envs ADB=$fake "$fetch" "$@" 2>&1 >/dev/null) || _rc=$?
+    { [ "$_rc" -eq 1 ] && [ ! -e "$work/refuse4.bin" ]; } ||
+        { echo "fetch: FAIL: $_name gave rc=$_rc or left output (want rc1 refusal)" >&2; exit 1; }
+    exact_first_line "$_want" "$_out" "$_name was not refused by its exact message"
+    no_tmp_leftovers "$_name"
+}
+CLIMBM="fetch: peek lines are out of order or incomplete within a chunk"
+HEADSM="fetch: the device answered with the wrong chunk addresses"
+# An empty-offset data line inside a chunk extracts nothing (the \+
+# offset capture), so the valid chunk still reads: loosening the
+# capture to * would feed an empty offset into the climb and refuse.
+_rc=0
+_out=$(FAKE_MIDEMPTYOFF=1 ADB=$fake "$fetch" 0xa1500000 4 "$work/midempty.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ -s "$work/midempty.bin" ]; } ||
+    { echo "fetch: FAIL: FAKE_MIDEMPTYOFF=1 gave rc=$_rc out='$_out' (want the valid chunk read)" >&2; exit 1; }
+_sz=$(wc -c <"$work/midempty.bin" | tr -d ' ')
+[ "$_sz" = 4 ] ||
+    { echo "fetch: FAIL: FAKE_MIDEMPTYOFF=1 wrote $_sz bytes (want 4)" >&2; exit 1; }
+no_tmp_leftovers "the mid-chunk empty-offset read"
+refuse_case upperpayload "$CLIMBM" FAKE_UPPERPAYLOAD=1 0xa150000a 4 "$work/refuse4.bin"
+_rc=0
+_out=$(FAKE_HDR=junk ADB=$fake "$fetch" 0xa1500000 4096 "$work/refuse4.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/refuse4.bin" ]; } ||
+    { echo "fetch: FAIL: a junk-suffixed header gave rc=$_rc or left output" >&2; exit 1; }
+exact_first_line "$CLIMBM" "$_out" "a junk-suffixed header was not refused by the climb"
+no_tmp_leftovers "the junk header read"
+# A data line before the first header is out of chunk: its payload must
+# never enter the readback (the first header used to reset the climb
+# accounting and silently prepend it).
+refuse_case prehdrdata "$CLIMBM" FAKE_PREHDR=data 0xa1500000 2 "$work/refuse4.bin"
+echo "fetch: pass: empty-offset/uppercase/junk/pre-header-data streams refuse at the climb"
+
+# Climb guards: chunk-transition count, offset-skips and duplicates,
+# and a chunk whose data overruns its header all refuse by name.
+refuse_case trans6 "$CLIMBM" FAKE_STREAM=trans6 CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
+refuse_case skipoff "$CLIMBM" FAKE_STREAM=skipoff 0xa1500000 6 "$work/refuse4.bin"
+refuse_case dupoff "$CLIMBM" FAKE_STREAM=dupoff 0xa1500000 4 "$work/refuse4.bin"
+refuse_case overlong "$CLIMBM" FAKE_STREAM=overlong 0xa1500000 2 "$work/refuse4.bin"
+echo "fetch: pass: climb transition/offset/overrun guards refuse by name"
+
+# Heads walk: a wrong second-chunk address, an over-claimed count, and
+# under-claimed counts that still cover the total all refuse.
+refuse_case wrongaddr "$HEADSM" FAKE_STREAM=wrongaddr CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
+refuse_case count4 "$HEADSM" FAKE_STREAM=count4 0xa1500000 2 "$work/refuse4.bin"
+refuse_case shortcounts "$HEADSM" FAKE_STREAM=shortcounts CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
+echo "fetch: pass: heads address/count guards refuse by name"
+
+# M62: the heads-awk failure path must also show the device tail
+# after its exact first line (rerun here: $awk_out above was reused
+# by the climb case).
+_rc=0
+_heads_out=$(FAKE_AWK_FAIL=heads PATH="$work/fakebin4:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/heads2.bin" 2>&1 >/dev/null) || _rc=$?
+case $_heads_out in
+*"device output (tail)"*) ;;
+*) echo "fetch: FAIL: a failing heads awk showed no device tail" >&2; exit 1 ;;
+esac
+echo "fetch: pass: a failing heads awk shows the device tail"
+
+# M65: SIGINT exits through the cleanup trap silently: rc1, stderr
+# empty (not the climb refusal an unhandled signal falls through to).
+sigfake2=$out/fake-adb-sig2
+cat >"$sigfake2" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+kill -INT "$PPID"
+exit 0
+EOF
+chmod +x "$sigfake2"
+_rc=0
+ADB=$sigfake2 "$fetch" 0xa1500000 4096 "$work/sigint.bin" >"$work/sigint.out" 2>"$work/sigint.err" || _rc=$?
+rm -f "$sigfake2"
+{ [ "$_rc" -eq 1 ] && [ ! -s "$work/sigint.err" ] && [ ! -e "$work/sigint.bin" ]; } ||
+    { echo "fetch: FAIL: SIGINT gave rc=$_rc err='$(cat "$work/sigint.err")' (want silent rc1)" >&2; exit 1; }
+no_tmp_leftovers "the SIGINT read"
+echo "fetch: pass: SIGINT cleans up silently"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"

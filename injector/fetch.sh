@@ -236,7 +236,7 @@ if ! awk '
         next
     }
     $1 == "D" {
-        if (hexval($2) != expect || length($3) == 0) bad = 1
+        if (!inchunk || hexval($2) != expect || length($3) == 0) bad = 1
         else { print $3; acc += length($3) / 2; expect = acc }
         next
     }
