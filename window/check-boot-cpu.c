@@ -297,6 +297,42 @@ int main(void) {
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) != 0);
         params.soc = NULL;
     }
+
+    // The arm-io span may end exactly at 2^64-1: only a sum past it
+    // wraps. Ending at ~0 is representable and must build.
+    {
+        struct pa1q_adt_soc edge = *pa1q_adt_qemu_soc();
+
+        edge.gic_base = 0xffffffff00000000ull;
+        edge.gic_size = 0x10000;
+        edge.gicr_base = edge.gic_base + 0x10000;
+        edge.gicr_size = 0x10000;
+        edge.arm_io_size = 0xffffffffull;
+        edge.gicr_stride = 0;
+        edge.redistributor_stride = 0;
+        params.soc = &edge;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        params.soc = NULL;
+    }
+
+    // The arm-io span must cover the distributor: with gic_base near
+    // the top, gic_end wraps small and the gicr_base >= gic_end test
+    // passes vacuously, so only the arm_io >= gic_size clause refuses
+    // this nonsense span (gicr inside a distributor smaller than it).
+    {
+        struct pa1q_adt_soc wrapped = *pa1q_adt_qemu_soc();
+
+        wrapped.gic_base = 0xfffffffffffff000ull;
+        wrapped.gic_size = 0x2000;
+        wrapped.gicr_base = wrapped.gic_base;
+        wrapped.gicr_size = 0x800;
+        wrapped.arm_io_size = 0x800;
+        wrapped.gicr_stride = 0;
+        wrapped.redistributor_stride = 0;
+        params.soc = &wrapped;
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) != 0);
+        params.soc = NULL;
+    }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
     CHECK(regs_of(tree, size, got, 8) == 8);

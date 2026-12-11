@@ -220,7 +220,7 @@ int main(void)
         CHECK(pa1q_video_overlaps(NULL, 0x1000, 0x10000, 0) == 0,
               "a missing frame overlaps nothing");
         handmade.base = 0;
-        handmade.bytes = 1000;
+        handmade.bytes = 0x20000;
         CHECK(pa1q_video_overlaps(&handmade, 0x1000, 0x10000, 0) == 0,
               "a base-less frame overlaps nothing");
         handmade.base = 0x5000;

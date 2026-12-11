@@ -1300,6 +1300,36 @@ int main(void) {
                                 PA1Q_DEFAULT_WINDOW, window_base,
                                 &u, &p) == PA1Q_ERR_SPACE,
               "a trust cache larger than the window is rejected");
+        // The cap is on the raw size, before align_up: a ~0 ramdisk
+        // would wrap its padded size to 0 and slip the used check.
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                ~(uint64_t)0, sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "a ramdisk size that wraps its padding is rejected");
+        // An unaligned ramdisk size still pads to a page: the trust
+        // cache follows the padded size, not the raw one (the 4 KiB
+        // fixture ramdisk cannot distinguish the two).
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                4097, sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &u, &p) == PA1Q_OK &&
+              u == align_up(expect_ramdisk + 8192 + sizeof(trust), 16384) - window_base,
+              "an unaligned ramdisk size pads to a page before the trust cache");
+        // used rounds to 16 KiB, not a page: a trust cache ending one
+        // byte past a 16 KiB boundary must round to the next 16 KiB
+        // (the 2 KiB fixture trust lands on a residue both agree on).
+        {
+            uint64_t odd_trust = (1 - (expect_trust & 16383)) & 16383;
+
+            if (odd_trust == 0) { odd_trust = 16384; }
+            CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                    sizeof(ramdisk), odd_trust,
+                                    PA1Q_DEFAULT_WINDOW, window_base,
+                                    &u, &p) == PA1Q_OK &&
+                  u == align_up(expect_trust + odd_trust, 16384) - window_base,
+                  "used rounds the trust end up to 16 KiB");
+        }
     }
 
     // The copy adds the segment span to phys_base, so per-segment bounds are
@@ -1311,6 +1341,31 @@ int main(void) {
                          sizeof(ramdisk), (uint8_t *)trust, sizeof(trust), window_base,
                          PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a segment span wider than the window is rejected");
+
+    // The span guard's own clause: segments at 0 and near 2^64 make
+    // end-base wrap to a small span, so only the wrapped-span refusal
+    // (each segment alone fits) rejects it. Deleting the guard lets
+    // the placement chain wrap back to a small used and pass.
+    {
+        uint64_t u = 0;
+        uint64_t p = 0;
+
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        put64(image + 32 + 0x18, 0);
+        put64(image + 32 + 0x20, 0x1000);
+        put64(image + 32 + 0x30, 0x1000);
+        put64(image + 104 + 0x18, 0xfffffffffffff000ull);
+        put64(image + 104 + 0x20, 0xfff);
+        put64(image + 104 + 0x30, 0xfff);
+        put64(image + 176 + 0x20, 0);
+        put64(image + 520, 0x800);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_DEFAULT_WINDOW, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "a segment span wrapping past 2^64 is rejected");
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    }
 
     // One executable segment whose base sits within one placement delta of
     // 2^64: every physical address fits the window, but the DeviceTree VA
@@ -1344,11 +1399,12 @@ int main(void) {
     // Same shape, end only: base 2^64-0x5000 puts the segment offset at
     // 0x1fb000 in its 2 MiB block; offset+span (0x1000) aligns to 0x1fc000,
     // so the tree delta is 0x2000 and the DeviceTree VA starts at
-    // 2^64-0x3000 -- the VA start fits -- with 0x2fff of headroom. A tree
-    // longer than that wraps VA+length past 2^64, and only the end term
-    // of the guard refuses it (deleting -adt_size lets this layout pass).
-    // The tiny fixture tree is too short for that, so this copy carries a
-    // pad property past the headroom.
+    // 2^64-0x3000 -- the VA start fits -- with 0x2fff of headroom to the
+    // last byte. A tree of exactly 0x3000 bytes ends one past it, and
+    // only the end term of the guard refuses it (deleting -adt_size, or
+    // loosening the guard by one, lets this layout pass). The tiny
+    // fixture tree is too short for that, so this copy carries a pad
+    // property tuned to exactly the 0x3000 size.
     {
         static const uint8_t pad[0x3100];
         struct adt_builder big;
@@ -1357,20 +1413,26 @@ int main(void) {
         uint64_t zero = 0;
         uint64_t memwin = PA1Q_DEFAULT_WINDOW;
         uint64_t big_size;
+        uint64_t pad_len = sizeof(pad);
         uint64_t top_base = 0xffffffffffffb000ull;
+        uint32_t pass;
 
-        memset(&big, 0, sizeof(big));
-        adt_node(&big, "device-tree", 1, 1);
-        adt_node(&big, "chosen", 5, 1);
-        adt_prop(&big, "darwinboot-memory-size", &memwin, 8);
-        adt_prop(&big, "dram-base", &zero, 8);
-        adt_prop(&big, "dram-size", &zero, 8);
-        adt_prop(&big, "pad", pad, sizeof(pad));
-        adt_node(&big, "memory-map", 3, 0);
-        adt_prop(&big, "RAMDisk", pair, 16);
-        adt_prop(&big, "TrustCache", pair, 16);
+        for (pass = 0; pass < 2; pass++) {
+            memset(&big, 0, sizeof(big));
+            adt_node(&big, "device-tree", 1, 1);
+            adt_node(&big, "chosen", 5, 1);
+            adt_prop(&big, "darwinboot-memory-size", &memwin, 8);
+            adt_prop(&big, "dram-base", &zero, 8);
+            adt_prop(&big, "dram-size", &zero, 8);
+            adt_prop(&big, "pad", pad, (uint32_t)pad_len);
+            adt_node(&big, "memory-map", 3, 0);
+            adt_prop(&big, "RAMDisk", pair, 16);
+            adt_prop(&big, "TrustCache", pair, 16);
+            if (big.used <= 0x3000) { break; }
+            pad_len -= big.used - 0x3000;
+        }
         big_size = big.used;
-        CHECK(big_size > 0x3000, "the padded fixture tree exceeds the 0x3000 headroom");
+        CHECK(big_size == 0x3000, "the padded fixture tree is exactly the 0x3000 headroom");
 
         memset(image, 0, IMAGE_SIZE);
         put32(image + 0x00, 0xfeedfacf);
