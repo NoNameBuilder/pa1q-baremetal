@@ -557,6 +557,22 @@ expect_virt_refusal drambndplus "virt-dt: --dram-size must be in 1..8 GiB" --dra
 expect_virt_refusal memlowbit "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x10000001
 expect_virt_refusal panicalignlsb "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000001 --panic-log-size 0x100000
 expect_virt_refusal panicsizealignlsb "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10001
+# Round-4 virt-dt pins: the panic alignment masks' bit 11 on both
+# fields (0x800-offset fixtures pass a mask halved to 0x7ff at the
+# builder, wrong rc), the 64 KiB minimum's interior (0xf000 refuses
+# here, builds under a lowered minimum), an overhang of exactly one
+# page past DRAM top, and memory 2 MiB past the 8 GiB ceiling.
+expect_virt_refusal panicalignbit11 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000800 --panic-log-size 0x100000
+expect_virt_refusal panicsizealignbit11 "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0x10800
+expect_virt_refusal panicmininterior "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x50000000 --panic-log-size 0xf000
+expect_virt_refusal panictailpage "$PANIC_MSG" --dram-size 0x20000000 --panic-log 0x5ff00000 --panic-log-size 0x101000
+expect_virt_refusal membndplus "virt-dt: --memory must be 256 MiB..8 GiB in 2 MiB steps" --memory 0x200200000
+# parse_size's whitespace guard covers every isspace byte, not just
+# space/tab: vertical tab, form feed, CR and LF prefixes all refuse.
+for oct in 013 014 015 012; do
+    wsmem=$(printf "\\$oct"'0x10000000')
+    expect_virt_refusal "memws$oct" "virt-dt: bad --memory" --memory "$wsmem"
+done
 expect_virt_refusal cpusjunk "virt-dt: bad --cpus" --cpus 8junk
 # parse_size's isspace guard covers every whitespace byte, not just
 # space: a tab-prefixed memory must refuse the same way.
