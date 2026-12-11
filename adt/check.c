@@ -1665,6 +1665,33 @@ static void check_rejections(void) {
     CHECK(adt_end(&builder) != 0, "ending a failed node is refused");
     CHECK(adt_size(&builder) == 0, "a failed node reports no size");
 
+    // A failed reserve poisons the builder across calls: with 16 bytes the
+    // node header fits but its name property does not, and ending the
+    // half-open node must refuse instead of reporting the header size.
+    {
+        uint8_t tiny[16];
+
+        adt_init(&builder, tiny, sizeof(tiny));
+        CHECK(adt_begin(&builder, "x") != 0, "a node past a tiny buffer is refused");
+        CHECK(adt_end(&builder) != 0, "ending after a failed reserve is refused");
+        CHECK(adt_size(&builder) == 0, "a failed reserve reports no size");
+    }
+
+    // The duplicate scan advances by each property's stored length: after
+    // a 300-byte property (length byte 1 set) a repeated name still scans
+    // back to the first "x" and refuses.
+    {
+        uint8_t big[300];
+
+        memset(big, 0x5a, sizeof(big));
+        adt_init(&builder, buffer, sizeof(buffer));
+        CHECK(adt_begin(&builder, "r") == 0, "open a node for the scan");
+        CHECK(adt_prop(&builder, "big", big, sizeof(big)) == 0, "a 300-byte property");
+        CHECK(adt_prop(&builder, "x", "v", 1) == 0, "a property after the big one");
+        CHECK(adt_prop(&builder, "x", "w", 1) != 0,
+              "a duplicate after a 300-byte property is refused");
+    }
+
     // A 32-byte property name fills name[32] without its NUL: refused like
     // a 32-byte node name, while 31 bytes (plus the NUL) still fit.
     adt_init(&builder, buffer, sizeof(buffer));
