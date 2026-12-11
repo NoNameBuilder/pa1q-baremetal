@@ -318,6 +318,7 @@ status_of partial FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=partial -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status partial 0
 check partial "readable; contiguity not proven" "partial: half-hidden PFNs refuse the jump address"
+check partial "pages 1244 of 2487 readable; contiguity not proven" "partial: exactly the first half is hidden"
 check partial "not one physical run" "partial: tells the caller the address is unproven"
 check_absent partial "jump with --fb" "partial: no --fb base is invented from half the pages"
 
@@ -1444,6 +1445,46 @@ status_of longmodeplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --pai
 check_status longmodeplan 1
 check longmodeplan "not a plan file" "longmodeplan: a mode line two hex digits too long is refused"
 check_absent longmodeplan "painted" "longmodeplan: nothing painted from an over-long mode"
+
+# Round-10 pins: boundary/fallback branches no earlier fixture reaches.
+status_of nine FAKE_DRM_MODE=nine FAKE_DRM_PAGES=contiguous --
+check_status nine 0
+check_absent nine "(1080x2340@129)" "nine: a name restating the numbers is not printed in parentheses"
+status_of blobmodoff FAKE_DRM_MODE=blobmodoff FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobmodoff 0
+check blobmodoff "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodoff: wild modifiers offset is unreadable, not walked"
+check blobmodoff "painted 0000ff into fb 501" "blobmodoff: the modeset goes through"
+sed '/^mode /s/00$/0G/' "$out/plan.txt" > "$out/modeug.txt"
+status_of modeugplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --plan-file "$out/modeug.txt" --seconds 0
+check_status modeugplan 1
+check modeugplan "not a plan file" "modeugplan: uppercase G in the mode hex is junk"
+check_absent modeugplan "painted" "modeugplan: nothing painted"
+awk '/^mode /{print substr($0,1,13) "0040" substr($0,18); next} {print}' "$out/plan.txt" > "$out/exactmode.txt"
+status_of exactmodeheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --plan-file "$out/exactmode.txt" --seconds 0
+check_status exactmodeheap 1
+check exactmodeheap "16384x2340 pitch 65536" "exactmodeheap: exactly 16384 wide is accepted by the heap surface"
+check_absent exactmodeheap "implausible mode 16384x2340" "exactmodeheap: the boundary width is not implausible"
+status_of zerodisp FAKE_DRM_MODE=zerodisp FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status zerodisp 1
+check zerodisp "pa1qscan: crtc 203 has no mode" "zerodisp: a valid CRTC with no width is refused by name"
+check_absent zerodisp "painted" "zerodisp: nothing painted"
+status_of emptyheapdir PA1Q_HEAP_DIR= -- --list-heaps
+check_absent emptyheapdir "pa1qscan: : No such" "emptyheapdir: an empty heap dir falls back to /dev/dma_heap, not the empty string"
+status_of props64planes FAKE_DRM_MODE=props64 FAKE_DRM_PAGES=contiguous -- --planes
+check_status props64planes 0
+check props64planes "plane 138: type 1 (primary), IN_FORMATS 300" "props64planes: exactly 64 plane props is listed, not skipped"
+status_of bareheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --paint 0000ff --seconds 0 --heap
+check_status bareheap 2
+check bareheap "unknown argument --heap" "bareheap: a trailing --heap is unknown, not a silent dumb paint"
+status_of emptymode FAKE_DRM_MODE= FAKE_DRM_PAGES=contiguous --
+check_status emptymode 0
+check emptymode "panel connector 68 on crtc 203" "emptymode: an empty mode knob defaults to dsi"
+status_of bigpa FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=18446744073709551616 -- --paint 0000ff --heap system --seconds 0
+check_status bigpa 97
+check bigpa "FAKE_DRM_PA is not a number" "bigpa: a PA past uint64 is refused, not wrapped"
+status_of twofbplanes FAKE_DRM_MODE=twofb FAKE_DRM_PAGES=contiguous -- --planes
+check_status twofbplanes 0
+check twofbplanes "crtc[0] 70: fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS)" "twofbplanes: the idle CRTC is valid with no fb"
 
 if [ "$san_skipped" != 0 ]; then
     echo "scanout: SKIP: ASan/UBSan cases unavailable on this host (surfaced, not silent)"

@@ -104,6 +104,15 @@ int main(void)
         errno = 0;
         CHECK(xioctl(fd1, DRM_IOCTL_MODE_SETCRTC, &try) < 0 && errno == EINVAL,
               "bogus connector SETCRTC EINVAL");
+        /* Round-10: an unknown crtc id refuses ENOENT, isolated from
+         * the fb/connector checks by keeping both well-formed. */
+        try = crtc;
+        try.crtc_id = 999;
+        try.set_connectors_ptr = (uint64_t)(uintptr_t)conn_ok;
+        try.count_connectors = 1;
+        errno = 0;
+        CHECK(xioctl(fd1, DRM_IOCTL_MODE_SETCRTC, &try) < 0 && errno == ENOENT,
+              "SETCRTC unknown crtc ENOENT");
         try = crtc;
         try.set_connectors_ptr = (uint64_t)(uintptr_t)conn_ok;
         try.count_connectors = 1;
@@ -142,6 +151,21 @@ int main(void)
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0 &&
               dumb.handle == 1 && dumb.pitch == 4352u,
               "well-formed CREATE_DUMB (pitch aligned 4320 -> 4352)");
+        /* Round-10: bpp 64 is the accepted boundary, not refused. */
+        memset(&dumb, 0, sizeof dumb);
+        dumb.width = 1080;
+        dumb.height = 2340;
+        dumb.bpp = 64;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0 &&
+              dumb.handle == 1 && dumb.pitch == 8704u,
+              "CREATE_DUMB bpp 64 accepted (boundary)");
+        memset(&dumb, 0, sizeof dumb);
+        dumb.width = 1080;
+        dumb.height = 2340;
+        dumb.bpp = 32;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0 &&
+              dumb.handle == 1 && dumb.pitch == 4352u,
+              "CREATE_DUMB bpp 32 restored for the fb checks");
         memset(&map, 0, sizeof map);
         map.handle = 99;
         errno = 0;
@@ -199,6 +223,15 @@ int main(void)
         fb2.handles[0] = 1;
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) == 0 &&
               fb2.fb_id == 501, "ADDFB2 dumb handle 1 accepted");
+        /* Round-10: width not a multiple of 64 refuses, with the
+         * pitch kept at the correct 4352 for 1080 so only the width
+         * alignment can refuse it. */
+        fb2.handles[0] = 2;
+        fb2.width = 1080;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0 &&
+              errno == EINVAL, "ADDFB2 width not aligned to 64 refused");
+        fb2.width = 1088;
         fb2.handles[0] = 2;
         fb2.pixel_format = 0x34325241u; /* ARGB8888 */
         errno = 0;
@@ -309,6 +342,15 @@ int main(void)
         CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 &&
               errno == EFAULT,
               "GETRESOURCES count with NULL buffer EFAULT");
+        /* Round-10: the crtc count with a NULL buffer refuses too,
+         * isolated by leaving the connector count at zero. */
+        memset(&res, 0, sizeof res);
+        res.count_crtcs = 4;
+        res.crtc_id_ptr = 0;
+        errno = 0;
+        CHECK(xioctl(fd2, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 &&
+              errno == EFAULT,
+              "GETRESOURCES crtc count with NULL buffer EFAULT");
     }
 
     /* Heap ALLOC: NULL refuses, fd_flags honoured, PRIME needs a heap fd. */

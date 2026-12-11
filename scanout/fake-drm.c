@@ -187,7 +187,7 @@ static const char *mode_name(void)
         "ghostcrtc", "prop32", "cursorplane", "blobheadonly", "blob63",
         "props64", "twoprimary", "blob65536", "fbzero",
         "plane64", "encmaskoff", "fbswap", "atname", "dotname", "firstbig",
-        "badpropfirst",
+        "badpropfirst", "nine", "blobmodoff", "zerodisp",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -435,6 +435,15 @@ static void fill_mode_refresh(struct drm_mode_modeinfo *mode, int refresh)
     /* dotname: same, with the trailing dot the name charset must include. */
     if (strcmp(mode_name(), "dotname") == 0) {
         snprintf(mode->name, sizeof mode->name, "1080x2340@120.");
+    }
+    /* nine: numeric-only name containing a 9, so the digit range in
+     * name_adds_info is exercised at its top. */
+    if (strcmp(mode_name(), "nine") == 0) {
+        snprintf(mode->name, sizeof mode->name, "1080x2340@129");
+    }
+    /* zerodisp: a valid mode whose width is zero. */
+    if (strcmp(mode_name(), "zerodisp") == 0) {
+        mode->hdisplay = 0;
     }
 }
 
@@ -1293,7 +1302,9 @@ static int card_blob(struct drm_mode_get_blob *blob)
                                        ? 0xfffffff0u
                                        : FORMATS_OFFSET;
         data.head.count_modifiers = count_modifiers;
-        data.head.modifiers_offset = MODIFIERS_OFFSET;
+        data.head.modifiers_offset = strcmp(m, "blobmodoff") == 0
+                                         ? 0xfffffff0u
+                                         : MODIFIERS_OFFSET;
         data.formats[0] = DRM_FORMAT_XRGB8888;
         data.formats[1] = DRM_FORMAT_ARGB8888;
         if (strcmp(m, "blobargb") == 0) {
