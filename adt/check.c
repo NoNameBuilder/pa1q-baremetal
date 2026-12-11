@@ -743,6 +743,23 @@ static void check_tree(void) {
               "product model is product_model, not the product name");
     }
 
+    /* product_model NULL with a caller product: product/model falls
+     * back to the caller product name, not the SM-S931B default. */
+    {
+        struct pa1q_adt_params params;
+        uint8_t seed[PA1Q_SEED_BYTES] = { 0 };
+
+        memset(&params, 0, sizeof(params));
+        params.memory_size = 0x10000000;
+        params.random_seed = seed;
+        params.product = "CustomProd"; /* product_model stays NULL */
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+              "custom product without product_model builds");
+        CHECK(parse(buffer, size, &tree) == 0, "the fallback tree parses back");
+        CHECK(string_is(property(&tree, ROOT "/product", "model"), "CustomProd"),
+              "product model falls back to caller product");
+    }
+
     // Padded-string boundaries: 31/15 fit, 32/16 do not.
     {
         struct pa1q_adt_params params;
