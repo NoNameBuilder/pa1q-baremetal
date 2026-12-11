@@ -191,6 +191,63 @@ int main(void)
           "a frame one byte past its region is refused");
     CHECK(FRAME_EMPTY(video), "a too-small frame is left fully empty");
 
+    // Round-5 pins: both pointers missing must refuse, not crash in
+    // zero_video; a zero address is the NONE path, not OK; zero
+    // height defaults like zero width/depth; a row off by one or
+    // two bytes is not a whole number of pixels; the maxima are
+    // inclusive on every bound at once; an exact-fit region fits.
+    CHECK(pa1q_video_setup(NULL, NULL) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a missing request and output are refused without crashing");
+
+    memset(&request, 0, sizeof(request));
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_NONE,
+          "a zero address takes the none path");
+    CHECK(FRAME_EMPTY(video), "a none frame is left fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.height = 0;
+    request.row_bytes = 0;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "a zero height takes the panel default");
+    CHECK(video.height == PA1Q_PANEL_HEIGHT && video.bytes == frame_bytes,
+          "the default-height frame carries the panel byte count");
+
+    base_request(&request);
+    request.depth = 32;
+    request.row_bytes = PA1Q_PANEL_WIDTH * 4 + 1;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a row one byte past its pixels is refused");
+    CHECK(FRAME_EMPTY(video), "a +1 row leaves the frame fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.row_bytes = PA1Q_PANEL_WIDTH * 4 + 2;
+    memset(&video, 0xa5, sizeof(video));
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_BAD_GEOMETRY,
+          "a row two bytes past its pixels is refused");
+    CHECK(FRAME_EMPTY(video), "a +2 row leaves the frame fully empty");
+
+    base_request(&request);
+    request.depth = 32;
+    request.width = PA1Q_VIDEO_MAX_DIM;
+    request.height = PA1Q_VIDEO_MAX_BYTES / PA1Q_VIDEO_MAX_ROW;
+    request.row_bytes = PA1Q_VIDEO_MAX_ROW;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "maximum width, row and an exact-ceiling frame are accepted");
+    CHECK(video.bytes == PA1Q_VIDEO_MAX_BYTES,
+          "the exact-ceiling frame carries the maximum byte count");
+
+    base_request(&request);
+    request.depth = 32;
+    request.region_bytes = frame_bytes;
+    CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+          "a frame exactly fitting its region is accepted");
+    CHECK(video.bytes == frame_bytes,
+          "the exact-fit frame carries the panel byte count");
+
     // No alignment clause in setup, deliberately: handoff probes geometry
     // with address=1 and refuses alignment itself. A tightening here
     // would silently break that path.
@@ -200,6 +257,18 @@ int main(void)
           "address 1 with panel defaults is accepted");
     CHECK(video.base == 1 && video.bytes == frame_bytes,
           "address 1 takes the full panel frame");
+    // block[0] is the plain base even for an odd probe base: masking
+    // the low bit anywhere along the way would hand XNU address 0.
+    {
+        uint64_t block[6];
+        pa1q_video_boot_args(&video, block);
+        CHECK(block[0] == 1, "block[0] carries an odd base plain");
+        request.address = 3;
+        CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
+              "address 3 with panel defaults is accepted");
+        pa1q_video_boot_args(&video, block);
+        CHECK(block[0] == 3, "block[0] carries base 3 plain");
+    }
 
     // A valid frame's block[0] is the plain base: bit 0 stays clear
     // (BootProgress refuses a low-bit base), word 1 stays 0 (text mode).
