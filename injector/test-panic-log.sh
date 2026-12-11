@@ -85,6 +85,19 @@ cmp -s "$work/plain.expected" "$work/plain.out" ||
     { echo "panic-log: FAIL: a plain dump printed to stderr:" >&2; cat "$work/plain.err" >&2; exit 1; }
 echo "panic-log: pass: a plain dump leaves stderr empty"
 
+# Round-4: double spaces inside the panic text survive byte-exact
+# (no squeeze pass over the printed log).
+( make_region "$work/dblspace.bin" "$header" 'panic:  a  b' )
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\npanic:  a  b\n' \
+    "$header" 12 >"$work/dblspace.expected"
+"$here"/panic-log.sh "$work/dblspace.bin" >"$work/dblspace.out" 2>"$work/dblspace.err" ||
+    { echo "panic-log: FAIL: a double-spaced dump was refused" >&2; exit 1; }
+cmp -s "$work/dblspace.expected" "$work/dblspace.out" ||
+    { echo "panic-log: FAIL: double-spaced stdout is not byte-exact:" >&2; cat "$work/dblspace.out" >&2; exit 1; }
+[ ! -s "$work/dblspace.err" ] ||
+    { echo "panic-log: FAIL: a double-spaced dump printed to stderr" >&2; exit 1; }
+echo "panic-log: pass: double spaces in the text are byte-exact"
+
 # Bytes after the log slice are not part of the log: a dd without count
 # would print the sentinel (and every substring check would still pass).
 printf 'SENTINELTAIL' >>"$work/plain.bin"
@@ -211,6 +224,17 @@ make_region "$work/noise.bin" "$header" "$(printf 'boot noise\npanic: after nois
 got=$("$here"/panic-log.sh "$work/noise.bin")
 echo "$got" | grep -qF "panic: after noise" ||
     { echo "panic-log: FAIL: text with the panic word after noise was refused" >&2; exit 1; }
+# Round-4: the noise case is also byte-exact (newlines preserved, not
+# deleted into token-merged text).
+printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+29, stackshot 0+0, other 0+0\nboot noise\npanic: after noise\n' \
+    "$header" >"$work/noise.expected"
+"$here"/panic-log.sh "$work/noise.bin" >"$work/noise.out" 2>"$work/noise.err" ||
+    { echo "panic-log: FAIL: the noise dump was refused" >&2; exit 1; }
+cmp -s "$work/noise.expected" "$work/noise.out" ||
+    { echo "panic-log: FAIL: noise stdout is not the exact 4-line output:" >&2; cat "$work/noise.out" >&2; exit 1; }
+[ ! -s "$work/noise.err" ] ||
+    { echo "panic-log: FAIL: the noise dump printed to stderr" >&2; exit 1; }
+echo "panic-log: pass: boot noise before the panic word is byte-exact"
 
 # The mirror: a panic word only AFTER the slice must not satisfy the text
 # gate (a dd without count/skip limits reads the whole dump).
@@ -316,6 +340,13 @@ expect_refusal "$work/mixed.bin" 1 "mixed-case panic text" \
 # and panini/anic/picnic fragments must not satisfy it either.
 make_region "$work/paniccase.bin" "$header" 'pANIC: boom'
 expect_refusal "$work/paniccase.bin" 1 "pANIC-case panic text" \
+    "panic-log: the header's text does not look like a panic"
+# Round-4: the other mixed-case crossings are not the three cases either.
+make_region "$work/panicase2.bin" "$header" 'PaNic: boom'
+expect_refusal "$work/panicase2.bin" 1 "PaNic-case panic text" \
+    "panic-log: the header's text does not look like a panic"
+make_region "$work/panicase3.bin" "$header" 'paniC: boom'
+expect_refusal "$work/panicase3.bin" 1 "paniC-case panic text" \
     "panic-log: the header's text does not look like a panic"
 make_region "$work/fragments.bin" "$header" 'panini anic company picnic'
 expect_refusal "$work/fragments.bin" 1 "panic-word fragments" \
