@@ -547,6 +547,26 @@ expect_rc hdrdouble 1 'header double close' 'bad table header' <<'EOF'
 kernel_args=["-v"]
 EOF
 
+# Round-7: two spaces of padding inside the brackets still name the
+# payload section (the strip is *-wide, not exactly-one), and a bad
+# header while an array is open refuses as the header, not as the
+# unterminated array (END checks bad_hdr before bad_arr).
+expect_ok hdr2lead '-v' 'two leading spaces in header' <<'EOF'
+[  payload ]
+kernel_args=["-v"]
+EOF
+
+expect_ok hdr2trail '-v' 'two trailing spaces in header' <<'EOF'
+[payload  ]
+kernel_args=["-v"]
+EOF
+
+expect_rc r7bothflags 1 'bad header while array open' 'bad table header' <<'EOF'
+kernel_args=["wrong"
+[payload junk
+kernel_args=["-v"]
+EOF
+
 expect_ok wrapeq '-v x' 'array opening on the next line' <<'EOF'
 [payload]
 kernel_args=
