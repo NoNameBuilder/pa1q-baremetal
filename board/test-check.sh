@@ -1335,5 +1335,254 @@ if ! cmp -s "$work/twogenuine-out/pa1q-firmware.dtb" "$work/panel.dtb"; then
     fail=1
 fi
 
+# --- Round-6 pins: remaining walker clears, supply gates, stream
+# splits, need order, and quoted/fresh paths.
+
+# A spaced OUT directory is one quoted path to mkdir.
+rc=0
+OUT="$work/out dir" "$here/check.sh" >"$work/spacedout.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/spacedout.log"; then
+    echo "board-check-test: FAIL: a spaced OUT gave rc $rc without the pass line" >&2
+    fail=1
+fi
+
+# Stream splits the merged logs above cannot see: a need FAIL is
+# stdout-only, a compile refusal puts the dtc text on stdout and
+# the FAIL line on stderr, a firmware mismatch is stdout-only.
+rc=0
+OUT="$work/needstream-out" "$work/undercount-src/check.sh" \
+    >"$work/needstream.out" 2>"$work/needstream.err" || rc=$?
+if [ "$rc" != 1 ] || [ -s "$work/needstream.err" ] ||
+    ! grep -qxF "FAIL: panel width 1080: want 7 of 'qcom,mdss-dsi-panel-width = <0x438>;', found 6" "$work/needstream.out"; then
+    echo "board-check-test: FAIL: a need failure gave rc $rc without the stdout-only FAIL line" >&2
+    fail=1
+fi
+rc=0
+OUT="$work/compstream-out" "$work/badsyntax/check.sh" \
+    >"$work/compstream.out" 2>"$work/compstream.err" || rc=$?
+if [ "$rc" != 1 ] || ! grep -qF "syntax error" "$work/compstream.out" ||
+    ! grep -qxF "board: FAIL (the overlay does not compile)" "$work/compstream.err"; then
+    echo "board-check-test: FAIL: a compile failure gave rc $rc without dtc text on stdout and the FAIL line on stderr" >&2
+    fail=1
+fi
+rc=0
+OUT="$work/mmstream-out" "$here/check.sh" --firmware "$work/twobad.bin" \
+    >"$work/mmstream.out" 2>"$work/mmstream.err" || rc=$?
+if [ "$rc" != 1 ] || [ -s "$work/mmstream.err" ] ||
+    ! grep -qxF "FAIL: firmware panel is not 1080 wide" "$work/mmstream.out"; then
+    echo "board-check-test: FAIL: a firmware mismatch gave rc $rc without the stdout-only FAIL line" >&2
+    fail=1
+fi
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$work/unreadable.bin"
+    rc=0
+    OUT="$work/fwreadstream-out" "$here/check.sh" --firmware "$work/unreadable.bin" \
+        >"$work/fwreadstream.out" 2>"$work/fwreadstream.err" || rc=$?
+    chmod 644 "$work/unreadable.bin"
+    if [ "$rc" != 1 ] || [ -s "$work/fwreadstream.out" ] ||
+        ! grep -qxF "board: --firmware needs a readable file" "$work/fwreadstream.err"; then
+        echo "board-check-test: FAIL: an unreadable firmware gave rc $rc without the stderr-only refusal" >&2
+        fail=1
+    fi
+fi
+
+# Need order beyond width/height: the refresh loop refuses 0x78
+# before 0x50, and the backlight max before the default.
+mk_scratch hzorder
+sed -i -e 's/qcom,mdss-dsi-panel-framerate = <0x78>;/qcom,mdss-dsi-panel-framerate = <0x79>;/' \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0x50>;/qcom,mdss-dsi-panel-framerate = <0x51>;/' \
+    "$work/hzorder-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/hzorder-out" "$work/hzorder-src/check.sh" >"$work/hzorder.log" 2>&1 || rc=$?
+hz78=$(grep -n -F "FAIL: refresh 0x78 Hz:" "$work/hzorder.log" | cut -d: -f1)
+hz50=$(grep -n -F "FAIL: refresh 0x50 Hz:" "$work/hzorder.log" | cut -d: -f1)
+if [ "$rc" != 1 ] || [ -z "$hz78" ] || [ -z "$hz50" ] || [ "$hz78" -ge "$hz50" ]; then
+    echo "board-check-test: FAIL: the refresh FAILs are not in 0x78-before-0x50 order (rc $rc)" >&2
+    fail=1
+fi
+mk_scratch blorder
+sed -i -e 's/qcom,mdss-dsi-bl-max-level = <0xfff>;/qcom,mdss-dsi-bl-max-level = <0xffe>;/' \
+    -e 's/qcom,mdss-brightness-default-level = <0x9f6>;/qcom,mdss-brightness-default-level = <0x9f7>;/' \
+    "$work/blorder-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/blorder-out" "$work/blorder-src/check.sh" >"$work/blorder.log" 2>&1 || rc=$?
+blmax=$(grep -n -F "FAIL: backlight max 0xfff:" "$work/blorder.log" | cut -d: -f1)
+bldef=$(grep -n -F "FAIL: backlight default 0x9f6:" "$work/blorder.log" | cut -d: -f1)
+if [ "$rc" != 1 ] || [ -z "$blmax" ] || [ -z "$bldef" ] || [ "$blmax" -ge "$bldef" ]; then
+    echo "board-check-test: FAIL: the backlight FAILs are not in max-before-default order (rc $rc)" >&2
+    fail=1
+fi
+
+# Walker clears for the remaining timing facts: delete the fact
+# from the SECOND timing block (fhd80hs) and compensate the correct
+# line onto the panel parent (count preserved). Clearing the fact
+# at block open refuses found 7 (1 incomplete); a walk that never
+# clears lends the block the first block fact and passes it.
+timing_clear2() { # NAME DELPAT COUNTPAT COUNT INS
+    mk_scratch "$1"
+    awk -v pat="$2" 'BEGIN { d = 0 }
+        { if (index($0, pat)) { d++; if (d == 2) next } print }' \
+        "$work/$1-src/pa1q-overlay.dts" >"$work/$1-src/tmp.dts"
+    awk -v ins="$5" '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) { print "\t\t\t\t\t\t" ins; n = 1 } }' \
+        "$work/$1-src/tmp.dts" >"$work/$1-src/tmp2.dts"
+    mv "$work/$1-src/tmp2.dts" "$work/$1-src/pa1q-overlay.dts"
+    [ "$(grep -c -F "$3" "$work/$1-src/pa1q-overlay.dts")" = "$4" ] ||
+        { echo "board-check-test: FAIL: $1 fixture lost the count" >&2; exit 1; }
+    scratch_refuse "$1" "FAIL: timing blocks:"
+    if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 7 (1 incomplete)" "$work/$1.log"; then
+        echo "board-check-test: FAIL: the $1 timing line is not exactly found 7 (1 incomplete)" >&2
+        fail=1
+    fi
+}
+timing_clear2 clearsw 'qcom,mdss-dsc-slice-width = <0x21c>;' \
+    'qcom,mdss-dsc-slice-width = <0x21c>;' 7 'qcom,mdss-dsc-slice-width = <0x21c>;'
+timing_clear2 clearsh 'qcom,mdss-dsc-slice-height = <0x3c>;' \
+    'qcom,mdss-dsc-slice-height = <0x3c>;' 7 'qcom,mdss-dsc-slice-height = <0x3c>;'
+timing_clear2 clearlm 'qcom,lm-split = <0x21c 0x21c>;' \
+    'qcom,lm-split = <0x21c 0x21c>;' 7 'qcom,lm-split = <0x21c 0x21c>;'
+timing_clear2 clearen 'qcom,mdss-dsc-encoders = <0x02>;' \
+    'qcom,mdss-dsc-encoders = <0x02>;' 7 'qcom,mdss-dsc-encoders = <0x02>;'
+timing_clear2 clearfr 'qcom,mdss-dsi-panel-framerate = <' \
+    'qcom,mdss-dsi-panel-framerate = <0x50>;' 1 'qcom,mdss-dsi-panel-framerate = <0x50>;'
+
+# Move the tvdd entry to sit right after vddio (the tvddmin shape),
+# so a clear-less walk lends it the previous entry facts.
+move_tvdd() { # NAME (scratch already made)
+    awk -v out="$work/$1-entry.txt" 'BEGIN { inb = 0 }
+        { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) inb = 1
+          if (inb == 1) { print > out; if ($0 ~ /\};[ \t]*$/) inb = 2 } }' \
+        "$work/$1-src/pa1q-overlay.dts"
+    awk -v ent="$work/$1-entry.txt" 'BEGIN { inb = 0; zero = 0; n = 0
+            while ((getline l < ent) > 0) lines[++n] = l
+            close(ent) }
+        { if (!inb && index($0, "qcom,panel-supply-entry@3 {")) { inb = 1; next }
+          if (inb == 1 && $0 ~ /\};[ \t]*$/) { inb = 2; next }
+          if (inb == 1) next
+          if (!zero && index($0, "qcom,panel-supply-entry@0 {")) zero = 1
+          print
+          if (zero == 1 && $0 ~ /\};[ \t]*$/) {
+              for (i = 1; i <= n; i++) print lines[i]
+              zero = 2 } }' "$work/$1-src/pa1q-overlay.dts" >"$work/$1-src/tmp.dts"
+    mv "$work/$1-src/tmp.dts" "$work/$1-src/pa1q-overlay.dts"
+}
+
+# Supply name clearing: tvdd moved after vddio, its supply-name
+# deleted, the correct name compensated onto the container (count
+# preserved). Clearing refuses found 3 (0 mismatched); a walk that
+# never clears lends tvdd the vddio name (and its 1.8 V pair fits).
+mk_scratch clearsn
+move_tvdd clearsn
+sed -i '/qcom,supply-name = "tvdd";/d' "$work/clearsn-src/pa1q-overlay.dts"
+awk '{ print; if (!n && index($0, "dsi_panel_pwr_supply {")) {
+          print "\t\t\t\tqcom,supply-name = \"tvdd\";"; n = 1 } }' \
+    "$work/clearsn-src/pa1q-overlay.dts" >"$work/clearsn-src/tmp.dts"
+mv "$work/clearsn-src/tmp.dts" "$work/clearsn-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,supply-name = "tvdd";' "$work/clearsn-src/pa1q-overlay.dts")" = 1 ] ||
+    { echo "board-check-test: FAIL: clearsn fixture lost the tvdd name count" >&2; exit 1; }
+scratch_refuse clearsn "FAIL: supply entries:"
+if ! grep -qxF "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found 3 (0 mismatched)" "$work/clearsn.log"; then
+    echo "board-check-test: FAIL: the clearsn supply line is not exactly found 3 (0 mismatched)" >&2
+    fail=1
+fi
+
+# The supply gate needs a name: an unnamed fifth entry (only a
+# min/max pair) is not a supply entry and must not refuse.
+mk_scratch unnamed
+awk 'BEGIN { inb = 0 }
+    { print
+      if (!inb && index($0, "qcom,panel-supply-entry@3 {")) inb = 1
+      else if (inb == 1 && $0 ~ /\};[ \t]*$/) {
+          print "\t\t\tqcom,panel-supply-entry@4 {"
+          print "\t\t\t\tqcom,supply-min-voltage = <0x1111>;"
+          print "\t\t\t\tqcom,supply-max-voltage = <0x2222>;"
+          print "\t\t\t};"
+          inb = 2 } }' "$work/unnamed-src/pa1q-overlay.dts" >"$work/unnamed-src/tmp.dts"
+mv "$work/unnamed-src/tmp.dts" "$work/unnamed-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/unnamed-out" "$work/unnamed-src/check.sh" >"$work/unnamed.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/unnamed.log"; then
+    echo "board-check-test: FAIL: an unnamed supply entry gave rc $rc (want the pass)" >&2
+    fail=1
+fi
+
+# An unknown rail name mismatches: vdd renamed to vddx with the
+# correct vdd name compensated onto the container (count preserved).
+mk_scratch vddx
+sed -i 's/qcom,supply-name = "vdd";/qcom,supply-name = "vddx";/' "$work/vddx-src/pa1q-overlay.dts"
+awk '{ print; if (!n && index($0, "dsi_panel_pwr_supply {")) {
+          print "\t\t\t\tqcom,supply-name = \"vdd\";"; n = 1 } }' \
+    "$work/vddx-src/pa1q-overlay.dts" >"$work/vddx-src/tmp.dts"
+mv "$work/vddx-src/tmp.dts" "$work/vddx-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,supply-name = "vdd";' "$work/vddx-src/pa1q-overlay.dts")" = 1 ] ||
+    { echo "board-check-test: FAIL: vddx fixture lost the vdd name count" >&2; exit 1; }
+scratch_refuse vddx "FAIL: supply entries:"
+if ! grep -qxF "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found 4 (1 mismatched)" "$work/vddx.log"; then
+    echo "board-check-test: FAIL: the vddx supply line is not exactly found 4 (1 mismatched)" >&2
+    fail=1
+fi
+
+# Node-name anchoring takes the LAST whitespace field: a wrapper
+# dtc labelling the timings container (labels never survive a
+# decompile, so the label is added after it) still counts 7.
+cat >"$work/dtc-label.sh" <<EOF
+#!/bin/sh
+out=
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = "-o" ]; then out=\$a; fi
+    prev=\$a
+done
+"$real_dtc" "\$@"
+rc=\$?
+if [ "\$rc" = 0 ]; then
+    case \$out in
+    *.check.dts) sed -i 's|qcom,mdss-dsi-display-timings {|timings: qcom,mdss-dsi-display-timings {|' "\$out" ;;
+    esac
+fi
+exit \$rc
+EOF
+chmod +x "$work/dtc-label.sh"
+rc=0
+OUT="$work/label-out" DTC="$work/dtc-label.sh" "$here/check.sh" >"$work/label.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/label.log"; then
+    echo "board-check-test: FAIL: a labelled timings container gave rc $rc (want the pass)" >&2
+    fail=1
+fi
+
+# The block-open pattern is anchored at the line end: a brace
+# inside a string value in the first timing block opens nothing.
+mk_scratch bracenote
+awk '{ print; if (!n && index($0, "fhd120hs {")) { print "\t\t\t\t\t\tnote = \"a{b\";"; n = 1 } }' \
+    "$work/bracenote-src/pa1q-overlay.dts" >"$work/bracenote-src/tmp.dts"
+mv "$work/bracenote-src/tmp.dts" "$work/bracenote-src/pa1q-overlay.dts"
+grep -qF 'note = "a{b";' "$work/bracenote-src/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: bracenote fixture not built" >&2; exit 1; }
+rc=0
+OUT="$work/bracenote-out" "$work/bracenote-src/check.sh" >"$work/bracenote.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/bracenote.log"; then
+    echo "board-check-test: FAIL: a brace in a string value gave rc $rc (want the pass)" >&2
+    fail=1
+fi
+
+# A claimed candidate size past the file end is skipped before any
+# dd: in a fresh OUT the refusal leaves no candidate.dtb behind.
+{
+    printf 'junk-junk-junk'
+    printf '\320\015\376\355\002bZ\000'
+} >"$work/fwbound.bin"
+rc=0
+OUT="$work/fwbound-out" "$here/check.sh" --firmware "$work/fwbound.bin" \
+    >"$work/fwbound.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] ||
+    ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwbound.log" ||
+    [ -e "$work/fwbound-out/pa1q-candidate.dtb" ]; then
+    echo "board-check-test: FAIL: an over-file-size claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"
