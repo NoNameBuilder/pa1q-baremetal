@@ -616,6 +616,27 @@ static void check_gaps(void) {
     }
 }
 
+// One executable segment at `base`, entry at its start. layout_check
+// reads only the header, so the segment bytes need no fill.
+static void build_one_segment(uint8_t *image, uint64_t base) {
+    uint8_t *threads;
+
+    memset(image, 0, IMAGE_SIZE);
+    put32(image + 0x00, 0xfeedfacf);
+    put32(image + 0x04, 0x0100000c);
+    put32(image + 0x0c, 2);
+    put32(image + 0x10, 2);
+    put32(image + 0x14, 72 + 288);
+    segment(image + 32, "__TEXT", base, 0x1000, 0x1000, 0x1000, 5);
+    threads = image + 32 + 72;
+    memset(threads, 0, 288);
+    put32(threads + 0x00, 5);
+    put32(threads + 0x04, 288);
+    put32(threads + 0x08, 6);
+    put32(threads + 0x0c, 68);
+    put64(threads + 272, base);
+}
+
 int main(void) {
     static uint8_t image[IMAGE_SIZE];
     static uint8_t big_image[0x20000];
@@ -1741,11 +1762,12 @@ int main(void) {
     // 0x1fb000 in its 2 MiB block; offset+span (0x1000) aligns to 0x1fc000,
     // so the tree delta is 0x2000 and the DeviceTree VA starts at
     // 2^64-0x3000 -- the VA start fits -- with 0x2fff of headroom to the
-    // last byte. A tree of exactly 0x3000 bytes ends one past it, and
-    // only the end term of the guard refuses it (deleting -adt_size, or
-    // loosening the guard by one, lets this layout pass). The tiny
+    // last byte. A tree of exactly 0x3000 bytes ends one past it. The tiny
     // fixture tree is too short for that, so this copy carries a pad
-    // property tuned to exactly the 0x3000 size.
+    // property tuned to exactly the 0x3000 size. (The virtBase+memSize
+    // guard in layout_prepare now refuses this whole class first; the
+    // DeviceTree end term below it is subsumed for trees inside the
+    // window, since the tree end is inside memSize by construction.)
     {
         static const uint8_t pad[0x3100];
         struct adt_builder big;
@@ -1798,13 +1820,17 @@ int main(void) {
               "a DeviceTree VA whose end wraps past 2^64 is rejected");
     }
 
-    // The nearest reachable fit: base 2^64-0x5000 puts the tree delta
-    // at 0x2000 (as above), so with an adt_size of 0x2ffc the tree ends
-    // 4 bytes below 2^64 and fits. Exact equality at the guard is
-    // unreachable: base and the delta are page multiples and a scanned
-    // adt_size is a multiple of 4 (pa1q_scan_adt requires offset==size),
-    // so the end can never land on ~0 exactly -- but this pair with the
-    // 0x3000 case above brackets the guard to within 4 bytes.
+    // The nearest reachable DeviceTree fit: base 2^64-0x5000 puts the tree
+    // delta at 0x2000 (as above), so with an adt_size of 0x2ffc the tree
+    // ends 4 bytes below 2^64 and the DeviceTree VA guard alone accepts.
+    // Exact equality at that guard is unreachable: base and the delta are
+    // page multiples and a scanned adt_size is a multiple of 4
+    // (pa1q_scan_adt requires offset==size), so the end can never land on
+    // ~0 exactly. The layout still refuses: memSize here is the 16 MiB
+    // window less the 0x1fb000 offset (~14 MiB), far past the 0x5000 of
+    // headroom above the base, so virtBase+memSize wraps even though the
+    // DeviceTree VA fits. That is the D2 guard's whole point: XNU's
+    // memory ends come from virtBase+memSize, not from the tree pointer.
     {
         static const uint8_t pad2[0x3100];
         struct adt_builder edge;
@@ -1854,10 +1880,74 @@ int main(void) {
         CHECK(pa1q_layout_check(image, IMAGE_SIZE, edge.bytes, edge_size,
                                 sizeof(ramdisk), sizeof(trust),
                                 0x1000000, 0x80000000ull,
-                                &u, &p) == PA1Q_OK,
-              "a DeviceTree VA ending 4 bytes below 2^64 fits");
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "virtBase+memSize wrapping refuses even when the DeviceTree VA fits");
     }
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+
+    // D1/D2 layout gates: the parser still accepts a 4 KiB-aligned base and
+    // a base near 2^64, so layout_prepare must refuse the shapes whose
+    // boot_args memSize XNU would truncate (past 1 GiB, 16 KiB pages) or
+    // whose virtBase+memSize wraps. layout_check only reads sizes, so the
+    // multi-GiB windows need no matching buffer.
+    {
+        uint64_t u = 0;
+        uint64_t p = 0;
+        uint8_t saved[8];
+        // 0xfffffff007001000: 4 KiB aligned, offset 0x1000 in its block.
+        const uint64_t base_4k = TEXT_VMADDR - 0x3000;
+
+        memcpy(saved, adt.bytes + adt.window_offset, 8);
+
+        // A 16 KiB-aligned base (TEXT_VMADDR's offset is 0x4000) takes a
+        // 2 GiB window: the refusals below pin the offset clause, not size.
+        put64(adt.bytes + adt.window_offset, 2ull << 30);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                2ull << 30, window_base, &u, &p) == PA1Q_OK,
+              "a 16 KiB-aligned base with memSize past 1 GiB lays out");
+
+        build_one_segment(image, base_4k);
+        CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+              kernel.base == base_4k,
+              "a 4 KiB-aligned base still parses (the gate is in layout)");
+
+        // Declared size already 2 GiB above: memSize = 2 GiB - 0x1000.
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                2ull << 30, window_base, &u, &p) == PA1Q_ERR_SPACE,
+              "a 4 KiB-only base whose memSize passes 1 GiB is refused");
+
+        // The smallest block window past the switch: memSize is
+        // 1 GiB + 2 MiB - 0x1000, still past 1 GiB.
+        put64(adt.bytes + adt.window_offset, (1ull << 30) + PA1Q_BLOCK);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                (1ull << 30) + PA1Q_BLOCK, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "a 4 KiB-only base one block past 1 GiB is refused");
+
+        // At or below the switch the 4 KiB offset is fine: XNU keeps
+        // 4 KiB pages and rounds memSize to a multiple of the offset.
+        put64(adt.bytes + adt.window_offset, 512ull << 20);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                512ull << 20, window_base, &u, &p) == PA1Q_OK,
+              "a 4 KiB-only base with memSize below 1 GiB lays out");
+
+        // D2: 8 MiB below 2^64 with a 16 MiB window. The tree VA alone
+        // fits (a 0x1000 segment), so only the virtBase+memSize wrap
+        // can refuse this.
+        memcpy(adt.bytes + adt.window_offset, saved, 8);
+        build_one_segment(image, 0xffffffffff800000ull);
+        CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
+                                sizeof(ramdisk), sizeof(trust),
+                                PA1Q_MIN_WINDOW, window_base,
+                                &u, &p) == PA1Q_ERR_SPACE,
+              "virtBase+memSize wrapping past 2^64 is refused");
+
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    }
 
     // The late load may shrink the window to a hole in the live memory map. The
     // layout accepts anything from the image's floor up to the tree's size, and
@@ -3003,11 +3093,15 @@ int main(void) {
 
     // The DeviceTree VA guard measured from physBase, not the window
     // base: a kernel base just under the physBase threshold (but past
-    // the window-base threshold, which sits `offset` lower) is
-    // accepted. Exact equality with the physBase threshold cannot be
+    // the window-base threshold, which sits `offset` lower) passes that
+    // guard. Exact equality with the physBase threshold cannot be
     // built: align16k + PAGE + adt_size is a multiple of 4 and the
     // threshold sum is 2^64-1, so the reachable fixture is the
-    // largest base below it with a matching block offset.
+    // largest base below it with a matching block offset. The layout
+    // still refuses: memSize (the default window less the offset) is
+    // far past the few KiB of headroom above this base, so
+    // virtBase+memSize wraps. D2's guard, not the DeviceTree guard,
+    // is what refuses it now (see the matching case above).
     {
         static uint8_t edge[IMAGE_SIZE];
         struct adt_builder edge_adt;
@@ -3044,8 +3138,8 @@ int main(void) {
         CHECK(pa1q_layout_check(edge, IMAGE_SIZE, edge_adt.bytes, edge_adt_size,
                                 sizeof(ramdisk), sizeof(trust),
                                 PA1Q_DEFAULT_WINDOW, window_base,
-                                &used, &phys) == PA1Q_OK,
-              "a DeviceTree VA just below the physBase threshold is accepted");
+                                &used, &phys) == PA1Q_ERR_SPACE,
+              "a base just below the DeviceTree threshold still wraps virtBase+memSize");
     }
 
     free(window);

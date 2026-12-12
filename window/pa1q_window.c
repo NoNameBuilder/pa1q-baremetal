@@ -1073,6 +1073,20 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
         return PA1Q_ERR_WINDOW;
     }
     offset = kernel->base & (PA1Q_BLOCK - 1);
+    // XNU switches to 16 KiB pages when memSize (window_size - offset)
+    // exceeds 1 GiB, and rounds memSize to that page. The parser accepts
+    // any 4 KiB-aligned base, so a base whose offset is not 16 KiB-aligned
+    // would hand XNU a memSize it truncates; refuse it here instead.
+    if ((window_size - offset > (1ull << 30)) && (offset & 16383)) {
+        return PA1Q_ERR_SPACE;
+    }
+    // virtBase + memSize must not wrap either: XNU derives its memory ends
+    // from that sum, so a base within memSize of 2^64 would wrap to a small
+    // identity. This subsumes the DeviceTree VA guard below for any tree
+    // that fits the window (its end is inside memSize by construction).
+    if (kernel->base > ~(uint64_t)0 - (window_size - offset)) {
+        return PA1Q_ERR_SPACE;
+    }
     phys_base = window_base + offset;
     // align_up() below must not wrap: each of these is placed by adding to the
     // one before it, and a wrapped length would pass the `used` check and then
