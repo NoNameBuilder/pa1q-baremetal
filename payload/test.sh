@@ -1538,3 +1538,11 @@ echo "payload: pass: round-35 pins present"
 grep -qxF -- '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/macho.c" ||
     { echo "payload: FAIL: a round-36 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-36 pins present"
+
+# Round-38: source pins for two currently-equivalent sites (the
+# overlap CHECK text, printed only on a failure no oracle input
+# reaches; the out pointer assigned before every read).
+grep -qxF -- '              "overlapping segments are refused");' "$here/check.c" &&
+grep -qxF -- '    FILE *out;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-38 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-38 pins present"
