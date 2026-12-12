@@ -191,6 +191,19 @@ def main():
         expect(open(path, 'rb').read() == image,
                '--check must not modify the image', result)
 
+        # Round-29: --check --output still writes nothing: no output
+        # image, no sidecar, and the input byte-identical, even
+        # though the check fails on the unprepared image.
+        checked_out = os.path.join(tmp, 'checked-out.macho')
+        result = run(path, '--check', '--output', checked_out)
+        expect(result.returncode == 1
+               and not os.path.exists(checked_out)
+               and not os.path.exists(checked_out + '.prepare.json')
+               and open(path, 'rb').read() == image
+               and 'did not match' in result.stdout
+               and 'wrote' not in result.stdout,
+               '--check --output must write nothing', result)
+
         result = run(path)
         expect(result.returncode == 0, 'prepare must accept the synthetic image', result)
         fixed = open(path, 'rb').read()
@@ -1536,6 +1549,38 @@ def main():
         expect(raised == 'both.macho: truncated or malformed Mach-O '
                '(__TEXT,__text lies outside its segment file range)',
                'a __text in the zero-fill tail must refuse', result)
+
+        # Round-29: the acted-on file-lo bound is exact too: a
+        # congruent section one byte below the segment file base
+        # refuses (the loader maps the previous segment's bytes
+        # at that VA, not this file's).
+        thumb.sections = {
+            ('__TEXT', '__fips_hmacs'): (0x1fff, 0x20, 0x7ff, 0, 0x2000, 0x800, 0x1000),
+        }
+        raised = ''
+        try:
+            prepare.MachO.section(thumb, '__TEXT', '__fips_hmacs')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'both.macho: truncated or malformed Mach-O '
+               '(__TEXT,__fips_hmacs lies outside its segment file range)',
+               'a section one byte below the segment file base must refuse', result)
+
+        # Round-29: section fileoff is a full u32 (section_64.offset
+        # in XNU loader.h): a zero-size section's 0x12345 offset must
+        # parse whole, not as its low 16 bits.
+        minimal = bytearray(0x200)
+        struct.pack_into('<7I', minimal, 0, prepare.MH_MAGIC_64, 0, 0, 2, 1, 152, 0)
+        struct.pack_into('<II', minimal, 32, prepare.LC_SEGMENT_64, 152)
+        minimal[40:48] = b'__TEXT\0\0\0\0\0\0\0\0\0\0'
+        struct.pack_into('<4Q', minimal, 56, 0x1000, 0x2000, 0, 0x2000)
+        struct.pack_into('<I', minimal, 96, 1)
+        minimal[104:120] = b'__text\0\0\0\0\0\0\0\0\0\0'
+        minimal[120:136] = b'__TEXT\0\0\0\0\0\0\0\0\0\0'
+        struct.pack_into('<QQI', minimal, 136, 0x1000, 0, 0x12345)
+        parsed = prepare.MachO(bytes(minimal), 'minimal.macho')
+        expect(parsed.sections[('__TEXT', '__text')][2] == 0x12345,
+               'a section fileoff must parse as a full u32', result)
 
         # cstr stops at its limit even when no NUL falls inside it: a
         # name unterminated at the string-table end must not absorb the
