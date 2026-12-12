@@ -1531,3 +1531,10 @@ grep -qxF -- '    struct pa1q_kernel kernel;' "$here/check.c" &&
 grep -qxF -- '    uint8_t *command;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-35 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-35 pins present"
+
+# Round-36: source pin for the currently-equivalent fread
+# equality (fread returns at most nmemb by contract, so the
+# greater-than case is unreachable).
+grep -qxF -- '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-36 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-36 pins present"
