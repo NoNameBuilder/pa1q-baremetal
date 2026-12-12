@@ -1694,6 +1694,40 @@ def main():
         expect(parsed.sections[('__TEXT', '__text')][3] == 1,
                'section type must parse as the low flag byte only', result)
 
+        # Round-38: the duplicate guard fires for zero-size sections
+        # too (the claim check is skipped for size 0, the key check
+        # is not).
+        dupcmd = segment('__TEXT', 0x1000, 0x2000, 0, 0x2000, [
+            section('__text', '__TEXT', 0x1000, 0, 0x200),
+            section('__text', '__TEXT', 0x1000, 0, 0x300)])
+        dupimg = bytearray(0x400)
+        struct.pack_into('<7I', dupimg, 0, 0xfeedfacf, 0, 0, 2, 1, len(dupcmd), 0)
+        dupimg[32:32 + len(dupcmd)] = dupcmd
+        raised = ''
+        try:
+            prepare.MachO(bytes(dupimg), 'dupzero.macho')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'dupzero.macho: truncated or malformed Mach-O '
+               '(duplicate section __TEXT,__text)',
+               'duplicate zero-size sections must refuse', result)
+
+        # Round-38: a padded LC_SYMTAB (cmdlen 32 > fields 24) parses
+        # by its fields; the length gate is at-least, not exact.
+        symcmds = segment('__TEXT', 0x1000, 0x2000, 0, 0x2000, []) \
+            + struct.pack('<II4I8x', 2, 32, 0, 0, 0, 0)
+        symimg = bytearray(0x200)
+        struct.pack_into('<7I', symimg, 0, 0xfeedfacf, 0, 0, 2, 2, len(symcmds), 0)
+        symimg[32:32 + len(symcmds)] = symcmds
+        parsed = None
+        raised = ''
+        try:
+            parsed = prepare.MachO(bytes(symimg), 'sympad.macho')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and parsed.symtab == (0, 0, 0, 0),
+               'a padded LC_SYMTAB (length 32) must parse by its fields', result)
+
         # Round-30: nsects is a full u32 too (segment_command_64 in
         # XNU loader.h): 0x10001 sections in a 72-byte command must
         # refuse whole, not as its low 16 bits.
