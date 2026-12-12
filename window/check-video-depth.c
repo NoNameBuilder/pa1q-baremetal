@@ -267,17 +267,20 @@ int main(void)
           "address 1 with panel defaults is accepted");
     CHECK(video.base == 1 && video.bytes == frame_bytes,
           "address 1 takes the full panel frame");
-    // block[0] is the plain base even for an odd probe base: masking
-    // the low bit anywhere along the way would hand XNU address 0.
+    // boot_args revalidates against BootProgress geometry(), which
+    // refuses a low-bit base: an odd probe base zeroes the block
+    // instead of writing a base BootProgress would reject (and then
+    // switch panic output to the unread headless log). The probe
+    // path itself only reads probe.bytes, never this block.
     {
         uint64_t block[6];
         pa1q_video_boot_args(&video, block);
-        CHECK(block[0] == 1, "block[0] carries an odd base plain");
+        CHECK(block[0] == 0, "block[0] is zeroed for an odd base");
         request.address = 3;
         CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
               "address 3 with panel defaults is accepted");
         pa1q_video_boot_args(&video, block);
-        CHECK(block[0] == 3, "block[0] carries base 3 plain");
+        CHECK(block[0] == 0, "block[0] is zeroed for base 3");
     }
 
     // A valid frame's block[0] is the plain base: bit 0 stays clear

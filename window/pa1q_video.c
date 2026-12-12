@@ -116,7 +116,17 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
     for (index = 0; index < 6; index++) {
         video_block[index] = 0;
     }
-    if (!video || !video->base) {
+    // Revalidate against BootProgress geometry(): setup() already
+    // enforces most of this, but a handmade struct must not write a
+    // block BootProgress will reject (it then switches panic output
+    // to the headless log). Zero block stays on any refusal.
+    if (!video || !video->base || (video->base & 3) ||
+        video->width < 18 || video->width > 8192 ||
+        video->height < 294 || video->height > 8192 ||
+        video->row_bytes > 32768 || (video->row_bytes & 3) ||
+        video->row_bytes < video->width * 4 ||
+        video->depth != PA1Q_PANEL_DEPTH ||
+        video->row_bytes > (64ull << 20) / video->height) {
         return;
     }
     // Plain physical address. initialize_screen() treats v_baseAddr as a

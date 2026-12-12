@@ -2360,15 +2360,21 @@ static int __init pa1q_handoff_init(void)
             // outside its own limits: width/height over 8192, pitch over
             // 32768, a frame over 64 MiB, or under its cell minimums
             // (width < 18, height < 294; drivers/BootProgress geometry()).
-            // Outside them the jump still works and XNU's console maps the
-            // frame, but no early text or panic screen is ever painted.
+            // Outside them BootProgress unbinds and its panic path writes
+            // the HEADLESS log instead -- which a painted run never reads
+            // back, so the panic text is lost on the next jump. Refuse
+            // here, where the operator can fix the geometry or rerun
+            // --headless; jumping anyway silently strands the evidence.
             if (fb_width > 8192 || fb_height > 8192 || fb_row > 32768 ||
                 fb_bytes > (64ull << 20) || fb_width < 18 || fb_height < 294) {
-                pr_warn("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
-                        "BootProgress geometry limits; early text and the "
-                        "panic screen will not paint\n",
+                pr_err("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
+                        "BootProgress geometry limits; refusing the jump "
+                        "(painted runs never read the headless log this "
+                        "geometry switches panic output to)\n",
                         fb_width, fb_height, fb_row,
                         (unsigned long long)fb_bytes);
+                status = -EINVAL;
+                goto out;
             }
             // The mapping is page based, so an offset inside a page cannot be
             // represented; refusing beats painting the wrong bytes.
