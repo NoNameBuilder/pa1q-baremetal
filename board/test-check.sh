@@ -2039,5 +2039,25 @@ EOF
     fi
 done
 
+# Locale lattice: check.sh pins LC_ALL=C itself, so the overlay verdict
+# and its exact pass line are identical under a UTF-8 locale, en_US, and
+# POSIX (tr_TR added only when the host has it built). A locale-folded
+# range in an awk/grep pattern would otherwise change a count, not the
+# exit code alone.
+_locales='C.utf8 en_US.utf8 POSIX'
+if locale -a 2>/dev/null | grep -qi '^tr[_TR]'; then
+    _locales="$_locales tr_TR.utf8"
+fi
+for _loc in $_locales; do
+    rc=0
+    LC_ALL=$_loc OUT="$work/locale-out" "$here/check.sh" >"$work/locale.log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ] ||
+        ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/locale.log"; then
+        echo "board-check-test: FAIL: $_loc overlay check gave rc $rc" >&2
+        cat "$work/locale.log" >&2
+        fail=1
+    fi
+done
+
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"

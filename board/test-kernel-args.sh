@@ -1733,5 +1733,52 @@ if [ "$rc" != 1 ] || ! grep -qxF "kernel-args: missing awk" "$work/noawk.err" ||
     fail=1
 fi
 
+# Locale lattice: the same files must give the same verdict byte for byte
+# under a UTF-8 locale, en_US, and POSIX. The shipped script pins
+# LC_ALL=C itself (awk length/range and shell patterns), so a locale
+# whose ranges fold case (tr_TR dotted/dotless i) or whose awk counts
+# characters instead of bytes cannot admit the 1024-byte list, lose the
+# cafe bytes, or read a dotless-i key as kernel_args. tr_TR only pins
+# when the host has it built.
+printf '[payload]\nkernel_args=["k=caf\303\251"]\n' >"$work/locale-cafe.toml"
+printf '[payload]\nkernel_args=["k=\377"]\n' >"$work/locale-inv.toml"
+printf 'payload.k\304\261ernel_args=["-v"]\n' >"$work/locale-dotless.toml"
+_locales='C.utf8 en_US.utf8 POSIX'
+if locale -a 2>/dev/null | grep -qi '^tr[_TR]'; then
+    _locales="$_locales tr_TR.utf8"
+fi
+for _loc in $_locales; do
+    got=$(LC_ALL=$_loc "$tool" "$work/board.toml" 2>"$work/locale.err") ||
+        { echo "FAIL: $_loc wrapped array rejected" >&2; fail=1; got=; }
+    [ "$got" = '-v serial=0 cpus=8 offline-legacy-pm=1' ] ||
+        { echo "FAIL: $_loc wrapped array gave '$got'" >&2; fail=1; }
+    got=$(LC_ALL=$_loc "$tool" "$work/locale-cafe.toml" 2>>"$work/locale.err") ||
+        { echo "FAIL: $_loc cafe value rejected" >&2; fail=1; got=; }
+    [ "$got" = "k=caf$ebyte" ] ||
+        { echo "FAIL: $_loc cafe value gave '$got'" >&2; fail=1; }
+    got=$(LC_ALL=$_loc "$tool" "$work/mb511.toml" 2>>"$work/locale.err") ||
+        { echo "FAIL: $_loc 511 multibyte chars rejected" >&2; fail=1; got=; }
+    [ "$got" = "$emb511" ] ||
+        { echo "FAIL: $_loc 511 multibyte list changed" >&2; fail=1; }
+    rc=0
+    LC_ALL=$_loc "$tool" "$work/mb512.toml" >"$work/locale.out" 2>"$work/locale.err" || rc=$?
+    if [ "$rc" != 1 ] || [ -s "$work/locale.out" ] ||
+        ! grep -q "malformed kernel_args array" "$work/locale.err"; then
+        echo "FAIL: $_loc 512 multibyte chars (1024 bytes) gave rc $rc" >&2; fail=1
+    fi
+    rc=0
+    LC_ALL=$_loc "$tool" "$work/locale-inv.toml" >"$work/locale.out" 2>"$work/locale.err" || rc=$?
+    if [ "$rc" != 1 ] || [ -s "$work/locale.out" ] ||
+        ! grep -q "malformed kernel_args array" "$work/locale.err"; then
+        echo "FAIL: $_loc invalid-byte value gave rc $rc" >&2; fail=1
+    fi
+    rc=0
+    LC_ALL=$_loc "$tool" "$work/locale-dotless.toml" >"$work/locale.out" 2>"$work/locale.err" || rc=$?
+    if [ "$rc" != 1 ] || [ -s "$work/locale.out" ] ||
+        ! grep -q "has no kernel_args array" "$work/locale.err"; then
+        echo "FAIL: $_loc dotless-i key gave rc $rc" >&2; fail=1
+    fi
+done
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

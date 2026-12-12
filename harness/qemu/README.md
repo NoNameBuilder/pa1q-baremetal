@@ -69,6 +69,12 @@ exits 0; `test.sh` removes each probe dir before use and reads outputs only
 on the expected rc. A mixed pair therefore exists only as disk state after a
 non-zero `load`, never as a consumed boot.
 
+`load` also refuses inputs and outputs that could corrupt the run: a
+non-regular kernel/ADT (FIFO, directory, device) refuses by name before
+any blocking read, a file that changes size mid-read refuses by name, and
+an output (`window.bin`, `layout.env`, or either `.tmp`) that is the
+kernel or ADT input file refuses rc 2 instead of publishing over it.
+
 ## Replay knobs
 
 Environment overrides, used to mirror a phone failure without touching the phone:

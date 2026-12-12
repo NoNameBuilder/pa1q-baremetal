@@ -25,6 +25,21 @@ set -eu
 # collation so a locale cannot reorder digits against letters.
 export LC_ALL=C
 
+# Sentinel: a run that ends rc 0 before setting _pa1q_prefix_done just
+# above the STATIC-PREFIX-BOUNDARY marker (a truncation, an early
+# exit 0, an extraction cut between sections) is a silent pass of
+# nothing. Fail it by name instead. Nonzero exits keep their own FAIL
+# line and are not relabelled.
+_pa1q_prefix_done=
+trap '
+    _trap_rc=$?
+    if [ "$_trap_rc" = 0 ] && [ "${_pa1q_prefix_done:-}" != 1 ]; then
+        _pa1q_prefix_done=1
+        echo "qemu-load: FAIL: test.sh ended rc 0 before the STATIC-PREFIX-BOUNDARY sentinel" >&2
+        exit 1
+    fi
+' EXIT
+
 command -v dirname >/dev/null 2>&1 || { echo "qemu-load: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -84,15 +99,17 @@ if [ -n "${PA1Q_DRAM:-}" ]; then
 else
     case $mem in
         ''|*[!0-9]*)
-            echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count >= 512" >&2
+            echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count in 512..16777215" >&2
             exit 2
             ;;
     esac
     while [ "${#mem}" -gt 1 ]; do
         case $mem in 0*) mem=${mem#0} ;; *) break ;; esac
     done
-    if [ "$mem" -lt 512 ]; then
-        echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count >= 512" >&2
+    # Digit-length bound before arithmetic, like boot.sh QEMU_MEM: a huge
+    # count wrapped the shift below into a small derived dram-size.
+    if [ "${#mem}" -gt 8 ] || [ "$mem" -gt 16777215 ] || [ "$mem" -lt 512 ]; then
+        echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count in 512..16777215" >&2
         exit 2
     fi
     dram=$(printf '0x%x' $((mem << 20)))
@@ -1556,7 +1573,14 @@ grep -a -qF -- "-v serial=0 debug=0x14e" "$probe_dir/window.bin" || {
     exit 1
 }
 echo "qemu-load: pass: the default cmdline reaches the boot_args"
-[ "$(od -An -v -tu8 -j $((0x135c028)) -N 48 "$probe_dir/window.bin" | awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}')" = 0 ] || {
+# od output goes to a file with its rc checked before counting: in an
+# od|awk pipeline a failed od prints nothing, awk counts 0, and an
+# all-zero check passes on a read that never happened.
+od -An -v -tu8 -j $((0x135c028)) -N 48 "$probe_dir/window.bin" >"$out/od.txt" || {
+    echo "qemu-load: FAIL: od cannot read the boot_args video block" >&2
+    exit 1
+}
+[ "$(awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}' "$out/od.txt")" = 0 ] || {
     echo "qemu-load: FAIL: the no-framebuffer video block is not all zero" >&2
     exit 1
 }
@@ -1856,8 +1880,10 @@ cat >"$out/loadfault.c" <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 void *malloc(size_t n)
 {
     const char *at = getenv("PA1Q_LOAD_FAIL_MALLOC");
@@ -1877,8 +1903,25 @@ void *calloc(size_t nmemb, size_t size)
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 {
     const char *at = getenv("PA1Q_LOAD_FAIL_FREAD");
+    const char *grow = getenv("PA1Q_LOAD_GROW");
     static size_t (*real_fread)(void *, size_t, size_t, FILE *);
     if (at != NULL && at[0] == '1' && nmemb > (1u << 20)) { errno = EIO; return 0; }
+    if (grow != NULL && grow[0] == '1' && nmemb > (1u << 20)) {
+        /* Append one byte to the file being read, mid-read: the read
+           itself still returns the old length, so only a post-read
+           size re-check can refuse the torn input. */
+        char linkpath[64], target[4096];
+        ssize_t n;
+        snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fileno(stream));
+        n = readlink(linkpath, target, sizeof(target) - 1);
+        if (n > 0) {
+            int fd;
+            target[n] = '\0';
+            fd = open(target, O_WRONLY | O_APPEND);
+            if (fd >= 0) { (void)!write(fd, "X", 1); close(fd); }
+        }
+        unsetenv("PA1Q_LOAD_GROW");
+    }
     if (real_fread == NULL) real_fread = dlsym(RTLD_NEXT, "fread");
     return real_fread(ptr, size, nmemb, stream);
 }
@@ -1924,6 +1967,81 @@ if [ "$_rc" != 1 ] || ! grep -qxF "$kernel: Input/output error" "$out/probe.err"
     exit 1
 fi
 echo "qemu-load: pass: a short kernel read is refused by name"
+# Non-regular inputs refuse by name before any blocking read: a FIFO
+# kernel used to block in fopen forever, a directory kernel reported a
+# bogus malloc ENOMEM, and /dev/null slipped through as a 0-byte file.
+# timeout turns a regression back into a hang back into a failure.
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir"
+mkfifo "$probe_dir/fifo"
+_rc=0
+timeout 5 "$out/load" "$probe_dir/fifo" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+rm -f "$probe_dir/fifo"
+if [ "$_rc" != 1 ] || ! grep -qxF "load: $probe_dir/fifo is not a regular file" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a FIFO kernel gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a FIFO kernel is refused by name without blocking"
+_rc=0
+timeout 5 "$out/load" "$probe_dir" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: $probe_dir is not a regular file" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a directory kernel gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a directory kernel is refused by name instead of a bogus malloc error"
+_rc=0
+timeout 5 "$out/load" /dev/null "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: /dev/null is not a regular file" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a /dev/null kernel gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a /dev/null kernel is refused by name"
+# A kernel that grows mid-read: the preload appends a byte during the
+# kernel fread; the read returns the old length in full, so only the
+# post-read size re-check refuses it. The copy keeps the shared kernel
+# fixture intact for later pins.
+cp "$kernel" "$probe_dir/growk.macho"
+_rc=0
+env PA1Q_LOAD_GROW=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
+    "$probe_dir/growk.macho" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 1 ] || ! grep -qxF "load: $probe_dir/growk.macho changed size while reading" "$out/probe.err"; then
+    echo "qemu-load: FAIL: a kernel growing mid-read gave rc=$_rc" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a kernel growing mid-read is refused by name"
+# An output naming an input refuses rc 2 by name and destroys nothing:
+# a kernel copy at OUTDIR/window.bin, and an ADT copy at
+# OUTDIR/layout.env, both used to publish rc 0 over the input file.
+cp "$kernel" "$probe_dir/window.bin"
+_rc=0
+"$out/load" "$probe_dir/window.bin" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 2 ] || ! grep -qxF "load: output $probe_dir/window.bin would overwrite kernel input $probe_dir/window.bin" "$out/probe.err" ||
+    ! cmp -s "$probe_dir/window.bin" "$kernel"; then
+    echo "qemu-load: FAIL: a kernel at the window.bin output gave rc=$_rc or was overwritten" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a kernel naming the window.bin output is refused and preserved"
+cp "$out/virt.adt" "$probe_dir/layout.env"
+_rc=0
+"$out/load" "$kernel" "$probe_dir/layout.env" "$probe_dir" 0x60000000 0x4000000 \
+    >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
+if [ "$_rc" != 2 ] || ! grep -qxF "load: output $probe_dir/layout.env would overwrite ADT input $probe_dir/layout.env" "$out/probe.err" ||
+    ! cmp -s "$probe_dir/layout.env" "$out/virt.adt"; then
+    echo "qemu-load: FAIL: an ADT at the layout.env output gave rc=$_rc or was overwritten" >&2
+    cat "$out/probe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an ADT naming the layout.env output is refused and preserved"
 _rc=0
 env PA1Q_LOAD_ERRNO_ERANGE=1 LD_PRELOAD="$out/loadfault.so" "$out/load" \
     "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
@@ -2015,7 +2133,11 @@ MALLOC_PERTURB_=170 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" \
     echo "qemu-load: FAIL: the MALLOC_PERTURB_ probe run was refused" >&2
     exit 1
 }
-[ "$(od -An -v -tu1 -j 50331648 -N 16 "$probe_dir/window.bin" | awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}')" = 0 ] || {
+od -An -v -tu1 -j 50331648 -N 16 "$probe_dir/window.bin" >"$out/od.txt" || {
+    echo "qemu-load: FAIL: od cannot read the window past the used region" >&2
+    exit 1
+}
+[ "$(awk '{for (i=1;i<=NF;i++) if ($i != 0) c++} END {print c+0}' "$out/od.txt")" = 0 ] || {
     echo "qemu-load: FAIL: the window past the used region is not zeroed" >&2
     exit 1
 }
@@ -2082,9 +2204,13 @@ grep -Eq 'orr[[:space:]]+x0, x0, #0x400[[:space:]]*$' "$out/entry.dis" || {
 [ "$(grep -cE 'b[[:space:]]+[0-9a-f]+ <exception>$' "$out/entry.dis")" = 16 ] || {
     echo "qemu-load: FAIL: entry fixture vector slots do not all branch to <exception>" >&2; exit 1; }
 echo "qemu-load: pass: entry.elf SCR_EL3/vector pins"
-"$readelf" -h "$out/entry.elf" | grep -q "Entry point address:.*0x40080000" || {
+"$readelf" -h "$out/entry.elf" >"$out/readelf-h.txt" || {
+    echo "qemu-load: FAIL: readelf -h cannot read entry.elf" >&2; exit 1; }
+grep -q "Entry point address:.*0x40080000" "$out/readelf-h.txt" || {
     echo "qemu-load: FAIL: entry.elf entry is not 0x40080000 (link.ld)" >&2; exit 1; }
-"$readelf" -lW "$out/entry.elf" | grep -q "0x0000000040080000 0x0000000040080000" || {
+"$readelf" -lW "$out/entry.elf" >"$out/readelf-l.txt" || {
+    echo "qemu-load: FAIL: readelf -l cannot read entry.elf" >&2; exit 1; }
+grep -q "0x0000000040080000 0x0000000040080000" "$out/readelf-l.txt" || {
     echo "qemu-load: FAIL: entry.elf LOAD paddr is not 0x40080000" >&2; exit 1; }
 echo "qemu-load: pass: entry.elf entry/LOAD pins"
 
@@ -2110,6 +2236,29 @@ _first_exec_line=$(grep -nF -- "$_qemu_exec_pat" "$0" | head -n 1 | cut -d: -f1)
     exit 1
 }
 echo "qemu-load: pass: no QEMU execution above the STATIC-PREFIX-BOUNDARY"
+# Pass-echo census: moving the marker up past whole sections used to
+# shrink the no-emulation prefix silently. Count the pass lines in this
+# source above the marker (and, when the QEMU run is present below it,
+# in the whole file) and hold the floor: deleting a section deletes its
+# pass line and fails here. Floors are the counts at the time of the
+# census pin; raise them when a section is added, never lower one to
+# make a deletion pass.
+_prefix_passes=$(awk -v m="$_marker_line" 'NR < m && /^echo "qemu-load: pass:/ {c++} END {print c+0}' "$0")
+[ "$_prefix_passes" -ge 84 ] || {
+    echo "qemu-load: FAIL: only $_prefix_passes pass lines above the STATIC-PREFIX-BOUNDARY marker, want >= 84 (a prefix section was cut)" >&2
+    exit 1
+}
+if [ "$_first_exec_line" != 999999999 ]; then
+    _total_passes=$(grep -c '^echo "qemu-load: pass:' "$0")
+    [ "$_total_passes" -ge 100 ] || {
+        echo "qemu-load: FAIL: only $_total_passes pass lines in test.sh, want >= 100 (a suffix section was cut)" >&2
+        exit 1
+    }
+fi
+echo "qemu-load: pass: the pass-line census holds above the STATIC-PREFIX-BOUNDARY"
+# Sentinel for the EXIT trap at the top: reaching this line with the
+# marker guard passing is what makes an rc-0 end honest.
+_pa1q_prefix_done=1
 # STATIC-PREFIX-BOUNDARY
 # -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
 # from its own vector table if the fault lands before XNU installs one. The
@@ -3065,13 +3214,19 @@ for _stub in stub4096 stub1; do
     fi
     echo "qemu-load: pass: a $_stub-byte stub passes the size gate"
 done
-# QEMU_MEM must be a numeric MiB count >= 512: below and junk refuse by
-# name rc 2 before anything is prepared; exactly 512 passes validation
-# (then dies at prepare.py on the fake kernel, never at this gate).
+# QEMU_MEM must be a numeric MiB count in 512..16777215: below, junk and
+# over refuse by name rc 2 before anything is prepared; exactly 512
+# passes validation (then dies at prepare.py on the fake kernel, never
+# at this gate). The ceiling is the overflow bound: past it the <<20
+# derivation wrapped a huge request into a small tree.
 QEMU_MEM=256 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
-    expect_boot_refusal "QEMU_MEM below 512 refused" 2 "qemu-boot: FAIL: QEMU_MEM=256 is not a numeric MiB count >= 512"
+    expect_boot_refusal "QEMU_MEM below 512 refused" 2 "qemu-boot: FAIL: QEMU_MEM=256 is not a numeric MiB count in 512..16777215"
 QEMU_MEM=junk STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
-    expect_boot_refusal "junk QEMU_MEM refused" 2 "qemu-boot: FAIL: QEMU_MEM=junk is not a numeric MiB count >= 512"
+    expect_boot_refusal "junk QEMU_MEM refused" 2 "qemu-boot: FAIL: QEMU_MEM=junk is not a numeric MiB count in 512..16777215"
+QEMU_MEM=17592186045440 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "huge QEMU_MEM refused instead of wrapping" 2 "qemu-boot: FAIL: QEMU_MEM=17592186045440 is not a numeric MiB count in 512..16777215"
+QEMU_MEM=16777216 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "QEMU_MEM one past the ceiling refused" 2 "qemu-boot: FAIL: QEMU_MEM=16777216 is not a numeric MiB count in 512..16777215"
 _rc=0
 QEMU_MEM=512 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
     OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
@@ -3081,6 +3236,15 @@ if [ "$_rc" = 0 ] || grep -qF "QEMU_MEM=" "$out/bootprobe.err"; then
     exit 1
 fi
 echo "qemu-load: pass: QEMU_MEM=512 passes the mem gate"
+_rc=0
+QEMU_MEM=16777215 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" = 0 ] || grep -qF "QEMU_MEM=" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: QEMU_MEM=16777215 was refused at the mem gate (rc=$_rc)" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: QEMU_MEM=16777215 passes the mem gate"
 unset QEMU_MEM
 # The other numeric knobs refuse rc2 by name before preparation, like
 # QEMU_MEM: BOOT_SECONDS reached float()/time.sleep() only after QEMU
@@ -3146,17 +3310,19 @@ STUB_BIN="$out/stubbig.bin" ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$
     expect_boot_refusal "stub gate precedes the ADT guards" 1 "qemu-boot: FAIL: $out/stubbig.bin is 4097 bytes, not 1..4096 (one page)"
 PANIC_PA= ADT_FILE="$out/virt.adt" PA1Q_KERNEL="$out/fake.macho" \
     expect_boot_refusal "empty PANIC_PA is not explicit" 2 "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE"
-# The stale work dir is cleared before the ADT guards run: a refusal
-# leaves no planted file (or stale monitor socket) behind.
+# The stale work dir survives an ADT-guard refusal: the clear runs after
+# the last by-name refusal (tools, kernel, stub, guards), so a refused
+# run destroys nothing, while a run that proceeds still starts from a
+# fresh dir cleared before anything consumes it.
 mkdir -p "$out/bootprobe/boot"
 printf 'stale' > "$out/bootprobe/boot/stale.txt"
 ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
-    expect_boot_refusal "NVRAM_SIZE guard after the work-dir clear" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
-[ ! -e "$out/bootprobe/boot/stale.txt" ] || {
-    echo "qemu-load: FAIL: a stale boot work dir survived the guard refusal" >&2
+    expect_boot_refusal "NVRAM_SIZE guard before the work-dir clear" 2 "qemu-boot: FAIL: NVRAM_SIZE=0 has no effect with ADT_FILE (the tree is fixed); unset NVRAM_SIZE or drop ADT_FILE"
+[ -e "$out/bootprobe/boot/stale.txt" ] || {
+    echo "qemu-load: FAIL: a guard refusal destroyed the stale boot work dir" >&2
     exit 1
 }
-echo "qemu-load: pass: the stale boot work dir is cleared before the guards"
+echo "qemu-load: pass: the stale boot work dir survives a guard refusal"
 # Two missing tools name the first in loop order (host cc before qemu).
 CC="$out/no-cc" QEMU="$out/no-qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
     expect_boot_refusal "first missing tool named" 1 "qemu-boot: missing $out/no-cc"
@@ -4154,16 +4320,26 @@ FAKEEOF
 
     # PA1Q_MEM below 512 with no explicit PA1Q_DRAM refuses by name
     # rc 2 (the derivation floor is 512 MiB); the nested run exits at
-    # the derivation, before any heavy section.
+    # the derivation, before any heavy section. A huge count refuses by
+    # the same name instead of wrapping the derived dram-size small.
     _rc=0
     PA1Q_QEMU_PROBE_DONE=1 PA1Q_KERNEL="$kernel" PA1Q_MEM=256 PA1Q_DRAM= \
         "$here/test.sh" >"$out/probe-mem.out" 2>"$out/probe-mem.err" || _rc=$?
-    if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_MEM=256 is not a numeric MiB count >= 512" "$out/probe-mem.err"; then
+    if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_MEM=256 is not a numeric MiB count in 512..16777215" "$out/probe-mem.err"; then
         echo "qemu-load: FAIL: PA1Q_MEM=256 (derived dram) gave rc=$_rc without the refusal line" >&2
         cat "$out/probe-mem.err" >&2
         exit 1
     fi
     echo "qemu-load: pass: PA1Q_MEM below 512 refused by name when dram derives from it"
+    _rc=0
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_KERNEL="$kernel" PA1Q_MEM=17592186045440 PA1Q_DRAM= \
+        "$here/test.sh" >"$out/probe-mem.out" 2>"$out/probe-mem.err" || _rc=$?
+    if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_MEM=17592186045440 is not a numeric MiB count in 512..16777215" "$out/probe-mem.err"; then
+        echo "qemu-load: FAIL: a huge PA1Q_MEM (derived dram) gave rc=$_rc without the refusal line" >&2
+        cat "$out/probe-mem.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: a huge PA1Q_MEM refused by name when dram derives from it"
 
     # The PA1Q_ADT/PA1Q_PANIC_LOG combination is refused by name (rc 2)
     # before anything boots, and a PA1Q_PANIC_LOG run boots with the

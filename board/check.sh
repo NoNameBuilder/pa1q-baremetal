@@ -12,6 +12,10 @@
 # Needs dtc (DTC overrides it). OUT names the build directory. Nothing here
 # touches a phone.
 set -eu
+# Byte-wise collation and ranges for every awk/grep/cut below: the numbers
+# parsed here are ASCII, and a locale must not reorder digits against
+# letters or fold case in a bracket range (mirrors qemu test.sh).
+export LC_ALL=C
 
 command -v dirname >/dev/null 2>&1 || { echo "board: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)

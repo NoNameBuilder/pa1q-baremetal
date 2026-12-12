@@ -6,29 +6,53 @@
 // produced to OUTDIR/window.bin (loaded at WINDOW_BASE by QEMU), and writes
 // OUTDIR/layout.env with the addresses the EL1 entry fixture needs. No phone,
 // no kernel headers: this is the injector's own arithmetic on the host.
+#define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "pa1q_video.h"
 #include "pa1q_window.h"
 
 static uint8_t *read_file(const char *path, uint64_t *size) {
-    FILE *file = fopen(path, "rb");
+    // open(O_NONBLOCK) + fstat before any blocking read: a plain fopen
+    // of a FIFO blocks until a writer appears, and fseek/ftell on a
+    // directory reported ENOMEM from a failed huge malloc instead of
+    // naming the path. Refuse every non-regular input by name; the size
+    // comes from fstat, and a size re-check after the read refuses a
+    // file that grew or shrank mid-read instead of silently using a
+    // torn prefix (grow) or reporting a bare Success (shrink).
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    struct stat st;
     uint8_t *data;
-    long length;
+    FILE *file;
+    uint64_t length;
 
-    if (file == NULL) {
+    if (fd < 0) {
         perror(path);
         return NULL;
     }
-    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
-        fseek(file, 0, SEEK_SET) != 0) {
+    if (fstat(fd, &st) != 0) {
         perror(path);
-        fclose(file);
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "load: %s is not a regular file\n", path);
+        close(fd);
+        return NULL;
+    }
+    length = (uint64_t)st.st_size;
+    file = fdopen(fd, "rb");
+    if (file == NULL) {
+        perror(path);
+        close(fd);
         return NULL;
     }
     data = malloc((size_t)length ? (size_t)length : 1);
@@ -37,14 +61,29 @@ static uint8_t *read_file(const char *path, uint64_t *size) {
         fclose(file);
         return NULL;
     }
-    if (fread(data, 1, (size_t)length, file) != (size_t)length) {
+    if (length != 0 && fread(data, 1, (size_t)length, file) != (size_t)length) {
+        if (feof(file))
+            fprintf(stderr, "load: %s changed size while reading\n", path);
+        else
+            perror(path);
+        free(data);
+        fclose(file);
+        return NULL;
+    }
+    if (fstat(fileno(file), &st) != 0) {
         perror(path);
         free(data);
         fclose(file);
         return NULL;
     }
+    if ((uint64_t)st.st_size != length) {
+        fprintf(stderr, "load: %s changed size while reading\n", path);
+        free(data);
+        fclose(file);
+        return NULL;
+    }
     fclose(file);
-    *size = (uint64_t)length;
+    *size = length;
     return data;
 }
 
@@ -259,6 +298,49 @@ int main(int argc, char **argv) {
         free(image);
         free(adt);
         return 1;
+    }
+
+    // An output must never name an input: the temp+rename publish would
+    // otherwise destroy the very kernel/ADT just read (inputs are fully
+    // in memory, so nothing corrupts mid-run, but a successful rc 0 load
+    // replaced the caller's kernel file). stat follows symlinks, so a
+    // link onto an input refuses too. Too-long candidates are skipped:
+    // the publish below refuses those by name with rc 2 either way.
+    {
+        static const char *const suffixes[] = {
+            "/window.bin", "/window.bin.tmp", "/layout.env", "/layout.env.tmp"
+        };
+        struct stat kernel_st, adt_st;
+        size_t i;
+
+        if (stat(kernel_path, &kernel_st) == 0 && stat(adt_path, &adt_st) == 0) {
+            for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+                char candidate[4096];
+                struct stat out_st;
+                int n = snprintf(candidate, sizeof(candidate), "%s%s",
+                                 output_dir, suffixes[i]);
+
+                if (n < 0 || (size_t)n >= sizeof(candidate) ||
+                    stat(candidate, &out_st) != 0)
+                    continue;
+                if (out_st.st_dev == kernel_st.st_dev &&
+                    out_st.st_ino == kernel_st.st_ino) {
+                    fprintf(stderr, "load: output %s would overwrite kernel input %s\n",
+                            candidate, kernel_path);
+                    free(image);
+                    free(adt);
+                    return 2;
+                }
+                if (out_st.st_dev == adt_st.st_dev &&
+                    out_st.st_ino == adt_st.st_ino) {
+                    fprintf(stderr, "load: output %s would overwrite ADT input %s\n",
+                            candidate, adt_path);
+                    free(image);
+                    free(adt);
+                    return 2;
+                }
+            }
+        }
     }
 
     // Mirror the module. XNU matches MPIDR_EL1 against the cpu nodes' "reg", so

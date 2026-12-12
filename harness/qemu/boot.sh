@@ -71,15 +71,20 @@ qemu_mem=${QEMU_MEM:-1024}
 # from QEMU_MEM instead of hardcoding a size the -m flag could outgrow.
 case $qemu_mem in
     ''|*[!0-9]*)
-        echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count >= 512" >&2
+        echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count in 512..16777215" >&2
         exit 2
         ;;
 esac
 while [ "${#qemu_mem}" -gt 1 ]; do
     case $qemu_mem in 0*) qemu_mem=${qemu_mem#0} ;; *) break ;; esac
 done
-if [ "$qemu_mem" -lt 512 ]; then
-    echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count >= 512" >&2
+# The digit-length bound runs before any arithmetic: a huge count used to
+# wrap the 64-bit shift below (17592186045440 MiB became 0x40000000 bytes,
+# the default tree) while -m still passed the raw string to QEMU. The
+# ceiling keeps every later byte computation (dram top, RAM top) inside
+# signed 64 bits and matches the pa_form_ok window ceiling.
+if [ "${#qemu_mem}" -gt 8 ] || [ "$qemu_mem" -gt 16777215 ] || [ "$qemu_mem" -lt 512 ]; then
+    echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count in 512..16777215" >&2
     exit 2
 fi
 dram_size=$(printf '0x%x' $((qemu_mem << 20)))
@@ -195,10 +200,6 @@ if [ "$stub_bytes" -lt 1 ] || [ "$stub_bytes" -gt 4096 ]; then
     exit 1
 fi
 
-rm -rf "$out/boot"
-mkdir -p "$out/boot"
-work=$out/boot
-
 # --nvram-size exists only on the generated tree below. With ADT_FILE it
 # would be dropped silently while the checker still took the deliberate-
 # panic path from the env var alone, passing on any later panic that
@@ -217,6 +218,15 @@ if [ -n "${ADT_FILE:-}" ] && [ "$panic_explicit" != 1 ]; then
     echo "qemu-boot: FAIL: ADT_FILE with no explicit PANIC_PA; set PANIC_PA to the fixed tree's pram PA, or drop ADT_FILE" >&2
     exit 2
 fi
+
+# Every by-name refusal above (tools, kernel, stub, ADT guards) leaves a
+# prior boot dir untouched, like test.sh purging only after its own tool
+# checks. The clear runs here, after the last refusal, and still before
+# anything consumes the dir: no stale file or monitor socket can be
+# misread by a run that proceeds, and a refused run destroys nothing.
+rm -rf "$out/boot"
+mkdir -p "$out/boot"
+work=$out/boot
 
 # The artifact as pa1qgo should receive it.
 cp "$kernel" "$work/kernel.macho"

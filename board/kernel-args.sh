@@ -15,6 +15,10 @@
 # the array is empty, the array is malformed, or the joined list exceeds the
 # loader's 1023-byte boot-args cap, 2 on a usage or file error.
 set -eu
+# Byte-wise shell patterns too: the awk below already pins LC_ALL=C for
+# its length()/ranges, and the shell-side alphabet checks must not see a
+# locale-folded range either. Values pass through as bytes unchanged.
+export LC_ALL=C
 
 usage() {
     echo "usage: $0 BOARD.TOML" >&2
