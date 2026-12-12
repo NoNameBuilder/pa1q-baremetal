@@ -25,8 +25,11 @@
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-// 4.14 has no folios, no zid_is_virt() and no pageblock_*() pfn helpers. The
-// callers use these for log lines only, so the old spelling is enough.
+// 4.14 has no folios, no zid_is_virt() and no pageblock_*() pfn helpers.
+// zid_is_virt is log-only and its 4.14 answer matches every zone id the
+// 4.14 enum can produce (MOVABLE true, DEVICE false both ways); the
+// pageblock helpers are functional (range sampling) and must match the
+// upstream ALIGN/ALIGN_DOWN spellings exactly.
 static inline int zid_is_virt(int zid)
 {
     return zid == ZONE_MOVABLE;
@@ -43,15 +46,29 @@ static inline unsigned long pageblock_align(unsigned long pfn)
            ~((unsigned long)pageblock_nr_pages - 1);
 }
 
-#define pageblock_end_pfn(pfn) ((pfn) + pageblock_nr_pages)
+// ALIGN(pfn + 1, nr) as upstream, in this file's mask style: the old
+// (pfn + nr) spelling overshoots for unaligned pfn, skipping the tail
+// block when callers iterate pfn = pageblock_end_pfn(pfn).
+#define pageblock_end_pfn(pfn) \
+    (((pfn) + pageblock_nr_pages) & ~((unsigned long)pageblock_nr_pages - 1))
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
-// of_node_name_eq() arrived in 5.0; the node's own name is what the caller
-// compares against on 4.14.
+#include <linux/string.h>
+// of_node_name_eq() arrived in 5.0. Match its semantics (basename of
+// full_name stripped at '@'), not np->name: on 4.14 np->name is the DTB
+// "name" property or "<NULL>", while full_name always carries the path.
 static inline bool of_node_name_eq(const struct device_node *node,
                                    const char *name)
 {
-    return node && node->name && strcmp(node->name, name) == 0;
+    const char *node_name, *at;
+    size_t len;
+
+    if (!node || !node->full_name)
+        return false;
+    node_name = kbasename(node->full_name);
+    at = strchr(node_name, '@');
+    len = at ? (size_t)(at - node_name) : strlen(node_name);
+    return strlen(name) == len && strncmp(node_name, name, len) == 0;
 }
 #endif
 #endif
