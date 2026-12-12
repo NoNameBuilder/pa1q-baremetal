@@ -2325,6 +2325,27 @@ def main():
                'a KT_DEFAULT-only view must not count as KT_DATA_ONLY '
                'cleared', result)
 
+        # Round-63: KT_VM (0x10, XNU kalloc.h) is not KT_DATA_ONLY:
+        # a 0x70 word counts/clears nothing; a 0x78 word clears only
+        # 0x08, preserving KT_VM.
+        kt63_data = bytearray(0x3000)
+        for off63 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt63_data, off63, 0x70)
+        kt63_views, kt63_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt63_data, False)
+        expect(kt63_views == 3 and kt63_changed == 0
+               and struct.unpack_from('<I', kt63_data, 0x900 + 40)[0] == 0x70,
+               'a KT_VM-only view must not count as KT_DATA_ONLY '
+               'cleared', result)
+        kt63b_data = bytearray(0x3000)
+        for off63 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt63b_data, off63, 0x78)
+        kt63_views, kt63_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt63b_data, False)
+        expect(kt63_views == 3 and kt63_changed == 3
+               and struct.unpack_from('<I', kt63b_data, 0x900 + 40)[0] == 0x70,
+               'clearing KT_DATA_ONLY must preserve KT_VM bit4', result)
+
         # Round-62: a load command ending one byte past the file
         # (or past sizeofcmds) refuses by name, not by unpack crash.
         img62a = bytearray(image[:519])
