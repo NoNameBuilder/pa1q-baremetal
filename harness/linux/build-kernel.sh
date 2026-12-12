@@ -68,7 +68,13 @@ fi
 # below would silently build the HEAD copy. Refuse those too.
 hidden_files=$(git -C "$src" ls-files -v) ||
     { echo "build-kernel: cannot list the tracked files of $src" >&2; exit 1; }
-hidden=$(printf '%s\n' "$hidden_files" | grep -E '^[a-zS]' || true)
+grep_rc=0
+hidden=$(printf '%s\n' "$hidden_files" | grep -E '^[a-zS]') || grep_rc=$?
+case $grep_rc in
+1) hidden= ;;
+0) ;;
+*) echo "build-kernel: cannot check hidden files of $src (grep exit $grep_rc)" >&2; exit 1 ;;
+esac
 if [ -n "$hidden" ]; then
     echo "build-kernel: $src has assume-unchanged/skip-worktree tracked files; their edits would be silently excluded from the worktree build" >&2
     printf '%s\n' "$hidden" >&2
@@ -146,6 +152,12 @@ fi
 rm -f "$out/Image"
 git -C "$src" worktree add "$build" HEAD
 cp "$src/.config" "$build/.config"
+config_bytes=$(wc -c < "$src/.config")
+copied_bytes=$(wc -c < "$build/.config")
+if [ "$copied_bytes" -ne "$config_bytes" ]; then
+    echo "build-kernel: copied $build/.config is $copied_bytes bytes, expected $config_bytes; refusing a truncated copy" >&2
+    exit 1
+fi
 
 # The phone config enables GKI module signing and trims unused ksymtab entries
 # against Kleaf's abi_symbollist.raw. A plain `make Image` generates neither,
@@ -169,7 +181,9 @@ check_image "$build/arch/arm64/boot/Image" ||
 src_bytes=$(wc -c < "$build/arch/arm64/boot/Image")
 [ "$src_bytes" -ge 1048576 ] ||
     { echo "build-kernel: $build/arch/arm64/boot/Image is only $src_bytes bytes; refusing a truncated Image" >&2; exit 1; }
-cp "$build/arch/arm64/boot/Image" "$out/Image"
+cp "$build/arch/arm64/boot/Image" "$out/Image" ||
+    { echo "build-kernel: cannot copy $build/arch/arm64/boot/Image to $out/Image" >&2
+      rm -f "$out/Image"; exit 1; }
 if ! check_image "$out/Image"; then
     echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2
     rm -f "$out/Image"

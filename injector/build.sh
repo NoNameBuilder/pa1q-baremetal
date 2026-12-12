@@ -84,7 +84,8 @@ case $grep_rc in
 esac
 rm -f "$here/stub.dump"
 
-"$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h"
+"$xxd" -i -n stub_img "$here/stub.bin" > "$here/stub_img.h" ||
+    { echo "build.sh: cannot dump the stub blob" >&2; rm -f "$here/stub_img.h"; exit 1; }
 
 # Same-file copy would fail outright; the tree's own Module.symvers is
 # already where modpost reads it. An empty SYMVERS is never valid (modpost
@@ -93,6 +94,12 @@ rm -f "$here/stub.dump"
     { echo "build.sh: SYMVERS $SYMVERS is missing or empty" >&2; exit 1; }
 if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
     cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
+fi
+symvers_bytes=$(wc -c < "$SYMVERS")
+copied_bytes=$(wc -c < "$KERNEL_DIR/Module.symvers")
+if [ "$copied_bytes" -ne "$symvers_bytes" ]; then
+    echo "build.sh: copied $KERNEL_DIR/Module.symvers is $copied_bytes bytes, expected $symvers_bytes; refusing a truncated copy" >&2
+    exit 1
 fi
 # Always touch it: modpost is an if_changed target keyed on this file's
 # mtime (scripts/Makefile.modpost), so switching KERNEL_DIR to a tree whose
@@ -110,8 +117,10 @@ for module in pa1q_el1 pa1q_handoff; do
         { echo "build.sh: $module.ko is missing or empty after make/strip" >&2; exit 1; }
 done
 
-"$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h"
-"$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/go_img.h"
+"$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/ko_img.h" ||
+    { echo "build.sh: cannot dump the module blob" >&2; rm -f "$here/ko_img.h"; exit 1; }
+"$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/go_img.h" ||
+    { echo "build.sh: cannot dump the go blob" >&2; rm -f "$here/go_img.h"; exit 1; }
 "$cc" -Os -Wall -Wextra -Werror -s -o "$here/pa1qload" "$here/load.c"
 "$cc" -static -Os -Wall -Wextra -Werror -s -o "$here/pa1qload-static" "$here/load.c"
 "$cc" -Os -Wall -Wextra -Werror -s -o "$here/pa1qgo" "$here/go.c"

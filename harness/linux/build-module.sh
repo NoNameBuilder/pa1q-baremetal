@@ -55,6 +55,9 @@ case $build_abs/ in
     ;;
 esac
 
+command -v find >/dev/null 2>&1 ||
+    { echo "build-module: missing find" >&2; exit 1; }
+
 # The scratch wipe is allowed only over a tree this script made (marker
 # written at creation below) or an empty directory: an unrelated tree at
 # the scratch path must never be deleted for being in the way.
@@ -92,8 +95,17 @@ symvers=$out/Module.symvers
 if [ ! "$build/Module.symvers" -ef "$symvers" ]; then
     cp "$build/Module.symvers" "$symvers"
 fi
+symvers_bytes=$(wc -c < "$build/Module.symvers")
+staged_bytes=$(wc -c < "$symvers")
+if [ "$staged_bytes" -ne "$symvers_bytes" ]; then
+    echo "build-module: staged $symvers is $staged_bytes bytes, expected $symvers_bytes; refusing a truncated copy" >&2
+    exit 1
+fi
 
-PATH=$ndk:$PATH KERNEL_DIR="$build" SYMVERS="$symvers" \
+# Caller CC/LD/OBJCOPY/XXD/STRIP would bypass the NDK guard above:
+# injector/build.sh takes env tools first, so clear them (empty
+# triggers its ${VAR:-default} NDK resolution).
+PATH=$ndk:$PATH CC= LD= OBJCOPY= XXD= STRIP= KERNEL_DIR="$build" SYMVERS="$symvers" \
     "$scratch/injector/build.sh"
 
 [ -s "$scratch/injector/pa1q_handoff.ko" ] ||
@@ -122,6 +134,15 @@ fi
 full_out_bytes=$(wc -c < "$out/pa1q_handoff.full.ko")
 if [ "$full_out_bytes" -ne "$full_bytes" ]; then
     echo "build-module: copied $out/pa1q_handoff.full.ko is $full_out_bytes bytes, expected $full_bytes; refusing a truncated copy" >&2
+    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+head4() {
+    dd if="$1" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+if [ "$(head4 "$out/pa1q_handoff.ko")" != "$(head4 "$scratch/injector/pa1q_handoff.ko")" ] ||
+   [ "$(head4 "$out/pa1q_handoff.full.ko")" != "$(head4 "$scratch/injector/pa1q_handoff.full.ko")" ]; then
+    echo "build-module: a copied .ko in $out differs from the built module in its first bytes" >&2
     rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
     exit 1
 fi
