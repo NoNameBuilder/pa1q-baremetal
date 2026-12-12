@@ -1657,6 +1657,25 @@ grep -qxF -- '    if [ $# -ge 3 ]; then' "$fetch" ||
     { echo "fetch: FAIL: a round-29 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-29 pins present"
 
+# Round-30: source pins for eleven proven-equivalent lines (SU
+# case quoting, hex prefix order, bhex length compare, cleanup
+# operand order, trap list order, redirection order, hexval
+# arithmetic grouping, H assignments, D compare side, print/acc
+# order, exp_off addition order).
+grep -qxF -- 'case "$su" in' "$fetch" &&
+grep -qxF -- '0x*|0X*)' "$fetch" &&
+grep -qxF -- '    [ "${#bhex}" -le 16 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- '    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"' "$fetch" &&
+grep -qxF -- 'trap '"'exit 1'"' INT TERM HUP' "$fetch" &&
+grep -qxF -- '"$adb" shell "$su -c '"'sh -s'"'" <"$script" >"$raw" || status=$?' "$fetch" &&
+grep -qxF -- '            v = v * 16 + (d - 1)' "$fetch" &&
+grep -qxF -- '        inchunk = 1; acc = 0; chunkn = $3; expect = 0' "$fetch" &&
+grep -qxF -- '    $1 == "D" {' "$fetch" &&
+grep -qxF -- '        else { print $3; acc += length($3) / 2; expect = acc }' "$fetch" &&
+grep -qxF -- '    exp_off=$((exp_off + exp_count))' "$fetch" ||
+    { echo "fetch: FAIL: a round-30 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-30 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
