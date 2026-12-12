@@ -331,6 +331,15 @@ def main():
 
         collection, _ = build(kind=12)
         expect_refusal(tmp, 'collection', collection, 'kernel collection')
+        # Round-31: the refusal tail names the sealing script exactly.
+        coll_path = os.path.join(tmp, 'collection2.macho')
+        open(coll_path, 'wb').write(collection)
+        result = run(coll_path)
+        expect(result.returncode != 0
+               and result.stderr ==
+               f"{coll_path}: a kernel collection, not a bare MH_EXECUTE; "
+               'seal it with scripts/seal-source-crypto-kernel.py\n',
+               'the collection refusal must name the sealing script', result)
 
         member, _ = build()
         member = bytearray(member)
@@ -786,7 +795,9 @@ def main():
 
         symlen = bytearray(image)
         struct.pack_into('<I', symlen, 500, 16)
-        expect_refusal(tmp, 'symlen.macho', symlen, 'is shorter than its fields')
+        # Round-31: the refusal names the command's own offset.
+        expect_refusal(tmp, 'symlen.macho', symlen,
+                       '(LC_SYMTAB at 496 is shorter than its fields)')
 
         # __text VA below its segment: the VM-range half of the containment
         # check (the file-range half is the outside fixture above).
@@ -2542,6 +2553,11 @@ def main():
         expect(result.returncode == 0
                and 'write here instead of in place' in result.stdout,
                '--help must keep the --output help text', result)
+        # Round-31: the --check help text survives too (argparse may
+        # wrap it, so compare whitespace-normalized).
+        expect(result.returncode == 0
+               and 'report and verify, do not write' in ' '.join(result.stdout.split()),
+               '--help must keep the --check help text', result)
 
         imgO10, _t = build(with_static_if=True)
         imgO10 = bytearray(imgO10)
