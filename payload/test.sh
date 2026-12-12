@@ -1636,3 +1636,12 @@ grep -qxF -- '    put64(command + 272, PA1Q_PAYLOAD_VMADDR);' "$here/macho.c" &&
 grep -qxF -- '    put64(command + 40, PA1Q_PAYLOAD_FILEOFF);' "$here/macho.c" ||
     { echo "payload: FAIL: a round-48 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-48 pins present"
+
+# Round-49: source pins for three more failure-only CHECK
+# strings and the header array sized by the FILEOFF macro.
+grep -qxF -- '          "the tree sits one page after the args with the ADT length");' "$here/check.c" &&
+grep -qxF -- '              "boot_args DeviceTree is the tree rebased to the link base");' "$here/check.c" &&
+grep -qxF -- '              "boot_args MemorySizeActual is the window size");' "$here/check.c" &&
+grep -qxF -- '    uint8_t header[PA1Q_PAYLOAD_FILEOFF];' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-49 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-49 pins present"
