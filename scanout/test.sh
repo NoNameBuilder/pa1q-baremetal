@@ -158,6 +158,10 @@ check query "2 crtcs, 2 connectors, 1 encoders, 0x0..20480x8640" \
     "query: resources line"
 check_absent query "Bad address" "query: the reply struct is cleared before the second call"
 check_absent query "SET_MASTER taken" "query: no master is taken"
+status_of noconn FAKE_DRM_MODE=noconn FAKE_DRM_PAGES=contiguous --
+check_status noconn 0
+check noconn "connector ids: (none)" "noconn: a zero-connector card prints (none)"
+check noconn "no connector bound" "noconn: no connector bound is reported"
 
 echo "scanout: --- the plane list is readable without master"
 status_of planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
@@ -327,6 +331,10 @@ status_of setcrtc FAKE_DRM_MODE=setcrtc-fail FAKE_DRM_PAGES=contiguous -- --pain
 check_status setcrtc 1
 check setcrtc "SETCRTC: Invalid argument" "setcrtc: the ioctl error is reported"
 check setcrtc "pa1qscan: the CRTC refused a linear primary plane at this mode; the screen was not changed" "setcrtc: the refusal is named exactly"
+status_of setcrteacces FAKE_DRM_MODE=setcrtc-eacces FAKE_DRM_PAGES=contiguous -- --paint 0000ff
+check_status setcrteacces 1
+check setcrteacces "SETCRTC: Permission denied" "setcrteacces: a non-EINVAL SETCRTC error is reported as itself"
+check_absent setcrteacces "refused a linear primary plane" "setcrteacces: only EINVAL gets the linear-plane refusal"
 
 echo "scanout: --- no connector, but a CRTC that is still scanning"
 status_of none FAKE_DRM_MODE=none FAKE_DRM_PAGES=contiguous --
@@ -533,6 +541,11 @@ status_of octarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --crtc 0103
 check_status octarg 2
 check octarg "takes an unsigned number" "octarg: a leading-zero --crtc is refused, not read as octal"
+status_of hexcrtcarg FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --crtc 0xcb --seconds 0
+check_status hexcrtcarg 0
+check hexcrtcarg "using crtc 203 as asked" "hexcrtcarg: a 0x --crtc parses as hex"
+check hexcrtcarg "painted 0000ff into fb 501" "hexcrtcarg: the modeset went through"
 sed 's/^crtc 203$/crtc 0103/' "$out/plan.txt" > "$out/octcrtc.txt"
 status_of octcrtc FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/octcrtc.txt"
@@ -715,6 +728,10 @@ status_of crtcguard FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --crtc
 check_status crtcguard 2
 check crtcguard "unknown argument --crtc" \
     "crtcguard: a trailing --crtc with no value is unknown, not a crash"
+status_of secondsguard FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --seconds
+check_status secondsguard 2
+check secondsguard "unknown argument --seconds" \
+    "secondsguard: a trailing --seconds with no value is unknown, not a crash"
 status_of bigsec FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --seconds 4294967296
 check_status bigsec 2
@@ -769,6 +786,13 @@ status_of bigmodeheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status bigmodeheap 1
 check bigmodeheap "pa1qscan: implausible mode 16385x2340" "bigmodeheap: 16385-wide heap mode refused"
 check_absent bigmodeheap "painted" "bigmodeheap: nothing painted"
+awk '/^mode /{print substr($0,1,33) "0140" substr($0,38); next} {print}' \
+    "$out/plan.txt" > "$out/bighei.txt"
+status_of bigheiheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/bighei.txt" --seconds 0
+check_status bigheiheap 1
+check bigheiheap "pa1qscan: implausible mode 1080x16385" "bigheiheap: 16385-tall heap mode refused"
+check_absent bigheiheap "painted" "bigheiheap: nothing painted"
 status_of bigmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/bigmode.txt" --seconds 0
 check_status bigmodedumb 1
@@ -792,6 +816,12 @@ status_of wide1084 FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/wide1084.txt" --seconds 0
 check_status wide1084 1
 check wide1084 "1152x2340 pitch 4608" "wide1084: heap geometry aligns 1100 up to 1152x2340 pitch 4608"
+awk '/^mode /{print substr($0,1,13) "0104" substr($0,18); next} {print}' \
+    "$out/plan.txt" > "$out/wide1025.txt"
+status_of wide1025 FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/wide1025.txt" --seconds 0
+check_status wide1025 1
+check wide1025 "1088x2340 pitch 4352" "wide1025: heap geometry aligns 1025 up to 1088x2340 pitch 4352"
 # A mode name of only digits and separators adds no information: the plan
 # line must print the numbers without a parenthetical. (SETCRTC then
 # rejects the altered name; the printed line is the behaviour pinned.)
@@ -825,6 +855,10 @@ status_of manyplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --pla
 check_status manyplanes 1
 check manyplanes "GETPLANERESOURCES: Argument list too long" \
     "manyplanes: the plane list refuses the oversized second response"
+status_of firstplanes FAKE_DRM_MODE=firstplanes FAKE_DRM_PAGES=contiguous -- --planes
+check_status firstplanes 1
+check firstplanes "GETPLANERESOURCES: Argument list too long" \
+    "firstplanes: the plane list refuses the oversized first response"
 
 echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
@@ -993,7 +1027,7 @@ echo "scanout: --- IN_FORMATS blob guards"
 # A blob that lists only ARGB8888, or XRGB8888 under a nonlinear modifier,
 # refuses the modeset; an unreadable blob (bad version, wild offset, short)
 # is unknown and still tried; an oversized or shrinking blob is named.
-for blobmode in blobargb blobnonlinear; do
+for blobmode in blobargb blobnonlinear blobwrap; do
     status_of "$blobmode" FAKE_DRM_MODE=$blobmode FAKE_DRM_PAGES=contiguous -- \
         --paint 0000ff --heap qcom,display --seconds 0
     check_status "$blobmode" 1
@@ -1109,6 +1143,11 @@ status_of dumbfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_CREATE_
 check_status dumbfail 1
 check dumbfail "CREATE_DUMB: Invalid argument" "dumbfail: the ioctl error is reported"
 check_absent dumbfail "painted" "dumbfail: nothing painted"
+status_of mapfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_MAP_DUMB=1 -- \
+    --paint 0000ff --seconds 0
+check_status mapfail 1
+check mapfail "MAP_DUMB: Invalid argument" "mapfail: the ioctl error is reported"
+check_absent mapfail "painted" "mapfail: nothing painted"
 status_of addfb2fail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_ADDFB2=1 -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status addfb2fail 1
@@ -1421,6 +1460,12 @@ status_of firstbig FAKE_DRM_MODE=firstbig FAKE_DRM_PAGES=contiguous --
 check_status firstbig 1
 check firstbig "too many resources" "firstbig: the counting call's totals are refused"
 check_absent firstbig "panel connector 68" "firstbig: no panel line after the refusal"
+status_of firstbigc FAKE_DRM_MODE=firstbigc FAKE_DRM_PAGES=contiguous -- --planes
+check_status firstbigc 1
+check firstbigc "GETRESOURCES: Argument list too long" "firstbigc: the counting call's crtc total is refused"
+status_of firstbigconn FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous -- --planes
+check_status firstbigconn 1
+check firstbigconn "GETRESOURCES: Argument list too long" "firstbigconn: the counting call's connector total is refused"
 status_of badpropfirst FAKE_DRM_MODE=badpropfirst FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status badpropfirst 0
@@ -1454,6 +1499,10 @@ status_of blobmodoff FAKE_DRM_MODE=blobmodoff FAKE_DRM_PAGES=contiguous -- --pai
 check_status blobmodoff 0
 check blobmodoff "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodoff: wild modifiers offset is unreadable, not walked"
 check blobmodoff "painted 0000ff into fb 501" "blobmodoff: the modeset goes through"
+status_of blobmodcount FAKE_DRM_MODE=blobmodcount FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobmodcount 0
+check blobmodcount "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodcount: a modifier count past the blob is unreadable, not walked"
+check blobmodcount "painted 0000ff into fb 501" "blobmodcount: the modeset goes through"
 sed '/^mode /s/00$/0G/' "$out/plan.txt" > "$out/modeug.txt"
 status_of modeugplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --plan-file "$out/modeug.txt" --seconds 0
 check_status modeugplan 1

@@ -23,7 +23,8 @@
  *                   wrongmask | manyfmts | fmt64 | blobargb |
  *                   blobnonlinear | blobbadver | blobbadoff |
  *                   blobshort | blobbig | blobshrink
- *   FAKE_FAIL_CREATE_DUMB / FAKE_FAIL_ADDFB2 / FAKE_FAIL_PRIME /
+ *   FAKE_FAIL_CREATE_DUMB / FAKE_FAIL_MAP_DUMB / FAKE_FAIL_ADDFB2 /
+ *   FAKE_FAIL_PRIME /
  *   FAKE_FAIL_HEAP_ALLOC / FAKE_FAIL_PAGEMAP_OPEN
  *                   =1 makes that call fail EINVAL (EACCES for pagemap)
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden | partial |
@@ -187,7 +188,9 @@ static const char *mode_name(void)
         "ghostcrtc", "prop32", "cursorplane", "blobheadonly", "blob63",
         "props64", "twoprimary", "blob65536", "fbzero",
         "plane64", "encmaskoff", "fbswap", "atname", "dotname", "firstbig",
-        "badpropfirst", "nine", "blobmodoff", "zerodisp",
+        "badpropfirst", "nine", "blobmodoff", "zerodisp", "firstbigc",
+        "firstbigconn", "blobmodcount", "firstplanes", "setcrtc-eacces",
+        "noconn", "blobwrap",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -465,9 +468,14 @@ static int card_resources(struct drm_mode_card_res *res)
     /* firstbig: the counting call reports 40/40, the filling call the
      * normal 2/2 -- the tool must refuse at the first call instead of
      * trusting the second call's smaller totals. */
-    if (!strcmp(mode_name(), "firstbig") && !res->connector_id_ptr) {
-        res->count_connectors = 40;
-        res->count_crtcs = 40;
+    if (!res->connector_id_ptr &&
+        (strcmp(mode_name(), "firstbig") == 0 ||
+         strcmp(mode_name(), "firstbigc") == 0 ||
+         strcmp(mode_name(), "firstbigconn") == 0)) {
+        res->count_connectors =
+            strcmp(mode_name(), "firstbigc") == 0 ? 2 : 40;
+        res->count_crtcs =
+            strcmp(mode_name(), "firstbigconn") == 0 ? 2 : 40;
         res->count_encoders = 1;
         res->count_fbs = 0;
         res->min_width = 0;
@@ -562,6 +570,8 @@ static int card_resources(struct drm_mode_card_res *res)
     } else if (strcmp(m, "badconn") == 0) {
         conn_ids = bad_connectors;
         conn_n = 3;
+    } else if (strcmp(m, "noconn") == 0) {
+        conn_n = 0;
     }
 
     if (is_sde()) {
@@ -867,6 +877,13 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
 
 static int card_plane_res(struct drm_mode_get_plane_res *res)
 {
+    /* firstplanes: counting call already reports 80 planes; the tool
+     * must refuse at the first call. */
+    if (!strcmp(mode_name(), "firstplanes") && !res->plane_id_ptr) {
+        res->count_planes = 80;
+        return 0;
+    }
+
     /* manyplanes: counting call says 2, filling call copies capacity ids
      * and reports the actual total, 80 -- the real kernel's behaviour when
      * the total grew between the calls. */
@@ -1288,10 +1305,13 @@ static int card_blob(struct drm_mode_get_blob *blob)
         /* "nomod" (and primaryfirst's plane-138 blob) list the format but
          * not the linear modifier. */
         count_modifiers =
-            (strcmp(m, "nomod") == 0 ||
-             (strcmp(m, "primaryfirst") == 0 && blob->blob_id == IN_FORMATS_BLOB))
-                ? 0
-                : 1;
+            strcmp(m, "blobmodcount") == 0
+                ? 100
+                : (strcmp(m, "nomod") == 0 ||
+                   (strcmp(m, "primaryfirst") == 0 &&
+                    blob->blob_id == IN_FORMATS_BLOB))
+                      ? 0
+                      : 1;
         memset(&data, 0, sizeof data);
         data.head.version = strcmp(m, "blobbadver") == 0
                                 ? 99u
@@ -1310,8 +1330,8 @@ static int card_blob(struct drm_mode_get_blob *blob)
         if (strcmp(m, "blobargb") == 0) {
             data.formats[0] = DRM_FORMAT_ARGB8888;
         }
-        data.mod.formats = 0x3;
-        data.mod.offset = 0;
+        data.mod.formats = strcmp(m, "blobwrap") == 0 ? (1ull << 16) : 0x3;
+        data.mod.offset = strcmp(m, "blobwrap") == 0 ? 0xfffffff0u : 0;
         data.mod.modifier = strcmp(m, "blobnonlinear") == 0
                                 ? 0x0500000000000001ull
                                 : DRM_FORMAT_MOD_LINEAR;
@@ -1468,6 +1488,10 @@ static int card_setcrtc(int fd, struct drm_mode_crtc *crtc)
         errno = EINVAL;
         return -1;
     }
+    if (strcmp(mode_name(), "setcrtc-eacces") == 0) {
+        errno = EACCES;
+        return -1;
+    }
     if (!crtc->fb_id || !crtc->mode_valid) {
         errno = EINVAL;
         return -1;
@@ -1617,6 +1641,10 @@ static int card_ioctl(int fd, unsigned long req, void *arg)
     case DRM_IOCTL_MODE_MAP_DUMB: {
         struct drm_mode_map_dumb *map = arg;
 
+        if (fail_knob("FAKE_FAIL_MAP_DUMB")) {
+            errno = EINVAL;
+            return -1;
+        }
         if (map->handle != 1) {
             errno = EINVAL;
             return -1;
