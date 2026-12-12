@@ -131,6 +131,7 @@ while IFS= read -r line; do
             hexcount) printf '[    0.000000] pa1q: peek a1500000+4a\n' >>"$ring" ;;
             nopeek) printf '[    0.000000] pa1q: deadbeef+4\n' >>"$ring" ;;
             xsep) printf '[    0.000000] pa1q: peek deadbeefX4\n' >>"$ring" ;;
+            peeknospace) printf '[    0.000000] pa1q: peekdeadbeef+4\n' >>"$ring" ;;
             data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
             esac
             case "${FAKE_HDR:-}" in
@@ -1278,7 +1279,7 @@ echo "fetch: pass: the summary names the parsed byte count for hex BYTES"
 # chunk extract nothing (the \+ captures), uppercase payload extracts
 # no data lines, and a junk-suffixed header extracts no header: the
 # first two still read the valid chunk, the rest refuse at the climb.
-for pmode in emptyaddr emptycount hexcount nopeek xsep; do
+for pmode in emptyaddr emptycount hexcount nopeek xsep peeknospace; do
     _rc=0
     _out=$(FAKE_PREHDR=$pmode ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" 2>&1 >/dev/null) || _rc=$?
     { [ "$_rc" -eq 0 ] && [ -s "$work/prehdr.bin" ]; } ||
@@ -1575,6 +1576,19 @@ grep -qxF -- '        if (!inchunk || hexval($2) != expect || length($3) == 0) b
 grep -qxF -- 'while read -r h_addr h_count; do' "$fetch" ||
     { echo "fetch: FAIL: a round-23 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-23 pins present"
+
+# Round-24: source pins for seven proven-equivalent lines (ADDRESS
+# strip and length, base assignment, plan loop compare, EXIT trap,
+# hexval alphabet, exp_off init).
+grep -qxF -- 'hex=$(printf '"'"'%s'"'"' "$hex" | sed '"'"'s/^0*//'"'"')' "$fetch" &&
+grep -qxF -- '[ "${#hex}" -le 16 ] || { echo "fetch: ADDRESS is too large" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- 'base=$((address))' "$fetch" &&
+grep -qxF -- '    while [ "$offset" -lt "$total" ]; do' "$fetch" &&
+grep -qxF -- 'trap cleanup_fetch 0' "$fetch" &&
+grep -qxF -- '            d = index("0123456789abcdef", substr(s, i, 1))' "$fetch" &&
+grep -qxF -- 'exp_off=0' "$fetch" ||
+    { echo "fetch: FAIL: a round-24 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-24 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
