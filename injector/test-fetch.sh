@@ -403,6 +403,7 @@ if "$fetch" --plan 0xa1b80000 0x0X1000 >/dev/null 2>&1; then
 fi
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0XA1B80000 4096
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000f peek_bytes=4' 0xA150000F 4
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000e peek_bytes=4096' 0xa150000e 4096
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -549,6 +550,13 @@ addr0z_rc=0
 addr0z_out=$("$fetch" --plan 0x0000 4096 2>&1 >/dev/null) || addr0z_rc=$?
 [ "$addr0z_out" = "fetch: ADDRESS 0 is the module's no-peek sentinel; refusing" ] ||
     { echo "fetch: FAIL: ADDRESS=0x0000 was not refused as the sentinel (rc=$addr0z_rc): $addr0z_out" >&2; exit 1; }
+# Round-23: the sentinel refuses before BYTES validation: with both
+# invalid, the sentinel name wins.
+_rc=0
+_out=$("$fetch" --plan 0 notanumber 2>"$work/sentinelprec.err") || _rc=$?
+{ [ "$_rc" -eq 2 ] && [ -z "$_out" ] &&
+  [ "$(cat "$work/sentinelprec.err")" = "fetch: ADDRESS 0 is the module's no-peek sentinel; refusing" ]; } ||
+    { echo "fetch: FAIL: ADDRESS=0 + bad BYTES gave rc=$_rc, want rc2 sentinel precedence" >&2; exit 1; }
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0x00000000000000a1b80000 4096
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=256' 0xa1b80000 0x0000000000000100
 # The BYTES strips must run before the digit-length guards with pads
@@ -1559,6 +1567,14 @@ grep -qxF -- '[ -n "$chunk" ] || chunk=0' "$fetch" &&
 grep -qxF -- 'printf '"'"'fetch: %s bytes from %s -> %s\n'"'"' "$total" "$address" "$out"' "$fetch" ||
     { echo "fetch: FAIL: a round-22 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-22 pins present"
+
+# Round-23: source pins for three proven-equivalent lines (set -eu,
+# climb empty-length compare, heads read -r).
+grep -qxF -- 'set -eu' "$fetch" &&
+grep -qxF -- '        if (!inchunk || hexval($2) != expect || length($3) == 0) bad = 1' "$fetch" &&
+grep -qxF -- 'while read -r h_addr h_count; do' "$fetch" ||
+    { echo "fetch: FAIL: a round-23 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-23 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
