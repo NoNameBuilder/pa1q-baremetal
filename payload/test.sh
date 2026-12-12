@@ -1554,3 +1554,10 @@ grep -qxF -- '    struct pa1q_window layout;' "$here/check.c" &&
 grep -qxF -- '    struct pa1q_adt_params params;' "$here/check.c" ||
     { echo "payload: FAIL: a round-39 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-39 pins present"
+
+# Round-40: source pin for one currently-equivalent decl (the
+# mutated kernel struct is zeroed by the parser before any
+# read on the OK path, and unread on error paths).
+grep -qxF -- '        struct pa1q_kernel mutated;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-40 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-40 pins present"
