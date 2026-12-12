@@ -34,6 +34,26 @@ printf 'CONFIG_STAMP=y\n' >> "$file"
 exit 0
 EOF
 chmod +x "$src/scripts/config"
+# Fake merge_config.sh (-m only): appends the fragment to
+# KCONFIG_CONFIG (else the base), logging cwd+argv so a pin can prove
+# build-kernel runs it inside the build tree. FAKE_MERGE_DROP=CONFIG_X
+# makes it omit that symbol, simulating an olddefconfig drop.
+mkdir -p "$src/scripts/kconfig"
+cat > "$src/scripts/kconfig/merge_config.sh" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$PWD" "$*" >> "${FAKE_MERGE_LOG:-/dev/null}"
+[ "$1" = "-m" ] && shift
+base=$1
+frag=$2
+target=${KCONFIG_CONFIG:-$base}
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+    "CONFIG_${FAKE_MERGE_DROP}=y") continue ;;
+    esac
+    printf '%s\n' "$line" >> "$target"
+done < "$frag"
+EOF
+chmod +x "$src/scripts/kconfig/merge_config.sh"
 printf 'fake kernel\n' > "$src/README"
 git -C "$src" init -q
 git -C "$src" add -A
@@ -1836,7 +1856,7 @@ for _arg in --help /nonexistent-src; do
     env PA1Q_KERNEL_SRC="$src" OUT="$out" NDK_BIN="$ndk" JOBS=2 \
         "$root/harness/linux/build-kernel.sh" "$_arg" >"$work/k63.out" 2>"$work/k63.err" || rc=$?
     [ "$rc" = 2 ] || { bad "K63 arg [$_arg] rc=$rc want 2"; cat "$work/k63.err" >&2; }
-    printf '%s\n' "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/OUT/JOBS/NDK_BIN in the environment)" > "$work/k63want"
+    printf '%s\n' "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/PA1Q_FRAGMENT/OUT/JOBS/NDK_BIN in the environment)" > "$work/k63want"
     cmp -s "$work/k63want" "$work/k63.err" || { bad "K63 arg [$_arg] stderr is not exactly the usage line"; cat "$work/k63.err" >&2; }
     [ ! -s "$work/k63.out" ] || bad "K63 arg [$_arg] wrote to stdout"
     [ ! -e "$out/Image" ] || bad "K63 arg [$_arg] published an Image"
@@ -1889,6 +1909,89 @@ grep -qxF "SYMVERS=$work/relcwd61/relout61/Module.symvers" "$work/m61.log" ||
 printf '%s\n' "build-module: $work/relcwd61/relout61/pa1q_handoff.ko (5000 bytes)" > "$work/m61want"
 cmp -s "$work/m61want" "$work/m61.out" || { bad "M61 stdout is not the absolutized success line"; cat "$work/m61.out" >&2; }
 note "M61 done"
+
+# K65 linux-1: PA1Q_FRAGMENT merges over the copied .config inside the
+# build tree (merge_config.sh -m), and the requested lines survive
+# olddefconfig verbatim in the final .config.
+frag=$work/pa1q-frag.config
+printf 'CONFIG_DRM_MSM=y\nCONFIG_ATH12K=y\n' > "$frag"
+out=$work/out65
+rm -f "$work/merge65.log"
+rc=0
+run_kernel "$out" env PA1Q_FRAGMENT="$frag" FAKE_MERGE_LOG="$work/merge65.log" >"$work/k65.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K65 fragment happy rc=$rc"; cat "$work/k65.log" >&2; }
+[ -s "$out/Image" ] || bad "K65 Image missing"
+grep -qxF "CONFIG_DRM_MSM=y" "$out/kernel/.config" || bad "K65 CONFIG_DRM_MSM=y not in final .config"
+grep -qxF "CONFIG_ATH12K=y" "$out/kernel/.config" || bad "K65 CONFIG_ATH12K=y not in final .config"
+grep -qF "$out/kernel -m $out/kernel/.config $frag" "$work/merge65.log" || { bad "K65 merge_config.sh did not run in the build tree with -m/base/fragment"; cat "$work/merge65.log" >&2; }
+note "K65 done rc=$rc"
+
+# K66 linux-1: a fragment symbol olddefconfig drops/clamps refuses rc1
+# naming the line, before any Image publishes.
+printf 'CONFIG_KEEPME=y\nCONFIG_DROPTEST=y\n' > "$frag"
+out=$work/out66
+rc=0
+run_kernel "$out" env PA1Q_FRAGMENT="$frag" FAKE_MERGE_DROP=DROPTEST >"$work/k66.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || { bad "K66 dropped-symbol rc=$rc want 1"; cat "$work/k66.log" >&2; }
+grep -qF "symbols did not survive olddefconfig" "$work/k66.log" || { bad "K66 wrong refusal"; cat "$work/k66.log" >&2; }
+grep -qF "CONFIG_DROPTEST=y" "$work/k66.log" || { bad "K66 refusal does not name the dropped line"; cat "$work/k66.log" >&2; }
+grep -qF "CONFIG_KEEPME=y" "$work/k66.log" && bad "K66 refusal names a surviving line"
+[ ! -e "$out/Image" ] || bad "K66 published an Image despite the drop"
+note "K66 done rc=$rc"
+
+# K67 linux-1: an unreadable fragment refuses rc1 by name BEFORE the
+# worktree/Image invalidate, so the previous Image survives a typo.
+out=$work/out67; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
+rc=0
+run_kernel "$out" env PA1Q_FRAGMENT="$work/no-such.config" >"$work/k67.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || { bad "K67 missing-fragment rc=$rc want 1"; cat "$work/k67.log" >&2; }
+grep -qF "PA1Q_FRAGMENT=$work/no-such.config is not a readable file" "$work/k67.log" || { bad "K67 wrong refusal"; cat "$work/k67.log" >&2; }
+[ "$(cat "$out/Image")" = "old image" ] || bad "K67 previous Image deleted on refusal"
+note "K67 done rc=$rc"
+
+# K68 linux-1: a relative PA1Q_FRAGMENT resolves under the caller's cwd,
+# not the build tree merge_config.sh runs in.
+mkdir -p "$work/relcwd68"
+printf 'CONFIG_RELMERGE=y\n' > "$work/relcwd68/relfrag.config"
+out=$work/out68
+rc=0
+( cd "$work/relcwd68" && env PA1Q_KERNEL_SRC="$src" OUT="$out" NDK_BIN="$ndk" JOBS=2 \
+    PA1Q_FRAGMENT=relfrag.config \
+    "$root/harness/linux/build-kernel.sh" >"$work/k68.log" 2>&1 ) || rc=$?
+[ "$rc" = 0 ] || { bad "K68 relative-fragment rc=$rc"; cat "$work/k68.log" >&2; }
+grep -qxF "CONFIG_RELMERGE=y" "$out/kernel/.config" || bad "K68 relative fragment did not merge"
+note "K68 done rc=$rc"
+
+# K69 linux-1: a tree without merge_config.sh refuses rc1 by name
+# instead of silently skipping the fragment.
+cp -a "$src" "$work/src-nomerge"
+git -C "$work/src-nomerge" rm -q scripts/kconfig/merge_config.sh
+git -C "$work/src-nomerge" -c user.email=t@t -c user.name=t commit -qm nomerge
+printf 'CONFIG_X=y\n' > "$frag"
+out=$work/out69
+rc=0
+env PA1Q_KERNEL_SRC="$work/src-nomerge" OUT="$out" NDK_BIN="$ndk" JOBS=2 \
+    PA1Q_FRAGMENT="$frag" "$root/harness/linux/build-kernel.sh" >"$work/k69.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || { bad "K69 no-merge-script rc=$rc want 1"; cat "$work/k69.log" >&2; }
+grep -qF "merge_config.sh is missing; cannot merge PA1Q_FRAGMENT" "$work/k69.log" || { bad "K69 wrong refusal"; cat "$work/k69.log" >&2; }
+[ ! -e "$out/Image" ] || bad "K69 published an Image without merging"
+note "K69 done rc=$rc"
+
+# K70 linux-1: the shipped pa1q fragment is all built-in (=y) CONFIG
+# lines -- a first Image needs no module loader, and a stray =m/not-set
+# line would silently change that contract.
+realfrag=$root/harness/linux/pa1q.config
+[ -s "$realfrag" ] || bad "K70 shipped pa1q.config missing or empty"
+n70=0
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+    ''|'#'*) continue ;;
+    CONFIG_*'=y') n70=$((n70 + 1)) ;;
+    *) bad "K70 pa1q.config line is not a =y CONFIG line: $line" ;;
+    esac
+done < "$realfrag"
+[ "$n70" -ge 20 ] || bad "K70 pa1q.config has only $n70 =y lines, want >= 20"
+note "K70 done lines=$n70"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi

@@ -530,10 +530,11 @@ if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/nowrite.log" || grep -qF "
     echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count refusal" >&2
     fail=1
 fi
-# Every need refuses by name (39 FAIL lines: 34 needs, timing,
+# Every need refuses by name (40 FAIL lines: 35 needs, timing,
 # supply, panel node, touch node, timings parent; not an early exit
 # after the first), and the first names its pattern unswapped.
-if [ "$(grep -c '^FAIL:' "$work/nowrite.log")" != 39 ] ||
+if [ "$(grep -c '^FAIL:' "$work/nowrite.log")" != 40 ] ||
+    ! grep -qxF "FAIL: root compatible pa1q/sun: cannot count 'compatible = \"samsung,pa1q\", \"qcom,sun\";' in the decompiled overlay" "$work/nowrite.log" ||
     ! grep -qxF "FAIL: panel name: cannot count 'qcom,mdss-dsi-panel-name = \"PA1_S6E3FAE_AMB616FL03\";' in the decompiled overlay" "$work/nowrite.log"; then
     echo "board-check-test: FAIL: a no-write decompile did not refuse every need by name" >&2
     fail=1

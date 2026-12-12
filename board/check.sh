@@ -81,6 +81,10 @@ need() {
     fi
 }
 
+# Root compatible selects the base DTB this overlay applies to (firmware
+# matches on it); a drift here silently targets another SoC's base tree.
+need 'compatible = "samsung,pa1q", "qcom,sun";' 1 "root compatible pa1q/sun"
+
 # Panel: the part number, the geometry, and all seven refresh rates.
 need 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' 1 "panel name"
 need 'qcom,mdss-dsi-panel-width = <0x438>;' 7 "panel width 1080"

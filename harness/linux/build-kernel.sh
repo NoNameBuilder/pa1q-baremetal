@@ -9,7 +9,10 @@
 # Module.symvers (the DZIF one the phone module is linked against) stay
 # untouched, and the build tree is left at out/kernel for build-module.sh.
 #
-# Environment: JOBS (10), OUT (harness/linux/out), NDK_BIN.
+# Environment: JOBS (10), OUT (harness/linux/out), NDK_BIN,
+# PA1Q_FRAGMENT (optional config fragment merged over the copied
+# .config, e.g. harness/linux/pa1q.config; every requested line must
+# survive olddefconfig verbatim or the build refuses rc1).
 set -eu
 
 # dash defers SIGINT while a foreground child runs and resumes the
@@ -39,7 +42,7 @@ command -v dirname >/dev/null 2>&1 || { echo "build-kernel: missing dirname" >&2
 here=$(cd "$(dirname "$0")" && pwd)
 # No arguments: a positional SRC/OUT or --help used to be ignored while
 # the env tree built instead (or the env refusal named the wrong knob).
-[ $# -eq 0 ] || { echo "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/OUT/JOBS/NDK_BIN in the environment)" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/PA1Q_FRAGMENT/OUT/JOBS/NDK_BIN in the environment)" >&2; exit 2; }
 src=${PA1Q_KERNEL_SRC:-}
 out=${OUT:-"$here/out"}
 # Absolutize OUT: git -C "$src" resolves a relative worktree path under $src,
@@ -59,6 +62,15 @@ case $ndk in
 /*) ;;
 *) ndk=$PWD/$ndk ;;
 esac
+# Optional config fragment merged over the copied .config (see the
+# merge below). Absolutized like NDK_BIN: merge_config.sh runs under
+# the build tree, so a relative spelling would resolve there instead
+# of the caller's cwd.
+fragment=${PA1Q_FRAGMENT:-}
+case $fragment in
+/*|'') ;;
+*) fragment=$PWD/$fragment ;;
+esac
 build=$out/kernel
 
 [ -n "$src" ] || { echo "build-kernel: set PA1Q_KERNEL_SRC to the android15-6.6 tree" >&2; exit 1; }
@@ -66,6 +78,13 @@ build=$out/kernel
 # -s, not -f: an empty .config passed existence, olddefconfig expanded it to
 # defaults, and the script reported success for a generic kernel.
 [ -s "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
+# A fragment that cannot be read refuses here, with the other input
+# refusals: after the worktree/Image invalidate below, a refusal would
+# destroy the previous Image for a caller typo.
+if [ -n "$fragment" ] && { [ ! -f "$fragment" ] || [ ! -r "$fragment" ]; }; then
+    echo "build-kernel: PA1Q_FRAGMENT=$fragment is not a readable file" >&2
+    exit 1
+fi
 for tool in dirname make git find cp wc dd od tr rm grep mkdir mv basename; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
 done
@@ -196,6 +215,21 @@ fi
     -d SYSTEM_TRUSTED_KEYRING -d SYSTEM_REVOCATION_LIST \
     -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST ""
 
+# Optional fragment (PA1Q_FRAGMENT, e.g. harness/linux/pa1q.config): merge
+# -m only (no make) over the copied .config with the in-tree
+# merge_config.sh, the same tool the top Makefile uses for kselftest
+# merges. It must run in the build tree: its temp files and default
+# .config are relative. KCONFIG_CONFIG is set for this command only --
+# it was unset above so a caller value cannot redirect the build.
+merge_script=$build/scripts/kconfig/merge_config.sh
+if [ -n "$fragment" ]; then
+    [ -f "$merge_script" ] || { echo "build-kernel: $merge_script is missing; cannot merge PA1Q_FRAGMENT" >&2; exit 1; }
+    if ! ( cd "$build" && KCONFIG_CONFIG="$build/.config" sh "$merge_script" -m "$build/.config" "$fragment" ); then
+        echo "build-kernel: cannot merge PA1Q_FRAGMENT=$fragment into $build/.config" >&2
+        exit 1
+    fi
+fi
+
 export PATH=$ndk:$PATH
 # Clear every caller variable the kernel Makefile folds into flags by
 # origin-environment value (KAFLAGS, HOSTLDFLAGS, USERLDFLAGS,
@@ -206,6 +240,25 @@ export PATH=$ndk:$PATH
 # from the environment and would redirect the object tree or turn
 # this build into an external-module build in another tree.
 MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= KBUILD_OUTPUT= KBUILD_EXTMOD= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
+# A fragment symbol olddefconfig dropped or clamped (unmet deps, =y to
+# =m) must refuse by name here, before any Image builds: rc0 on a kernel
+# missing the requested drivers is the silent-drop failure this guards.
+# Every requested CONFIG_ line must appear verbatim in the final .config.
+if [ -n "$fragment" ]; then
+    dropped=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+        CONFIG_*=*) ;;
+        '# CONFIG_'*' is not set') ;;
+        *) continue ;;
+        esac
+        grep -qxF "$line" "$build/.config" || dropped="$dropped $line"
+    done < "$fragment"
+    if [ -n "$dropped" ]; then
+        echo "build-kernel: PA1Q_FRAGMENT=$fragment symbols did not survive olddefconfig (dropped or clamped):$dropped" >&2
+        exit 1
+    fi
+fi
 # `modules` is not for the modules: it is what writes the complete
 # Module.symvers, including the built-in exports a module links against.
 MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= KBUILD_OUTPUT= KBUILD_EXTMOD= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
