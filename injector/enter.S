@@ -63,3 +63,50 @@ pa1q_enter:
     mov     sp, x6
     br      x7
     .size pa1q_enter, . - pa1q_enter
+
+// The Linux variant: same TTBR0/TCR dance, same struct, but the stub must
+// hand the payload x0 = DTB and x1 = x2 = x3 = 0 (arm64 booting.rst, primary
+// CPU registers; a nonzero x1 only earns a pr_err from the kernel). The stub
+// branches `br x1` after its MMU-off sequence, so x1 cannot simply be zeroed
+// here --- it is the branch target. Instead this variant keeps the entry in
+// x7, which the stub never touches (its cleans clobber x8-x11 and NZCV only;
+// x0-x7 survive), and points x1 at a two-instruction trampoline the caller
+// copied into the stub page at offset 256: `mov x1, xzr; br x7`. The
+// trampoline sits in the same identity-mapped page as the stub, so it is
+// still fetchable once the MMU is off. x2/x3 are zeroed here and preserved
+// by the stub (the caller passes window_bytes = fb = 0 in linux mode, so
+// neither clean runs). pa1q_enter above is unchanged: XNU keeps x1 = entry.
+    .globl pa1q_enter_linux
+    .type pa1q_enter_linux, %function
+pa1q_enter_linux:
+    msr     daifset, #0xf
+    msr     mdscr_el1, xzr
+    mov     x9, #2
+    msr     cntv_ctl_el0, x9
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+    msr     ttbr0_el1, x0
+    mrs     x9, tcr_el1
+    bic     x9, x9, #0x3f
+    orr     x9, x9, x1
+    msr     tcr_el1, x9
+    isb
+    tlbi    vmalle1
+    dsb     sy
+    isb
+
+    mov     x9, x2
+    ldp     x0, x1, [x9, #0]
+    ldp     x2, x3, [x9, #16]
+    ldp     x4, x5, [x9, #32]
+    ldr     x6, [x9, #48]
+    ldr     x7, [x9, #56]
+    mov     sp, x6
+    // x8 = stub page, x7 = payload entry, x1 = trampoline in the stub page.
+    mov     x8, x7
+    mov     x7, x1
+    add     x1, x8, #256
+    mov     x2, xzr
+    mov     x3, xzr
+    br      x8
+    .size pa1q_enter_linux, . - pa1q_enter_linux

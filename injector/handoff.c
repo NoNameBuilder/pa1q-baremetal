@@ -44,7 +44,14 @@
  *                                  refuses a mapping that is not one physically
  *                                  contiguous PFN run. Both are required
  *                                  together, and they are exclusive with fb=.
- *   cmdline="..."                  boot-args (default "debug=0x14e")
+ *   cmdline="..."                  boot-args (default "debug=0x14e"); in
+ *                                  linux mode, the kernel command line
+ *   linux=1 dtb=ADDR dtb_len=N     Linux payload mode: image=/image_len= is
+ *                                  a PA1QLIN1 packed blob (linux/pack.py),
+ *                                  or a raw arm64 Image with the DTB passed
+ *                                  separately as dtb=/dtb_len=. No fb/bar/
+ *                                  kick/boot_args: the payload owns the
+ *                                  display and its own /chosen/bootargs.
  *   go=1                           verify the loader powered the other CPUs
  *                                  off (sysfs), and enter the stub
  *   bar=1                          paint the fb= region and return; no window,
@@ -160,6 +167,12 @@ static unsigned int kick;
 // without Gunyah traps the SMC as an undefined instruction, so the QEMU go
 // harness passes 0; the phone keeps the default.
 static unsigned int wdt = 1;
+// Linux payload mode (linux=1): image=/image_len= carry the PA1QLIN1 blob,
+// or a raw Image when dtb=/dtb_len= name a separate DTB. User pointers like
+// image=/adt= above (copy_from_user in the loader's context), not physical.
+static unsigned int linux_mode;
+static unsigned long dtb_ptr;
+static unsigned long dtb_len;
 
 /* pa1qgo's /proc/kallsyms reading: the runtime addresses of the four
  * unexported symbols. All three of the required ones nonzero means the module
@@ -198,6 +211,9 @@ module_param(go, uint, 0444);
 module_param(bar, uint, 0444);
 module_param(kick, uint, 0444);
 module_param(wdt, uint, 0444);
+module_param_named(linux, linux_mode, uint, 0444);
+module_param_named(dtb, dtb_ptr, ulong, 0444);
+module_param_named(dtb_len, dtb_len, ulong, 0444);
 module_param_named(kln_idmap, kln_idmap, ulong, 0444);
 module_param_named(kln_clean, kln_clean, ulong, 0444);
 module_param_named(kln_font, kln_font, ulong, 0444);
@@ -271,6 +287,9 @@ static int reservation_count;
 static struct pa1q_kernel scratch_probe;
 
 void pa1q_enter(unsigned long ttbr0, unsigned long t0sz, const void *jump) __noreturn;
+// Linux variant: identical TTBR0 switch, but the stub hands the payload
+// x0 = DTB with x1 = x2 = x3 = 0 (see injector/enter.S).
+void pa1q_enter_linux(unsigned long ttbr0, unsigned long t0sz, const void *jump) __noreturn;
 
 struct pa1q_jump {
     uint64_t args;
@@ -1917,6 +1936,1013 @@ static void explain_layout_error(int status, const void *adt, uint64_t adt_len,
     }
 }
 
+/* PA1Q_LINUX_FDT_BEGIN */
+// Little-endian header readers for the PA1QLIN1 blob and the arm64 Image
+// header, and the big-endian FDT patcher below. The patcher is pure byte
+// work (no kernel calls) so the host test extracts this marked region and
+// runs it against dtc output; every refusal is a return code, the caller
+// owns the pr_err.
+static uint32_t pa1q_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t pa1q_get_le64(const uint8_t *p)
+{
+    return (uint64_t)pa1q_get_le32(p) | ((uint64_t)pa1q_get_le32(p + 4) << 32);
+}
+
+static uint32_t pa1q_get_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void pa1q_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+#define PA1Q_FDT_BEGIN_NODE 1u
+#define PA1Q_FDT_END_NODE 2u
+#define PA1Q_FDT_PROP 3u
+#define PA1Q_FDT_NOP 4u
+#define PA1Q_FDT_END 9u
+
+struct pa1q_fdt_prop {
+    const char *name;
+    const uint8_t *value;
+    uint32_t len;
+};
+
+static uint64_t pa1q_fdt_align4(uint64_t v)
+{
+    return (v + 3) & ~(uint64_t)3;
+}
+
+// NUL-terminated string inside a bounded block; returns its length without
+// the NUL, or (uint64_t)-1 when no NUL lands inside.
+static uint64_t pa1q_fdt_str_len(const uint8_t *block, uint64_t block_len,
+                                 uint64_t off)
+{
+    uint64_t i;
+
+    if (off >= block_len) {
+        return (uint64_t)-1;
+    }
+    for (i = off; i < block_len; i++) {
+        if (block[i] == 0) {
+            return i - off;
+        }
+    }
+    return (uint64_t)-1;
+}
+
+// Index of the wanted property whose name sits at strings+nameoff, or -1.
+// The name was validated NUL-terminated by the walker before this call.
+static int pa1q_fdt_wanted(const struct pa1q_fdt_prop *props, int nprops,
+                           const uint8_t *strings, uint64_t strings_len,
+                           uint64_t nameoff)
+{
+    uint64_t len = pa1q_fdt_str_len(strings, strings_len, nameoff);
+    int i;
+
+    for (i = 0; i < nprops; i++) {
+        uint64_t want = 0;
+
+        while (props[i].name[want] != '\0') {
+            want++;
+        }
+        if (want == len && memcmp(strings + nameoff, props[i].name, len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static uint64_t pa1q_fdt_emit_prop(uint8_t *dst, uint64_t wp,
+                                   const struct pa1q_fdt_prop *prop,
+                                   uint32_t nameoff)
+{
+    pa1q_put_be32(dst + wp, PA1Q_FDT_PROP);
+    wp += 4;
+    pa1q_put_be32(dst + wp, prop->len);
+    wp += 4;
+    pa1q_put_be32(dst + wp, nameoff);
+    wp += 4;
+    memcpy(dst + wp, prop->value, prop->len);
+    wp += prop->len;
+    while (wp & 3) {
+        dst[wp++] = 0;
+    }
+    return wp;
+}
+
+// Walk the FDT structure block once. Scan mode (dst NULL) validates the
+// token stream, reports the chosen node's END_NODE offset in *chosen_end
+// ((uint64_t)-1 when there is no /chosen child of the root) and the byte
+// count of wanted properties inside it in *removed. Copy mode (dst set)
+// rewrites the block: wanted properties inside /chosen are dropped and the
+// replacements (props[], nameoffs[]) are emitted just before that
+// END_NODE. Every offset is bounds-checked against the block before it is
+// touched; anything malformed is -EINVAL.
+static int pa1q_fdt_walk(const uint8_t *s, uint64_t s_len,
+                         const uint8_t *strings, uint64_t strings_len,
+                         const struct pa1q_fdt_prop *props, int nprops,
+                         const uint32_t *nameoffs,
+                         uint8_t *dst, uint64_t *dst_len,
+                         uint64_t *chosen_end, uint64_t *removed)
+{
+    uint64_t pos = 0;
+    uint64_t wp = 0;
+    int depth = 0;
+    int in_chosen = 0;
+    int seen_chosen = 0;
+
+    *chosen_end = (uint64_t)-1;
+    *removed = 0;
+    while (pos + 4 <= s_len) {
+        uint32_t token = pa1q_get_be32(s + pos);
+        uint64_t token_at = pos;
+
+        if (token == PA1Q_FDT_BEGIN_NODE) {
+            uint64_t name_len = pa1q_fdt_str_len(s, s_len, pos + 4);
+            uint64_t next;
+
+            if (name_len == (uint64_t)-1) {
+                return -EINVAL;
+            }
+            next = pos + 4 + pa1q_fdt_align4(name_len + 1);
+            if (next > s_len) {
+                return -EINVAL;
+            }
+            if (dst) {
+                memcpy(dst + wp, s + pos, next - pos);
+                wp += next - pos;
+            }
+            if (depth == 1 && name_len == 6 &&
+                memcmp(s + pos + 4, "chosen", 7) == 0) {
+                if (seen_chosen) {
+                    return -EINVAL;
+                }
+                seen_chosen = 1;
+                in_chosen = 1;
+            }
+            depth++;
+            pos = next;
+        } else if (token == PA1Q_FDT_PROP) {
+            uint64_t plen;
+            uint64_t name_len;
+            uint64_t next;
+            int wanted = -1;
+
+            if (depth < 1 || pos + 12 > s_len) {
+                return -EINVAL;
+            }
+            plen = pa1q_get_be32(s + pos + 4);
+            {
+                uint64_t nameoff = pa1q_get_be32(s + pos + 8);
+
+                name_len = pa1q_fdt_str_len(strings, strings_len, nameoff);
+                if (name_len == (uint64_t)-1) {
+                    return -EINVAL;
+                }
+                // Only direct /chosen properties (depth 2: root, chosen),
+                // never a subnode's.
+                if (in_chosen && depth == 2) {
+                    wanted = pa1q_fdt_wanted(props, nprops, strings,
+                                             strings_len, nameoff);
+                }
+            }
+            next = pa1q_fdt_align4(pos + 12 + plen);
+            if (pos + 12 + plen > s_len || next > s_len) {
+                return -EINVAL;
+            }
+            if (wanted >= 0) {
+                *removed += next - pos;
+            } else if (dst) {
+                memcpy(dst + wp, s + pos, next - pos);
+                wp += next - pos;
+            }
+            pos = next;
+        } else if (token == PA1Q_FDT_END_NODE) {
+            if (depth < 1) {
+                return -EINVAL;
+            }
+            depth--;
+            if (in_chosen && depth == 1) {
+                int i;
+
+                *chosen_end = token_at;
+                in_chosen = 0;
+                if (dst) {
+                    for (i = 0; i < nprops; i++) {
+                        wp = pa1q_fdt_emit_prop(dst, wp, &props[i], nameoffs[i]);
+                    }
+                }
+            }
+            if (dst) {
+                pa1q_put_be32(dst + wp, token);
+                wp += 4;
+            }
+            pos += 4;
+        } else if (token == PA1Q_FDT_NOP) {
+            if (dst) {
+                pa1q_put_be32(dst + wp, token);
+                wp += 4;
+            }
+            pos += 4;
+        } else if (token == PA1Q_FDT_END) {
+            uint64_t i;
+
+            if (depth != 0) {
+                return -EINVAL;
+            }
+            pos += 4;
+            for (i = pos; i < s_len; i++) {
+                if (s[i] != 0) {
+                    return -EINVAL;
+                }
+            }
+            if (dst) {
+                pa1q_put_be32(dst + wp, token);
+                wp += 4;
+                *dst_len = wp;
+            }
+            return 0;
+        } else {
+            return -EINVAL;
+        }
+    }
+    return -EINVAL;
+}
+
+// Rebuild the DTB with /chosen/bootargs (when bootargs is non-empty) and
+// /chosen/linux,initrd-start|end (when have_initrd) set to the given
+// values. Existing properties of those names inside /chosen are replaced
+// wherever they sit; missing ones are appended at the end of the chosen
+// node, with missing strings appended to the strings block. The result
+// keeps dtc's layout (header+memreserve prefix verbatim, then structure,
+// then strings) and grows by the inserted bytes only; out must hold
+// dtb_len plus that growth (the caller sizes it from the cmdline length).
+// Only the dtc layout is rewritten: a strings block that does not sit
+// after the structure block is refused rather than mis-copied.
+static int pa1q_linux_patch_dtb(const uint8_t *dtb, uint64_t dtb_len,
+                                const char *bootargs,
+                                int have_initrd, uint64_t initrd_start,
+                                uint64_t initrd_end,
+                                uint8_t *out, uint64_t out_cap,
+                                uint64_t *out_len)
+{
+    struct pa1q_fdt_prop props[3];
+    uint32_t nameoffs[3];
+    uint8_t initrd_bytes[16];
+    uint64_t totalsize, off_struct, off_strings;
+    uint64_t size_struct, size_strings, new_struct, new_strings, total;
+    uint64_t chosen_end, removed, new_struct_len, append_at, wp;
+    const uint8_t *s;
+    const uint8_t *strings;
+    int nprops = 0;
+    int i;
+
+    if (dtb_len < 40 || pa1q_get_be32(dtb) != 0xd00dfeedu) {
+        return -EINVAL;
+    }
+    totalsize = pa1q_get_be32(dtb + 4);
+    off_struct = pa1q_get_be32(dtb + 8);
+    off_strings = pa1q_get_be32(dtb + 12);
+    if (pa1q_get_be32(dtb + 20) < 17) { // size_dt_* fields need FDT v17
+        return -EINVAL;
+    }
+    size_strings = pa1q_get_be32(dtb + 32);
+    size_struct = pa1q_get_be32(dtb + 36);
+    if (totalsize < 40 || totalsize > dtb_len || totalsize > (2ull << 20) ||
+        off_struct < 40 || off_struct > totalsize ||
+        size_struct > totalsize - off_struct ||
+        off_strings < off_struct + size_struct ||
+        size_strings > totalsize - off_strings) {
+        return -EINVAL;
+    }
+    s = dtb + off_struct;
+    strings = dtb + off_strings;
+
+    if (bootargs && bootargs[0] != '\0') {
+        props[nprops].name = "bootargs";
+        props[nprops].value = (const uint8_t *)bootargs;
+        props[nprops].len = 0;
+        while (bootargs[props[nprops].len] != '\0') {
+            props[nprops].len++;
+        }
+        props[nprops].len++; // trailing NUL is part of the string value
+        nprops++;
+    }
+    if (have_initrd) {
+        pa1q_put_be32(initrd_bytes, (uint32_t)(initrd_start >> 32));
+        pa1q_put_be32(initrd_bytes + 4, (uint32_t)initrd_start);
+        pa1q_put_be32(initrd_bytes + 8, (uint32_t)(initrd_end >> 32));
+        pa1q_put_be32(initrd_bytes + 12, (uint32_t)initrd_end);
+        props[nprops].name = "linux,initrd-start";
+        props[nprops].value = initrd_bytes;
+        props[nprops].len = 8;
+        nprops++;
+        props[nprops].name = "linux,initrd-end";
+        props[nprops].value = initrd_bytes + 8;
+        props[nprops].len = 8;
+        nprops++;
+    }
+    if (nprops == 0) {
+        if (totalsize > out_cap) {
+            return -ENOSPC;
+        }
+        memcpy(out, dtb, totalsize);
+        *out_len = totalsize;
+        return 0;
+    }
+
+    if (pa1q_fdt_walk(s, size_struct, strings, size_strings, props, nprops,
+                      NULL, NULL, NULL, &chosen_end, &removed) != 0 ||
+        chosen_end == (uint64_t)-1) {
+        return -EINVAL; // malformed stream, or no /chosen to patch
+    }
+
+    // Resolve string offsets: reuse an existing strings-block entry when
+    // the name is already there, else append it in prop order.
+    append_at = size_strings;
+    for (i = 0; i < nprops; i++) {
+        uint64_t at = 0;
+        int found = 0;
+
+        while (at < size_strings) {
+            uint64_t len = pa1q_fdt_str_len(strings, size_strings, at);
+
+            if (len == (uint64_t)-1) {
+                return -EINVAL;
+            }
+            if (len == strlen(props[i].name) &&
+                memcmp(strings + at, props[i].name, len) == 0) {
+                nameoffs[i] = (uint32_t)at;
+                found = 1;
+                break;
+            }
+            at += len + 1;
+        }
+        if (!found) {
+            if (append_at > 0xffffffffull) {
+                return -EINVAL;
+            }
+            nameoffs[i] = (uint32_t)append_at;
+            append_at += strlen(props[i].name) + 1;
+        }
+    }
+    new_strings = append_at;
+
+    new_struct = size_struct - removed;
+    for (i = 0; i < nprops; i++) {
+        new_struct += 12 + pa1q_fdt_align4(props[i].len);
+    }
+    total = off_struct + new_struct + new_strings;
+    if (total > out_cap) {
+        return -ENOSPC;
+    }
+
+    // Header and memreserve prefix verbatim; header fields patched below.
+    memcpy(out, dtb, off_struct);
+    if (pa1q_fdt_walk(s, size_struct, strings, size_strings, props, nprops,
+                      nameoffs, out + off_struct, &new_struct_len,
+                      &chosen_end, &removed) != 0 ||
+        new_struct_len != new_struct) {
+        return -EINVAL;
+    }
+    wp = off_struct + new_struct_len;
+    memcpy(out + wp, strings, size_strings);
+    wp += size_strings;
+    for (i = 0; i < nprops; i++) {
+        if (nameoffs[i] < size_strings) {
+            continue; // reused an existing entry, already copied
+        }
+        memcpy(out + wp, props[i].name, strlen(props[i].name) + 1);
+        wp += strlen(props[i].name) + 1;
+    }
+    if (wp != total) {
+        return -EINVAL;
+    }
+    pa1q_put_be32(out + 4, (uint32_t)total);
+    pa1q_put_be32(out + 12, (uint32_t)(off_struct + new_struct_len));
+    pa1q_put_be32(out + 32, (uint32_t)new_strings);
+    pa1q_put_be32(out + 36, (uint32_t)new_struct_len);
+    *out_len = total;
+    return 0;
+}
+/* PA1Q_LINUX_FDT_END */
+
+// Linux payload mode (linux=1): the loader hands over an arm64 Image plus
+// DTB, packed (PA1QLIN1, linux/pack.py) or raw with dtb=/dtb_len=. This
+// branch reuses the XNU path's claim/idmap/enter machinery and touches
+// nothing else: no framebuffer paint, no DPU kick, no boot_args video
+// block (the payload DTB's /chosen carries its own bootargs, patched here
+// from cmdline=). The XNU path below is untouched when linux is absent.
+//
+// RAM layout inside the window: arm64 booting.rst places the Image
+// text_offset bytes from a 2 MiB aligned base and calls it at its first
+// byte (the header's code0 branch), so the image file starts at
+// base + text_offset in RAM regardless of its offset inside the blob,
+// and that address is the entry. The DTB and initrd sit just past
+// image_span counted from the image start. The span covers the
+// kernel BSS, which the file does not store (a71-mainline: span exceeds
+// the file by 1.7 MiB) and which booting zeroes: a DTB packed right behind
+// the file bytes would be zeroed before it is ever parsed. Sizes are
+// validated before any sum is trusted, and every refusal is a pr_err.
+#define PA1Q_LINUX_HDR_SIZE 128u
+#define PA1Q_LINUX_DTB_MAX (2ull << 20)
+// The trampoline pa1q_enter_linux branches to: `mov x1, xzr; br x7`
+// (assembled encodings), copied into the stub page at this offset, above
+// the 180-byte stub blob. Same identity-mapped page, so fetchable with
+// the MMU off.
+#define PA1Q_LINUX_TRAMP_OFF 256u
+static const uint32_t pa1q_linux_trampoline[2] = { 0xaa1f03e1u, 0xd61f00e0u };
+
+static uint64_t pa1q_linux_align8(uint64_t v)
+{
+    return (v + 7) & ~(uint64_t)7;
+}
+
+static int pa1q_linux_check_image(const uint8_t *img, uint64_t len,
+                                  uint64_t *text_off, uint64_t *span)
+{
+    if (len < 64) {
+        pr_err("pa1q: linux image is %llu bytes; its header needs 64\n",
+               (unsigned long long)len);
+        return -EINVAL;
+    }
+    if (pa1q_get_le32(img + 56) != 0x644d5241u) {
+        pr_err("pa1q: linux image has no ARM\\x64 magic at +56\n");
+        return -EINVAL;
+    }
+    *text_off = pa1q_get_le64(img + 8);
+    *span = pa1q_get_le64(img + 16);
+    if (pa1q_get_le64(img + 24) & 1) {
+        pr_err("pa1q: linux image is big-endian (flags bit 0); refusing\n");
+        return -EINVAL;
+    }
+    if ((*text_off & 0xfff) || *text_off >= (2ull << 20)) {
+        pr_err("pa1q: linux image text_offset %llx is not a page-aligned offset inside 2 MiB\n",
+               (unsigned long long)*text_off);
+        return -EINVAL;
+    }
+    if (*span && *span < len) {
+        pr_err("pa1q: linux image header image_size %llu is smaller than the %llu-byte file\n",
+               (unsigned long long)*span, (unsigned long long)len);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+// A section range inside the packed blob, checked before any sum: offset
+// 8-aligned, at/after the header, and off+size within total (compared as
+// size vs total-off so a huge offset cannot wrap).
+static int pa1q_linux_range(uint64_t off, uint64_t size, uint64_t total,
+                            const char *what)
+{
+    if (!size || (off & 7) || off < PA1Q_LINUX_HDR_SIZE || off > total ||
+        size > total - off) {
+        pr_err("pa1q: linux payload %s range %llu+%llu is outside the %llu-byte blob\n",
+               what, (unsigned long long)off, (unsigned long long)size,
+               (unsigned long long)total);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int pa1q_linux_ranges_overlap(uint64_t a_off, uint64_t a_size,
+                                     uint64_t b_off, uint64_t b_size)
+{
+    return a_off < b_off + b_size && b_off < a_off + a_size;
+}
+
+static int pa1q_linux_check_dtb(const uint8_t *dtb, uint64_t len,
+                                uint64_t *totalsize)
+{
+    uint64_t off_struct, off_strings, size_struct, size_strings;
+
+    if (len < 40) {
+        pr_err("pa1q: linux DTB is %llu bytes; its header needs 40\n",
+               (unsigned long long)len);
+        return -EINVAL;
+    }
+    if (pa1q_get_be32(dtb) != 0xd00dfeedu) {
+        pr_err("pa1q: linux DTB has bad FDT magic\n");
+        return -EINVAL;
+    }
+    *totalsize = pa1q_get_be32(dtb + 4);
+    if (*totalsize < 40 || *totalsize > PA1Q_LINUX_DTB_MAX ||
+        *totalsize > len) {
+        pr_err("pa1q: linux DTB totalsize %llu is outside the %llu-byte buffer (max %llu)\n",
+               (unsigned long long)*totalsize, (unsigned long long)len,
+               (unsigned long long)PA1Q_LINUX_DTB_MAX);
+        return -EINVAL;
+    }
+    off_struct = pa1q_get_be32(dtb + 8);
+    off_strings = pa1q_get_be32(dtb + 12);
+    size_strings = pa1q_get_be32(dtb + 32);
+    size_struct = pa1q_get_be32(dtb + 36);
+    if (off_struct > *totalsize || size_struct > *totalsize - off_struct ||
+        off_strings > *totalsize || size_strings > *totalsize - off_strings) {
+        pr_err("pa1q: linux DTB structure/strings blocks fall outside totalsize\n");
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int __init pa1q_linux_handoff(void)
+{
+    struct trans_pgd_info info = { .trans_alloc_page = idmap_alloc };
+    struct pa1q_jump jump;
+    phys_addr_t ttbr0 = 0;
+    unsigned long t0sz = 0;
+    uint8_t *blob = NULL;
+    uint8_t *dtb_src = NULL;
+    uint8_t *dtb_patched = NULL;
+    void *window_va = NULL;
+    struct page *stack_page = NULL;
+    unsigned int stack_order = 0;
+    uint64_t stack_pa = 0;
+    uint64_t stack_top = 0;
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint64_t claim_need = 0;
+    uint64_t stub_pa = 0;
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t img_off = 0;
+    uint64_t img_len = 0;
+    uint64_t text_off = 0;
+    uint64_t span = 0;
+    uint64_t hdr_text_off = 0;
+    uint64_t hdr_span = 0;
+    uint64_t dtb_blob_off = 0;
+    uint64_t dtb_bytes = 0;
+    uint64_t initrd_blob_off = 0;
+    uint64_t initrd_len = 0;
+    uint64_t dtb_total = 0;
+    uint64_t span_eff = 0;
+    uint64_t dtb_ram_off = 0;
+    uint64_t dtb_slot = 0;
+    uint64_t initrd_ram_off = 0;
+    uint64_t used = 0;
+    uint64_t entry_pa = 0;
+    uint64_t dtb_pa = 0;
+    uint64_t initrd_start_pa = 0;
+    uint64_t initrd_end_pa = 0;
+    uint64_t patched_len = 0;
+    uint64_t dtb_cap = 0;
+    size_t cmdlen = cmdline ? strlen(cmdline) : 0;
+    int packed = 0;
+    int disable_wdt = 0;
+    int hotplug_off = 0;
+    long wdt_rc = 0;
+    int status = -EINVAL;
+    int index;
+
+    pr_info("pa1q: linux image %lu bytes at %lx, dtb %lu bytes at %lx, go=%u\n",
+            image_len, image_ptr, dtb_len, dtb_ptr, go);
+
+    if (adt_ptr || adt_len) {
+        pr_err("pa1q: linux mode takes no adt=; the DTB rides with the payload\n");
+        goto out;
+    }
+    if (trust_ptr || trust_len || ramdisk_ptr || ramdisk_len) {
+        pr_err("pa1q: linux mode takes no trust=/ramdisk=; an initrd rides in the packed blob\n");
+        goto out;
+    }
+    if (fb_pa || fb_pid || fb_user_va || fb_row || fb_width || fb_height ||
+        fb_depth || kick) {
+        pr_err("pa1q: linux mode skips the framebuffer; drop fb*/kick\n");
+        goto out;
+    }
+    if (!image_ptr || !image_len) {
+        pr_err("pa1q: linux mode needs image= and image_len= (PA1QLIN1 blob or raw Image)\n");
+        goto out;
+    }
+    if ((dtb_ptr == 0) != (dtb_len == 0)) {
+        pr_err("pa1q: dtb and dtb_len must agree\n");
+        goto out;
+    }
+    if (cmdlen > 1023) {
+        pr_err("pa1q: linux cmdline is %zu bytes; the limit is 1023\n", cmdlen);
+        goto out;
+    }
+
+    blob = vmalloc(image_len);
+    if (!blob) {
+        pr_err("pa1q: cannot allocate %lu bytes for the linux payload\n",
+               image_len);
+        status = -ENOMEM;
+        goto out;
+    }
+    if (copy_from_user(blob, (void __user *)image_ptr, image_len)) {
+        pr_err("pa1q: cannot copy the linux payload\n");
+        status = -EFAULT;
+        goto out;
+    }
+
+    packed = image_len >= 8 && memcmp(blob, "PA1QLIN1", 8) == 0;
+    if (packed) {
+        uint64_t total;
+
+        if (dtb_ptr) {
+            pr_err("pa1q: a packed linux payload carries its DTB; dtb= is for a raw Image\n");
+            goto out;
+        }
+        if (image_len < PA1Q_LINUX_HDR_SIZE) {
+            pr_err("pa1q: linux payload is %lu bytes; its header needs 128\n",
+                   image_len);
+            goto out;
+        }
+        if (pa1q_get_le32(blob + 8) != PA1Q_LINUX_HDR_SIZE ||
+            pa1q_get_le32(blob + 12) != 1) {
+            pr_err("pa1q: linux payload is not a PA1QLIN1 v1 header\n");
+            goto out;
+        }
+        if (pa1q_get_le64(blob + 88) != 8) {
+            pr_err("pa1q: linux payload align is not 8\n");
+            goto out;
+        }
+        total = pa1q_get_le64(blob + 80);
+        if (total != image_len) {
+            pr_err("pa1q: linux payload total_size %llu disagrees with its %lu bytes\n",
+                   (unsigned long long)total, image_len);
+            goto out;
+        }
+        img_off = pa1q_get_le64(blob + 16);
+        img_len = pa1q_get_le64(blob + 24);
+        hdr_text_off = pa1q_get_le64(blob + 32);
+        hdr_span = pa1q_get_le64(blob + 40);
+        dtb_blob_off = pa1q_get_le64(blob + 48);
+        dtb_bytes = pa1q_get_le64(blob + 56);
+        initrd_blob_off = pa1q_get_le64(blob + 64);
+        initrd_len = pa1q_get_le64(blob + 72);
+        if (pa1q_linux_range(img_off, img_len, total, "image") ||
+            pa1q_linux_range(dtb_blob_off, dtb_bytes, total, "dtb")) {
+            goto out;
+        }
+        if ((initrd_blob_off == 0) != (initrd_len == 0) ||
+            (initrd_len &&
+             pa1q_linux_range(initrd_blob_off, initrd_len, total, "initrd"))) {
+            pr_err("pa1q: linux payload initrd offset/length must both be 0 or name an in-blob range\n");
+            goto out;
+        }
+        if (pa1q_linux_ranges_overlap(img_off, img_len, dtb_blob_off, dtb_bytes) ||
+            (initrd_len &&
+             (pa1q_linux_ranges_overlap(img_off, img_len, initrd_blob_off, initrd_len) ||
+              pa1q_linux_ranges_overlap(dtb_blob_off, dtb_bytes, initrd_blob_off, initrd_len)))) {
+            pr_err("pa1q: linux payload image/dtb/initrd ranges overlap\n");
+            goto out;
+        }
+        status = pa1q_linux_check_image(blob + img_off, img_len, &text_off, &span);
+        if (status) {
+            goto out;
+        }
+        if (text_off != hdr_text_off || span != hdr_span) {
+            pr_err("pa1q: linux payload header text_offset/span disagree with the stored Image\n");
+            status = -EINVAL;
+            goto out;
+        }
+        status = pa1q_linux_check_dtb(blob + dtb_blob_off, dtb_bytes, &dtb_total);
+        if (status) {
+            goto out;
+        }
+        if (dtb_total != dtb_bytes) {
+            pr_err("pa1q: linux payload dtb_size %llu disagrees with the DTB totalsize %llu\n",
+                   (unsigned long long)dtb_bytes, (unsigned long long)dtb_total);
+            status = -EINVAL;
+            goto out;
+        }
+    } else {
+        if (!dtb_ptr) {
+            pr_err("pa1q: linux mode needs dtb= for a raw Image (or a PA1QLIN1 blob as image=)\n");
+            goto out;
+        }
+        img_off = 0;
+        img_len = image_len;
+        status = pa1q_linux_check_image(blob, img_len, &text_off, &span);
+        if (status) {
+            goto out;
+        }
+        dtb_bytes = dtb_len;
+        dtb_src = vmalloc(dtb_bytes);
+        if (!dtb_src) {
+            pr_err("pa1q: cannot allocate %llu bytes for the DTB\n",
+                   (unsigned long long)dtb_bytes);
+            status = -ENOMEM;
+            goto out;
+        }
+        if (copy_from_user(dtb_src, (void __user *)dtb_ptr, dtb_bytes)) {
+            pr_err("pa1q: cannot copy the DTB\n");
+            status = -EFAULT;
+            goto out;
+        }
+        status = pa1q_linux_check_dtb(dtb_src, dtb_bytes, &dtb_total);
+        if (status) {
+            goto out;
+        }
+        dtb_bytes = dtb_total;
+        dtb_blob_off = 0;
+        initrd_blob_off = 0;
+        initrd_len = 0;
+    }
+
+    // RAM layout (see the mode comment above): DTB and initrd sit past the
+    // image span, never inside the file's BSS tail. The DTB slot holds the
+    // patched copy, whose growth over the stored DTB is bounded by the
+    // cmdline plus the inserted tokens/strings.
+    span_eff = span ? span : img_len;
+    if (span_eff > ~0ull - text_off - 4096) {
+        pr_err("pa1q: linux image span %llu at offset %llu overflows\n",
+               (unsigned long long)span_eff, (unsigned long long)text_off);
+        goto out;
+    }
+    dtb_ram_off = pa1q_linux_align8(text_off + span_eff);
+    dtb_cap = dtb_bytes + (uint64_t)cmdlen + 1024;
+    if (dtb_cap < dtb_bytes) {
+        pr_err("pa1q: linux DTB size overflows\n");
+        goto out;
+    }
+    dtb_patched = vmalloc((unsigned long)dtb_cap);
+    if (!dtb_patched) {
+        pr_err("pa1q: cannot allocate %llu bytes for the patched DTB\n",
+               (unsigned long long)dtb_cap);
+        status = -ENOMEM;
+        goto out;
+    }
+    dtb_slot = pa1q_linux_align8(dtb_cap);
+    initrd_ram_off = dtb_ram_off + dtb_slot;
+    if (initrd_ram_off < dtb_ram_off ||
+        (initrd_len && initrd_len > ~0ull - initrd_ram_off)) {
+        pr_err("pa1q: linux RAM layout overflows\n");
+        goto out;
+    }
+    used = pa1q_linux_align8(initrd_len ? initrd_ram_off + initrd_len
+                                        : dtb_ram_off + dtb_slot);
+
+    start = (uint64_t)memstart_addr;
+    end = 0;
+    if (ram_end_param) {
+        end = ram_end_param;
+        ram_range_count = 0;
+        add_ram_range(start, end);
+    } else {
+        end = dram_bounds(&start);
+    }
+    if (!end || end <= start) {
+        pr_err("pa1q: no DRAM (start %llx end %llx)\n",
+               (unsigned long long)start, (unsigned long long)end);
+        goto out;
+    }
+    if (used > end - start) {
+        pr_err("pa1q: linux layout %llu bytes does not fit DRAM %llx..%llx\n",
+               (unsigned long long)used, (unsigned long long)start,
+               (unsigned long long)end);
+        goto out;
+    }
+    status = collect_reserved();
+    if (status) {
+        pr_err("pa1q: cannot read the reserved-memory list (%d)\n", status);
+        goto out;
+    }
+    if (window_force &&
+        (window_force < start || (window_force & (PA1Q_BLOCK - 1)))) {
+        pr_err("pa1q: window %lx is not a 2 MiB aligned address above %llx\n",
+               window_force, (unsigned long long)start);
+        goto out;
+    }
+    // The stub's stack, allocated and excluded before the search, exactly
+    // like the XNU path: a stack allocated after it could land in the
+    // window tail the payload owns.
+    stack_order = get_order(PA1Q_STACK_BYTES);
+    stack_page = alloc_pages(GFP_KERNEL, stack_order);
+    if (!stack_page) {
+        pr_err("pa1q: cannot allocate the stub's stack\n");
+        status = -ENOMEM;
+        goto out;
+    }
+    stack_pa = page_to_phys(stack_page);
+    stack_top = stack_pa + PA1Q_STACK_BYTES;
+    (void)exclude_range(stack_pa, PA1Q_STACK_BYTES, "stub stack");
+    status = place_window(used, end - start, start, end, &base, &size);
+    if (status) {
+        pr_err("pa1q: no claim for a %llu-byte linux window in %llx..%llx (%d)\n",
+               (unsigned long long)used, (unsigned long long)start,
+               (unsigned long long)end, status);
+        goto out;
+    }
+    claim_need = pa1q_window_need(used);
+    if (!claim_need || claim_need > size) {
+        pr_err("pa1q: linux window claim %llu is smaller than the %llu-byte layout\n",
+               (unsigned long long)claim_need, (unsigned long long)used);
+        status = -EINVAL;
+        goto out;
+    }
+    if (base & (PA1Q_BLOCK - 1)) {
+        pr_err("pa1q: linux window %llx is not 2 MiB aligned; the Image needs a 2 MiB base\n",
+               (unsigned long long)base);
+        status = -EINVAL;
+        goto out;
+    }
+    if (stack_pa < base + size && base < stack_pa + PA1Q_STACK_BYTES) {
+        pr_err("pa1q: the stub's stack %llx landed in the window %llx+%llu\n",
+               (unsigned long long)stack_pa, (unsigned long long)base,
+               (unsigned long long)size);
+        status = -EINVAL;
+        goto out;
+    }
+    stub_pa = base + claim_need - PA1Q_PAGE;
+    entry_pa = base + text_off;
+    dtb_pa = base + dtb_ram_off;
+    initrd_start_pa = base + initrd_ram_off;
+    initrd_end_pa = initrd_start_pa + initrd_len;
+
+    // Patch the DTB copy now that the initrd's physical address is fixed.
+    // The stored DTB is never the one patched: blob/dtb_src keep the
+    // loader's bytes, dtb_patched holds what the kernel will parse.
+    status = pa1q_linux_patch_dtb(packed ? blob + dtb_blob_off : dtb_src,
+                                  dtb_bytes, cmdlen ? cmdline : NULL,
+                                  initrd_len ? 1 : 0,
+                                  initrd_start_pa, initrd_end_pa,
+                                  dtb_patched, dtb_cap, &patched_len);
+    if (status) {
+        pr_err("pa1q: the linux DTB could not be patched (%d); the DTB must keep the dtc layout and carry a /chosen node\n",
+               status);
+        goto out;
+    }
+    if (patched_len > dtb_slot) {
+        pr_err("pa1q: patched DTB %llu bytes overruns its %llu-byte slot\n",
+               (unsigned long long)patched_len, (unsigned long long)dtb_slot);
+        status = -EINVAL;
+        goto out;
+    }
+    pr_info("pa1q: linux window %llx+%llu used %llu, entry %llx, dtb %llx+%llu, initrd %llx+%llu\n",
+            (unsigned long long)base, (unsigned long long)size,
+            (unsigned long long)used, (unsigned long long)entry_pa,
+            (unsigned long long)dtb_pa, (unsigned long long)patched_len,
+            (unsigned long long)initrd_start_pa, (unsigned long long)initrd_len);
+
+    if (!go) {
+        pr_info("pa1q: linux go=0: %llu bytes were available, nothing written, no CPU parked\n",
+                (unsigned long long)used);
+        status = 0;
+        goto out;
+    }
+
+    // On the jump, the kernel's entry may use this stack before installing
+    // its own, with the caches off: zero and clean it before the CPUs stop.
+    memset(page_address(stack_page), 0, PA1Q_STACK_BYTES);
+    clean_poc_range((unsigned long)page_address(stack_page),
+              (unsigned long)page_address(stack_page) + PA1Q_STACK_BYTES);
+
+    window_va = memremap(base, claim_need, MEMREMAP_WB);
+    if (!window_va) {
+        pr_err("pa1q: cannot map the linux window\n");
+        status = -ENOMEM;
+        goto out;
+    }
+    if (is_vmalloc_addr(window_va)) {
+        pr_err("pa1q: the linux window is not linearly mapped\n");
+        status = -EINVAL;
+        goto out;
+    }
+    idmap_count = 0;
+    status = idmap_page(&info, &ttbr0, &t0sz,
+                        (char *)window_va + claim_need - PA1Q_PAGE);
+    if (status) {
+        pr_err("pa1q: idmap failed (%d)\n", status);
+        goto out;
+    }
+    for (index = 0; index < idmap_count; index++) {
+        if ((idmap_pages[index] >= base && idmap_pages[index] < base + size) ||
+            (idmap_pages[index] >= stack_pa &&
+             idmap_pages[index] < stack_pa + PA1Q_STACK_BYTES)) {
+            pr_err("pa1q: the identity map landed in the window (%llx)\n",
+                   (unsigned long long)idmap_pages[index]);
+            status = -EINVAL;
+            goto out;
+        }
+    }
+
+    memcpy((uint8_t *)window_va + text_off, blob + img_off, img_len);
+    memcpy((uint8_t *)window_va + dtb_ram_off, dtb_patched,
+           (size_t)patched_len);
+    if (initrd_len) {
+        memcpy((uint8_t *)window_va + initrd_ram_off,
+               blob + initrd_blob_off, (size_t)initrd_len);
+    }
+    if (pa1q_get_be32((uint8_t *)window_va + dtb_ram_off) != 0xd00dfeedu ||
+        pa1q_get_be32((uint8_t *)window_va + dtb_ram_off + 4) != patched_len) {
+        pr_err("pa1q: the DTB copy in the window does not read back\n");
+        status = -EINVAL;
+        goto out;
+    }
+
+    // Decide the watchdog call here, while sleeping is still allowed.
+    if (!wdt) {
+        pr_info("pa1q: wdt=0: the Gunyah watchdog is left alone\n");
+    } else if (!gunyah_watchdog_described()) {
+        pr_warn("pa1q: wdt=1 but the live tree has no qcom,gh-watchdog; the SMC is skipped\n");
+    } else {
+        disable_wdt = 1;
+    }
+    {
+        uint64_t el;
+
+        asm volatile("mrs %0, CurrentEL" : "=r"(el));
+        if ((el >> 2) != 1) {
+            pr_err("pa1q: running at EL%llu, not EL1; refusing\n",
+                   (unsigned long long)(el >> 2));
+            status = -ENODEV;
+            goto out;
+        }
+    }
+    if (num_online_cpus() != 1) {
+        pr_err("pa1q: %d CPUs online; the loader must power the others off first\n",
+               num_online_cpus());
+        status = -EBUSY;
+        goto out;
+    }
+    cpu_hotplug_disable();
+    hotplug_off = 1;
+    if (num_online_cpus() != 1) {
+        pr_err("pa1q: %d CPUs online after hotplug disable; refusing\n",
+               num_online_cpus());
+        status = -EBUSY;
+        goto out;
+    }
+    pr_info("pa1q: entering the stub at %llx (stack %llx) for linux entry %llx\n",
+            (unsigned long long)stub_pa, (unsigned long long)stack_top,
+            (unsigned long long)entry_pa);
+    local_irq_disable();
+    asm volatile("msr daifset, #0xf" ::: "memory");
+    asm volatile("msr icc_pmr_el1, xzr\n"
+                 "msr icc_igrpen1_el1, xzr\n"
+                 "msr icc_igrpen0_el1, xzr\n"
+                 "isb" ::: "memory");
+
+    // From here nothing may fail or block. The stub page carries the stub
+    // blob and, at +256, the trampoline that zeroes x1 after the stub's
+    // MMU-off sequence (see pa1q_enter_linux).
+    memcpy((char *)window_va + claim_need - PA1Q_PAGE, stub_img, stub_img_len);
+    memcpy((uint8_t *)window_va + claim_need - PA1Q_PAGE + PA1Q_LINUX_TRAMP_OFF,
+           pa1q_linux_trampoline, sizeof(pa1q_linux_trampoline));
+    clean_poc_range((unsigned long)window_va,
+              (unsigned long)window_va + used);
+    clean_poc_range((unsigned long)window_va + claim_need - PA1Q_PAGE,
+              (unsigned long)window_va + claim_need);
+    asm volatile("ic iallu\ndsb sy\nisb" ::: "memory");
+
+    if (disable_wdt) {
+        wdt_rc = gunyah_watchdog_disable();
+        if (wdt_rc != 0) {
+            pr_warn("pa1q: watchdog disable SMC returned %ld; it may still be armed\n",
+                    wdt_rc);
+        }
+    }
+
+    jump.args = dtb_pa;
+    jump.entry = entry_pa;
+    jump.window = (uint64_t)window_va;
+    jump.window_bytes = 0; // the module cleaned it above
+    jump.fb = 0;
+    jump.fb_bytes = 0;
+    jump.stack = stack_top;
+    jump.stub = stub_pa;
+
+    pa1q_enter_linux(ttbr0, t0sz, &jump);
+    halt();
+
+out:
+    if (hotplug_off) {
+        cpu_hotplug_enable();
+    }
+    if (window_va) {
+        memunmap(window_va);
+    }
+    while (idmap_count > 0) {
+        free_pages((unsigned long)__va(idmap_pages[--idmap_count]), 0);
+    }
+    if (stack_page) {
+        __free_pages(stack_page, stack_order);
+    }
+    // The window claim is released here and again (a no-op) by the
+    // caller's out: path; reserved_ranges itself belongs to the caller.
+    release_reservations();
+    vfree(dtb_patched);
+    vfree(dtb_src);
+    vfree(blob);
+    return status;
+}
+
 static int __init pa1q_handoff_init(void)
 {
     struct trans_pgd_info info = { .trans_alloc_page = idmap_alloc };
@@ -2082,6 +3108,10 @@ static int __init pa1q_handoff_init(void)
         pr_err("pa1q: bar=1 and go=1 are exclusive\n");
         return -EINVAL;
     }
+    if (bar && linux_mode) {
+        pr_err("pa1q: bar=1 and linux=1 are exclusive\n");
+        return -EINVAL;
+    }
     // A replay is both addresses or none: one typo used to fall back to
     // the kprobe silently, which is the text-patching path the replay exists
     // to avoid. A 4.14 kernel exports kallsyms_lookup_name and its "idmap" is
@@ -2205,6 +3235,15 @@ static int __init pa1q_handoff_init(void)
             (void *)font, (void *)kln_random,
             idmap_page == idmap_page_builtin ? " (built-in idmap, not replayable)" : "");
 
+    // Linux mode diverges here, after the symbols it needs are resolved
+    // and before the XNU image/adt requirements below: its payload is
+    // image= (packed blob or raw Image) plus dtb=, never an ADT. The
+    // branch cleans up after itself; the out: path then only frees the
+    // (still empty) XNU locals and the reserved-range list.
+    if (linux_mode) {
+        status = pa1q_linux_handoff();
+        goto out;
+    }
     if (!image_ptr || !image_len || !adt_ptr || !adt_len) {
         pr_err("pa1q: image and adt are required\n");
         return -EINVAL;
