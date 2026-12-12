@@ -299,11 +299,11 @@ def check_kalloc_overlaps(macho):
         raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
     for seg_name, sect_name, _, _ in KALLOC_SECTIONS:
         k_addr, k_size, k_off = macho.section(seg_name, sect_name)
-        if k_size and k_off < fileoff + size and fileoff < k_off + k_size:
+        if size and k_size and k_off < fileoff + size and fileoff < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps the hashed text')
         if k_size and k_off < hmac_off + 32 and hmac_off < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs')
-        if k_size and k_addr < addr + size and addr < k_addr + k_size:
+        if size and k_size and k_addr < addr + size and addr < k_addr + k_size:
             raise SystemExit(f'{sect_name} overlaps the hashed text by address')
         if k_size and k_addr < hmac_addr + 32 and hmac_addr < k_addr + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs by address')
@@ -331,9 +331,9 @@ def fix_seal(macho, data, check):
     # Interval overlap, not just the field start: a field beginning 16 bytes
     # before the text still overwrites the first 16 hashed bytes with digest
     # computed over the pre-write text.
-    if hmac_off < fileoff + size and fileoff < hmac_off + 32:
+    if size and hmac_off < fileoff + size and fileoff < hmac_off + 32:
         raise SystemExit('__fips_hmacs overlaps the hashed text')
-    if hmac_addr < addr + size and addr < hmac_addr + 32:
+    if size and hmac_addr < addr + size and addr < hmac_addr + 32:
         raise SystemExit('__fips_hmacs overlaps the hashed text by address')
     digest = hmac.digest(b'\0', data[fileoff:fileoff + size], 'sha256')
     stored = bytes(data[hmac_off:hmac_off + 32])

@@ -340,6 +340,19 @@ def main():
                f"{coll_path}: a kernel collection, not a bare MH_EXECUTE; "
                'seal it with scripts/seal-source-crypto-kernel.py\n',
                'the collection refusal must name the sealing script', result)
+        # Round-35: kind 12 still reads as a collection when the
+        # caching flag bit is set, and the file stays untouched.
+        collnum = bytearray(collection)
+        struct.pack_into('<I', collnum, 24, 0x200001 | 0x80000000)
+        collnum_path = os.path.join(tmp, 'collmember.macho')
+        open(collnum_path, 'wb').write(bytes(collnum))
+        result = run(collnum_path)
+        expect(result.returncode != 0
+               and result.stderr ==
+               f"{collnum_path}: a kernel collection, not a bare MH_EXECUTE; "
+               'seal it with scripts/seal-source-crypto-kernel.py\n'
+               and open(collnum_path, 'rb').read() == bytes(collnum),
+               'kind 12 with DYLIB_IN_CACHE must refuse as a collection', result)
 
         member, _ = build()
         member = bytearray(member)
@@ -1754,6 +1767,21 @@ def main():
         # even sitting inside the text file range.
         expect(kov_raised(FakeKov((0x6000, 0, 0x480))) == '',
                'a zero-size var inside the text file range must not refuse', result)
+        # Round-35: zero-size points inside the other three
+        # intervals, and an empty text segment, refuse nothing.
+        expect(kov_raised(FakeKov((0x6000, 0, 0x810))) == '',
+               'a zero-size kalloc point inside the seal-field file range must not refuse', result)
+        expect(kov_raised(FakeKov((0x1050, 0, 0xa00))) == '',
+               'a zero-size kalloc address point inside the hashed-text address range must not refuse', result)
+        expect(kov_raised(FakeKov((0x3010, 0, 0xa00))) == '',
+               'a zero-size kalloc address point inside the seal-field address range must not refuse', result)
+
+        class FakeKovEmptyText(FakeKov):
+            def text(self):
+                return (0x1000, 0, 0x400)
+
+        expect(kov_raised(FakeKovEmptyText((0x6000, 80, 0x3f0))) == '',
+               'an empty text segment overlaps no kalloc section', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
@@ -1831,6 +1859,34 @@ def main():
         # overlaps nothing.
         expect(ranges_raised((0x6000, 0, 0x940)) == '',
                'a zero-size var inside the type file range must not refuse', result)
+        # Round-35: a zero-size var address point inside the type
+        # address range refuses nothing either.
+        expect(ranges_raised((0x5010, 0, 0xa00)) == '',
+               'a zero-size var address point inside the type address range must not refuse', result)
+
+        # Round-35: a zero-size __kalloc_type point inside the var
+        # file range is not recorded, so the var overlaps nothing.
+        class FakeRanges0:
+            symbols = {}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x5000, 0, 0x940),
+                ('__DATA_CONST', '__kalloc_var'): (0x6000, 80, 0x900),
+            }
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        data0 = bytearray(0x3000)
+        struct.pack_into('<I', data0, 0x900 + 72,
+                         KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY)
+        views0 = changed0 = -1
+        raised0 = ''
+        try:
+            views0, changed0 = prepare.fix_kalloc(FakeRanges0(), data0, False)
+        except SystemExit as exc:
+            raised0 = str(exc)
+        expect(raised0 == '' and views0 == 1 and changed0 == 1,
+               'a zero-size __kalloc_type point inside the var file range must not overlap-record', result)
         expect(ranges_raised((0x507f, 80, 0xa00))
                == '__kalloc_var overlaps __kalloc_type by address',
                'a var starting one byte before the type address end must refuse', result)
@@ -2379,6 +2435,20 @@ def main():
         expect(seal9_raised((0x10ff, 32, 0x600))
                == '__fips_hmacs overlaps the hashed text by address',
                'a seal field starting on the last hashed address byte must refuse', result)
+        # Round-35: an empty text segment overlaps no seal field,
+        # even with the field point inside its file range.
+        class FakeSeal9Empty(FakeSeal9):
+            def text(self):
+                return (0x1000, 0, 0x400)
+
+        raised9 = ''
+        try:
+            prepare.fix_seal(FakeSeal9Empty((0x9000, 32, 0x3f8)),
+                             bytearray(0x5000), False)
+        except SystemExit as exc:
+            raised9 = str(exc)
+        expect(raised9 == '',
+               'an empty text segment overlaps no seal field', result)
 
         # A 10-byte file fails on the 28-byte header read, named with
         # the exact struct.error text.
