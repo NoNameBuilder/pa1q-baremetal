@@ -1450,3 +1450,10 @@ grep -qxF -- '    *bytes = malloc((size_t)size);' "$here/check.c" &&
 grep -qxF -- '    uint64_t adt_size = 0;' "$here/check.c" ||
     { echo "payload: FAIL: a round-26 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-26 pins present"
+
+# Round-27: source pin for one currently-equivalent line (the args
+# alignment CHECK reads layout.phys_base, gated earlier by
+# phys_base == window_base).
+grep -qxF -- '    CHECK(layout.args == align_up64(layout.phys_base + (kernel.end - kernel.base), 16384),' "$here/check.c" ||
+    { echo "payload: FAIL: a round-27 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-27 pins present"
