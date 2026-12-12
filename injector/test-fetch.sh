@@ -410,6 +410,9 @@ check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000f peek_bytes=4'
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000e peek_bytes=4096' 0xa150000e 4096
 SU=su9 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 MODULE=/custom/z.ko check_plan 'insmod /custom/z.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000e peek_bytes=4096' 0xA150000E 4096
+MODULE=/custom/m9.ko check_plan 'insmod /custom/m9.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+SU=MySu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -1611,6 +1614,15 @@ grep -qxF -- '        for (i = 1; i <= length(s); i++) {' "$fetch" &&
 grep -qxF -- '    total=$((bytes)) ;;' "$fetch" ||
     { echo "fetch: FAIL: a round-26 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-26 pins present"
+
+# Round-27: source pins for four proven-equivalent lines (hexval
+# locals, exp_addr advance, total bound compare, bytes strip anchor).
+grep -qxF -- '    function hexval(s,    v, i, d) {' "$fetch" &&
+grep -qxF -- '    exp_addr=$((exp_addr + exp_count))' "$fetch" &&
+grep -qxF -- '[ "$total" -le 4611686018427387903 ] ||' "$fetch" &&
+grep -qxF -- '    bytes=$(printf '"'"'%s'"'"' "$bytes" | sed '"'"'s/^0*//'"'"')' "$fetch" ||
+    { echo "fetch: FAIL: a round-27 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-27 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
