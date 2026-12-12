@@ -2397,6 +2397,46 @@ def main():
                and struct.unpack_from('<I', kt65_data, 0x900 + 40)[0] == 0x2060,
                'clearing KT_DATA_ONLY must preserve KT_NOEARLY bit13', result)
 
+        # Round-66: KT_SLID (0x4000, XNU kalloc.h) is not
+        # KT_DATA_ONLY: a 0x4068 word clears only 0x08; a
+        # 0x4060 word clears nothing.
+        kt66_data = bytearray(0x3000)
+        for off66 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt66_data, off66, 0x4068)
+        kt66_views, kt66_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt66_data, False)
+        expect(kt66_views == 3 and kt66_changed == 3
+               and struct.unpack_from('<I', kt66_data, 0x900 + 40)[0] == 0x4060,
+               'clearing KT_DATA_ONLY must preserve KT_SLID bit14', result)
+        kt66b_data = bytearray(0x3000)
+        for off66 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt66b_data, off66, 0x4060)
+        kt66_views, kt66_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt66b_data, False)
+        expect(kt66_views == 3 and kt66_changed == 0
+               and struct.unpack_from('<I', kt66b_data, 0x900 + 40)[0] == 0x4060,
+               'a KT_SLID-only view must not count as KT_DATA_ONLY cleared', result)
+
+        # Round-66: KT_PROCESSED (0x8000, XNU kalloc.h) is not
+        # KT_DATA_ONLY: a 0x8068 word clears only 0x08.
+        kt66c_data = bytearray(0x3000)
+        for off66 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt66c_data, off66, 0x8068)
+        kt66_views, kt66_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt66c_data, False)
+        expect(kt66_views == 3 and kt66_changed == 3
+               and struct.unpack_from('<I', kt66c_data, 0x900 + 40)[0] == 0x8060,
+               'clearing KT_DATA_ONLY must preserve KT_PROCESSED bit15', result)
+        kt66d_data = bytearray(0x3000)
+        for off66 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt66d_data, off66, 0x8060)
+        kt66_views, kt66_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt66d_data, False)
+        expect(kt66_views == 3 and kt66_changed == 0
+               and struct.unpack_from('<I', kt66d_data, 0x900 + 40)[0] == 0x8060,
+               'a KT_PROCESSED-only view must not count as KT_DATA_ONLY '
+               'cleared', result)
+
         # Round-65: two still-data-only views with a matched seal
         # fail --check (the changed count is not a boolean).
         img65, _ = build()
