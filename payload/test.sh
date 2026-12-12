@@ -1822,3 +1822,25 @@ grep -A1 -F '    free(payload);' "$here/macho.c" | grep -qxF -- '    return 0;' 
 grep -A5 -Fx 'fail:' "$here/check.c" | grep -qxF -- '    free(image);' ||
     { echo "payload: FAIL: a round-59 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-59 pins present"
+
+# Round-60: source pins for fourteen currently-equivalent
+# sites ((void)fclose on read_all error branches in both
+# files context-pinned, parenthesized read_all and
+# diagnostic returns context-pinned, macro while(0)
+# terminator, (void)free(copy)).
+grep -A1 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" | grep -qxF -- '        fclose(file);' &&
+grep -A1 -F '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/check.c" | grep -qxF -- '        fclose(file);' &&
+grep -A1 -F '    if (file == NULL) {' "$here/check.c" | grep -qxF -- '        return -1;' &&
+grep -A1 -F '    *length = (size_t)size;' "$here/check.c" | grep -qxF -- '    return 0;' &&
+grep -qxF -- '    } while (0)' "$here/check.c" &&
+grep -qxF -- '        free(copy);' "$here/check.c" &&
+grep -qxF -- '    return 1;' "$here/check.c" &&
+grep -A1 -F '        (unsigned long)size > PA1Q_PAYLOAD_MAX) {' "$here/macho.c" | grep -qxF -- '        fclose(file);' &&
+grep -A1 -F '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/macho.c" | grep -qxF -- '        fclose(file);' &&
+grep -A2 -F '        (unsigned long)size > PA1Q_PAYLOAD_MAX) {' "$here/macho.c" | grep -qxF -- '        return -1;' &&
+grep -A1 -F '    *length = (size_t)size;' "$here/macho.c" | grep -qxF -- '    return 0;' &&
+grep -A1 -F '                (unsigned long long)PA1Q_PAYLOAD_MAX);' "$here/macho.c" | grep -qxF -- '        return 1;' &&
+grep -A2 -F 'cannot write' "$here/macho.c" | grep -qxF -- '        return 1;' &&
+grep -A1 -F '        *bytes = NULL;' "$here/macho.c" | grep -qxF -- '        return -1;' ||
+    { echo "payload: FAIL: a round-60 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-60 pins present"
