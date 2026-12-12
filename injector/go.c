@@ -696,7 +696,12 @@ static int offline_others(void)
             online_restore();
             return -1;
         }
-        offlined_cpus[offlined_count++] = cpu;
+        // Guard like the error path above: retry sweeps re-enter
+        // without draining offlined_count, so duplicates could
+        // overflow the 64-entry array on many-CPU machines.
+        if (offlined_count < PA1Q_MAX_CPU) {
+            offlined_cpus[offlined_count++] = cpu;
+        }
         printf("pa1qgo: cpu%u off\n", cpu);
     }
     {

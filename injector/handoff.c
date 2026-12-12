@@ -1116,6 +1116,13 @@ static int collect_reserved(void)
         if (of_address_to_resource(node, 0, &resource) != 0) {
             continue;
         }
+        if (index >= count + 3) {
+            pr_err("pa1q: reserved-memory grew during collection; refusing\n");
+            of_node_put(node);
+            of_node_put(parent);
+            kvfree(ranges);
+            return -ENOSPC;
+        }
         ranges[index].start = (uint64_t)resource.start;
         // Saturate instead of wrapping: end+1 at the top of the address
         // space would invert the range and the gap walker would silently
