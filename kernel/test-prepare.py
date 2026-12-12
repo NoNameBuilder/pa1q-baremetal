@@ -245,6 +245,11 @@ def main():
                'sidecar must name the prepared image sha256', result)
         expect(sidecar['kalloc_views'] == 3 and sidecar['kalloc_data_only_cleared'] == 3,
                'sidecar must report 3 views, 3 cleared', result)
+        # Round-47: sidecar seal key order is offset then bytes.
+        expect('    "code_file_offset": "0x400",\n    "code_bytes": %d,\n' % TEXT_SIZE
+               in open(path + '.prepare.json').read(),
+               'sidecar seal key order must be code_file_offset then code_bytes',
+               result)
         # Round-46: sidecar key order is views then cleared.
         expect('  "kalloc_views": 3,\n  "kalloc_data_only_cleared": 3,\n'
                in open(path + '.prepare.json').read(),
@@ -907,7 +912,8 @@ def main():
 
         seglen = bytearray(image)
         struct.pack_into('<I', seglen, 36, 71)
-        expect_refusal(tmp, 'seglen.macho', seglen, 'is shorter than its header')
+        expect_refusal(tmp, 'seglen.macho', seglen,
+                       '(LC_SEGMENT_64 at 32 is shorter than its header)')
 
         symlen = bytearray(image)
         struct.pack_into('<I', symlen, 500, 16)
@@ -1867,6 +1873,46 @@ def main():
         parsed_st = prepare.MachO(bytes(minimal_st), 'secttype46.macho')
         expect(parsed_st.sections[('__TEXT', '__text')][3] == 2,
                'secttype must read the flags low byte', result)
+
+        # Round-47: secttype keeps the full SECTION_TYPE low byte
+        # (XNU loader.h SECTION_TYPE is 0xff, not just low bits).
+        minimal47 = bytearray(minimal)
+        struct.pack_into('<I', minimal47, 168, 0xe2)
+        parsed47 = prepare.MachO(bytes(minimal47), 'secttype47.macho')
+        expect(parsed47.sections[('__TEXT', '__text')][3] == 0xe2,
+               'secttype must keep the full SECTION_TYPE low byte', result)
+
+        # Round-47: view_count masks kind with the full N_TYPE
+        # field (nlist.h N_TYPE is 0x0e).
+        class FakeViewCount47:
+            symbols = {'a': {(0x1000, 0x08)}}
+
+        expect(prepare.view_count(FakeViewCount47(), 0x1000, 0x100) == 1,
+               'view_count must count a kind carrying only N_TYPE bit 0x08',
+               result)
+
+        # Round-47: a symbol at the last byte of a kalloc section
+        # counts as a view of that section.
+        class FakeLast47:
+            symbols = {'_a': {(0x1000, 2)}, '_b': {(0x107f, 2)},
+                       '_v0': {(0x2000, 2)}}
+            extents = {('__DATA_CONST', '__kalloc_type'): (0x1000, 128, 0),
+                       ('__DATA_CONST', '__kalloc_var'): (0x2000, 80, 1000)}
+
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+
+        data47 = bytearray(2000)
+        for off47 in (40, 104, 1072):
+            struct.pack_into('<I', data47, off47, 0x68)
+        raised47 = ''
+        try:
+            views47, changed47 = prepare.fix_kalloc(FakeLast47(), data47, False)
+        except SystemExit as exc:
+            raised47, views47, changed47 = str(exc), -1, -1
+        expect(raised47 == '' and (views47, changed47) == (3, 3),
+               'a symbol at the last byte of a kalloc section must count '
+               'as its view', result)
 
         symoff46, nsyms46 = struct.unpack_from('<II', bootimg42, 504)
         stroff46 = struct.unpack_from('<I', bootimg42, 512)[0]
