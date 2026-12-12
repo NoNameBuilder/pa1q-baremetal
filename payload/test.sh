@@ -1484,3 +1484,14 @@ grep -qxF -- '    *length = (size_t)size;' "$here/macho.c" &&
 grep -qxF -- '    vmsize = (length + 0xfffull) & ~0xfffull;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-30 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-30 pins present"
+
+# Round-31: source pins for four currently-equivalent lines (the
+# entry CHECK against kernel.base gated by count==1, the mutated
+# memcmp offset gated by entry==phys_base+8, the check.c length
+# cast gated by ftell>0, the macho.c malloc cast gated 1..65536).
+grep -qxF -- '    CHECK(kernel.entry == kernel.base, "the entry is the segment'"'"'s first byte");' "$here/check.c" &&
+grep -qxF -- '        CHECK(memcmp(window + (mutated_layout.entry - window_base),' "$here/check.c" &&
+grep -qxF -- '    *length = (size_t)size;' "$here/check.c" &&
+grep -qxF -- '    *bytes = malloc((size_t)size);' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-31 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-31 pins present"
