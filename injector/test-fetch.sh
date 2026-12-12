@@ -1692,6 +1692,18 @@ grep -qxF -- 'xxd -r -p "$hexdata" >"$out" || {' "$fetch" ||
     { echo "fetch: FAIL: a round-31 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-31 pins present"
 
+# Round-32: source pins for five proven-equivalent lines (hex
+# constant case, tail form, climb compare side, generate_plan
+# call form, heads_bad init), plus the heads awk print form.
+grep -qxF -- '    total=$((0x$bhex)) ;;' "$fetch" &&
+grep -qxF -- '        tail -20 "$raw" >&2' "$fetch" &&
+grep -qxF -- '        if (inchunk && acc != chunkn) bad = 1' "$fetch" &&
+grep -qxF -- '    generate_plan' "$fetch" &&
+grep -qxF -- 'heads_bad=0' "$fetch" &&
+grep -qxF -- 'if ! awk '"'"'$1 == "H" { print $2, $3 }'"'"' "$stream" >"$heads"; then' "$fetch" ||
+    { echo "fetch: FAIL: a round-32 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-32 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
