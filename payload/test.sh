@@ -1798,3 +1798,27 @@ grep -qxF -- '        fprintf(stderr, "%s: cannot write\n", argv[2]);' "$here/ma
 grep -qxF -- 'static int read_all(const char *path, uint8_t **bytes, size_t *length)' "$here/macho.c" ||
     { echo "payload: FAIL: a round-58 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-58 pins present"
+
+# Round-59: source pins for fourteen currently-equivalent
+# sites (read_all array-parameter twin, (void)fclose and
+# (void)free forms pair/context-pinned in both files,
+# CHECK macro grouping, parenthesized call result,
+# &window[0] argument, two overwritten loop-counter
+# initializers pair-pinned, argv subscript respelling,
+# adjacent-literal CHECK text, parenthesized return 0).
+grep -qxF -- 'static int read_all(const char *path, uint8_t **bytes, size_t *length)' "$here/check.c" &&
+grep -B1 -F '    *length = (size_t)size;' "$here/check.c" | grep -qxF -- '    fclose(file);' &&
+grep -B1 -F '    *length = (size_t)size;' "$here/macho.c" | grep -qxF -- '    fclose(file);' &&
+grep -B1 -F '        *bytes = NULL;' "$here/check.c" | grep -qxF -- '        free(*bytes);' &&
+grep -B1 -F '        *bytes = NULL;' "$here/macho.c" | grep -qxF -- '        free(*bytes);' &&
+grep -qF 'printf("FAIL: %s\n", what);' "$here/check.c" &&
+grep -qxF -- '    status = pa1q_parse_kernel(image, image_size, &kernel);' "$here/check.c" &&
+grep -qxF -- '                             window, &mutated_layout);' "$here/check.c" &&
+grep -A1 -F '        size_t i;' "$here/check.c" | grep -qxF -- '        int regs_zero = 1;' &&
+grep -A1 -F '        size_t i;' "$here/check.c" | grep -qxF -- '        int padding_zero = 1;' &&
+grep -qxF -- '        fprintf(stderr, "%s: not a payload of 1..%llu bytes\n", argv[1],' "$here/macho.c" &&
+grep -qxF -- '              "an entry eight bytes in parses");' "$here/check.c" &&
+grep -A1 -F '    free(payload);' "$here/macho.c" | grep -qxF -- '    return 0;' &&
+grep -A5 -Fx 'fail:' "$here/check.c" | grep -qxF -- '    free(image);' ||
+    { echo "payload: FAIL: a round-59 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-59 pins present"
