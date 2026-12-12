@@ -1209,6 +1209,12 @@ int main(void) {
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put64(image + 104 + 0x28, IMAGE_SIZE + 0x1000ull);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "file bytes past the image are rejected");
+    // Round-31: file_size alone past EOF (offset inside, size within
+    // vmsize) — only the EOF clause separates this from acceptance.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x28, IMAGE_SIZE - 16);
+    put64(image + 32 + 0x30, 32);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT, "segment file bytes past the image end are rejected");
 
     // __PAGEZERO (no address, no bytes) is skipped, not counted: with
     // __TEXT zeroed and __DATA made executable, the base is __DATA and
