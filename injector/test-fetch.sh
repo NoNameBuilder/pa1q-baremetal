@@ -437,7 +437,7 @@ for bad_addr in nothex 1x2 0x '' 1g 1G 0x1z a150_0000 +100 0x+100; do
         echo "fetch: FAIL: ADDRESS='$bad_addr' gave rc=$_rc, want rc2 not-hexadecimal" >&2; exit 1
     fi
 done
-for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5; do
+for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5 0x1:2; do
     _rc=0
     _out=$("$fetch" --plan 0xa1b80000 "$bad_bytes" 2>"$work/badbytes.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -469,10 +469,16 @@ if [ "$chunkp_rc" -ne 2 ] || [ -n "$chunkp_out" ] ||
    [ "$(cat "$work/badchunkp.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=+4096 gave rc=$chunkp_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+chunkm_rc=0
+chunkm_out=$(CHUNK=-1 "$fetch" --plan 0xa1500000 4096 2>"$work/badchunkm.err") || chunkm_rc=$?
+if [ "$chunkm_rc" -ne 2 ] || [ -n "$chunkm_out" ] ||
+   [ "$(cat "$work/badchunkm.err")" != "fetch: CHUNK must be a decimal number" ]; then
+    echo "fetch: FAIL: CHUNK=-1 gave rc=$chunkm_rc, want rc2 decimal refusal" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id' 'su^id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id' 'su^id' 'su{id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -480,7 +486,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id' 'mod?id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
