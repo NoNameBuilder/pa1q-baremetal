@@ -15,6 +15,7 @@
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 typedef unsigned long (*kln_t)(const char *name);
 
@@ -32,12 +33,18 @@ static int show_symbol(const char *name)
 	if (!strcmp(name, "linux_banner")) {
 		char b[64];
 
-		memcpy(b, (const void *)addr, sizeof(b) - 1);
+		if (copy_from_kernel_nofault(b, (const void *)addr, sizeof(b) - 1)) {
+			pr_info("pa1q: %s: unreadable\n", name);
+			return -1;
+		}
 		b[sizeof(b) - 1] = 0;
 		pr_info("pa1q: %s: %s\n", name, b);
 		return 0;
 	}
-	memcpy(&word, (const void *)addr, sizeof(word));
+	if (copy_from_kernel_nofault(&word, (const void *)addr, sizeof(word))) {
+		pr_info("pa1q: %s: unreadable\n", name);
+		return -1;
+	}
 	pr_info("pa1q: %s=%px first=%08x\n", name, (void *)addr, word);
 	return 0;
 }
@@ -46,17 +53,20 @@ static int __init pa1q_el1_init(void)
 {
 	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
 	void *scratch;
-	int i, ok = 1;
+	int i, ok = 1, ret;
 
-	if (register_kprobe(&kp) < 0) {
-		pr_err("pa1q: kprobe registration failed\n");
-		return -EINVAL;
+	ret = register_kprobe(&kp);
+	if (ret) {
+		pr_err("pa1q: kprobe registration failed: %d\n", ret);
+		return ret;
 	}
 	kln = (kln_t)kp.addr;
 	unregister_kprobe(&kp);
 
-	if (!kln)
+	if (!kln) {
+		pr_err("pa1q: kprobe gave no address\n");
 		return -EINVAL;
+	}
 	pr_info("pa1q: EL1 alive, kallsyms_lookup_name=%px\n", kln);
 	pr_info("pa1q: sizeof(struct module)=%zu state=%zu name=%zu init=%zu exit=%zu\n",
 		sizeof(struct module), offsetof(struct module, state),
