@@ -1919,6 +1919,25 @@ grep -qxF -- '# chunks to cover exactly total, so the digit total is already 2*t
     { echo "fetch: FAIL: a round-45 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-45 pins present"
 
+# Round-46: source pins for fourteen proven-equivalent sites
+# (comment text — '#' discards to newline, POSIX token rule 9).
+grep -qxF -- '#   ./fetch.sh --plan ADDRESS BYTES            (print the device script)' "$fetch" &&
+grep -qxF -- '# dmesg (about 77 bytes per line), and this kernel'"'"'s ring is 128 KiB' "$fetch" &&
+grep -qxF -- '# (CONFIG_LOG_BUF_SHIFT=17), so a 64 KiB chunk prints ~154 KiB and overwrites' "$fetch" &&
+grep -qxF -- '# its own oldest lines before the host reads them. 32 KiB is ~79 KiB. Between' "$fetch" &&
+grep -qxF -- '# chunks the device clears the ring, which is why the whole loop runs as one' "$fetch" &&
+grep -qxF -- '# shell and addresses arrive as literals: toybox sh wraps 32-bit arithmetic, so' "$fetch" &&
+grep -qxF -- '# ADB, SU, MODULE and CHUNK override the defaults. Requires adb and xxd.' "$fetch" &&
+grep -qxF -- '    # leave no old file readable as this run'"'"'s evidence. A call with extra' "$fetch" &&
+grep -qxF -- '    # arguments names its output at $3 too, so sweep that before refusing.' "$fetch" &&
+grep -qxF -- '# the generated insmod lines), so a metacharacter in either runs on the' "$fetch" &&
+grep -qxF -- '# phone as root instead of refusing here. Same bare-command rule as run.sh.' "$fetch" &&
+grep -qxF -- '# old character class and died later as a shell arithmetic error instead.' "$fetch" &&
+grep -qxF -- '# More than 16 significant hex digits wraps in shell arithmetic and would' "$fetch" &&
+grep -qxF -- '# silently read a different range than the one named.' "$fetch" ||
+    { echo "fetch: FAIL: a round-46 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-46 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
