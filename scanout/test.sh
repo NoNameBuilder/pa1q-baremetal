@@ -243,6 +243,11 @@ check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4352" "dumb: painted its
 check dumb "fake-drm: SETCRTC fb 500 conn 68 conn_count 1" "dumb: SETCRTC carries fb 500, connector 68, count 1"
 check dumb "NOT contiguous" "dumb: reports the scatter"
 check dumb "2 runs (NOT contiguous)" "dumb: plural runs"
+status_of swapfirst FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=swapfirst -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status swapfirst 0
+check swapfirst "pages 2486 of 2487 readable; contiguity not proven" "swapfirst: a swapped first page is not readable"
+check_absent swapfirst "jump with --fb" "swapfirst: no jump line without proven contiguity"
 check dumb "not one physical run" "dumb: tells the caller XNU cannot use it"
 check dumb "pa1qscan --list-heaps" "dumb: points at the heap path"
 
@@ -448,6 +453,11 @@ status_of connxplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status connxplan 1
 check connxplan "not a plan file" "connxplan: a connectorX line poisons the plan"
 check_absent connxplan "painted" "connxplan: nothing painted"
+status_of badplanpath FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --query --plan "$out/no-dir/plan.txt"
+check_status badplanpath 1
+check badplanpath "no-dir/plan.txt: No such file or directory" "badplanpath: an unwritable plan path is reported"
+check_absent badplanpath "plan written to" "badplanpath: no success line after a failed plan write"
 check_absent planq "SET_MASTER taken" "planq: no master is taken"
 if grep -qxF "plane 138" "$out/plan.txt" &&
     grep -qxF "format 0" "$out/plan.txt" &&
@@ -1393,6 +1403,7 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
     san_run sanmany FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous --
     san_run sanplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --planes
     san_run sanmanyenc FAKE_DRM_MODE=manyenc FAKE_DRM_PAGES=contiguous -- --planes
+    san_run prop32name FAKE_DRM_MODE=prop32name FAKE_DRM_PAGES=contiguous -- --planes
     check_status sanquery 0
     check_status sanplan 0
     check_status sanpaint 0
@@ -1400,6 +1411,7 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
     check_status sanmany 1
     check_status sanplanes 1
     check_status sanmanyenc 0
+    check_status prop32name 0
     check sanquery "panel connector 68 on crtc 203" "asan: query runs clean"
     check sanplan "plan written" "asan: plan write runs clean"
     check sanpaint "painted 0000ff into fb 501" "asan: replay runs clean"
@@ -1411,6 +1423,8 @@ if [ -f "$asan_lib" ] && printf 'int main(void){return 0;}\n' | "$cc" -x c - $sa
     check_absent sanplanes "AddressSanitizer" "asan: no report in the oversized plane list"
     check_absent sanpaint "runtime error" "asan: no UBSan report in the replay"
     check_absent sanmanyenc "AddressSanitizer" "asan: no report in the clamped-encoder plane list"
+    check_absent prop32name "AddressSanitizer" "asan: a 32-byte property name is clamped, not overflowed"
+    check prop32name "plane 138: type 0 (overlay)" "prop32name: the clamped plane line still prints"
 else
     san_skipped=1
     echo "scanout: SKIP: no ASan/UBSan runtime on this host; the sanitizer cases did not run" >&2
@@ -1634,6 +1648,14 @@ status_of bloblen0 FAKE_DRM_MODE=bloblen0 FAKE_DRM_PAGES=contiguous -- --paint 0
 check_status bloblen0 0
 check bloblen0 "primary plane 138: unknown (IN_FORMATS blob is 0 bytes)" "bloblen0: a zero-length blob is unknown, tried anyway"
 check bloblen0 "painted 0000ff into fb 501" "bloblen0: the modeset goes through"
+status_of getplanefmtfail FAKE_DRM_MODE=getplanefmtfail FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status getplanefmtfail 0
+check getplanefmtfail "primary plane 138: unknown (GETPLANE formats: Input/output error)" "getplanefmtfail: a failed format fill is unknown, tried anyway"
+check getplanefmtfail "painted 0000ff into fb 501" "getplanefmtfail: the modeset goes through"
+status_of blobdatafail FAKE_DRM_MODE=blobdatafail FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobdatafail 0
+check blobdatafail "primary plane 138: unknown (GETPROPBLOB data: Input/output error)" "blobdatafail: a failed blob fill is unknown, tried anyway"
+check blobdatafail "painted 0000ff into fb 501" "blobdatafail: the modeset goes through"
 status_of blobmodcount FAKE_DRM_MODE=blobmodcount FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status blobmodcount 0
 check blobmodcount "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodcount: a modifier count past the blob is unreadable, not walked"
@@ -1648,6 +1670,10 @@ status_of exactmodeheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --pa
 check_status exactmodeheap 1
 check exactmodeheap "16384x2340 pitch 65536" "exactmodeheap: exactly 16384 wide is accepted by the heap surface"
 check_absent exactmodeheap "implausible mode 16384x2340" "exactmodeheap: the boundary width is not implausible"
+status_of exactmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --plan-file "$out/exactmode.txt" --seconds 0
+check_status exactmodedumb 1
+check exactmodedumb "16384x2340 pitch 65536" "exactmodedumb: exactly 16384 wide is accepted by the dumb surface"
+check_absent exactmodedumb "implausible mode 16384x2340" "exactmodedumb: the boundary width is not implausible"
 status_of zerodisp FAKE_DRM_MODE=zerodisp FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status zerodisp 1
 check zerodisp "pa1qscan: crtc 203 has no mode" "zerodisp: a valid CRTC with no width is refused by name"

@@ -192,7 +192,8 @@ static const char *mode_name(void)
         "firstbigconn", "blobmodcount", "firstplanes", "setcrtc-eacces",
         "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
-        "setmaster-eacces", "bloblen0",
+        "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
+        "blobdatafail",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -228,7 +229,7 @@ static int is_sde(void)
 static const char *pages_name(void)
 {
     static const char *const pages[] = {"contiguous", "scattered", "hidden",
-                                  "partial", "hugefirst"};
+                                  "partial", "hugefirst", "swapfirst"};
     const char *value = getenv("FAKE_DRM_PAGES");
     size_t index;
 
@@ -999,6 +1000,11 @@ static int card_plane(struct drm_mode_get_plane *plane)
         errno = ENOENT;
         return -1;
     }
+    if (strcmp(mode_name(), "getplanefmtfail") == 0 &&
+        plane->plane_id == PRIMARY_PLANE && plane->format_type_ptr != 0) {
+        errno = EIO;
+        return -1;
+    }
     /* wrongmask: both planes possible only on CRTC index 1, never 203. */
     plane->possible_crtcs = strcmp(mode_name(), "wrongmask") == 0
                                 ? (1u << 1)
@@ -1210,7 +1216,12 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
 static int card_property(struct drm_mode_get_property *prop)
 {
     if (prop->prop_id == PLANE_TYPE_PROP) {
-        snprintf(prop->name, sizeof prop->name, "type");
+        if (strcmp(mode_name(), "prop32name") == 0) {
+            /* Thirty-two name bytes with no NUL inside the field. */
+            memset(prop->name, 'A', sizeof(prop->name));
+        } else {
+            snprintf(prop->name, sizeof prop->name, "type");
+        }
     } else if (prop->prop_id == PLANE_IN_FORMATS_PROP) {
         snprintf(prop->name, sizeof prop->name, "IN_FORMATS");
     } else {
@@ -1238,6 +1249,11 @@ static int card_blob(struct drm_mode_get_blob *blob)
         /* A zero-length blob on every call. */
         blob->length = 0;
         return 0;
+    }
+    if (strcmp(mode_name(), "blobdatafail") == 0 && blob->data != 0) {
+        /* The length query succeeds; the fill fails. */
+        errno = EIO;
+        return -1;
     }
     if (is_sde()) {
         static struct {
@@ -2038,7 +2054,11 @@ static int pagemap_entry(uint64_t va, uint64_t *out)
             if (strcmp(pages_name(), "scattered") == 0 && page >= pages / 2) {
                 pa += PAGE_BYTES;
             }
-            if (strcmp(pages_name(), "hugefirst") == 0 && page == 0) {
+            if (strcmp(pages_name(), "swapfirst") == 0 && page == 0) {
+                /* A swapped-out first page: bit 62 set, present bit
+                 * clear. The caller must not count it readable. */
+                *out = (1ull << 62) | (pa / PAGE_BYTES);
+            } else if (strcmp(pages_name(), "hugefirst") == 0 && page == 0) {
                 /* First page's PFN is past the byte-addressable range;
                  * the rest are normal and contiguous. The caller must
                  * count the first page not visible, not wrap it. */
