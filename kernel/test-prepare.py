@@ -2296,6 +2296,23 @@ def main():
                and struct.unpack_from('<I', kt_data, 0x900 + 40)[0] == 0x61,
                'clearing KT_DATA_ONLY must preserve KT_DEFAULT bit0', result)
 
+        # Round-60: clearing KT_DATA_ONLY (0x08) preserves the
+        # KT_SHARED_ACCT bit (0x04, XNU kalloc.h), and a word
+        # without KT_DATA_ONLY is not counted as cleared.
+        kt60_data = bytearray(0x3000)
+        struct.pack_into('<I', kt60_data, 0x900 + 40,
+                         KT_CHANGED | KT_CHANGED2 | 0x04)
+        struct.pack_into('<I', kt60_data, 0x900 + 64 + 40,
+                         KT_CHANGED | KT_CHANGED2 | 0x04)
+        struct.pack_into('<I', kt60_data, 0xa00 + 72,
+                         KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY)
+        kt60_views, kt60_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt60_data, False)
+        expect(kt60_views == 3 and kt60_changed == 1
+               and struct.unpack_from('<I', kt60_data, 0x900 + 40)[0] == 0x64,
+               'clearing KT_DATA_ONLY must preserve KT_SHARED_ACCT bit2 '
+               'and not count a word lacking KT_DATA_ONLY', result)
+
         # Round-35: a zero-size __kalloc_type point inside the var
         # file range is not recorded, so the var overlaps nothing.
         class FakeRanges0:
