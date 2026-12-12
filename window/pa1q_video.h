@@ -39,8 +39,8 @@
 // BootProgress geometry() limits (drivers/BootProgress/BootProgress.c):
 // the early XNU screen console binds only inside these; outside them it
 // unbinds and panic output falls to the headless log. Single source for
-// the module gate (handoff.c, go-only) and pa1q_video_boot_args; the
-// loader keeps its own copy in go.c. Alignment: base and pitch are whole
+// the module gate (handoff.c, go-only), pa1q_video_boot_args and the
+// loader (go.c). Alignment: base and pitch are whole
 // 32-bit pixels.
 #define PA1Q_BP_MIN_WIDTH  18u
 #define PA1Q_BP_MIN_HEIGHT 294u

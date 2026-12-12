@@ -73,6 +73,14 @@
  *                      this signo at its finit_module attempt (after
  *                      its setcon write to attr/current, before the
  *                      marker/error decision), SIG_DFL reset as above.
+ *   FAKE_INSMOD_SLEEP=1 an insmod execve sleeps 3s after its capture
+ *                      line, before any marker decision (the step-4
+ *                      parent-death orphan case).
+ *   FAKE_VENDOR_SLEEP=1 the vendor setcon write (attr/current holding
+ *                      vendor_modprobe) sleeps 3s first, once per
+ *                      process: the parent-death orphan cases kill
+ *                      the loader during that window and assert the
+ *                      child never reaches its finit attempt.
  *   FAKE_KO_PIN_MODE=reopenfail fails the O_RDONLY KO reopen EIO;
  *                      =afterfstatfail fails the reopened fd's fstat.
  *                      The init_module capture line also carries
@@ -91,6 +99,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 extern int __real_open(const char *path, int flags, ...);
@@ -137,6 +146,7 @@ static int pipe_read_budget = -1;
  * vendor ctx has been written through it in this process. */
 static int vendor_setcon_fd = -1;
 static int vendor_setcon_done;
+static int vendor_sleep_done;
 /* FAKE_STEP3_FORK_FAIL ordinal: fork() calls in this process. */
 static int fork_count;
 
@@ -527,6 +537,12 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
         for (i = 0; i + 15 <= n; i++) {
             if (!memcmp(b + i, "vendor_modprobe", 15)) {
                 vendor_setcon_done = 1;
+                if (getenv("FAKE_VENDOR_SLEEP") && !vendor_sleep_done) {
+                    struct timespec left = {3, 0};
+                    vendor_sleep_done = 1;
+                    while (nanosleep(&left, &left) != 0 && errno == EINTR) {
+                    }
+                }
                 break;
             }
         }
@@ -704,6 +720,15 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
+    if (getenv("FAKE_INSMOD_SLEEP") && insmod_path(path)) {
+        /* Hold the insmod child at execve (after its capture line):
+         * the step-4 parent-death case kills the loader here and
+         * asserts the marker never lands. */
+        struct timespec left = {3, 0};
+
+        while (nanosleep(&left, &left) != 0 && errno == EINTR) {
+        }
+    }
     if (getenv("FAKE_INSMOD_SIGNAL_AFTER_LOAD") && insmod_path(path)) {
         /* Loaded first, then killed: SIGKILL by default (cannot be
          * caught/blocked); SIG_DFL reset keeps any signo WIFSIGNALED. */

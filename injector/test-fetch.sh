@@ -1112,6 +1112,53 @@ exact_first_line "fetch: xxd failed to decode the read; output removed" "$dec_ou
     { echo "fetch: FAIL: the failed decode left output behind" >&2; exit 1; }
 no_tmp_leftovers "the failed decode"
 
+# A signal during the xxd decode: the trap exits rc1 silently, but the
+# already-opened $out (partial bytes) must not survive readable as
+# evidence, unlike the decode-failure rm above and the read-signal
+# pins. fetch_done flips only after a whole decode, so the EXIT trap
+# sweeps $out; a successful decode's output is untouched by it.
+mkdir -p "$work/fakebin-sigxxd"
+cat >"$work/fakebin-sigxxd/xxd" <<'EOF'
+#!/bin/sh
+printf 'partial'
+kill -INT "$PPID"
+exit 0
+EOF
+chmod +x "$work/fakebin-sigxxd/xxd"
+sigxxd_rc=0
+PATH="$work/fakebin-sigxxd:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/sigxxd.bin" \
+    >"$work/sigxxd.out" 2>"$work/sigxxd.err" || sigxxd_rc=$?
+rm -rf "$work/fakebin-sigxxd"
+{ [ "$sigxxd_rc" -eq 1 ] && [ ! -e "$work/sigxxd.bin" ] && [ ! -s "$work/sigxxd.err" ]; } ||
+    { echo "fetch: FAIL: a SIGINT during xxd gave rc=$sigxxd_rc or left output or stderr: $(cat "$work/sigxxd.err")" >&2; exit 1; }
+no_tmp_leftovers "the SIGINT-during-xxd decode"
+echo "fetch: pass: a signal during the decode leaves no partial output"
+
+# An oversized device stream (mutated device): the size gate refuses
+# before sed/awk process the junk. 17 MB against a 4-byte range, whose
+# legitimate stream bound is ~16.8 MB, must refuse by name rc1 with
+# the device tail shown and no output.
+junkfake=$out/fake-adb-junk
+cat >"$junkfake" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+yes 'pa1q: junk stream line that is not a peek record' | head -c 17000000
+exit 0
+EOF
+chmod +x "$junkfake"
+junk_rc=0
+ADB=$junkfake "$fetch" 0xa1500000 4 "$work/junk.bin" >"$work/junk.out" 2>"$work/junk.err" || junk_rc=$?
+rm -f "$junkfake"
+{ [ "$junk_rc" -eq 1 ] && [ ! -e "$work/junk.bin" ] &&
+  grep -qF "fetch: the device output is larger than the peek stream for this range; refusing" "$work/junk.err" &&
+  grep -qF "fetch: device output (tail):" "$work/junk.err"; } ||
+    { echo "fetch: FAIL: an oversized stream gave rc=$junk_rc or left output or an unnamed refusal: $(head -n 2 "$work/junk.err")" >&2; exit 1; }
+no_tmp_leftovers "the oversized stream"
+echo "fetch: pass: an oversized device stream is refused before extraction"
+
 # A failing extraction (the sed that mines peek lines out of the device
 # output) must not exit past cleanup under set -e, leaving the partial
 # .hex and the raw device output readable as this run's evidence.
@@ -1909,7 +1956,7 @@ grep -qxF -- "if ! awk '" "$fetch" &&
 [ "$(grep -cxF '    esac' "$fetch")" = 3 ] &&
 grep -qxF -- '        }' "$fetch" &&
 grep -qxF -- '        fi' "$fetch" &&
-[ "$(grep -cxF 'fi' "$fetch")" = 10 ] &&
+[ "$(grep -cxF 'fi' "$fetch")" = 11 ] &&
 [ "$(grep -cxF '}' "$fetch")" = 6 ] ||
     { echo "fetch: FAIL: a round-43 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-43 pins present"
@@ -1923,8 +1970,8 @@ echo "fetch: pass: round-43 pins present"
 [ "$(grep -cxF '' "$fetch")" = 13 ] &&
 [ "$(grep -cxF '#' "$fetch")" = 3 ] &&
 [ "$(grep -cxF 'else' "$fetch")" = 1 ] &&
-[ "$(grep -cxF '    exit 1' "$fetch")" = 7 ] &&
-[ "$(grep -cxF '    show_device_tail' "$fetch")" = 5 ] ||
+[ "$(grep -cxF '    exit 1' "$fetch")" = 8 ] &&
+[ "$(grep -cxF '    show_device_tail' "$fetch")" = 6 ] ||
     { echo "fetch: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-44 pins present"
 

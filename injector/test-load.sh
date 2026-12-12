@@ -346,6 +346,61 @@ cap_order "finit init finit" "signalled vendor finit attempt is captured, no del
 [ "$(cat "$root/proc/self/attr/current")" = "u:r:vendor_modprobe:s0" ]
 check $? "vendor finit child setcon ran before the signal"
 
+# A signal killing the loader while the step-3 child sits at its
+# setcon write must not orphan the child into loading after the
+# abort: PDEATHSIG takes the child with the parent (the go.c vendor
+# child has the same guard). FAKE_VENDOR_SLEEP holds the child after
+# the step-1/step-2 captures, before its finit; kill in that window,
+# settle past the sleep, and no third capture line nor marker may
+# appear. Before the guard the orphan finit landed the module.
+setup_root
+env FAKE_ROOT="$root" FAKE_CAPTURE="$capture" FAKE_FINIT_ERR=1 \
+    FAKE_FINIT_FAILS=1 FAKE_INIT_ERR=1 FAKE_VENDOR_SLEEP=1 \
+    "$bin" > "$log" 2>&1 &
+orphan_pid=$!
+tries=0
+while [ "$tries" -lt 100 ]; do
+    [ -f "$capture" ] && [ "$(wc -l < "$capture")" -ge 2 ] && break
+    sleep 0.05
+    tries=$((tries + 1))
+done
+sleep 0.3
+kill -TERM "$orphan_pid"
+wait "$orphan_pid"
+orphan_rc=$?
+sleep 4
+[ "$orphan_rc" -eq 143 ]
+check $? "a SIGTERM during step 3 exits 143 (rc=$orphan_rc)"
+cap_lines 2 "the orphaned step-3 child never reaches finit after parent death"
+[ ! -e "$root/.module-loaded" ]
+check $? "the orphaned step-3 child loads nothing after parent death"
+
+# Same parent-death orphan guard at the step-4 exec boundary: the
+# insmod child sits in its (faked) execve when the loader is killed;
+# PDEATHSIG must take it before the marker lands.
+setup_root
+rm -f "$work/syscalls"
+env FAKE_ROOT="$root" FAKE_CAPTURE="$capture" FAKE_FINIT_ERR=1 \
+    FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 FAKE_INSMOD_SLEEP=1 \
+    FAKE_SYSCALL_FILE="$work/syscalls" \
+    "$bin" > "$log" 2>&1 &
+orphan_pid=$!
+tries=0
+while [ "$tries" -lt 100 ]; do
+    [ -f "$work/syscalls" ] && grep -q '^exec ' "$work/syscalls" && break
+    sleep 0.05
+    tries=$((tries + 1))
+done
+kill -TERM "$orphan_pid"
+wait "$orphan_pid"
+orphan_rc=$?
+sleep 4
+[ "$orphan_rc" -eq 143 ]
+check $? "a SIGTERM during step 4 exits 143 (rc=$orphan_rc)"
+[ ! -e "$root/.module-loaded" ]
+check $? "the orphaned insmod child loads nothing after parent death"
+rm -f "$work/syscalls"
+
 # --- write_ko symlink pin ---------------------------------------------------
 
 setup_root

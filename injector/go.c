@@ -35,6 +35,7 @@
 #include <string.h>
 #include <limits.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -44,6 +45,7 @@
 
 #include "go_img.h"
 #include "params.h"
+#include "../window/pa1q_video.h"
 
 #define MOD_NAME "pa1q_handoff"
 #define KO_PATH "/data/local/tmp/pa1q_handoff.ko"
@@ -373,6 +375,7 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
     if (pipe(pipefd) < 0) {
         return -errno;
     }
+    pid_t parent_pid = getpid();
     pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -384,6 +387,17 @@ static int load_as_vendor(const void *image, size_t image_len, const char *param
         int error;
 
         close(pipefd[0]);
+        // A SIGTERM/timeout kills this loader (its handler restores the
+        // CPUs and exits) but must not orphan the vendor child into
+        // loading the module after the operator aborted: PDEATHSIG
+        // kills the child with the parent, and the getppid recheck
+        // closes the die-between-fork-and-prctl window. The parent pid
+        // is this process's own getpid() read before the fork (in the
+        // child, getpid() is the child itself).
+        (void)!prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
         // ponytail: report-then-exit; the parent reads one int after waitpid.
 #define VENDOR_FAIL(e) do { \
         int v = (e); \
@@ -484,7 +498,11 @@ static int load_module(const void *image, size_t image_len, const char *params)
         if (result == 0) {
             return 0;
         }
-        if (error != EPERM && error != EACCES && error != ENOENT && error != ENOSYS) {
+        // ETXTBSY is file state (a writer still holds KO_PATH), not a
+        // verdict on the image: init_module from memory bypasses the
+        // file entirely, so it falls through like load.c's ladder.
+        if (error != EPERM && error != EACCES && error != ENOENT &&
+            error != ENOSYS && error != ETXTBSY) {
             return -error;
         }
     }
@@ -875,8 +893,8 @@ int main(int argc, char **argv)
     // Mirror the module's late refusals here, for values this loader knows:
     // pa1q_video_setup's setup bounds (window/pa1q_video.c:42-64: dim
     // <=16384, row <=65536, row %4 == 0, row >= width*4, frame <=256 MiB)
-    // refuse in every mode; the BootProgress subset (w 18..8192,
-    // h 294..8192, pitch <=32768, frame <=64 MiB) refuses only a jump
+    // refuse in every mode; the BootProgress subset (PA1Q_BP_* in
+    // window/pa1q_video.h: w/h/dim/pitch/byte caps) refuses only a jump
     // (handoff.c:2586-2603, go-only; bar/dry warn) and zeroes boot_args
     // regardless (window/pa1q_video.c:123-131). Page alignment:
     // handoff.c:2606-2610 (fb), :716-719 (fb_va); window 2 MiB:
@@ -942,9 +960,9 @@ int main(int argc, char **argv)
         // BootProgress subset (handoff.c:2586-2603): refuse only a jump;
         // a bar/dry run writes no boot_args and never jumps, so warn and
         // paint anyway. Dry is neither --go nor --bar.
-        if (eff_width < 18 || eff_width > 8192 ||
-            eff_height < 294 || eff_height > 8192 ||
-            eff_row > 32768 || frame > (64UL << 20)) {
+        if (eff_width < PA1Q_BP_MIN_WIDTH || eff_width > PA1Q_BP_MAX_DIM ||
+            eff_height < PA1Q_BP_MIN_HEIGHT || eff_height > PA1Q_BP_MAX_DIM ||
+            eff_row > PA1Q_BP_MAX_ROW || frame > PA1Q_BP_MAX_BYTES) {
             if (go) {
                 fprintf(stderr,
                         "pa1qgo: framebuffer geometry %lux%lux%lu is outside the BootProgress limits\n",

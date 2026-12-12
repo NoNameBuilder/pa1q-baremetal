@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -246,6 +247,7 @@ static int try_exec_insmod(void) {
        shipped) and an attr failure into the same EIO as insmod running
        and failing, which the kernel's own refusal text already covers. */
     if (pipe2(pipefd, O_CLOEXEC) < 0) return errno;
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -254,6 +256,14 @@ static int try_exec_insmod(void) {
     }
     if (pid == 0) {
         close(pipefd[0]);
+        // PDEATHSIG: a killed/timed-out loader must not orphan this
+        // child into exec'ing insmod after the abort (go.c's vendor
+        // child has the same guard). getppid-vs-prefork-pid closes
+        // the die-between-fork-and-prctl window.
+        (void)!prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
 #define INSFAIL(e) do { \
         int v = (e); \
         (void)!write(pipefd[1], &v, sizeof v); \
@@ -441,8 +451,13 @@ int main(void) {
 
     if (rc && fd >= 0) {
         say("[3] setcon(%s) then finit_module\n", ctx_vendor);
+        pid_t parent_pid = getpid();
         pid_t pid = fork();
         if (pid == 0) {
+            (void)!prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != parent_pid) {
+                _exit(1);
+            }
             if (set_current(ctx_vendor) != 0) {
                 say("    setcon failed: %s\n", strerror(errno));
                 _exit(2);

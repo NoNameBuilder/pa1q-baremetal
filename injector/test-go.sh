@@ -784,8 +784,9 @@ case "$second" in
 esac
 
 # The rest of the finit fallback set lands on init_module too: EACCES,
-# ENOENT and ENOSYS each try init next, unlike any other errno.
-for err in 13 2 38; do
+# ENOENT, ENOSYS and ETXTBSY (file state, not an image verdict: a
+# writer still holding KO_PATH) each try init next, unlike other errno.
+for err in 13 2 38 26; do
     setup_root
     go_run FAKE_FINIT_ERR=$err "$bin" --image "$image" --adt "$adt"
     expect_rc 0 "finit errno $err falls back to init_module"
@@ -830,6 +831,32 @@ go_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=13 FAKE_WRITE_FAULT="pa1q_handoff.ko:fail"
     "$bin" --image "$image" --adt "$adt"
 expect_rc 1 "vendor child KO write failure reaches the fallback refusal"
 has "pa1qgo: load failed: Input/output error (5); " "vendor child KO write failure travels back over the pipe"
+
+# A signal killing the loader during the vendor fallback must not
+# orphan the child into loading after the abort: PDEATHSIG takes the
+# child with the parent. FAKE_VENDOR_SLEEP holds the child at its
+# setcon write (after the finit+init captures, before its finit);
+# kill at that window, settle past the sleep, and the third capture
+# line must never appear. Before the guard it did (orphan finit).
+setup_root
+env FAKE_ROOT="$root" FAKE_CAPTURE="$capture" FAKE_FINIT_ERR=1 \
+    FAKE_INIT_ERR=13 FAKE_VENDOR_SLEEP=1 \
+    "$bin" --image "$image" --adt "$adt" > "$log" 2>&1 &
+orphan_pid=$!
+tries=0
+while [ "$tries" -lt 100 ]; do
+    [ -f "$capture" ] && [ "$(wc -l < "$capture")" -ge 2 ] && break
+    sleep 0.05
+    tries=$((tries + 1))
+done
+sleep 0.3
+kill -TERM "$orphan_pid"
+wait "$orphan_pid"
+orphan_rc=$?
+sleep 4
+[ "$orphan_rc" -eq 143 ]
+check $? "a SIGTERM during the vendor fallback exits 143 (rc=$orphan_rc)"
+cap_lines 2 "the orphaned vendor child never reaches finit after parent death"
 
 # Round-8: a KO written in 1-byte writes still lands whole (the
 # short-write loop must accumulate, not complete on the first step).
@@ -955,6 +982,24 @@ cap_lines 1 "refused --go load makes one finit attempt"
 for cpu in 1 2 3; do
     [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
     check $? "cpu$cpu restored after the refused --go load"
+done
+
+# EBUSY retries re-run the offline sweep with the CPUs still off: the
+# re-sweep skips the already-off CPUs (the first sweep's restore list
+# is retained, not duplicated), and the terminal refusal restores all.
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_FINIT_ERR=16 "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an EBUSY --go load retries then refuses"
+cap_lines 3 "EBUSY --go makes three attempts"
+[ "$(grep -c 'compacting and retrying' "$log")" = 2 ]
+check $? "EBUSY --go compacts exactly twice"
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu restored after the EBUSY --go retries"
 done
 
 setup_root

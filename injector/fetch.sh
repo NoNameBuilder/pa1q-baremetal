@@ -187,8 +187,14 @@ raw=$(mktemp) || { rm -f "$script"; echo "fetch: mktemp failed" >&2; exit 1; }
 stream=$(mktemp) || { rm -f "$script" "$raw"; echo "fetch: mktemp failed" >&2; exit 1; }
 hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fetch: mktemp failed" >&2; exit 1; }
 heads=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata"; echo "fetch: mktemp failed" >&2; exit 1; }
+# A signal between the xxd redirect opening $out and its completion
+# exits through this trap with a partial $out readable as evidence,
+# exactly what the stale-output sweep and the xxd-failure rm above
+# refuse. fetch_done flips only after a whole decode lands.
+fetch_done=0
 cleanup_fetch() {
     rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"
+    [ "$fetch_done" = 1 ] || rm -f -- "$out"
 }
 trap cleanup_fetch 0
 trap 'exit 1' INT TERM HUP
@@ -208,6 +214,20 @@ show_device_tail() {
 }
 if [ "$status" -ne 0 ]; then
     echo "fetch: the device read failed (adb exit $status)" >&2
+    show_device_tail
+    exit 1
+fi
+# Bound the extraction inputs before sed/awk see them: a mutated device
+# streaming gigabytes (or one line with no newline, which sed buffers
+# whole) must not OOM or spin the host after a successful adb exit.
+# The legitimate stream is at most ~140 bytes per payload byte (the
+# CHUNK=1 worst case: a timestamped header per byte) plus per-chunk
+# slack; anything past that cannot be this range's peek lines.
+chunks=$((total / chunk))
+[ $((total % chunk)) -ne 0 ] && chunks=$((chunks + 1))
+rawsize=$(wc -c <"$raw" | tr -d ' ')
+if [ "$rawsize" -gt $((total * 140 + chunks * 4096 + 16777216)) ]; then
+    echo "fetch: the device output is larger than the peek stream for this range; refusing" >&2
     show_device_tail
     exit 1
 fi
@@ -299,4 +319,5 @@ xxd -r -p "$hexdata" >"$out" || {
     rm -f -- "$out"
     exit 1
 }
+fetch_done=1
 printf 'fetch: %s bytes from %s -> %s\n' "$total" "$address" "$out"
