@@ -50,7 +50,7 @@ esac
 # bytes (injector/params.h strlen), and a multibyte character must not
 # let a 1024-byte joined list pass as 512 characters.
 line=$(LC_ALL=C awk '
-    BEGIN { for (u8i = 1; u8i < 256; u8i++) u8byte[sprintf("%c", u8i)] = u8i }
+    BEGIN { for (u8i = 1; u8i < 256; u8i++) u8byte[sprintf("%c", u8i)] = u8i; dq = "\""; sq = sprintf("%c", 39) }
     # Strict UTF-8 check (RFC 3629): lead ranges, continuation bytes,
     # overlong forms, surrogates, and values above U+10FFFF refuse.
     # LC_ALL=C makes length()/substr() byte-wise, so the byte table
@@ -151,7 +151,44 @@ line=$(LC_ALL=C awk '
         if (kn == 0) kn = 99
     }
     NR == 1 { sub(/^\xef\xbb\xbf/, "") }
-    /^[[:space:]]*\[/ {
+    # Multiline-string state outside the kernel_args array: a header- or
+    # entry-shaped line inside a triple-quoted value of an ignored key
+    # is string content, not structure. Char-scan the line skipping
+    # single-line basic/literal strings and #-comments (the pattern the
+    # header scan below uses), tracking mlq across lines; in_mlq_line
+    # suppresses the header, attempted-header, and entry rules until the
+    # closing delimiter. Inside the array the inside-block owns the line,
+    # so the scan runs only when not inside (or when a multiline string
+    # opened on the entry line must be closed out).
+    {
+        in_mlq_line = (mlq != "")
+        if (!inside || in_mlq_line) {
+            mlq_s = $0; mlq_n = length(mlq_s); mlq_i = 1
+            while (mlq_i <= mlq_n) {
+                if (mlq != "") {
+                    mlq_c = substr(mlq_s, mlq_i, 1)
+                    if (mlq == dq && mlq_c == "\\") { mlq_i += 2; continue }
+                    if (substr(mlq_s, mlq_i, 3) == mlq mlq mlq) { mlq = ""; mlq_i += 3; continue }
+                    mlq_i++; continue
+                }
+                mlq_c = substr(mlq_s, mlq_i, 1)
+                if (mlq_c == "#") break
+                if (mlq_c == dq || mlq_c == sq) {
+                    if (substr(mlq_s, mlq_i, 3) == mlq_c mlq_c mlq_c) { mlq = mlq_c; mlq_i += 3; continue }
+                    mlq_q = mlq_c; mlq_i++
+                    while (mlq_i <= mlq_n) {
+                        mlq_c2 = substr(mlq_s, mlq_i, 1)
+                        if (mlq_q == dq && mlq_c2 == "\\") { mlq_i += 2; continue }
+                        mlq_i++
+                        if (mlq_c2 == mlq_q) break
+                    }
+                    continue
+                }
+                mlq_i++
+            }
+        }
+    }
+    /^[[:space:]]*\[/ && !in_mlq_line {
         if (!(opening && !opened)) {
             # Scan to the closing bracket outside quotes: a ']' inside a
             # quoted name (["x]y"]) is content, not the close. An array
@@ -198,7 +235,28 @@ line=$(LC_ALL=C awk '
             next
         }
     }
-    /^[[:space:]]*[^=]*=/ && index($0, "kernel_args") > 0 {
+    # Attempted header: the header rule above fires only on
+    # ^[[:space:]]*\[, so a junk prefix before '[' (x[payload]) never ran
+    # it and a tentative root list printed rc0 for a malformed file.
+    # Outside the array, when the first '[' has a non-blank prefix with
+    # no '=' (key = value lines, arr=[ included, belong to the entry
+    # rule) and the line does not start with a comment or a quoted
+    # key/string ("[payload]", "[" cases), that prefix is a bad header.
+    # A lone BOM prefix stays exempt: only a leading BOM is stripped
+    # (NR==1 above), and a line-2 BOM header is pinned as a non-header.
+    !inside && !in_mlq_line {
+        ah_i = index($0, "[")
+        if (ah_i > 0) {
+            ah_pfx = substr($0, 1, ah_i - 1)
+            if (ah_pfx ~ /[^[:space:]]/ && index(ah_pfx, "=") == 0) {
+                ah_t = $0; sub(/^[[:space:]]*/, "", ah_t)
+                ah_fc = substr(ah_t, 1, 1)
+                ah_pfx2 = ah_pfx; sub(/^[[:space:]]*/, "", ah_pfx2)
+                if (ah_fc != "#" && ah_fc != dq && ah_fc != sq && ah_pfx2 != sprintf("%c%c%c", 239, 187, 191)) bad_hdr = 1
+            }
+        }
+    }
+    /^[[:space:]]*[^=]*=/ && !in_mlq_line && index($0, "kernel_args") > 0 {
         # Only the [payload] array (or a table-less file) is the boot list:
         # an array under any other table is a different setting, and a
         # second kernel_args must not concatenate onto the first. A root
@@ -267,14 +325,16 @@ line=$(LC_ALL=C awk '
             # (a token starting '=' joins the previous token as
             # "prev =value", and a token ending '=' joins the next as
             # "key= next"), reads a second '=' as part of the value,
-            # reads a leading-zero number as octal, and takes the last
-            # of duplicate keys. Refuse each here, at the source.
+            # reads a leading-zero number as octal (and 0X/0B or a '+'
+            # sign as a string, where getval wants lowercase 0x/0b or
+            # '-'), and takes the last of duplicate keys, bare or keyed.
+            # Refuse each here, at the source.
             eq = index(v, "=")
             if (eq == 1 || (eq > 0 && eq == length(v))) bad = 1
             if (eq > 0 && split(v, eqparts, "=") > 2) bad = 1
-            if (v ~ /=0[0-9]/) bad = 1
-            if (eq > 1) {
-                dupk = mode SUBSEP substr(v, 1, eq - 1)
+            if (v ~ /=0[0-9]/ || v ~ /=-?0[0-9]/ || v ~ /=-?0[XB]/ || v ~ /=\+/) bad = 1
+            if (eq != 1) {
+                dupk = mode SUBSEP (eq > 1 ? substr(v, 1, eq - 1) : v)
                 if (dupk in seenkey) bad = 1
                 seenkey[dupk] = 1
             }
@@ -339,6 +399,10 @@ line=$(LC_ALL=C awk '
         }
         if (inside) {
             print "kernel-args: malformed kernel_args array (unterminated array) in " FILENAME > "/dev/stderr"
+            exit 1
+        }
+        if (mlq != "") {
+            print "kernel-args: malformed kernel_args array in " FILENAME > "/dev/stderr"
             exit 1
         }
         # The loader boot-args token caps the joined line at 1023 bytes

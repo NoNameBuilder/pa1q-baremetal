@@ -1437,5 +1437,202 @@ printf '[payload]\nkernel_args=["a\360\237\230\200b"]\n' >"$work/f3valid4.toml"
 got=$("$tool" "$work/f3valid4.toml") || { echo "FAIL: F3 valid 4-byte token rejected" >&2; fail=1; }
 [ "$got" = "$(printf 'a\360\237\230\200b')" ] || { echo "FAIL: F3 valid 4-byte token changed" >&2; fail=1; }
 
+# D1: a junk prefix before '[' never ran the ^[[:space:]]*\[ header
+# rule, so the tentative root list printed rc0 for a malformed file.
+# The attempted-header rule refuses it as a bad table header instead.
+expect_rc d1prefix 1 'D1 junk prefix before payload header' 'bad table header' <<'EOF'
+kernel_args=["root"]
+x[payload]
+kernel_args=["-v"]
+EOF
+
+printf '\000[payload]\nkernel_args=["-v"]\n' >"$work/d1nul.toml"
+rc=0; "$tool" "$work/d1nul.toml" >"$work/d1nul.out" 2>"$work/d1nul.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: D1 NUL-prefixed header gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/d1nul.out" ]; then
+    echo "FAIL: D1 NUL-prefixed header printed a list" >&2; fail=1
+fi
+grep -q "bad table header" "$work/d1nul.err" ||
+    { echo "FAIL: D1 NUL-prefixed header was not refused by name" >&2; fail=1; }
+
+# D1 guards: '=' lines, quoted-key lines, and comments keep their
+# intended tokens (arr=[, title="[", "[payload]" as a quoted key).
+expect_ok d1arr '-v' 'D1 guard ignored arr bracket line' <<'EOF'
+[payload]
+arr=[1,2]
+kernel_args=["-v"]
+EOF
+
+expect_ok d1titlebracket '-v' 'D1 guard title bracket string' <<'EOF'
+[payload]
+title="["
+kernel_args=["-v"]
+EOF
+
+expect_ok d1quotedkey '-v' 'D1 guard quoted bracket key' <<'EOF'
+"[payload]"=["x"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok d1comment '-v' 'D1 guard comment bracket prefix' <<'EOF'
+# x[payload]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok r2_08 '-v' 'r2_08 same-line payload string token' <<'EOF'
+[payload]
+title="[payload]"
+kernel_args=["-v"]
+EOF
+
+expect_ok r2_09 '[payload]' 'r2_09 bracket token inside kernel_args' <<'EOF'
+[payload]
+kernel_args=["[payload]"]
+EOF
+
+# D2: header/entry shapes inside a triple-quoted value of an ignored
+# key are string content: with no real array the file has-no, with a
+# real array after it the real list stands.
+expect_rc d2fake 1 'D2 fake payload inside multiline title' 'has no kernel_args array' <<'EOF'
+title="""
+[payload]
+kernel_args=["wrong"]
+"""
+EOF
+
+expect_ok d2real '-v' 'D2 multiline title does not shadow real payload' <<'EOF'
+[payload]
+title="""
+[payload]
+kernel_args=["wrong"]
+"""
+kernel_args=["-v"]
+EOF
+
+expect_rc d2sqfake 1 'D2 fake payload inside multiline literal' 'has no kernel_args array' <<'EOF'
+title='''
+[payload]
+kernel_args=["wrong"]
+'''
+EOF
+
+expect_ok d2sqreal '-v' 'D2 multiline literal does not shadow real payload' <<'EOF'
+[payload]
+title='''
+[payload]
+kernel_args=["wrong"]
+'''
+kernel_args=["-v"]
+EOF
+
+expect_ok d2arr '-v' 'D2 multiline string inside an ignored array' <<'EOF'
+[payload]
+arr=["""
+[payload]
+kernel_args=["wrong"]
+"""]
+kernel_args=["-v"]
+EOF
+
+expect_ok d2content '-v' 'D2 quotes and escapes inside multiline content' <<'EOF'
+[payload]
+title="""
+a " b "" c \""" d
+[payload]
+kernel_args=["wrong"]
+"""
+kernel_args=["-v"]
+EOF
+
+expect_ok d2sameline '-v' 'D2 same-line triple title' <<'EOF'
+[payload]
+title="""x"""
+kernel_args=["-v"]
+EOF
+
+expect_ok d2samefake '-v' 'D2 same-line triple containing a fake header' <<'EOF'
+title="""[payload]"""
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok d2commenttriple '-v' 'D2 triple quotes in a leading comment' <<'EOF'
+# """
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc d2eofopen 1 'D2 unterminated multiline string at EOF' 'malformed kernel_args array' <<'EOF'
+[payload]
+title="""
+never closed
+EOF
+
+# XNU getval numerics: only lowercase 0x/0b and a '-' sign parse as
+# numbers; 0X/0B, a leading-zero octal after '-', and a '+' sign fall
+# to a string or octal value XNU does not mean. Refuse at the source,
+# while =0, =-0, =-0x10, and lowercase 0x/0b stay legal.
+expect_rc numupperx 1 'uppercase 0X hex value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["debug=0X14e", "-v"]
+EOF
+
+expect_rc numupperb 1 'uppercase 0B binary value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["x=0B101", "-v"]
+EOF
+
+expect_rc numnegoct 1 'negative leading-zero octal value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["x=-010", "-v"]
+EOF
+
+expect_rc numplus 1 'plus-signed value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["x=+5", "-v"]
+EOF
+
+expect_ok numneghex 'x=-0x10 -v' 'negative lowercase hex stays legal' <<'EOF'
+[payload]
+kernel_args=["x=-0x10", "-v"]
+EOF
+
+expect_ok numzero 'x=0 -v' 'plain zero stays legal' <<'EOF'
+[payload]
+kernel_args=["x=0", "-v"]
+EOF
+
+expect_ok numlowerb 'x=0b101 -v' 'lowercase binary stays legal' <<'EOF'
+[payload]
+kernel_args=["x=0b101", "-v"]
+EOF
+
+# XNU takes the last of duplicate keys, bare or keyed: cpus=8 then a
+# bare cpus flips cpus back to its boolean 1. Register bare tokens
+# under their whole name too; distinct bare flags still pass.
+expect_rc dupbarekeyed 1 'keyed then bare duplicate name' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["cpus=8", "cpus"]
+EOF
+
+expect_rc dupkeyedbare 1 'bare then keyed duplicate name' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["cpus", "cpus=8"]
+EOF
+
+expect_rc dupbarebare 1 'repeated bare flag' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["-v", "-v"]
+EOF
+
+expect_ok dupdistinct '-v -no_corpses' 'distinct bare flags pass' <<'EOF'
+[payload]
+kernel_args=["-v", "-no_corpses"]
+EOF
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"
