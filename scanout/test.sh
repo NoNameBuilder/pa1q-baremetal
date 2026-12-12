@@ -1288,15 +1288,16 @@ check maskswap "plan written to" "maskswap: the plan is written"
 status_of manyfmts FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status manyfmts 0
-check manyfmts "plane 138 lists over 64 formats; cannot check" "manyfmts: XRGB past the buffer is unknown, not absent"
+check manyfmts "primary plane 138: ok (plane 138: XRGB8888 linear)" "manyfmts: a 65-format list is sized exactly and XRGB8888 at index 64 is found"
+check_absent manyfmts "lists over 64 formats" "manyfmts: no over-64 unknown once the buffer is sized from the first call"
 check manyfmts "painted 0000ff into fb 501" "manyfmts: the modeset goes through"
 status_of manyfmtsplanes FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- --planes
 check_status manyfmtsplanes 0
 check manyfmtsplanes "plane 138: possible_crtcs 0x1, crtc 203, fb 394, 65 formats" "manyfmtsplanes: 65 formats reported"
 if [ "$(awk '/plane 138: formats/{print NF}' "$out/manyfmtsplanes.log")" = 69 ]; then
-    echo "scanout: pass: manyfmtsplanes: all 64 formats listed"
+    echo "scanout: pass: manyfmtsplanes: all 65 formats listed"
 else
-    echo "scanout: FAIL: manyfmtsplanes: all 64 formats listed" >&2
+    echo "scanout: FAIL: manyfmtsplanes: all 65 formats listed" >&2
     sed 's/^/    | /' "$out/manyfmtsplanes.log" >&2
     fail=1
 fi
@@ -1931,6 +1932,179 @@ check bigpa "FAKE_DRM_PA is not a number" "bigpa: a PA past uint64 is refused, n
 status_of twofbplanes FAKE_DRM_MODE=twofb FAKE_DRM_PAGES=contiguous -- --planes
 check_status twofbplanes 0
 check twofbplanes "crtc[0] 70: fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS)" "twofbplanes: the idle CRTC is valid with no fb"
+
+echo "scanout: --- scan22 fidelity: caps, copy rules, masks, master, dumb offsets"
+# Direct-ioctl pins for fake behaviours the tool itself never sends
+# (the SETCRTC disable form, an unknown connector, a nonzero MAP_DUMB
+# offset): a tiny program compiled here, run under the fake per mode.
+cat > "$out/fake-direct.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "drm-uapi.h"
+static int failures;
+#define T(cond, name) do { \
+    if (cond) { printf("direct: ok %s\n", name); } \
+    else { printf("direct: FAIL %s (errno=%d)\n", name, errno); failures++; } \
+} while (0)
+int main(void)
+{
+    const char *mode = getenv("FAKE_DRM_MODE");
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    struct drm_mode_crtc crtc;
+    struct drm_mode_create_dumb dumb;
+    struct drm_mode_map_dumb map;
+    uint32_t bad_conn[1] = {9999};
+    void *pixels;
+
+    if (!mode || !*mode) {
+        mode = "dsi";
+    }
+    T(fd >= 0, "open card");
+    if (fd < 0) {
+        return 1;
+    }
+    T(ioctl(fd, DRM_IOCTL_SET_MASTER, NULL) == 0, "SET_MASTER");
+    memset(&crtc, 0, sizeof crtc);
+    crtc.crtc_id = 203;
+    T(ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid == 1,
+      "GETCRTC live mode for the SETCRTC forms");
+    /* The disable form: mode_valid 0 and no connectors turns the CRTC
+     * off; the fb and mode bytes are not consulted. */
+    {
+        struct drm_mode_crtc off = crtc;
+
+        off.mode_valid = 0;
+        off.fb_id = 0;
+        off.count_connectors = 0;
+        off.set_connectors_ptr = 0;
+        errno = 0;
+        T(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &off) == 0,
+          "disable SETCRTC accepted");
+    }
+    /* A mode with no connector is EINVAL, the kernel's consistency rule. */
+    {
+        struct drm_mode_crtc bare = crtc;
+
+        bare.count_connectors = 0;
+        bare.set_connectors_ptr = 0;
+        errno = 0;
+        T(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &bare) < 0 && errno == EINVAL,
+          "SETCRTC mode without connector EINVAL");
+    }
+    /* Unknown connector: ENOENT under connorphan (the kernel lookup
+     * errno), EINVAL in the legacy default the frozen probe pins. */
+    {
+        struct drm_mode_crtc try = crtc;
+
+        try.set_connectors_ptr = (uint64_t)(uintptr_t)bad_conn;
+        try.count_connectors = 1;
+        errno = 0;
+        if (strcmp(mode, "connorphan") == 0) {
+            T(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &try) < 0 && errno == ENOENT,
+              "unknown connector SETCRTC ENOENT");
+        } else {
+            T(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &try) < 0 && errno == EINVAL,
+              "unknown connector SETCRTC EINVAL");
+        }
+    }
+    /* msm dumb pitch: width aligned to 32px, so 1040 wide becomes 1056
+     * px = 4224 bytes (a 256-byte pitch alignment would hand out 4352). */
+    memset(&dumb, 0, sizeof dumb);
+    dumb.width = 1040;
+    dumb.height = 10;
+    dumb.bpp = 32;
+    errno = 0;
+    T(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0 && dumb.pitch == 4224,
+      "CREATE_DUMB pitch msm align32 (1040 -> 4224)");
+    memset(&map, 0, sizeof map);
+    map.handle = dumb.handle;
+    T(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) == 0, "MAP_DUMB");
+    pixels = mmap(NULL, dumb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                  (off_t)map.offset);
+    if (strcmp(mode, "dumboff") == 0) {
+        T(map.offset == 8192 && pixels != MAP_FAILED,
+          "MAP_DUMB offset 8192 served by mmap");
+    } else {
+        T(map.offset == 0 && pixels != MAP_FAILED,
+          "MAP_DUMB offset 0 served by mmap");
+    }
+    printf("direct: %s (%d failures)\n", failures ? "FAIL" : "pass", failures);
+    return failures != 0;
+}
+EOF
+"$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -I"$here" \
+    -o "$out/fake-direct" "$out/fake-direct.c"
+direct_run()
+{
+    name=$1
+    mode=$2
+    status=0
+    env LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+        FAKE_DRM_MODE=$mode FAKE_DRM_PAGES=contiguous \
+        "$out/fake-direct" > "$out/$name.log" 2>&1 || status=$?
+    echo "$status" > "$out/$name.status"
+}
+direct_run directdsi dsi
+check_status directdsi 0
+check directdsi "direct: ok disable SETCRTC accepted" "direct(dsi): the disable form is accepted"
+check directdsi "direct: ok SETCRTC mode without connector EINVAL" "direct(dsi): a mode without a connector is EINVAL"
+check directdsi "direct: ok CREATE_DUMB pitch msm align32 (1040 -> 4224)" "direct(dsi): dumb pitch follows the msm 32px rule"
+check directdsi "direct: ok MAP_DUMB offset 0 served by mmap" "direct(dsi): the default dumb offset is served"
+direct_run directoff dumboff
+check_status directoff 0
+check directoff "direct: ok MAP_DUMB offset 8192 served by mmap" "direct(dumboff): a nonzero MAP_DUMB offset is served by mmap"
+direct_run directconn connorphan
+check_status directconn 0
+check directconn "direct: ok unknown connector SETCRTC ENOENT" "direct(connorphan): an unknown connector is ENOENT, the kernel lookup errno"
+status_of hiddenprimary FAKE_DRM_MODE=hiddenprimary FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status hiddenprimary 0
+check hiddenprimary "primary plane 138: ok (plane 138: XRGB8888 linear)" "hiddenprimary: the universal-planes cap reveals the primary plane"
+check hiddenprimary "painted 0000ff into fb 501" "hiddenprimary: the modeset goes through"
+check_absent hiddenprimary "advisory only" "hiddenprimary: no bound-plane advisory once the primary is visible"
+status_of boundrefuse FAKE_DRM_MODE=boundrefuse FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status boundrefuse 0
+check boundrefuse "primary plane 139: unknown" "boundrefuse: a refusing bound plane is unknown, not a refusal"
+check boundrefuse "advisory only" "boundrefuse: the bound-plane refusal is advisory"
+check boundrefuse "painted 0000ff into fb 501" "boundrefuse: the modeset still goes through"
+check_absent boundrefuse "refusing the modeset" "boundrefuse: nothing refuses the modeset"
+status_of capfail FAKE_DRM_MODE=capfail FAKE_DRM_PAGES=contiguous --
+check_status capfail 0
+check capfail "SET_CLIENT_CAP (universal planes): Invalid argument" "capfail: a refused cap is reported"
+check capfail "panel connector 68 on crtc 203" "capfail: probing proceeds best-effort after a refused cap"
+status_of ninemodes FAKE_DRM_MODE=ninemodes FAKE_DRM_PAGES=contiguous --
+check_status ninemodes 0
+check ninemodes "connector 68 DSI-1 connected mode 1080x2340@120 (+8)" "ninemodes: nine modes are sized from the first call and mode[0] is real"
+check_absent ninemodes "mode 0x0@0" "ninemodes: no zeroed mode hides behind the count"
+status_of allmask FAKE_DRM_MODE=allmask FAKE_DRM_PAGES=contiguous --
+check_status allmask 0
+check allmask "panel connector 68 on crtc 203, fb 394, mode 1080x2340@120" "allmask: mask bits are probed to the scanning CRTC, not the first bit"
+check_absent allmask "(crtc off" "allmask: the live CRTC behind an all-ones mask is found"
+status_of allmaskpaint FAKE_DRM_MODE=allmask FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status allmaskpaint 0
+check allmaskpaint "painted 0000ff into fb 501" "allmask: the paint lands on the probed CRTC"
+status_of mastermodes FAKE_DRM_MODE=mastermodes FAKE_DRM_PAGES=contiguous --
+check_status mastermodes 0
+check mastermodes "no connector bound; crtc 203" "mastermodes: without master the panel reports no modes (query stays read-only)"
+check_absent mastermodes "SET_MASTER taken" "mastermodes: the query takes no master"
+status_of mastermodespaint FAKE_DRM_MODE=mastermodes FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status mastermodespaint 0
+check mastermodespaint "SET_MASTER taken" "mastermodes: paint takes master before probing connectors"
+check mastermodespaint "painted 0000ff into fb 501" "mastermodes: the panel mode appears once master is held"
+status_of dumboff FAKE_DRM_MODE=dumboff FAKE_DRM_PAGES=contiguous -- --paint 0000ff --seconds 0
+check_status dumboff 0
+check dumboff "painted 0000ff into fb 500, 1080x2340 pitch 4352" "dumboff: the dumb paint mmaps at the nonzero MAP_DUMB offset"
 
 if [ "$san_skipped" != 0 ]; then
     echo "scanout: SKIP: ASan/UBSan cases unavailable on this host (surfaced, not silent)"

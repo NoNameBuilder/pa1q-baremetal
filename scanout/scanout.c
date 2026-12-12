@@ -50,6 +50,15 @@
 
 #include "drm-uapi.h"
 
+/* SET_CLIENT_CAP lives in <drm/drm.h>, which drm-uapi.h does not carry. */
+struct drm_set_client_cap {
+    uint64_t capability;
+    uint64_t value;
+};
+
+#define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
+#define DRM_IOCTL_SET_CLIENT_CAP _IOW('d', 0x0d, struct drm_set_client_cap)
+
 #define PAGE_BYTES 4096u
 
 struct connector {
@@ -151,8 +160,10 @@ static int get_ids(int fd, uint32_t *connectors, uint32_t *crtcs,
 static int get_connector(int fd, uint32_t id, struct connector *out)
 {
     struct drm_mode_get_connector conn;
-    struct drm_mode_modeinfo modes[8];
-    uint32_t encoders[8];
+    struct drm_mode_modeinfo *modes;
+    uint32_t *encoders;
+    uint32_t total_modes;
+    uint32_t total_encoders;
 
     memset(&conn, 0, sizeof conn);
     conn.connector_id = id;
@@ -160,8 +171,28 @@ static int get_connector(int fd, uint32_t id, struct connector *out)
     if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) {
         return -1;
     }
-    memset(modes, 0, sizeof modes);
-    memset(encoders, 0, sizeof encoders);
+    total_modes = conn.count_modes;
+    total_encoders = conn.count_encoders;
+    /*
+     * The kernel copies modes and encoders only when the capacity handed
+     * to the second call covers the total (drm_connector.c): a fixed
+     * 8-entry buffer handed a connector with 9 modes got no copy at all,
+     * leaving a zeroed mode behind a nonzero count. Size the second call
+     * from the first call's totals instead; struct connector still keeps
+     * at most 8 encoder ids.
+     */
+    if (total_modes > 1024 || total_encoders > 1024) {
+        errno = E2BIG;
+        return -1;
+    }
+    modes = calloc(total_modes ? total_modes : 1, sizeof *modes);
+    encoders = calloc(total_encoders ? total_encoders : 1, sizeof *encoders);
+    if (!modes || !encoders) {
+        free(modes);
+        free(encoders);
+        errno = ENOMEM;
+        return -1;
+    }
     /*
      * Start the second call from a clean struct. The first call returns the
      * real count_props, and drm_mode_object_get_properties() writes that many
@@ -172,10 +203,12 @@ static int get_connector(int fd, uint32_t id, struct connector *out)
     memset(&conn, 0, sizeof conn);
     conn.connector_id = id;
     conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-    conn.count_modes = 8;
+    conn.count_modes = total_modes;
     conn.encoders_ptr = (uint64_t)(uintptr_t)encoders;
-    conn.count_encoders = 8;
+    conn.count_encoders = total_encoders;
     if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) {
+        free(modes);
+        free(encoders);
         return -1;
     }
     memset(out, 0, sizeof *out);
@@ -184,15 +217,20 @@ static int get_connector(int fd, uint32_t id, struct connector *out)
     out->type_id = conn.connector_type_id;
     out->connection = conn.connection;
     out->encoder_id = conn.encoder_id;
-    out->count_encoders = conn.count_encoders;
-    if (conn.count_encoders > 8) {
-        out->count_encoders = 8;
+    if (conn.count_encoders <= total_encoders) {
+        out->count_encoders = conn.count_encoders;
+        if (out->count_encoders > 8) {
+            out->count_encoders = 8;
+        }
+        memcpy(out->encoders, encoders,
+               sizeof(uint32_t) * out->count_encoders);
     }
-    memcpy(out->encoders, encoders, sizeof(uint32_t) * out->count_encoders);
-    out->count_modes = conn.count_modes;
-    if (conn.count_modes) {
+    if (conn.count_modes && conn.count_modes <= total_modes) {
+        out->count_modes = conn.count_modes;
         out->mode = modes[0];
     }
+    free(modes);
+    free(encoders);
     return 0;
 }
 
@@ -239,13 +277,20 @@ struct panel {
  * connector is unbound: encoder_id is 0 and its CRTC is off. The list of
  * encoders that can drive it is static, and each encoder's possible_crtcs
  * mask indexes the CRTC id array from GETRESOURCES, so the CRTC is still
- * recoverable without guessing.
+ * recoverable without guessing -- with one caveat: on DPU the mask is
+ * all-ones (every CRTC listed as possible), so the first set bit names
+ * nothing in particular. Collect the mask bits that index real CRTCs and
+ * probe each with GETCRTC, taking the first that is actually scanning;
+ * the first mask bit is only the fallback when none is valid.
  */
 static uint32_t connector_crtc(int fd, const struct connector *conn,
                                const uint32_t *crtc_ids, uint32_t crtc_count)
 {
     uint32_t crtc = 0;
     uint32_t index;
+    uint32_t mask = 0;
+    uint32_t first_bit = 0;
+    int have_bit = 0;
 
     if (conn->encoder_id &&
         get_encoder_crtc(fd, conn->encoder_id, &crtc) == 0 && crtc) {
@@ -265,11 +310,25 @@ static uint32_t connector_crtc(int fd, const struct connector *conn,
         }
         for (bit = 0; bit < crtc_count && bit < 32; bit++) {
             if (enc.possible_crtcs & (1u << bit)) {
-                return crtc_ids[bit];
+                if (!have_bit) {
+                    first_bit = bit;
+                    have_bit = 1;
+                }
+                mask |= 1u << bit;
             }
         }
     }
-    return 0;
+    for (index = 0; index < crtc_count && index < 32; index++) {
+        struct drm_mode_crtc state;
+
+        if (!(mask & (1u << index))) {
+            continue;
+        }
+        if (get_crtc(fd, crtc_ids[index], &state) == 0 && state.mode_valid) {
+            return crtc_ids[index];
+        }
+    }
+    return have_bit ? crtc_ids[first_bit] : 0;
 }
 
 static int pick_panel(int fd, const struct connector *conns, int count,
@@ -544,7 +603,8 @@ static int list_planes(int fd)
         struct drm_mode_obj_get_properties props;
         uint32_t ids[64];
         uint64_t values[64];
-        uint32_t formats[64];
+        uint32_t *formats;
+        uint32_t total_formats;
         uint32_t type = 0;
         uint32_t in_formats = 0;
         uint32_t prop;
@@ -560,6 +620,7 @@ static int list_planes(int fd)
         printf("pa1qscan: plane %u: possible_crtcs %#x, crtc %u, fb %u, %u formats\n",
                planes[index], plane.possible_crtcs, plane.crtc_id,
                plane.fb_id, plane.count_format_types);
+        total_formats = plane.count_format_types;
         if (plane.possible_crtcs) {
             uint32_t bit;
 
@@ -613,23 +674,45 @@ static int list_planes(int fd)
                planes[index], type, plane_type_name(type), in_formats,
                named ? "" : ", a property name was unreadable");
 
+        /*
+         * GETPLANE copies the format list only when the capacity handed to
+         * the second call covers the first call's total (drm_plane.c), so
+         * size the buffer from that total (capped) instead of a fixed 64:
+         * a 65-format plane handed 64 got no copy at all and printed zeros
+         * with an ellipsis implying a real list.
+         */
+        if (total_formats > 1024) {
+            printf("pa1qscan: plane %u: %u formats (over the 1024 cap)\n",
+                   planes[index], total_formats);
+            continue;
+        }
+        formats = calloc(total_formats ? total_formats : 1, sizeof *formats);
+        if (!formats) {
+            printf("pa1qscan: plane %u: out of memory\n", planes[index]);
+            continue;
+        }
         memset(&plane, 0, sizeof plane);
-        memset(formats, 0, sizeof formats);
         plane.plane_id = planes[index];
         plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
-        plane.count_format_types = 64;
+        plane.count_format_types = total_formats;
         if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
             printf("pa1qscan: plane %u: GETPLANE formats: %s\n", planes[index],
                    strerror(errno));
+            free(formats);
             continue;
         }
         if (plane.count_format_types) {
+            uint32_t shown = plane.count_format_types < total_formats
+                                 ? plane.count_format_types
+                                 : total_formats;
+
             printf("pa1qscan: plane %u: formats", planes[index]);
-            for (prop = 0; prop < plane.count_format_types && prop < 64; prop++) {
+            for (prop = 0; prop < shown; prop++) {
                 printf(" %08x", formats[prop]);
             }
-            printf("%s\n", plane.count_format_types > 64 ? " ..." : "");
+            printf("%s\n", plane.count_format_types > total_formats ? " ..." : "");
         }
+        free(formats);
     }
     return 0;
 }
@@ -694,10 +777,13 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
     uint32_t index;
     uint32_t primary_plane = 0;
     uint32_t primary_blob = 0;
+    uint32_t primary_formats = 0;
     uint32_t bound_plane = 0;
     uint32_t bound_blob = 0;
+    uint32_t bound_formats = 0;
     uint32_t chosen_blob;
-    uint32_t formats[64];
+    uint32_t chosen_formats;
+    int chosen_primary = 0;
     uint32_t prop;
 
     memset(out, 0, sizeof *out);
@@ -765,54 +851,95 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
         if (type == DRM_PLANE_TYPE_PRIMARY && !primary_plane) {
             primary_plane = planes[index];
             primary_blob = in_formats;
+            primary_formats = plane.count_format_types;
         }
         if (crtc_id && plane.crtc_id == crtc_id && !bound_plane) {
             bound_plane = planes[index];
             bound_blob = in_formats;
+            bound_formats = plane.count_format_types;
         }
     }
     if (primary_plane) {
         out->plane_id = primary_plane;
         chosen_blob = primary_blob;
+        chosen_formats = primary_formats;
+        chosen_primary = 1;
     } else if (bound_plane) {
         out->plane_id = bound_plane;
         chosen_blob = bound_blob;
+        chosen_formats = bound_formats;
     } else {
         return;
     }
 
-    memset(&formats, 0, sizeof formats);
     {
         struct drm_mode_get_plane plane;
+        uint32_t *formats;
+        int found = 0;
 
+        /*
+         * GETPLANE copies only when the second call's capacity covers the
+         * first call's total, so allocate exactly that total (capped)
+         * instead of a fixed 64. A list that grew past the allocation
+         * copied nothing and is unknown, not a refusal.
+         */
+        if (chosen_formats > 1024) {
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u lists %u formats; cannot check",
+                     out->plane_id, chosen_formats);
+            return;
+        }
+        formats = calloc(chosen_formats ? chosen_formats : 1, sizeof *formats);
+        if (!formats) {
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail, "out of memory");
+            return;
+        }
         memset(&plane, 0, sizeof plane);
         plane.plane_id = out->plane_id;
         plane.format_type_ptr = (uint64_t)(uintptr_t)formats;
-        plane.count_format_types = 64;
+        plane.count_format_types = chosen_formats;
         if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0) {
             snprintf(out->detail, sizeof out->detail, "GETPLANE formats: %s",
                      strerror(errno));
+            free(formats);
             return;
         }
-        for (prop = 0; prop < plane.count_format_types && prop < 64; prop++) {
+        if (plane.count_format_types > chosen_formats) {
+            out->state = FORMAT_UNKNOWN;
+            snprintf(out->detail, sizeof out->detail,
+                     "plane %u format list grew to %u; cannot check",
+                     out->plane_id, plane.count_format_types);
+            free(formats);
+            return;
+        }
+        for (prop = 0; prop < plane.count_format_types; prop++) {
             if (formats[prop] == DRM_FORMAT_XRGB8888) {
+                found = 1;
                 break;
             }
         }
-        if (prop == 64 && plane.count_format_types > 64) {
-            // The reply was truncated at the 64-entry buffer: XRGB8888 may
-            // sit past it. Unknown, not absent -- refusing here would block
-            // a modeset that works.
-            out->state = FORMAT_UNKNOWN;
-            snprintf(out->detail, sizeof out->detail,
-                     "plane %u lists over 64 formats; cannot check",
-                     out->plane_id);
-            return;
-        }
-        if (prop == plane.count_format_types || prop == 64) {
-            out->state = FORMAT_NOT_LISTED;
-            snprintf(out->detail, sizeof out->detail,
-                     "plane %u does not list XRGB8888", out->plane_id);
+        free(formats);
+        if (!found) {
+            /*
+             * Only a plane the driver marks primary can refuse: that is
+             * the plane drm_plane_check_pixel_format() consults for the
+             * CRTC. A bound overlay found by fallback is advisory --
+             * downgrade its refusal to unknown so a working modeset is
+             * not blocked on a guess about which plane scans out.
+             */
+            if (chosen_primary) {
+                out->state = FORMAT_NOT_LISTED;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u does not list XRGB8888", out->plane_id);
+            } else {
+                out->state = FORMAT_UNKNOWN;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u does not list XRGB8888 (bound plane, "
+                         "not primary-typed; advisory only)",
+                         out->plane_id);
+            }
             return;
         }
     }
@@ -874,10 +1001,18 @@ static void check_primary_format(int fd, uint32_t crtc_id, uint32_t crtc_index,
                      "plane %u: XRGB8888 linear", out->plane_id);
             break;
         case 0:
-            out->state = FORMAT_NO_MODIFIER;
-            snprintf(out->detail, sizeof out->detail,
-                     "plane %u does not list XRGB8888 linear",
-                     out->plane_id);
+            if (chosen_primary) {
+                out->state = FORMAT_NO_MODIFIER;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u does not list XRGB8888 linear",
+                         out->plane_id);
+            } else {
+                out->state = FORMAT_UNKNOWN;
+                snprintf(out->detail, sizeof out->detail,
+                         "plane %u does not list XRGB8888 linear (bound "
+                         "plane, not primary-typed; advisory only)",
+                         out->plane_id);
+            }
             break;
         default:
             out->state = FORMAT_UNKNOWN;
@@ -1492,6 +1627,33 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
     return 0;
 }
 
+/* SET_MASTER with the busy-master advice. Returns 0 when this fd holds
+ * master, -1 (already reported) when it does not. */
+static int take_master(int fd, uint32_t color, int hold)
+{
+    if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
+        fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
+        if (errno == EBUSY) {
+            /*
+             * On this phone SurfaceFlinger is not the master: the composer
+             * HAL is, and it keeps it while SurfaceFlinger is stopped. The
+             * clients file names whoever holds it.
+             */
+            fprintf(stderr,
+                    "pa1qscan: another process holds DRM master.\n"
+                    "  cat /sys/kernel/debug/dri/0/clients\n"
+                    "  setprop ctl.stop surfaceflinger\n"
+                    "  setprop ctl.stop vendor.qti.hardware.display.composer\n"
+                    "  pa1qscan --paint %06x%s\n"
+                    "  setprop ctl.start vendor.qti.hardware.display.composer\n"
+                    "  setprop ctl.start surfaceflinger\n",
+                    color, hold ? " --hold" : "");
+        }
+        return -1;
+    }
+    return 0;
+}
+
 static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
                      const char *heap, uint32_t crtc_arg,
                      const char *plan_file)
@@ -1507,6 +1669,7 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
     uint32_t crtc_index = 0;
     uint32_t *words;
     size_t index;
+    int have_master = 0;
 
     memset(&surface, 0, sizeof surface);
     memset(&panel, 0, sizeof panel);
@@ -1589,6 +1752,17 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
             fprintf(stderr, "pa1qscan: too many connectors or crtcs\n");
             return 1;
         }
+        /*
+         * Take master before probing connectors: the kernel fills a
+         * connector's mode list (fill_modes) only for the current master,
+         * so probing first can report a panel with no modes at all and
+         * pick_panel then finds no DSI connector to attach. The query
+         * path stays read-only and does not do this.
+         */
+        if (take_master(fd, color, hold) < 0) {
+            return 2;
+        }
+        have_master = 1;
         for (index = 0; index < res.count_connectors; index++) {
             if (get_connector(fd, connector_ids[index], &conns[index]) < 0) {
                 memset(&conns[index], 0, sizeof conns[index]);
@@ -1662,24 +1836,7 @@ static int cmd_paint(int fd, uint32_t color, int hold, unsigned seconds,
         }
     }
 
-    if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
-        fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
-        if (errno == EBUSY) {
-            /*
-             * On this phone SurfaceFlinger is not the master: the composer
-             * HAL is, and it keeps it while SurfaceFlinger is stopped. The
-             * clients file names whoever holds it.
-             */
-            fprintf(stderr,
-                    "pa1qscan: another process holds DRM master.\n"
-                    "  cat /sys/kernel/debug/dri/0/clients\n"
-                    "  setprop ctl.stop surfaceflinger\n"
-                    "  setprop ctl.stop vendor.qti.hardware.display.composer\n"
-                    "  pa1qscan --paint %06x%s\n"
-                    "  setprop ctl.start vendor.qti.hardware.display.composer\n"
-                    "  setprop ctl.start surfaceflinger\n",
-                    color, hold ? " --hold" : "");
-        }
+    if (!have_master && take_master(fd, color, hold) < 0) {
         return 2;
     }
 
@@ -1900,6 +2057,24 @@ int main(int argc, char **argv)
         fd = open(card, O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             die(card);
+        }
+        /*
+         * Advertise universal planes before listing any: without the cap
+         * the kernel's GETPLANERESOURCES hides every non-overlay plane,
+         * primary included, so the format check would report no primary
+         * plane on hardware that has one. Best-effort: a driver that
+         * refuses the cap still gets probed, just with the prop fallback.
+         */
+        {
+            struct drm_set_client_cap cap;
+
+            memset(&cap, 0, sizeof cap);
+            cap.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES;
+            cap.value = 1;
+            if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) < 0) {
+                fprintf(stderr, "pa1qscan: SET_CLIENT_CAP (universal planes): %s\n",
+                        strerror(errno));
+            }
         }
 
         if (planes_only) {
