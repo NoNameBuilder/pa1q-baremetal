@@ -1802,6 +1802,26 @@ def main():
         expect(parsed.sections[('__TEXT', '__text')][3] == 1,
                'section type must parse as the low flag byte only', result)
 
+        # Round-57: section_64.size is u64 (XNU loader.h): a size of
+        # 2^63 must refuse as outside its segment, not parse signed.
+        bigsz = bytearray(0x200)
+        struct.pack_into('<7I', bigsz, 0, prepare.MH_MAGIC_64, 0, 0, 2, 1, 152, 0)
+        struct.pack_into('<II', bigsz, 32, prepare.LC_SEGMENT_64, 152)
+        bigsz[40:48] = b'__TEXT\0\0\0\0\0\0\0\0\0\0'
+        struct.pack_into('<4Q', bigsz, 56, 0x1000, 0x2000, 0, 0x2000)
+        struct.pack_into('<I', bigsz, 96, 1)
+        bigsz[104:120] = b'__text\0\0\0\0\0\0\0\0\0\0'
+        bigsz[120:136] = b'__TEXT\0\0\0\0\0\0\0\0\0\0'
+        struct.pack_into('<QQI', bigsz, 136, 0x1000, 0x8000000000000000, 0x200)
+        raised = ''
+        try:
+            prepare.MachO(bytes(bigsz), 'bigsize57.macho')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'bigsize57.macho: truncated or malformed Mach-O '
+               '(section __TEXT,__text lies outside its segment)',
+               'a section size of 2^63 must refuse as outside its segment', result)
+
         # Round-38: the duplicate guard fires for zero-size sections
         # too (the claim check is skipped for size 0, the key check
         # is not).
@@ -2134,6 +2154,16 @@ def main():
                == '__kalloc_var overlaps the hashed text',
                'a var ending one byte inside the hashed text file range '
                'must refuse', result)
+        # Round-57: a one-byte var still occupies its byte on the
+        # text-file and seal-address axes.
+        expect(kov_raised(FakeKov((0x6000, 1, 0x480)))
+               == '__kalloc_var overlaps the hashed text',
+               'a one-byte var inside the hashed text file range must '
+               'refuse', result)
+        expect(kov_raised(FakeKov((0x3010, 1, 0xa00)))
+               == '__kalloc_var overlaps __fips_hmacs by address',
+               'a one-byte var inside the seal-field address range must '
+               'refuse', result)
 
         # Exact adjacency is legal in every interval check: an end
         # equal to the other start does not overlap. A <= on the
@@ -2230,6 +2260,14 @@ def main():
         expect(ranges_raised((0x507f, 80, 0xa00))
                == '__kalloc_var overlaps __kalloc_type by address',
                'a var starting one byte before the type address end must refuse', result)
+        # Round-57: a one-byte var still occupies its byte on both
+        # type axes (the mutant form is size > 1, not size == 0).
+        expect(ranges_raised((0x6000, 1, 0x940))
+               == '__kalloc_var overlaps __kalloc_type',
+               'a one-byte var inside the type file range must refuse', result)
+        expect(ranges_raised((0x5010, 1, 0xa00))
+               == '__kalloc_var overlaps __kalloc_type by address',
+               'a one-byte var inside the type address range must refuse', result)
 
         expect_refusal(tmp, 'trunc40.macho', image[:40],
                        'has length 232, past sizeofcmds 488')
@@ -2329,6 +2367,16 @@ def main():
         struct.pack_into('<Q', zfm3, 216, TEXT_VA - 0x400 + 0x2500)
         struct.pack_into('<I', zfm3, 232, 0x2500)
         expect_refusal(tmp, 'secttype21.macho', zfm3,
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
+
+        # Round-57: type 0x11 (S_THREAD_LOCAL_REGULAR) holds file
+        # bytes, so it is not zerofill-exempt at parse: shrinking the
+        # segment filesize to the hmac offset refuses at parse under
+        # the segment message, not the acted-on file-range one.
+        tlv11 = bytearray(image)
+        struct.pack_into('<I', tlv11, 248, 0x11)
+        struct.pack_into('<Q', tlv11, 80, hmac_off)
+        expect_refusal(tmp, 'tlv11.macho', tlv11,
                        '(section __TEXT,__fips_hmacs lies outside its segment)')
 
         # An 8-byte unknown load command is the smallest legal length:
@@ -2797,6 +2845,26 @@ def main():
                and seal9_empty['hmac_sha256'] ==
                hmac.digest(b'\0', b'', 'sha256').hex(),
                'an empty text address range overlaps no seal field', result)
+
+        # Round-57: a one-byte text still occupies its byte on both
+        # axes (size > 1 mutant must not slip the seal field past).
+        class FakeSeal9One(FakeSeal9):
+            def text(self):
+                return (0x1000, 1, 0x400)
+
+        def seal9_one_raised(hmac_ext):
+            try:
+                prepare.fix_seal(FakeSeal9One(hmac_ext), bytearray(0x5000), False)
+            except SystemExit as exc:
+                return str(exc)
+            return ''
+
+        expect(seal9_one_raised((0x9000, 32, 0x400))
+               == '__fips_hmacs overlaps the hashed text',
+               'a seal field on the sole hashed file byte must refuse', result)
+        expect(seal9_one_raised((0x1000, 32, 0x600))
+               == '__fips_hmacs overlaps the hashed text by address',
+               'a seal field on the sole hashed address byte must refuse', result)
 
         class FakeNoBoot1(FakeSeal9):
             def __init__(self):
