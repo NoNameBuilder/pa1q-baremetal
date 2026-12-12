@@ -1891,7 +1891,7 @@ echo "fetch: pass: round-43 pins present"
 # exit 1 lines, indented show_device_tail calls).
 [ "$(grep -cxF 'esac' "$fetch")" = 6 ] &&
 [ "$(grep -cxF '    fi' "$fetch")" = 5 ] &&
-[ "$(grep -cxF '' "$fetch")" = 12 ] &&
+[ "$(grep -cxF '' "$fetch")" = 13 ] &&
 [ "$(grep -cxF '#' "$fetch")" = 3 ] &&
 [ "$(grep -cxF 'else' "$fetch")" = 1 ] &&
 [ "$(grep -cxF '    exit 1' "$fetch")" = 7 ] &&

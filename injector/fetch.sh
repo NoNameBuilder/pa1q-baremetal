@@ -15,6 +15,11 @@
 # ADB, SU, MODULE and CHUNK override the defaults. Requires adb and xxd.
 set -eu
 
+# Byte-oriented parsing: in a UTF-8 locale sed's `.` will not match
+# invalid bytes, silently dropping dmesg lines that carry any.
+LC_ALL=C
+export LC_ALL
+
 adb=${ADB:-adb}
 su=${SU:-su}
 module=${MODULE:-/data/local/tmp/pa1q_handoff.ko}
