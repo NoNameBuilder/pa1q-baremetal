@@ -896,6 +896,9 @@ echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
 status_of manyids FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous --
 check_status manyids 1
 check manyids "too many resources" "manyids: query refuses the oversized second response"
+status_of manyidsc2 FAKE_DRM_MODE=manyidsc2 FAKE_DRM_PAGES=contiguous --
+check_status manyidsc2 1
+check manyidsc2 "too many resources" "manyidsc2: query refuses the oversized second crtc total"
 status_of manypaint FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status manypaint 1
@@ -1152,6 +1155,13 @@ status_of fmt64 FAKE_DRM_MODE=fmt64 FAKE_DRM_PAGES=contiguous -- \
 check_status fmt64 1
 check fmt64 "primary plane 138: XRGB8888 not listed (plane 138 does not list XRGB8888)" "fmt64: exactly 64 formats without XRGB is a refusal"
 check_absent fmt64 "painted" "fmt64: nothing painted"
+status_of fmt64planes FAKE_DRM_MODE=fmt64 FAKE_DRM_PAGES=contiguous -- --planes
+check_status fmt64planes 0
+check fmt64planes "64 formats" "fmt64planes: exactly 64 formats are counted"
+check_absent fmt64planes "34325241 ..." "fmt64planes: exactly 64 formats take no ellipsis"
+status_of type3plane FAKE_DRM_MODE=type3plane FAKE_DRM_PAGES=contiguous -- --planes
+check_status type3plane 0
+check type3plane "plane 139: type 3 (?), IN_FORMATS 0" "type3plane: an out-of-enum plane type prints the ? fallback"
 
 echo "scanout: --- panel picking among distractors"
 for virtmode in virtfirst virtfirst2; do
@@ -1169,6 +1179,10 @@ status_of noenc2heap FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status noenc2heap 0
 check noenc2heap "(contiguous)" "noenc2heap: paint accepts the last-listed CRTC"
+status_of noenc2replay FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
+check_status noenc2replay 0
+check noenc2replay "painted 0000ff into fb 501" "noenc2replay: replay finds the last-listed CRTC"
 status_of threemodes FAKE_DRM_MODE=threemodes FAKE_DRM_PAGES=contiguous --
 check_status threemodes 0
 check threemodes "connector 68 DSI-1 connected mode 1080x2340@120 (1080x2340x120xcmdHS) (+2)" "threemodes: two further modes are counted"
@@ -1183,6 +1197,7 @@ check badconn "connector 999: GETCONNECTOR: No such file or directory" "badconn:
 status_of badconnq FAKE_DRM_MODE=badconn FAKE_DRM_PAGES=contiguous --
 check_status badconnq 0
 check badconnq "connector 999 ?-0 unknown" "badconnq: the query line carries the bogus id"
+check_absent badconnq "mode 0x0@0" "badconnq: a connector with no modes prints no mode"
 status_of badprop FAKE_DRM_MODE=badprop FAKE_DRM_PAGES=contiguous -- --planes
 check_status badprop 0
 check badprop "plane 138: type 1 (primary), IN_FORMATS 300, a property name was unreadable" "badprop: an unknown property id marks the plane"
@@ -1443,6 +1458,9 @@ check enczero "painted 0000ff into fb 501" "enczero: encoder_id 0 still paints v
 status_of encfailfirst FAKE_DRM_MODE=encfailfirst FAKE_DRM_PAGES=contiguous --
 check_status encfailfirst 0
 check encfailfirst "panel connector 68 on crtc 203, fb 394" "encfailfirst: CRTC found past the invalid first encoder"
+status_of encfailplanes FAKE_DRM_MODE=encfailfirst FAKE_DRM_PAGES=contiguous -- --planes
+check_status encfailplanes 0
+check encfailplanes "encoder 999: GETENCODER: No such file or directory" "encfailplanes: the bogus encoder is reported in place"
 
 status_of encfailoff FAKE_DRM_MODE=encfailoff FAKE_DRM_PAGES=contiguous --
 check_status encfailoff 0
@@ -1585,6 +1603,10 @@ check firstbigc "GETRESOURCES: Argument list too long" "firstbigc: the counting 
 status_of firstbigconn FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous -- --planes
 check_status firstbigconn 1
 check firstbigconn "GETRESOURCES: Argument list too long" "firstbigconn: the counting call's connector total is refused"
+status_of firstbigconnq FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous --
+check_status firstbigconnq 1
+check firstbigconnq "too many resources" "firstbigconnq: query refuses the counting call's connector total"
+check_absent firstbigconnq "connector ids:" "firstbigconnq: no connector list after the refusal"
 status_of paintbigconn FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status paintbigconn 1
@@ -1674,6 +1696,11 @@ status_of exactmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --pa
 check_status exactmodedumb 1
 check exactmodedumb "16384x2340 pitch 65536" "exactmodedumb: exactly 16384 wide is accepted by the dumb surface"
 check_absent exactmodedumb "implausible mode 16384x2340" "exactmodedumb: the boundary width is not implausible"
+awk '/^mode /{print substr($0,1,33) "0040" substr($0,38); next} {print}' "$out/plan.txt" > "$out/exactmodev.txt"
+status_of exactmodevdumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --paint 0000ff --plan-file "$out/exactmodev.txt" --seconds 0
+check_status exactmodevdumb 1
+check exactmodevdumb "1080x16384 pitch 4352" "exactmodevdumb: exactly 16384 tall is accepted by the dumb surface"
+check_absent exactmodevdumb "implausible mode 1080x16384" "exactmodevdumb: the boundary height is not implausible"
 status_of zerodisp FAKE_DRM_MODE=zerodisp FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status zerodisp 1
 check zerodisp "pa1qscan: crtc 203 has no mode" "zerodisp: a valid CRTC with no width is refused by name"

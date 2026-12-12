@@ -193,7 +193,7 @@ static const char *mode_name(void)
         "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
         "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
-        "blobdatafail",
+        "blobdatafail", "manyidsc2", "type3plane",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -503,6 +503,29 @@ static int card_resources(struct drm_mode_card_res *res)
             crtc[index] = 2000 + index;
         }
         res->count_connectors = 40;
+        res->count_crtcs = 40;
+        res->count_encoders = 1;
+        res->count_fbs = 0;
+        res->min_width = 0;
+        res->min_height = 0;
+        res->max_width = 20480;
+        res->max_height = 8640;
+        return 0;
+    }
+    /* manyidsc2: as manyids, but the filling call reports 2 connectors
+     * and 40 crtcs -- the crtc totals grew between the calls. */
+    if (!strcmp(mode_name(), "manyidsc2") && res->connector_id_ptr) {
+        uint32_t index;
+        uint32_t *conn = (void *)(uintptr_t)res->connector_id_ptr;
+        uint32_t *crtc = (void *)(uintptr_t)res->crtc_id_ptr;
+
+        for (index = 0; conn && index < res->count_connectors && index < 40; index++) {
+            conn[index] = 1000 + index;
+        }
+        for (index = 0; crtc && index < res->count_crtcs && index < 40; index++) {
+            crtc[index] = 2000 + index;
+        }
+        res->count_connectors = 2;
         res->count_crtcs = 40;
         res->count_encoders = 1;
         res->count_fbs = 0;
@@ -1169,6 +1192,10 @@ static int card_obj_props(struct drm_mode_obj_get_properties *props)
             values[0] = 0; /* DRM_PLANE_TYPE_OVERLAY */
             values[1] = 301;
             count = 2;
+        } else if (strcmp(mode_name(), "type3plane") == 0) {
+            /* A type value outside the enum: the "?" fallback names it. */
+            values[0] = 3;
+            count = 1;
         } else {
             /* No IN_FORMATS: the tool has to skip this plane on type alone. */
             values[0] = 0; /* DRM_PLANE_TYPE_OVERLAY */
