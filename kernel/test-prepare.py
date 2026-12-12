@@ -10,8 +10,11 @@ the symbols it keys on, then checks:
   - the static_if initializer, a kernelcache member and a truncated image
     are refused.
 """
+import builtins
+import contextlib
 import hashlib
 import hmac
+import io
 import importlib.util
 import json
 import os
@@ -1173,6 +1176,46 @@ def main():
         prepare = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(prepare)
 
+        # Round-30: a sidecar stream that accepts the JSON but
+        # short-writes the trailing newline warns by name and
+        # still succeeds. A regular file cannot be forced into
+        # returning 0 from write(), so drive main() in-process
+        # with a patched open.
+        class ShortWrite:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, text):
+                return 0 if text == '\n' else len(text)
+
+        real_open = builtins.open
+
+        def fake_open(path, mode='r', *a, **kw):
+            if str(path).endswith('.prepare.json') and 'w' in mode:
+                return ShortWrite()
+            return real_open(path, mode, *a, **kw)
+
+        short_out = os.path.join(tmp, 'shortwrite.macho')
+        saved_argv = sys.argv
+        err = io.StringIO()
+        try:
+            builtins.open = fake_open
+            sys.argv = ['prepare.py', src_path, '--output', short_out]
+            with contextlib.redirect_stderr(err):
+                short_rc = prepare.main()
+        finally:
+            builtins.open = real_open
+            sys.argv = saved_argv
+        expect(short_rc == 0
+               and err.getvalue() ==
+               f"prepare: cannot write report {short_out}.prepare.json "
+               f"(short write); kernel image written\n"
+               and open(short_out, 'rb').read() == fixed,
+               'a short sidecar write must warn by name and succeed', result)
+
         class FakeMachO:
             def __init__(self):
                 self.symbols = {
@@ -1581,6 +1624,22 @@ def main():
         parsed = prepare.MachO(bytes(minimal), 'minimal.macho')
         expect(parsed.sections[('__TEXT', '__text')][2] == 0x12345,
                'a section fileoff must parse as a full u32', result)
+
+        # Round-30: nsects is a full u32 too (segment_command_64 in
+        # XNU loader.h): 0x10001 sections in a 72-byte command must
+        # refuse whole, not as its low 16 bits.
+        nsec = bytearray(0x200)
+        struct.pack_into('<7I', nsec, 0, prepare.MH_MAGIC_64, 0, 0, 2, 1, 72, 0)
+        struct.pack_into('<II', nsec, 32, prepare.LC_SEGMENT_64, 72)
+        struct.pack_into('<I', nsec, 96, 0x10001)
+        raised = ''
+        try:
+            prepare.MachO(bytes(nsec), 'nsec.macho')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'nsec.macho: truncated or malformed Mach-O '
+               '(LC_SEGMENT_64 at 32 claims 65537 sections in 72 bytes)',
+               'nsects must parse as a full u32', result)
 
         # cstr stops at its limit even when no NUL falls inside it: a
         # name unterminated at the string-table end must not absorb the
