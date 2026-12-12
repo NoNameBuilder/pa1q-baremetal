@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // pa1q_enter: the module's last C call. It swaps TTBR0 for the identity map
-// trans_pgd_idmap_page() built (and sets TCR.T0SZ to match it, the order
-// machine_kexec uses), then loads the six registers the stub takes, points SP
-// at a physical stack, and branches to the stub's physical address.
+// trans_pgd_idmap_page() built and sets TCR.T0SZ to match it, then loads the
+// six registers the stub takes, points SP at a physical stack, and branches
+// to the stub's physical address.
 //
 // It runs with the MMU on, so every load before `mov sp` is a kernel virtual
 // address (TTBR1: code, data, stack) and every load after it would not be.
@@ -33,6 +33,17 @@ pa1q_enter:
     // value, so armed breakpoints would live through its entry.
     // With MDE=KDE=0 the breakpoint registers are inert.
     msr     mdscr_el1, xzr
+    // Mask the virtual counter: Linux may leave CNTV_CTL.ENABLE set with
+    // CVAL already past, and nothing masks it on the way in -- XNU only
+    // rewrites CNTV_TVAL later, before enabling its own timer. Bit 1
+    // (IMASK) set with ENABLE clear keeps it quiet until then.
+    mov     x9, #2
+    msr     cntv_ctl_el0, x9
+    // Reset FP control/status: XNU never resets either in start.s and
+    // runs only integer code before enabling FP itself, so a leaked
+    // non-default FPCR from Linux EL1 would survive into its entry.
+    msr     fpcr, xzr
+    msr     fpsr, xzr
     msr     ttbr0_el1, x0
     mrs     x9, tcr_el1
     bic     x9, x9, #0x3f

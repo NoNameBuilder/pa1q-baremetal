@@ -122,17 +122,17 @@ grep -Eq 'mov[[:space:]]+x8, x4' "$out/stub.dis" ||
     pin_fail "the bar clean base load (mov x8, x4) is missing in the stub blob"
 grep -Eq 'mov[[:space:]]+x8, x2' "$out/stub.dis" ||
     pin_fail "the window clean base load (mov x8, x2) is missing in the stub blob"
-grep -Eq 'adr[[:space:]]+x30, 3c <' "$out/stub.dis" ||
+grep -Eq 'adr[[:space:]]+x30, 40 <' "$out/stub.dis" ||
     pin_fail "the bar clean return (adr x30 to the window clean) is missing"
-grep -Eq 'adr[[:space:]]+x30, 50 <' "$out/stub.dis" ||
+grep -Eq 'adr[[:space:]]+x30, 54 <' "$out/stub.dis" ||
     pin_fail "the window clean return (adr x30 past both cleans) is missing"
-grep -Eq 'cbz[[:space:]]+x4, 3c <' "$out/stub.dis" ||
+grep -Eq 'cbz[[:space:]]+x4, 40 <' "$out/stub.dis" ||
     pin_fail "the no-framebuffer skip (cbz x4 to the window clean) is missing"
-grep -Eq 'cbz[[:space:]]+x3, 50 <' "$out/stub.dis" ||
+grep -Eq 'cbz[[:space:]]+x3, 54 <' "$out/stub.dis" ||
     pin_fail "the already-clean skip (cbz x3 past the window clean) is missing"
 # A frame too small for one bar pair rounds the count to zero; that skip
 # must land on the window clean too, not past it.
-grep -Eq 'cbz[[:space:]]+x9, 3c <' "$out/stub.dis" ||
+grep -Eq 'cbz[[:space:]]+x9, 40 <' "$out/stub.dis" ||
     pin_fail "the empty-bar skip (cbz x9 to the window clean) is missing"
 # Existence pins above pass with the two cleans' segments swapped
 # (base/end/return per site); assert strict order across both sites.
@@ -146,7 +146,7 @@ ord=$(awk '
         if (bcount == 1) b1 = NR
         if (bcount == 2) b2 = NR
     }
-    h && c3 == "" && /cbz[[:space:]]+x3, 50 </ { c3 = NR }
+    h && c3 == "" && /cbz[[:space:]]+x3, 54 </ { c3 = NR }
     h && m2 == "" && /mov[[:space:]]+x8, x2/ { m2 = NR }
     h && a2 == "" && /add[[:space:]]+x9, x2, x3/ { a2 = NR }
     h && r2 == "" && NR > r1 && /adr[[:space:]]+x30/ { r2 = NR }
@@ -161,9 +161,9 @@ EOF
     pin_fail "clean call-site segments (base/end/return per site) are swapped"
 # Order alone still passes with the two return labels swapped (2f<->3f):
 # the first adr must land at the window clean, the second past both.
-sed -n "${or1}p" "$out/stub.dis" | grep -Eq 'adr[[:space:]]+x30, 3c ' ||
+sed -n "${or1}p" "$out/stub.dis" | grep -Eq 'adr[[:space:]]+x30, 40 ' ||
     pin_fail "the bar clean return (first adr x30) does not land at the window clean"
-sed -n "${or2}p" "$out/stub.dis" | grep -Eq 'adr[[:space:]]+x30, 50 ' ||
+sed -n "${or2}p" "$out/stub.dis" | grep -Eq 'adr[[:space:]]+x30, 54 ' ||
     pin_fail "the window clean return (second adr x30) does not land past both cleans"
 # The clean loop must iterate while the cursor is below the end
 # (b.cc/b.lo), not exit after the first line.

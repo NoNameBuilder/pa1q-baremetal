@@ -768,15 +768,15 @@ stub.elf: file format elf64-littleaarch64
   40: eb090109 cmp x8, x9
   44: aa0403e8 mov x8, x4
   48: 91001469 add x9, x4, x5, lsr #4
-  4c: 1000009e adr x30, 3c <pa1q_clean>
+  4c: 1000009e adr x30, 40 <pa1q_clean>
   50: 14000006 b 10 <pa1q_clean>
-  54: b4000063 cbz x3, 50 <pa1q_clean>
+  54: b4000063 cbz x3, 54 <pa1q_clean>
   58: aa0203e8 mov x8, x2
   5c: 91002469 add x9, x2, x3
-  60: 1000015e adr x30, 50 <pa1q_clean>
+  60: 1000015e adr x30, 54 <pa1q_clean>
   64: 1400000a b 20 <pa1q_clean>
-  68: b4000034 cbz x4, 3c <pa1q_clean>
-  6c: b40000c9 cbz x9, 3c <pa1q_clean>
+  68: b4000034 cbz x4, 40 <pa1q_clean>
+  6c: b40000c9 cbz x9, 40 <pa1q_clean>
   70: 540006ac b.cc 98 <pa1q_clean>
   74: aa0403eb mov x11, x4
   78: a8c27baa stp w10, w10, [x11], #8

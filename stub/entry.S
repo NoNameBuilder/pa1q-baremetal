@@ -45,6 +45,10 @@
     .globl pa1q_handoff
     .type  pa1q_handoff, %function
 pa1q_handoff:
+    // Landing pad: reached by the indirect `br x7` in pa1q_enter, which
+    // faults under SCTLR_EL1.BT1 (FEAT_BTI) without a `bti j` here.
+    // Dormant on kernels without BTI_KERNEL, one instruction either way.
+    bti     j
     msr     daifset, #0xf
 
     // The breadcrumb: PA1Q_BAR_COLOR (BGRA), the same fraction of the frame
