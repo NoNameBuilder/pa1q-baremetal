@@ -481,6 +481,20 @@ done
 [ "$headless" = 1 ] && [ "$watch" = 1 ] &&
     { echo "run: --headless and --screen are exclusive" >&2; exit 2; }
 
+# Headless, the embedded log is the only record, and XNU fills it in
+# SavePanicInfo AFTER boot_progress_panic returns. Pagani's
+# pagani-panic-reset / pagani-reset-after make that call wait, then
+# reset_now("panic") instead of returning, so the log is never written;
+# pagani-ramoops* instead writes Pagani's own zones at its own PA
+# (0x880000000 default, another board's RAM), not this mailbox. Refuse
+# all of them here, where the refusal is readable.
+if [ "$headless" = 1 ]; then
+    case " $cmdline " in
+    *" pagani-panic-reset="*|*" pagani-reset-after="*|*" pagani-ramoops="*|*" pagani-ramoops"-*)
+        echo "run: CMDLINE names a Pagani panic-reset/ramoops arg (pagani-panic-reset, pagani-reset-after, pagani-ramoops*); headless it resets or misdirects before SavePanicInfo fills the embedded log this run reads back -- drop it or use a painted run" >&2; exit 2 ;;
+    esac
+fi
+
 # The fetch size below is height * fb_row in shell arithmetic. A geometry with
 # more digits than the module's own maxima (16384 wide/tall, 65536 pitch: all
 # five digits) wraps that product modulo 2^64, so --plan printed a fetch for a
@@ -540,7 +554,7 @@ if [ "$headless" != 1 ]; then
     # a deliberate experiment can still proceed.
     if [ "$width" -gt 8192 ] || [ "$height" -gt 8192 ] || [ "$fb_row" -gt 32768 ] ||
        [ $((height * fb_row)) -gt 67108864 ] || [ "$width" -lt 18 ] || [ "$height" -lt 294 ]; then
-        echo "run: warning: fb ${width}x${height} pitch $fb_row is outside the BootProgress limits; early text and the panic screen will not paint" >&2
+        echo "run: fb ${width}x${height} pitch $fb_row is outside the BootProgress limits; BootProgress would paint nothing and switch to the headless log this painted run never reads -- fix the geometry or use --headless" >&2; exit 2
     fi
 fi
 
@@ -610,6 +624,18 @@ fi
 # watchdog still resets the phone about 25 s after the jump; WDT=1 disables it
 # before the branch (the Gunyah SMC) if the screen has to stay longer.
 wdt=$(decimal "${WDT:-0}")
+# A headless readback run is rebooted by the Gunyah watchdog after
+# SavePanicInfo halts the CPUs. WDT=1 disables that watchdog before the
+# jump; without pagani-halt=1/2 (PEHaltRestart -> BootProgress reset)
+# nothing resets the phone, so the run times out at "did not reboot"
+# and never fetches the log it just wrote. Refuse unless pagani-halt
+# gives the halted kernel a way back.
+if [ "$headless" = 1 ] && [ "$wdt" = 1 ]; then
+    case " $cmdline " in
+    *" pagani-halt=1 "*|*" pagani-halt=2 "*) ;;
+    *) echo "run: WDT=1 with --headless disables the watchdog that reboots the phone for readback; add pagani-halt=1 or 2 to CMDLINE or use WDT=0" >&2; exit 2 ;;
+    esac
+fi
 
 # A command-mode panel keeps the frame the display driver latched until the
 # DPU pipes are flushed for the new one. --screen paints the live scanout and
