@@ -404,7 +404,7 @@ check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=40
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
-for bad_addr in nothex 1x2 0x '' 1g 0x1z a150_0000 +100 0x+100; do
+for bad_addr in nothex 1x2 0x '' 1g 1G 0x1z a150_0000 +100 0x+100; do
     _rc=0
     _out=$("$fetch" --plan "$bad_addr" 4096 2>"$work/badaddr.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -447,7 +447,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1539,6 +1539,15 @@ grep -qxF -- 'if [ "$status" -ne 0 ]; then' "$fetch" &&
 grep -qxF -- '    if [ $((total - exp_off)) -lt "$chunk" ]; then' "$fetch" ||
     { echo "fetch: FAIL: a round-20 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-20 pins present"
+
+# Round-21: source pins for four proven-equivalent lines (plan offset
+# advance, BYTES/heads zero fallbacks, final exp_off compare).
+grep -qxF -- '        offset=$((offset + count))' "$fetch" &&
+grep -qxF -- '    [ -n "$bytes" ] || bytes=0' "$fetch" &&
+grep -qxF -- '    [ -n "$_ha" ] || _ha=0' "$fetch" &&
+grep -qxF -- 'if [ "$heads_bad" -ne 0 ] || [ "$exp_off" -ne "$total" ]; then' "$fetch" ||
+    { echo "fetch: FAIL: a round-21 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-21 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
