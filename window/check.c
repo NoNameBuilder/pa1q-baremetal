@@ -1180,6 +1180,14 @@ int main(void) {
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
           "a thread command of the wrong length is rejected");
 
+    // Round-48: an oversized thread command refuses the same way;
+    // the exact 288 clause, not a floor, guards the entry word.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x14, 72 + 72 + 72 + 288 + 8);
+    put32(image + 248 + 4, 296);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "an oversized LC_UNIXTHREAD is rejected");
+
     // sizeofcmds extending past the last consumed command refuses: only
     // the offset==end clause can reject it (every command parsed clean).
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
