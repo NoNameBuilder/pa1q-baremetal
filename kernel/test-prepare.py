@@ -534,19 +534,15 @@ def main():
             'a high-bit view flag word must round-trip with DATA_ONLY cleared',
             result)
 
-        # The declared string-table size bounds every name read: a
-        # bootstrap name cut mid-name by the declared size (its bytes
-        # physically continue past it) is truncated, so the image takes
-        # the no-bootstrap path and the seal field stays zero.
+        # Round-3 (inverted): a bootstrap name cut mid-name by the
+        # declared string-table size is malformed, not truncated-and-
+        # guessed. Reading to the bound invented a truncated name and
+        # the image silently took the no-bootstrap path, leaving the
+        # placeholder seal on a kernel that carries the bootstrap.
+        # The sealed kernel has no unterminated names (census), so
+        # refusing cannot affect it.
         cut_img, _ = build(bootstrap_last=True, strsize_cut=5)
-        cut_path = os.path.join(tmp, 'strcut.macho')
-        open(cut_path, 'wb').write(cut_img)
-        result = run(cut_path)
-        expect(result.returncode == 0 and 'POST seal not needed' in result.stdout
-               and cut_img[0x400 + TEXT_SIZE:0x400 + TEXT_SIZE + 32] == bytes(32)
-               and open(cut_path, 'rb').read()[0x400 + TEXT_SIZE:
-                                                0x400 + TEXT_SIZE + 32] == bytes(32),
-               'a name truncated at the declared strsize must not seal', result)
+        expect_refusal(tmp, 'strcut.macho', cut_img, 'not NUL-terminated')
 
         # Symbol entries ending exactly at EOF parse (the strtab sits
         # before them): only a run strictly past the file refuses.
@@ -668,6 +664,123 @@ def main():
                          KT_DATA_ONLY)
         expect_refusal(tmp, 'sparse-data.macho', sparse_data,
                        'symbol coverage is incomplete')
+
+        # KT bit lattice (round 3). XNU's flag enum (kalloc.h:293-308,
+        # xnu-12377) names 0x1 KT_DEFAULT, 0x2 KT_PRIV_ACCT, 0x4
+        # KT_SHARED_ACCT, 0x8 KT_DATA_ONLY, 0x10 KT_VM, 0x20 KT_CHANGED,
+        # 0x40 KT_CHANGED2, 0x80 KT_PTR_ARRAY, 0x2000 KT_NOEARLY, 0x4000
+        # KT_SLID, 0x8000 KT_PROCESSED and the 0xffff0000 KT_HASH mask;
+        # 0x100/0x200/0x400/0x800/0x1000 are unnamed in this header.
+        # prepare's contract is exact: a visited view must carry both
+        # CHANGED bits (kalloc.c:736-739, kalloc_type_validate_flags)
+        # and only KT_DATA_ONLY is cleared from it (the bit
+        # kalloc_type_is_data, kalloc.c:763-767, keys on); every other
+        # bit, named or not, passes through byte-identical. The sealed
+        # census carries bits 0x1/0x2/0x4/0x20/0x40/0x2000 only.
+        for bit in (0x1, 0x2, 0x4, 0x10, 0x80, 0x100, 0x200, 0x400,
+                    0x800, 0x1000, 0x2000, 0x4000, 0x8000,
+                    0x10000, 0x80000000, 0xffff0000):
+            latt = bytearray(image)
+            word = KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY | bit
+            struct.pack_into('<I', latt, data_off + 40, word)
+            latt_path = os.path.join(tmp, 'kt-%x.macho' % bit)
+            open(latt_path, 'wb').write(latt)
+            result = run(latt_path)
+            got = struct.unpack_from('<I', open(latt_path, 'rb').read(),
+                                     data_off + 40)[0]
+            expect(result.returncode == 0
+                   and got == word & ~KT_DATA_ONLY,
+                   'visited view bit %#x must survive the clear' % bit,
+                   result)
+
+        # An all-ones visited word clears KT_DATA_ONLY and nothing else.
+        allones = bytearray(image)
+        struct.pack_into('<I', allones, data_off + 40, 0xffffffff)
+        ao_path = os.path.join(tmp, 'kt-allones.macho')
+        open(ao_path, 'wb').write(allones)
+        result = run(ao_path)
+        expect(result.returncode == 0
+               and struct.unpack_from('<I', open(ao_path, 'rb').read(),
+                                      data_off + 40)[0] == 0xfffffff7,
+               'an all-ones visited word must clear only KT_DATA_ONLY',
+               result)
+
+        # Visited views without both CHANGED bits refuse, extra bits
+        # or not: exactly one bit (with or without KT_DATA_ONLY) and
+        # neither bit.
+        for word in (KT_CHANGED | KT_DATA_ONLY | 0x800,
+                     KT_CHANGED2 | 0x1000,
+                     KT_DATA_ONLY | 0x800,
+                     0x2000):
+            bad = bytearray(image)
+            struct.pack_into('<I', bad, data_off + 40, word)
+            expect_refusal(tmp, 'kt-bad-%x.macho' % word, bad,
+                           'are not a parsed kalloc_type_view')
+
+        # Skipped-word lattice on the sparse fixture (drop_view): the
+        # round-2 KT_DATA_ONLY guard and the single-CHANGED refusal
+        # apply with extra bits set exactly as without, and accepted
+        # skipped words stay byte-identical.
+        for bit in (0x1, 0x800, 0x1000, 0x8000, 0xffff0000):
+            done = bytearray(sparse)
+            struct.pack_into('<I', done, data_off + 64 + 40,
+                             KT_CHANGED | KT_CHANGED2 | bit)
+            done_path = os.path.join(tmp, 'kt-skip-done-%x.macho' % bit)
+            open(done_path, 'wb').write(done)
+            result = run(done_path)
+            expect(result.returncode == 0
+                   and struct.unpack_from(
+                       '<I', open(done_path, 'rb').read(),
+                       data_off + 64 + 40)[0]
+                   == KT_CHANGED | KT_CHANGED2 | bit,
+                   'skipped prepared word with bit %#x must pass untouched'
+                   % bit, result)
+            for word in (KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY | bit,
+                         KT_DATA_ONLY | bit):
+                bad = bytearray(sparse)
+                struct.pack_into('<I', bad, data_off + 64 + 40, word)
+                expect_refusal(tmp, 'kt-skip-data-%x-%x.macho' % (word, bit),
+                               bad, 'symbol coverage is incomplete')
+            for word in (KT_CHANGED | bit, KT_CHANGED2 | KT_DATA_ONLY | bit):
+                bad = bytearray(sparse)
+                struct.pack_into('<I', bad, data_off + 64 + 40, word)
+                expect_refusal(tmp, 'kt-skip-one-%x-%x.macho' % (word, bit),
+                               bad, 'lacking both KT_CHANGED|KT_CHANGED2')
+            # An interior-shaped word (neither CHANGED bit, no
+            # KT_DATA_ONLY) stays accepted and untouched: the known
+            # tradeoff pinned at sparse0 above, with bits set.
+            interior = bytearray(sparse)
+            struct.pack_into('<I', interior, data_off + 64 + 40, bit)
+            int_path = os.path.join(tmp, 'kt-skip-int-%x.macho' % bit)
+            open(int_path, 'wb').write(interior)
+            result = run(int_path)
+            expect(result.returncode == 0
+                   and struct.unpack_from(
+                       '<I', open(int_path, 'rb').read(),
+                       data_off + 64 + 40)[0] == bit,
+                   'interior skipped word with bit %#x must pass untouched'
+                   % bit, result)
+
+        # Duplicate symbol names bind by distinct value (round 3): the
+        # sealed kernel carries most names twice (stab + symbol), so
+        # renaming _view_1 onto _view_0 must still count two views and
+        # clear both flag words, not halve the stride.
+        dupname = bytearray(image)
+        at = bytes(dupname).find(b'_view_1\0')
+        expect(at > 0, 'fixture carries the _view_1 name', result)
+        dupname[at + 6] = ord('0')
+        dn_path = os.path.join(tmp, 'dupname.macho')
+        open(dn_path, 'wb').write(dupname)
+        result = run(dn_path)
+        fixed_dn = open(dn_path, 'rb').read()
+        expect(result.returncode == 0
+               and struct.unpack_from('<I', fixed_dn, data_off + 40)[0]
+               == KT_CHANGED | KT_CHANGED2
+               and struct.unpack_from('<I', fixed_dn,
+                                      data_off + 64 + 40)[0]
+               == KT_CHANGED | KT_CHANGED2,
+               'a duplicated view symbol name must still bind both views',
+               result)
 
         # Same single-bit skipped refusal in the var section, whose
         # scan uses the 80-byte base stride / flag offset 72. Grow
@@ -2923,15 +3036,12 @@ def main():
         expect(open(last_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
                'the last-byte name offset must leave the seal written', result)
 
-        # Declared strsize one short of the bootstrap NUL: the name
-        # read is bounded by the declared size and still lands whole.
+        # Round-3 (inverted with the mid-name cut above): declared
+        # strsize one short of the bootstrap NUL leaves the name
+        # unterminated inside the declared table, so it refuses on
+        # the same terms instead of sealing on a bounded guess.
         cut1_img, _ = build(bootstrap_last=True, strsize_cut=1)
-        cut1_path = os.path.join(tmp, 'strcut1.macho')
-        open(cut1_path, 'wb').write(cut1_img)
-        result = run(cut1_path)
-        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout
-               and open(cut1_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
-               'a strsize cut at the final NUL must still seal', result)
+        expect_refusal(tmp, 'strcut1.macho', cut1_img, 'not NUL-terminated')
 
         # view_count bounds, driven on a fake symbol table: kind is
         # masked with 0x0e (a 0x0e section symbol is not a view), the
@@ -3060,21 +3170,19 @@ def main():
         expect_refusal(tmp, 'strsize1.macho', img14,
                        '(symbol 0 name offset 1 is past the 1-byte string table)')
 
-        # A bootstrap name filling its declared strsize exactly (no
-        # NUL inside the declared bytes: XY pushed past the cut) must
-        # still read whole: the symbol-name read is bounded by
-        # strsize - strx, and one byte wider absorbs the X.
+        # Round-3 (inverted): a bootstrap name filling its declared
+        # strsize exactly (no NUL inside the declared bytes) refuses
+        # on the same unterminated terms as the strsize cuts above.
+        # The old read-whole fallback guessed that the remainder was
+        # the name, which is exactly the silent-binding guess round 3
+        # closes; the sealed kernel terminates every name (census).
         img15 = bytearray(image)
         img15[_stroff9 + 31:_stroff9 + 31] = b'XY'
         struct.pack_into('<I', img15, 504 + 12, 31)
         for index15 in range(1, _nsyms9):
             struct.pack_into('<I', img15, symoff9 + index15 * 16, 1)
-        path15 = os.path.join(tmp, 'strlim.macho')
-        open(path15, 'wb').write(bytes(img15))
-        result = run(path15)
-        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout
-               and open(path15, 'rb').read()[hmac_off:hmac_off + 32] == want,
-               'a name filling its declared strsize must read whole', result)
+        expect_refusal(tmp, 'strlim.macho', bytes(img15),
+                       'not NUL-terminated')
 
         # The seal field relocated onto the header at fileoff 0x100:
         # parse containment admits it (inside the segment), so only

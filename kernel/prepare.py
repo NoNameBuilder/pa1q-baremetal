@@ -156,7 +156,17 @@ class MachO:
                     raise SystemExit(f'{path}: truncated or malformed Mach-O '
                                      f'(symbol {index} name offset {strx} is past the '
                                      f'{strsize}-byte string table)')
-                name = cstr(data, stroff + strx, strsize - strx)
+                # A name with no NUL inside the declared string table is
+                # malformed, not truncated-and-guessed: reading to the
+                # bound would invent a name the linker never emitted (and
+                # a cut bootstrap name would silently take the
+                # no-bootstrap path, leaving the placeholder seal).
+                name_end = data.find(b'\0', stroff + strx, stroff + strsize)
+                if name_end < 0:
+                    raise SystemExit(f'{path}: truncated or malformed Mach-O '
+                                     f'(symbol {index} name is not NUL-terminated '
+                                     f'inside the string table)')
+                name = data[stroff + strx:name_end].decode('latin1')
                 self.symbols.setdefault(name, set()).add((value, kind))
 
     def _check_acted(self, segment, name, addr, size, fileoff, seg_vmaddr, seg_fileoff,

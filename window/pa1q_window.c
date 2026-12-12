@@ -781,7 +781,14 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         // pe_init maps the panic base for exactly this many bytes at
         // pram.reg[0] and maps nothing when it does not fit inside reg[1];
         // collect it on every pass so the reader below can report it.
-        if (embedded != 0 && embedded_length == 4) {
+        if (embedded != 0) {
+            // pe_init dereferences the first cell whatever the length
+            // (pe_init.c reads panic_region_length[0] after a successful
+            // SecureDTGetProperty, size unchecked): a length of 4 or more
+            // reports that cell exactly, while a shorter property reads
+            // into the next property header. Refuse the shorter shapes
+            // instead of reporting 0 for a value XNU would map.
+            if (embedded_length < 4) { return -1; }
             fix->panic_embedded = rd32(embedded);
         }
         // The seed is the one property XNU consumes for early_random(); a

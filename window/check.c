@@ -2847,9 +2847,12 @@ int main(void) {
             adt_node(&b, "device-tree", 1, 1);
             adt_node(&b, "chosen", 2, 0);
             adt_prop(&b, "embedded-panic-log-size", &big, 8);
+            // Round-3 (inverted): pe_init dereferences the first cell
+            // whatever the length, so an 8-byte property reports its
+            // low word (42 here), not zero.
             CHECK(pa1q_adt_panic_embedded(b.bytes, b.used, &bytes) == PA1Q_OK &&
-                  bytes == 0,
-                  "an 8-byte embedded panic size reports zero");
+                  bytes == 42,
+                  "an 8-byte embedded panic size reports its first cell");
 
             memset(&b, 0, sizeof(b));
             adt_node(&b, "device-tree", 1, 1);

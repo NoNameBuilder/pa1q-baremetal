@@ -1024,8 +1024,10 @@ int main(void) {
             CHECK(memcmp(before, tree, size) == 0);
         }
 
-        // embedded-panic-log-size at the wrong length is not collected:
-        // the reader still succeeds and reports 0.
+        // embedded-panic-log-size shorter than one cell refuses: pe_init
+        // dereferences the first cell whatever the length, so a 3-byte
+        // property makes XNU map bytes past the property. Reporting 0
+        // here would hide a value XNU reads (round-3 differential).
         params.panic_log = 0xa1b80000;
         params.panic_log_size = 0x80000;
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
@@ -1035,8 +1037,7 @@ int main(void) {
         CHECK(f != size);
         wr32(tree + f + 32, 3);
         bytes = 0xdead;
-        CHECK(pa1q_adt_panic_embedded(tree, size, &bytes) == PA1Q_OK &&
-              bytes == 0);
+        CHECK(pa1q_adt_panic_embedded(tree, size, &bytes) == PA1Q_ERR_ADT);
         params.panic_log = 0;
         params.panic_log_size = 0;
 
@@ -1893,6 +1894,41 @@ int main(void) {
         tpropb("embedded-panic-log-size", four, 4);
         n = tlen3;
         CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_ERR_ADT);
+
+        // Round-3: an 8-byte embedded-panic-log-size reads back its first
+        // cell, the word pe_init dereferences; the second cell is not
+        // part of the value. A zero-length property refuses like the
+        // 3-byte one above.
+        {
+            uint8_t eight[8];
+            uint8_t none[1] = { 0 };
+
+            wr32(eight, 0x80000);
+            memset(eight + 4, 0x5a, 4);
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(1);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("chosen");
+            tpropb("embedded-panic-log-size", eight, 8);
+            n = tlen3;
+            emb = 0;
+            CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_OK &&
+                  emb == 0x80000);
+
+            tlen3 = 0;
+            tw32b(1);
+            tw32b(1);
+            tnameb("device-tree");
+            tw32b(2);
+            tw32b(0);
+            tnameb("chosen");
+            tpropb("embedded-panic-log-size", none, 0);
+            n = tlen3;
+            CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_ERR_ADT);
+        }
     }
 
     // First-match lending: XNU reads the first arm-io (and its first

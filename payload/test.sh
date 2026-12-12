@@ -802,6 +802,19 @@ rc=0; "$out/check" "$fakebin/adir" "$out/phone.bin" >"$fakebin/dircheck.log" 2>&
     echo "payload: FAIL: check on a directory Mach-O gave rc $rc or the wrong message" >&2; exit 1; }
 echo "payload: pass: mkpayload and check refuse directory paths by name"
 
+# Round-3 determinism: the same payload bytes in give the same Mach-O
+# bytes out across runs, timezones and umasks (the header is a memset
+# plus fixed fields, no clock, hash order or padding leak), and check
+# accepts both. A random-content 65536-byte payload rides along.
+head -c 65536 /dev/urandom > "$fakebin/rand.bin"
+"$mk" "$fakebin/rand.bin" "$fakebin/rand1.macho"
+( umask 077; TZ=Pacific/Kiritimati LANG=C "$mk" "$fakebin/rand.bin" "$fakebin/rand2.macho" )
+cmp -s "$fakebin/rand1.macho" "$fakebin/rand2.macho" || {
+    echo "payload: FAIL: mkpayload bytes differ across env/umask" >&2; exit 1; }
+"$out/check" "$fakebin/rand1.macho" "$fakebin/rand.bin" >/dev/null || {
+    echo "payload: FAIL: check rejects the random-payload Mach-O" >&2; exit 1; }
+echo "payload: pass: mkpayload bytes are deterministic across env and umask"
+
 # Short read: fread returns nothing for a file fseek/ftell sized fine
 # (a sysfs-style short read). The read check must refuse, and no Mach-O
 # may appear: the output is opened only after the payload reads whole.
