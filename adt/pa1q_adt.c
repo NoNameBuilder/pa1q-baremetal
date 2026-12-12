@@ -175,6 +175,10 @@ static int soc_valid(const struct pa1q_adt_soc *soc, uint32_t cpu_count) {
     // The span end written into arm-io/ranges is gic_base + arm_io_size:
     // it must not wrap past 2^64 (the gic/gicr ends above are checked).
     if (soc->arm_io_size > ~(uint64_t)0 - soc->gic_base) { return -1; }
+    // The window-side cpu walker caps at 64 cpu nodes regardless of
+    // SoC shape: a stride-0 SoC (qemu) must not build a tree here
+    // that the walker then refuses to read back.
+    if (cpu_count > 64) { return -1; }
     if (soc->redistributor_stride) {
         if (soc->gicr_stride == 0) { return -1; }
         if ((uint64_t)cpu_count > soc->gicr_size / soc->gicr_stride) { return -1; }
