@@ -2103,8 +2103,7 @@ static int __init pa1q_handoff_init(void)
             status = -EINVAL;
             goto out;
         }
-        if (panic_embedded != 0 &&
-            (panic_embedded < 169 || panic_embedded > pram_bytes)) {
+        if (panic_embedded < 169 || panic_embedded > pram_bytes) {
             pr_err("pa1q: embedded-panic-log-size %llx does not fit pram %llx+%llx\n",
                    (unsigned long long)panic_embedded,
                    (unsigned long long)pram_start,
