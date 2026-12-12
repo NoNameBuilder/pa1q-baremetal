@@ -1578,3 +1578,13 @@ grep -qxF -- '        struct pa1q_window mutated_layout;' "$here/check.c" &&
 grep -qxF -- '    if (read_all(argv[1], &payload, &length) != 0) {' "$here/macho.c" ||
     { echo "payload: FAIL: a round-42 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-42 pins present"
+
+# Round-44: source pins for four currently-equivalent sites
+# (mutated-layout cmdline, the OK-status gate, the params
+# memset, and a failure-only diagnostic string).
+grep -qxF -- '                             window_base, PA1Q_DEFAULT_WINDOW, video, "-v",' "$here/check.c" &&
+grep -qxF -- '    CHECK(status == PA1Q_OK, "the payload lays out");' "$here/check.c" &&
+grep -qxF -- '    memset(&params, 0, sizeof(params));' "$here/check.c" &&
+grep -qxF -- '              "commands past the file are refused");' "$here/check.c" ||
+    { echo "payload: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-44 pins present"
