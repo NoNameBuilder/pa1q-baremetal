@@ -808,6 +808,23 @@ def main():
         struct.pack_into('<I', badkind, 12, 6)   # MH_DYLIB, not kind 12 or 2
         expect_refusal(tmp, 'badkind.macho', badkind, 'not a 64-bit MH_EXECUTE Mach-O')
 
+        # Round-37: the generic kind refusal wins over the
+        # kernelcache-member refusal: kind 6 with DYLIB_IN_CACHE
+        # still reads as not MH_EXECUTE.
+        img6, _ = build(kind=6)
+        img6 = bytearray(img6)
+        struct.pack_into('<I', img6, 24, 0x200001 | 0x80000000)
+        expect_refusal(tmp, 'kind6member.macho', img6,
+                       ': not a 64-bit MH_EXECUTE Mach-O')
+
+        # Round-37: a short second LC_SYMTAB refuses by length
+        # before the duplicate check.
+        dupsym, _ = build(dup_symtab=True)
+        dupsym = bytearray(dupsym)
+        struct.pack_into('<I', dupsym, 524, 16)
+        expect_refusal(tmp, 'dupsymlen.macho', dupsym,
+                       '(LC_SYMTAB at 520 is shorter than its fields)')
+
         seglen = bytearray(image)
         struct.pack_into('<I', seglen, 36, 71)
         expect_refusal(tmp, 'seglen.macho', seglen, 'is shorter than its header')
@@ -1103,6 +1120,22 @@ def main():
                'a later N_UNDF namesake must not shadow the bootstrap', result)
         expect(open(db2_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
                'the duplicate-name image must still be sealed', result)
+
+        # Round-37: the reverse order too — a leading N_UNDF namesake
+        # prepended before the real entry must not shadow it (a
+        # keep-first accumulation would lose the seal).
+        dupboot2 = bytearray(image)
+        symoff0, nsyms0, stroff0, _strsz0 = struct.unpack_from('<4I', image, 504)
+        dupboot2[symoff0:symoff0] = struct.pack('<IBBHQ', 1, 0x01, 0, 0, TEXT_VA)
+        struct.pack_into('<I', dupboot2, 508, nsyms0 + 1)
+        struct.pack_into('<I', dupboot2, 512, stroff0 + 16)
+        db3_path = os.path.join(tmp, 'dupboot2.macho')
+        open(db3_path, 'wb').write(dupboot2)
+        result = run(db3_path)
+        expect(result.returncode == 0 and 'POST HMAC matches' in result.stdout,
+               'a leading N_UNDF namesake must not shadow the bootstrap', result)
+        expect(open(db3_path, 'rb').read()[hmac_off:hmac_off + 32] == want,
+               'the leading-duplicate image must still be sealed', result)
 
         # has_symbol masks the n_type type bits (kind & 0x0e == 0x0e, N_SECT):
         # kind 0x03 (N_ABS|N_EXT) is not a section symbol, so no seal; kind
@@ -1651,9 +1684,15 @@ def main():
         minimal[104:120] = b'__text\0\0\0\0\0\0\0\0\0\0'
         minimal[120:136] = b'__TEXT\0\0\0\0\0\0\0\0\0\0'
         struct.pack_into('<QQI', minimal, 136, 0x1000, 0, 0x12345)
+        # Round-37: section flags are type in the low byte only
+        # (section_64.flags in XNU loader.h; the high 24 bits are
+        # attributes): 0x10101 must parse as type 1.
+        struct.pack_into('<I', minimal, 168, 0x10101)
         parsed = prepare.MachO(bytes(minimal), 'minimal.macho')
         expect(parsed.sections[('__TEXT', '__text')][2] == 0x12345,
                'a section fileoff must parse as a full u32', result)
+        expect(parsed.sections[('__TEXT', '__text')][3] == 1,
+               'section type must parse as the low flag byte only', result)
 
         # Round-30: nsects is a full u32 too (segment_command_64 in
         # XNU loader.h): 0x10001 sections in a 72-byte command must
