@@ -1495,3 +1495,15 @@ grep -qxF -- '    *length = (size_t)size;' "$here/check.c" &&
 grep -qxF -- '    *bytes = malloc((size_t)size);' "$here/macho.c" ||
     { echo "payload: FAIL: a round-31 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-31 pins present"
+
+# Round-32: source pins for four currently-equivalent lines (the
+# span CHECK gated by count==1, the status decl read-only after
+# assignment, sizeof(header) equal to PA1Q_PAYLOAD_FILEOFF by
+# declaration, the payload fwrite equality under the fwrite
+# contract returning at most nmemb).
+grep -qxF -- '    CHECK(kernel.end - kernel.base == align_up64(code_size, PA1Q_PAGE),' "$here/check.c" &&
+grep -qxF -- '    int status;' "$here/check.c" &&
+grep -qxF -- '             fwrite(header, 1, sizeof(header), out) == sizeof(header) &&' "$here/macho.c" &&
+grep -qxF -- '             fwrite(payload, 1, length, out) == length;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-32 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-32 pins present"
