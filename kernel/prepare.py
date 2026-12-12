@@ -261,11 +261,25 @@ def fix_kalloc(macho, data, check):
         # inference landed on every other real view; refuse instead.
         # (No stride guard needed: at the base stride every scanned pos
         # is a visited view and the scan continues past all of them.)
+        # A skipped word with exactly one CHANGED bit is a corrupted
+        # view flag word: kalloc_type_validate_flags panics unless
+        # both are set (kalloc.c:736-739), so accepting it would exit
+        # 0 leaving a panicking view. A both-clear word carries no
+        # view-shaped evidence -- it is the interior word of a visited
+        # larger-stride view, which the kernel never reads as flags --
+        # so it stays accepted, as before. A both-bits word already
+        # cleared of KT_DATA_ONLY is the already-prepared shape:
+        # nothing to clear, so accepting it keeps a rerun idempotent.
         for pos in range(base_stride, size, base_stride):
             if pos % stride == 0 or pos + flag_off + 4 > size:
                 continue
             flags = struct.unpack_from('<I', data, fileoff + pos + flag_off)[0]
-            if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2):
+            if flags & (KT_CHANGED | KT_CHANGED2) in (KT_CHANGED, KT_CHANGED2):
+                raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
+                                 f'a view at +{pos:#x} with flags {flags:#x} lacking both '
+                                 'KT_CHANGED|KT_CHANGED2; symbol coverage is incomplete')
+            if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2) \
+                    and flags & KT_DATA_ONLY:
                 raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
                                  f'a view at +{pos:#x}; symbol coverage is incomplete')
         for index in range(views):

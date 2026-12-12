@@ -611,22 +611,79 @@ def main():
         expect_refusal(tmp, 'sparse.macho', sparse,
                        'symbol coverage is incomplete')
 
-        # The skipped-view scan counts a word as a view only when BOTH
-        # CHANGED bits are set: a single-bit word at the skipped view is
-        # not evidence of a missed view, so this image is accepted (and
-        # that word is left untouched, still carrying KT_DATA_ONLY).
+        # A single-bit skipped view must refuse: the kernel iterates
+        # every base-stride view and panics unless BOTH CHANGED bits
+        # are set (kalloc.c:736-739 kalloc_type_validate_flags), so
+        # accepting 0x28 here would exit 0 leaving a panicking view.
+        # expect_refusal also pins the image byte-identical afterwards.
         sparse1 = bytearray(sparse)
         struct.pack_into('<I', sparse1, data_off + 64 + 40,
                          KT_CHANGED | KT_DATA_ONLY)
-        s1_path = os.path.join(tmp, 'sparse1.macho')
-        open(s1_path, 'wb').write(sparse1)
-        result = run(s1_path)
+        expect_refusal(tmp, 'sparse1.macho', sparse1,
+                       'lacking both KT_CHANGED|KT_CHANGED2')
+        sparse1b = bytearray(sparse)
+        struct.pack_into('<I', sparse1b, data_off + 64 + 40,
+                         KT_CHANGED2 | KT_DATA_ONLY)
+        expect_refusal(tmp, 'sparse1b.macho', sparse1b,
+                       'lacking both KT_CHANGED|KT_CHANGED2')
+        # Both-clear at a skipped view stays accepted: it carries no
+        # view-shaped evidence, so it is read as the interior word of
+        # a visited larger-stride view (the kernel reads flags only
+        # at its own stride), not as a missed view. The real kernel
+        # has no skipped positions at all (inferred stride == base
+        # stride in both sections), so this cannot mask a real view.
+        sparse0 = bytearray(sparse)
+        struct.pack_into('<I', sparse0, data_off + 64 + 40, 0)
+        s0_path = os.path.join(tmp, 'sparse0.macho')
+        open(s0_path, 'wb').write(sparse0)
+        result = run(s0_path)
         expect(result.returncode == 0,
-               'a single-bit skipped view must not refuse as incomplete coverage', result)
-        expect(struct.unpack_from('<I', open(s1_path, 'rb').read(),
+               'a both-clear skipped word must stay accepted', result)
+        expect(struct.unpack_from('<I', open(s0_path, 'rb').read(),
+                                  data_off + 64 + 40)[0] == 0,
+               'the both-clear skipped word must be left untouched', result)
+
+        # A both-bits skipped view already cleared of KT_DATA_ONLY is
+        # the already-prepared shape: nothing to clear, so accept it
+        # (idempotence) and leave the word untouched. The still-
+        # DATA_ONLY both-bits shape above (sparse.macho) still refuses.
+        sparse_done = bytearray(sparse)
+        struct.pack_into('<I', sparse_done, data_off + 64 + 40,
+                         KT_CHANGED | KT_CHANGED2)
+        sd_path = os.path.join(tmp, 'sparse-done.macho')
+        open(sd_path, 'wb').write(sparse_done)
+        result = run(sd_path)
+        expect(result.returncode == 0,
+               'an already-prepared both-bits skipped view must accept', result)
+        expect(struct.unpack_from('<I', open(sd_path, 'rb').read(),
                                   data_off + 64 + 40)[0]
-               == KT_CHANGED | KT_DATA_ONLY,
-               'the unvisited single-bit word must be left untouched', result)
+               == KT_CHANGED | KT_CHANGED2,
+               'the already-prepared skipped word must be left untouched', result)
+
+        # Same single-bit skipped refusal in the var section, whose
+        # scan uses the 80-byte base stride / flag offset 72. Grow
+        # __kalloc_var to two views (size field at 456, segment
+        # filesize at 312) by inserting a symbol-less second view
+        # before the symtab, whose offsets move by the same 80.
+        var_sparse = bytearray(image)
+        var_second = bytearray(80)
+        struct.pack_into('<I', var_second, 72, KT_CHANGED | KT_DATA_ONLY)
+        var_off0 = data_off + KALLOC_FIXED * 64
+        var_sparse[var_off0 + 80:var_off0 + 80] = var_second
+        struct.pack_into('<Q', var_sparse, 456,
+                         struct.unpack_from('<Q', var_sparse, 456)[0] + 80)
+        struct.pack_into('<Q', var_sparse, 312,
+                         struct.unpack_from('<Q', var_sparse, 312)[0] + 80)
+        at = 32
+        while struct.unpack_from('<I', var_sparse, at)[0] != 0x2:
+            at += struct.unpack_from('<I', var_sparse, at + 4)[0]
+        symoff_v, _ns_v, stroff_v, _sz_v = struct.unpack_from(
+            '<IIII', var_sparse, at + 8)
+        struct.pack_into('<I', var_sparse, at + 8, symoff_v + 80)
+        struct.pack_into('<I', var_sparse, at + 8 + 8, stroff_v + 80)
+        expect_refusal(tmp, 'sparse-var.macho', var_sparse,
+                       '__kalloc_var: stride 0xa0 from 1 symbols skips '
+                       'a view at +0x50 with flags 0x28 lacking both')
 
         # LC_SEGMENT_64 claiming two sections in a header-only command: the
         # old walk read phantom sections out of the next command's bytes.
@@ -2912,8 +2969,9 @@ def main():
                and struct.unpack_from('<I', fake5, 168)[0] == viewflags,
                'the stride scan must not read a flag word straddling the section end')
 
-        # Skipped-view shape requires BOTH changed bits: a word with
-        # only KT_CHANGED2 between visited views is not a view.
+        # Skipped-view shape: a word with only KT_CHANGED2 between
+        # visited views now refuses lacking both bits (it would
+        # panic in kalloc_type_validate_flags if left behind).
         class FakeMachO6:
             symbols = {'_v0': {(0x1000, 2)}}
             extents = {
@@ -2934,9 +2992,11 @@ def main():
             views, changed = prepare.fix_kalloc(FakeMachO6(), fake6, False)
         except SystemExit as exc:
             raised = str(exc)
-        expect(raised == '' and views == 2 and changed == 2
+        expect('lacking both KT_CHANGED|KT_CHANGED2' in raised
+               and 'symbol coverage is incomplete' in raised
+               and views == -1 and changed == -1
                and struct.unpack_from('<I', fake6, 104)[0] == half_flags,
-               'a skipped word needs both CHANGED bits to refuse as a view')
+               'a skipped word with only KT_CHANGED2 must refuse lacking both CHANGED bits')
 
         # A renamed kalloc section refuses under the image path, so
         # the diagnostic names the file the operator handed over.
@@ -3370,13 +3430,15 @@ def main():
         struct.pack_into('<I', fakeS10, 104, KT_CHANGED | KT_CHANGED2)
         struct.pack_into('<I', fakeS10, 1000 + 72, viewflags)
         raised = ''
+        views, changed = -1, -1
         try:
-            prepare.fix_kalloc(FakeSkip10(), fakeS10, False)
+            views, changed = prepare.fix_kalloc(FakeSkip10(), fakeS10, False)
         except SystemExit as exc:
             raised = str(exc)
-        expect(raised == '__kalloc_type: stride 0x80 from 1 symbols skips a view '
-               'at +0x40; symbol coverage is incomplete',
-               'a both-CHANGED word at a skipped view must refuse by name', result)
+        expect(raised == '' and views == 2 and changed == 2
+               and struct.unpack_from('<I', fakeS10, 104)[0]
+               == KT_CHANGED | KT_CHANGED2,
+               'an already-prepared both-CHANGED word at a skipped view must accept', result)
 
         cw_data = bytearray(2000)
         struct.pack_into('<I', cw_data, 40, viewflags)
