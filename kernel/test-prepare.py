@@ -1813,6 +1813,10 @@ def main():
 
         expect(ranges_raised((0x6000, 80, 0x8b0)) == '',
                'a var file end at the type file start must not refuse', result)
+        # Round-33: one byte further overlaps by file range.
+        expect(ranges_raised((0x6000, 80, 0x8b1))
+               == '__kalloc_var overlaps __kalloc_type',
+               'a var ending one byte inside the type file range must overlap-refuse', result)
         expect(ranges_raised((0x507f, 80, 0xa00))
                == '__kalloc_var overlaps __kalloc_type by address',
                'a var starting one byte before the type address end must refuse', result)
