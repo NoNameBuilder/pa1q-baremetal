@@ -1610,3 +1610,14 @@ grep -qxF -- '              "a misaligned command length is refused");' "$here/c
 grep -qxF -- '              "a trailing command past sizeofcmds is refused");' "$here/check.c" ||
     { echo "payload: FAIL: a round-46 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-46 pins present"
+
+# Round-47: source pins for four more failure-only CHECK
+# strings and the rd32 low-byte cast form.
+grep -qxF -- '              "a truncated header is refused");' "$here/check.c" &&
+grep -qxF -- '              "an unaligned entry is refused");' "$here/check.c" &&
+grep -qxF -- '              "an entry in a non-executable segment is refused");' "$here/check.c" &&
+grep -qxF -- '    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |' "$here/check.c" &&
+grep -qxF -- '        CHECK(status == PA1Q_OK, "the offset-entry payload lays out");' "$here/check.c" &&
+grep -qxF -- '              "the code follows the offset entry");' "$here/check.c" ||
+    { echo "payload: FAIL: a round-47 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-47 pins present"
