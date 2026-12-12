@@ -472,7 +472,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id' 'su^id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -480,7 +480,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
