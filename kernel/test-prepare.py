@@ -1521,6 +1521,22 @@ def main():
         expect(raised == 'both.macho: no __TEXT,__text',
                'a lone __TEXT_FOO __text must refuse as no __TEXT,__text', result)
 
+        # Round-28: a __text in the segment zero-fill tail (congruent,
+        # inside the file, but past the segment file range) refuses
+        # from text() exactly like the seal field does: the loader
+        # maps zeros there, not the file bytes that would be hashed.
+        thumb.sections = {
+            ('__TEXT', '__text'): (0x1400, 0x100, 0x800, 0x1, 0x1000, 0x400, 0x400),
+        }
+        raised = ''
+        try:
+            prepare.MachO.text(thumb)
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'both.macho: truncated or malformed Mach-O '
+               '(__TEXT,__text lies outside its segment file range)',
+               'a __text in the zero-fill tail must refuse', result)
+
         # cstr stops at its limit even when no NUL falls inside it: a
         # name unterminated at the string-table end must not absorb the
         # bytes that follow the table.
