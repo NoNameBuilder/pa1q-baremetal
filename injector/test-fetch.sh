@@ -95,6 +95,7 @@ while IFS= read -r line; do
                 coff8:0) printf '[    0.000000] pa1q: peek a1500000+00000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 pad8cnt:0) printf '[    0.000000] pa1q: peek a1500000+0008\n[    0.000001] pa1q: 0: 0011223344556677\n' >>"$ring" ;;
                 baredata:0) printf '[    0.000000] pa1q: peek a1500000+4\npa1q: 0: aabbccdd\n' >>"$ring" ;;
+                barehdr:0) printf 'pa1q: peek a1500000+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 doff5:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 00000: aabbccdd\n' >>"$ring" ;;
                 doff6:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 000000: aabbccdd\n' >>"$ring" ;;
                 dlen66:0) { printf '[    0.000000] pa1q: peek a1500000+33\n[    0.000001] pa1q: 0: '; _i=0; while [ "$_i" -lt 33 ]; do printf aa; _i=$((_i + 1)); done; printf '\n'; } >>"$ring" ;;
@@ -407,6 +408,8 @@ fi
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0XA1B80000 4096
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000f peek_bytes=4' 0xA150000F 4
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000e peek_bytes=4096' 0xa150000e 4096
+SU=su9 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+MODULE=/custom/z.ko check_plan 'insmod /custom/z.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -1600,6 +1603,15 @@ grep -qxF -- 'status=0' "$fetch" ||
     { echo "fetch: FAIL: a round-25 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-25 pins present"
 
+# Round-26: source pins for four proven-equivalent lines (plan init,
+# hexval loop bound, H/D next count, decimal total arithmetic).
+grep -qxF -- 'plan=0' "$fetch" &&
+grep -qxF -- '        for (i = 1; i <= length(s); i++) {' "$fetch" &&
+[ "$(grep -cxF '        next' "$fetch")" = 2 ] &&
+grep -qxF -- '    total=$((bytes)) ;;' "$fetch" ||
+    { echo "fetch: FAIL: a round-26 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-26 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
@@ -1628,6 +1640,16 @@ _out=$(FAKE_STREAM=baredata ADB=$fake "$fetch" 0xa1500000 4 "$work/baredata.bin"
     { echo "fetch: FAIL: the bare-line data read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/baredata.err")' (want rc0 read)" >&2; exit 1; }
 no_tmp_leftovers "the baredata read"
 echo "fetch: pass: a prefix-less data line still extracts"
+
+# Round-26: a header line with no timestamp prefix still extracts
+# (^.* allows an empty prefix on the header sed too).
+_rc=0
+_out=$(FAKE_STREAM=barehdr ADB=$fake "$fetch" 0xa1500000 4 "$work/barehdr.bin" 2>"$work/barehdr.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/barehdr.bin" ] &&
+  [ "$(od -An -tx1 "$work/barehdr.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the bare-header read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/barehdr.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the barehdr read"
+echo "fetch: pass: a prefix-less header line still extracts"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
