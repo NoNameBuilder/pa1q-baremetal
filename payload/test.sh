@@ -1523,3 +1523,11 @@ grep -qxF -- '    put32(at + 4, (uint32_t)(value >> 32));' "$here/macho.c" &&
 grep -qxF -- '        uint32_t video_index;' "$here/check.c" ||
     { echo "payload: FAIL: a round-33 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-33 pins present"
+
+# Round-35: source pins for two currently-equivalent decls (the
+# kernel struct zeroed by the parser on every filling path, the
+# command pointer assigned before its first deref).
+grep -qxF -- '    struct pa1q_kernel kernel;' "$here/check.c" &&
+grep -qxF -- '    uint8_t *command;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-35 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-35 pins present"
