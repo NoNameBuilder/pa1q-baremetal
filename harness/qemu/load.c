@@ -143,6 +143,7 @@ int main(int argc, char **argv) {
     uint64_t phys_base = 0;
     uint64_t need;
     uint64_t video[6] = { 0, 0, 0, 0, 0, 0 };
+    uint64_t fb_bytes = 0;
     const char *video_env = getenv("PA1Q_VIDEO");
     const char *command_line = "-v serial=0 debug=0x14e";
     struct pa1q_window layout;
@@ -197,7 +198,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "load: the framebuffer overlaps the window\n");
             return 1;
         }
+        fb_bytes = frame.bytes;
         pa1q_video_boot_args(&frame, video);
+        // pa1q_video_boot_args zeroes the block for geometry BootProgress
+        // refuses (handoff.c refuses the jump there). A set PA1Q_VIDEO
+        // arriving here with a zero block would silently boot headless
+        // while boot.sh dumps and checks a painted screen: refuse.
+        if (video[0] == 0) {
+            fprintf(stderr, "load: PA1Q_VIDEO geometry is outside the BootProgress limits\n");
+            return 1;
+        }
     }
 
     image = read_file(kernel_path, &image_size);
@@ -263,6 +273,16 @@ int main(int argc, char **argv) {
         free(adt);
         return 1;
     }
+    // need was sized from the check's used; a different layout answer
+    // means the inputs were not the same bytes (handoff.c:2814).
+    if (layout.used != used) {
+        fprintf(stderr, "load: the layout used %llu, not %llu\n",
+                (unsigned long long)layout.used, (unsigned long long)used);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
+    }
 
     if (snprintf(path, sizeof(path), "%s/window.bin", output_dir) >=
         (int)sizeof(path)) {
@@ -304,7 +324,8 @@ int main(int argc, char **argv) {
     }
     image_bytes = parsed.end - parsed.base;
     vector_symbol = find_symbol(image, image_size, "_ExceptionVectorsBase");
-    if (vector_symbol > ~(uint64_t)0 - 0x1000) {
+    // First symbol whose page end wraps: max-0x1000+1. Efff still fits.
+    if (vector_symbol >= ~(uint64_t)0 - 0x1000 + 1) {
         fprintf(stderr, "load: _ExceptionVectorsBase %#llx leaves no room for its page\n",
                 (unsigned long long)vector_symbol);
         free(window);
@@ -343,6 +364,7 @@ int main(int argc, char **argv) {
             (unsigned long long)vector_symbol);
     fprintf(file, "VECTOR_END=0x%llx\n",
             (unsigned long long)(vector_symbol ? vector_symbol + 0x1000 : 0));
+    fprintf(file, "FB_BYTES=0x%llx\n", (unsigned long long)fb_bytes);
     // Always close, even after a failed write: || would skip fclose.
     {
         int written = !ferror(file);

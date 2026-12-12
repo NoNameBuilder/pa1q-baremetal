@@ -174,6 +174,7 @@ cp "$stub_file" "$work/stub.bin"
 "$cross_cc" -c -nostdlib -ffreestanding -fno-pic -fno-stack-protector \
     "-DBOOT_ARGS_PA=$ARGS_PA" "-DENTRY_PA=$ENTRY_PA" \
     "-DWINDOW_VA=$WINDOW_BASE" "-DSTUB_PA=$stub_pa" \
+    "-DFB_PA=$video_pa" "-DFB_BYTES=$FB_BYTES" \
     -o "$work/host.o" "$here/host.S"
 "$cross_ld" -T "$here/host.ld" -o "$work/host.elf" "$work/host.o"
 

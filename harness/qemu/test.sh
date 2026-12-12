@@ -3,7 +3,7 @@
 #
 #   ./harness/qemu/test.sh
 #
-# Unlike test.sh, which exercises the stub contract, this lays the actual
+# Unlike boot.sh, which enters through the real stub, this lays the actual
 # out/kernel/pa1q-kernel.macho through the injector's own window/pa1q_window.c
 # and boots the result on QEMU virt. The ADT is generated from the machine's
 # real addresses (harness/qemu/virt-dt.c), so the kernel reaches its platform

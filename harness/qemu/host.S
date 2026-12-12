@@ -13,7 +13,7 @@
 // wrote the boot_args and the device tree. The host only turns the MMU on,
 // passes the six registers and calls the stub.
 //
-// Defines: BOOT_ARGS_PA, ENTRY_PA, WINDOW_VA, STUB_PA.
+// Defines: BOOT_ARGS_PA, ENTRY_PA, WINDOW_VA, STUB_PA, FB_PA, FB_BYTES.
     .section .text
     .globl _start
 _start:
@@ -85,8 +85,13 @@ el1_entry:
     ldr     x1, =ENTRY_PA
     ldr     x2, =WINDOW_VA
     mov     x3, #0              // the host did not dirty the window
-    mov     x4, #0              // no framebuffer: the layout's video is zero
+#ifdef FB_PA
+    ldr     x4, =FB_PA          // framebuffer VA (=PA, identity below), 0: none
+    ldr     x5, =FB_BYTES
+#else
+    mov     x4, #0              // no framebuffer defined: stub skips the bar
     mov     x5, #0
+#endif
     ldr     x9, =STUB_PA
     blr     x9
 
@@ -146,6 +151,23 @@ mmu_on:
     b.lo    8f
     str     x1, [x0, x2, lsl #3]
 8:
+#ifdef FB_PA
+    // The framebuffer's own block, identity VA=PA like the window block
+    // above: the stub paints through x4 while the MMU is still on, so a
+    // frame outside the preset blocks must be mapped or the bar is a
+    // translation fault. FB_PA=0 lands on L1[0] and is skipped (b.lo).
+    ldr     x1, =FB_PA
+    ldr     x3, =0x3fffffff
+    bic     x1, x1, x3
+    ldr     x4, =0x705
+    orr     x1, x1, x4
+    lsr     x2, x1, #30
+    and     x2, x2, #0x1ff
+    cmp     x2, #2
+    b.lo    9f
+    str     x1, [x0, x2, lsl #3]
+9:
+#endif
 
     ldr     x1, =0xFF00             // MAIR: 0 = Device nGnRnE, 1 = Normal WB
     msr     mair_el1, x1
