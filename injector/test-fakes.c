@@ -174,6 +174,16 @@ static const char *remap(const char *path) {
     return path;
 }
 
+static int ko_suffix(const char *p) {
+    size_t n = strlen(p);
+    return n >= 3 && !strcmp(p + n - 3, ".ko");
+}
+
+static int insmod_path(const char *p) {
+    return !strcmp(p, "/vendor/bin/insmod") ||
+           !strcmp(p, "/system/bin/insmod");
+}
+
 static int env_int(const char *name, int dflt) {
     const char *v = getenv(name);
     return v ? atoi(v) : dflt;
@@ -246,13 +256,13 @@ int __wrap_open(const char *path, int flags, ...) {
     }
     p = remap(path);
     if (getenv("FAKE_KO_SWAP") && (flags & O_ACCMODE) == O_RDONLY &&
-        strstr(p, ".ko")) {
+        ko_suffix(p)) {
         static char swap[1024];
         snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
         p = swap;
     }
     if (getenv("FAKE_KO_SWAP_LATE") && (flags & O_ACCMODE) == O_RDONLY &&
-        strstr(p, ".ko")) {
+        ko_suffix(p)) {
         static int ko_opens;
         static char swap[1024];
         if (++ko_opens > 1) {
@@ -262,12 +272,12 @@ int __wrap_open(const char *path, int flags, ...) {
     }
     if (getenv("FAKE_KO_PIN_MODE") &&
         !strcmp(getenv("FAKE_KO_PIN_MODE"), "reopenfail") &&
-        (flags & O_ACCMODE) == O_RDONLY && strstr(p, ".ko")) {
+        (flags & O_ACCMODE) == O_RDONLY && ko_suffix(p)) {
         errno = EIO;
         return -1;
     }
     {
-        int is_ko = strstr(p, ".ko") != NULL;
+        int is_ko = ko_suffix(p);
         int fd = (flags & (O_CREAT | O_TMPFILE)) ? __real_open(p, flags, mode)
                                                  : __real_open(p, flags);
         if (fd >= 0 && is_ko && getenv("FAKE_KO_PIN_MODE")) {
@@ -288,8 +298,8 @@ int __wrap_open(const char *path, int flags, ...) {
             fault_arm("FAKE_WRITE_FAULT", fd, p, &fault_fd, fault_mode, &fault_budget);
             fault_arm("FAKE_READ_FAULT", fd, p, &rfault_fd, rfault_mode, &rfault_budget);
             if (cfsub && strstr(p, cfsub)) closefail_fd = fd;
-            if (getenv("FAKE_CPU_FLIP") && strstr(p, "/cpu") &&
-                strstr(p, "/online") && !strstr(p, "cpu/online") &&
+            if (strstr(p, "/cpu") && strstr(p, "/online") &&
+                !strstr(p, "cpu/online") &&
                 (flags & O_ACCMODE) != O_RDONLY) {
                 flip_fd = fd;
             }
@@ -298,20 +308,52 @@ int __wrap_open(const char *path, int flags, ...) {
     }
 }
 
+static ssize_t fopen_fail_read(void *cookie, char *buf, size_t size) {
+    (void)cookie;
+    (void)buf;
+    (void)size;
+    errno = EIO;
+    return -1;
+}
+
 FILE *__wrap_fopen(const char *path, const char *mode) {
-    return __real_fopen(remap(path), mode);
+    const char *spec = getenv("FAKE_READ_FAULT");
+    const char *p = remap(path);
+
+    if (spec && mode && strchr(mode, 'r')) {
+        const char *colon = strchr(spec, ':');
+        if (colon && !strcmp(colon + 1, "fail")) {
+            char needle[256];
+            size_t nlen = (size_t)(colon - spec);
+            if (nlen < sizeof needle) {
+                static cookie_io_functions_t funcs = {
+                    .read = fopen_fail_read,
+                    .write = NULL,
+                    .seek = NULL,
+                    .close = NULL,
+                };
+                memcpy(needle, spec, nlen);
+                needle[nlen] = '\0';
+                if (strstr(p, needle) || strstr(path, needle)) {
+                    return fopencookie(NULL, "r", funcs);
+                }
+            }
+        }
+    }
+    return __real_fopen(p, mode);
 }
 
 int __wrap_stat(const char *path, struct stat *st) {
     if (strstr(path, "/sys/module/")) {
         if (marker_present()) {
             memset(st, 0, sizeof *st);
+            st->st_mode = S_IFDIR | 0755;
             return 0;
         }
         errno = ENOENT;
         return -1;
     }
-    return __real_stat(path, st);
+    return __real_stat(remap(path), st);
 }
 
 static const char *pin_mode(void) { return getenv("FAKE_KO_PIN_MODE"); }
@@ -341,22 +383,34 @@ int __wrap_fstat(int fd, struct stat *st) {
     return rc;
 }
 
+static void close_clear_slots(int fd) {
+    if (fd == closefail_fd) closefail_fd = -1;
+    if (fd == ko_writer_fd) ko_writer_fd = -1;
+    if (fd == ko_rdonly_fd) ko_rdonly_fd = -1;
+    if (fd == fault_fd) fault_fd = -1;
+    if (fd == rfault_fd) rfault_fd = -1;
+    if (fd == flip_fd) flip_fd = -1;
+}
+
 int __wrap_close(int fd) {
     const char *mode = pin_mode();
+    int fault_err = 0;
 
     if (mode && !strcmp(mode, "closefail") && fd == ko_writer_fd) {
-        errno = EIO;
-        return -1;
+        fault_err = EIO;
+    } else if (fd == closefail_fd && closefail_fd >= 0) {
+        fault_err = env_int("FAKE_CLOSEFAIL_ERR", EIO);
     }
-    if (fd == closefail_fd && closefail_fd >= 0) {
-        closefail_fd = -1;
-        errno = env_int("FAKE_CLOSEFAIL_ERR", EIO);
+    if (fault_err) {
+        int rc = __real_close(fd);
+        (void)rc;
+        close_clear_slots(fd);
+        errno = fault_err;
         return -1;
     }
     {
         int rc = __real_close(fd);
-        if (rc == 0 && fd == fault_fd) fault_fd = -1;
-        if (rc == 0 && fd == rfault_fd) rfault_fd = -1;
+        if (rc == 0) close_clear_slots(fd);
         return rc;
     }
 }
@@ -373,9 +427,76 @@ uid_t __wrap_geteuid(void) {
     return v ? (uid_t)atoi(v) : __real_geteuid();
 }
 
+static void cpu_aggregate_regen(void) {
+    char agg[1024];
+    char list[256];
+    size_t pos = 0;
+    int online[64];
+    unsigned int cpu;
+    int afd;
+
+    for (cpu = 0; cpu < 64; cpu++) {
+        char p[1024];
+        int fd;
+        char c = 0;
+        ssize_t got;
+
+        snprintf(p, sizeof p, "%s/sys/devices/system/cpu/cpu%u/online",
+                 root() ? root() : ".", cpu);
+        fd = __real_open(p, O_RDONLY);
+        if (fd < 0) {
+            online[cpu] = cpu == 0;
+            continue;
+        }
+        got = __real_read(fd, &c, 1);
+        __real_close(fd);
+        online[cpu] = got == 1 && c == '1';
+    }
+    for (cpu = 0; cpu < 64;) {
+        unsigned int start, end;
+        if (!online[cpu]) {
+            cpu++;
+            continue;
+        }
+        start = cpu;
+        while (cpu < 64 && online[cpu]) cpu++;
+        end = cpu - 1;
+        if (pos && pos + 1 < sizeof list) list[pos++] = ',';
+        if (start == end) {
+            pos += (size_t)snprintf(list + pos, sizeof list - pos, "%u",
+                                    start);
+        } else {
+            pos += (size_t)snprintf(list + pos, sizeof list - pos, "%u-%u",
+                                    start, end);
+        }
+        if (pos >= sizeof list) pos = sizeof list - 1;
+    }
+    snprintf(agg, sizeof agg, "%s/sys/devices/system/cpu/online",
+             root() ? root() : ".");
+    afd = __real_open(agg, O_WRONLY | O_TRUNC);
+    if (afd >= 0) {
+        if (pos == 0) {
+            __real_write(afd, "\n", 1);
+        } else {
+            __real_write(afd, list, pos);
+            __real_write(afd, "\n", 1);
+        }
+        __real_close(afd);
+    }
+}
+
 ssize_t __wrap_write(int fd, const void *buf, size_t n) {
     ssize_t rc;
 
+    if (fd == flip_fd && flip_fd >= 0) {
+        const char *b = (const char *)buf;
+        int valid = b && (n == 1 || (n == 2 && b[1] == '\n')) &&
+                    (b[0] == '0' || b[0] == '1');
+        if (!valid) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
     if (fd == fault_fd && fault_fd >= 0) {
         if (!strcmp(fault_mode, "partial")) {
             return __real_write(fd, buf, n ? 1 : 0);
@@ -394,20 +515,26 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
         }
     }
     rc = __real_write(fd, buf, n);
-    if (rc > 0 && fd == flip_fd && !flip_done && n > 0 &&
-        ((const char *)buf)[0] == '0') {
-        const char *content = getenv("FAKE_CPU_FLIP");
-        char agg[1024];
-        int afd;
+    if (rc > 0 && fd == flip_fd && flip_fd >= 0 && n > 0) {
+        cpu_aggregate_regen();
+        if (!flip_done && ((const char *)buf)[0] == '0' &&
+            getenv("FAKE_CPU_FLIP")) {
+            flip_done = 1;
+        }
+        if (flip_done && getenv("FAKE_CPU_FLIP")) {
+            const char *content = getenv("FAKE_CPU_FLIP");
+            char agg[1024];
+            int afd;
 
-        flip_done = 1;
-        snprintf(agg, sizeof agg, "%s/sys/devices/system/cpu/online",
-                 root() ? root() : ".");
-        afd = __real_open(agg, O_WRONLY | O_TRUNC);
-        if (afd >= 0) {
-            __real_write(afd, content, strlen(content));
-            __real_write(afd, "\n", 1);
-            __real_close(afd);
+            snprintf(agg, sizeof agg,
+                     "%s/sys/devices/system/cpu/online",
+                     root() ? root() : ".");
+            afd = __real_open(agg, O_WRONLY | O_TRUNC);
+            if (afd >= 0) {
+                __real_write(afd, content, strlen(content));
+                __real_write(afd, "\n", 1);
+                __real_close(afd);
+            }
         }
     }
     return rc;
@@ -476,6 +603,24 @@ int __wrap_sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_AFFINITY_FILE", line);
+    if (pid != 0 && pid != getpid()) {
+        errno = ESRCH;
+        return -1;
+    }
+    {
+        int any = 0;
+        size_t i;
+        for (i = 0; i < CPU_SETSIZE; i++) {
+            if (set && CPU_ISSET(i, set)) {
+                any = 1;
+                break;
+            }
+        }
+        if (!any) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
     if (getenv("FAKE_AFFINITY_ERR")) {
         errno = env_int("FAKE_AFFINITY_ERR", EPERM);
         return -1;
@@ -505,14 +650,14 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
-    if (getenv("FAKE_INSMOD_SIGNAL") && strstr(path, "insmod")) {
+    if (getenv("FAKE_INSMOD_SIGNAL") && insmod_path(path)) {
         raise(env_int("FAKE_INSMOD_SIGNAL", SIGKILL));
         _exit(126); /* a blocked/ignored signal must not look like success */
     }
-    if (getenv("FAKE_INSMOD_EXIT") && strstr(path, "insmod")) {
+    if (getenv("FAKE_INSMOD_EXIT") && insmod_path(path)) {
         _exit(env_int("FAKE_INSMOD_EXIT", 1));
     }
-    if (getenv("FAKE_INSMOD_FAILS") && strstr(path, "insmod")) {
+    if (getenv("FAKE_INSMOD_FAILS") && insmod_path(path)) {
         /* Failing prefix across the child's execve attempts (file-backed
          * like .finit-count): FAKE_INSMOD_ERRNO says with what. */
         char p[1024];
@@ -539,7 +684,7 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
             return -1;
         }
     }
-    if (getenv("FAKE_INSMOD_OK") && strstr(path, "insmod")) {
+    if (getenv("FAKE_INSMOD_OK") && insmod_path(path)) {
         marker_set();
         _exit(0);
     }
@@ -572,6 +717,24 @@ long __wrap_syscall(long n, ...) {
         capture_write(params ? params : "(null)");
         snprintf(tail, sizeof tail, " flags=%ld\n", a3);
         capture_write(tail);
+        /* finit-validation */
+        if ((a3 & ~7L) != 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        {
+            struct stat fst;
+            if (__real_fstat(fd, &fst) != 0) return -1;
+            if (!S_ISREG(fst.st_mode) || fst.st_size <= 0) {
+                errno = EINVAL;
+                return -1;
+            }
+        }
+        if (acc != O_RDONLY) {
+            errno = ETXTBSY;
+            return -1;
+        }
+        /* /finit-validation */
         if (!getenv("FAKE_LIE") && getenv("FAKE_FINIT_ERR") &&
             finit_should_fail()) {
             errno = env_int("FAKE_FINIT_ERR", EPERM);
@@ -597,6 +760,10 @@ long __wrap_syscall(long n, ...) {
         capture_write(" head=");
         capture_write(hex);
         capture_write("\n");
+        if (len < 4 || memcmp(img, "\177ELF", 4) != 0) {
+            errno = ENOEXEC;
+            return -1;
+        }
         if (getenv("FAKE_INIT_ERR")) {
             errno = env_int("FAKE_INIT_ERR", EPERM);
             return -1;
@@ -613,6 +780,10 @@ long __wrap_syscall(long n, ...) {
             errno = env_int("FAKE_DELETE_ERR", EPERM);
             return -1;
         }
+        if (!marker_present()) {
+            errno = ENOENT;
+            return -1;
+        }
         marker_clear();
         return 0;
     }
@@ -623,14 +794,23 @@ long __wrap_syscall(long n, ...) {
         char line[64];
         snprintf(line, sizeof line, "syslog type=%ld len=%ld\n", a1, len);
         capture_write_to("FAKE_SYSCALL_FILE", line);
+        if (len < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (len == 0) return 0;
         if (file) {
             int fd = __real_open(file, O_RDONLY);
-            ssize_t got = 0;
-            if (fd >= 0) {
-                got = read(fd, buf, (size_t)len);
+            ssize_t got;
+            if (fd < 0) return -1;
+            got = read(fd, buf, (size_t)len);
+            if (got < 0) {
+                int e = errno;
                 close(fd);
+                errno = e;
+                return -1;
             }
-            if (got < 0) got = 0;
+            close(fd);
             if (got == 0) errno = 0;
             return got;
         }

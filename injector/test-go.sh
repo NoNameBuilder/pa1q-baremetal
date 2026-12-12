@@ -53,7 +53,7 @@ setup_root() {
     printf '0\n' > "$root/proc/sys/kernel/modules_disabled"
     : > "$root/proc/sys/vm/drop_caches"
     : > "$root/proc/sys/vm/compact_memory"
-    printf '0\n' > "$root/sys/devices/system/cpu/online"
+    printf '0-3\n' > "$root/sys/devices/system/cpu/online"
     # Hermetic /proc fixtures: the remap sends these exact paths here, so
     # the loaders never read the host's kallsyms/meminfo. The zero
     # addresses are kptr_restrict=2's view of the phone: no symbols.
@@ -446,6 +446,21 @@ has "pa1qgo: no symbol addresses; the module will use a kprobe" "partial kallsym
 cap_has "kln_random=0xffff000080003000 " "partial kallsyms still seeds random"
 cap_has "kln_idmap=0x0 " "partial kallsyms leaves idmap zero"
 cap_has "kln_font=0x0 " "partial kallsyms leaves font zero"
+
+# A kallsyms read error (not EOF) discards the whole table via the
+# ferror branch: no symbols wire through, even from a full fixture.
+setup_root
+printf 'ffff000080000000 T trans_pgd_idmap_page\n' > "$root/proc/kallsyms"
+printf 'ffff000080001000 T dcache_clean_inval_poc\n' >> "$root/proc/kallsyms"
+printf 'ffff000080002000 T font_vga_8x16\n' >> "$root/proc/kallsyms"
+printf 'ffff000080003000 T get_random_bytes\n' >> "$root/proc/kallsyms"
+go_run FAKE_READ_FAULT="kallsyms:fail" "$bin" --image "$image" --adt "$adt"
+expect_rc 0 "a failing kallsyms read still loads"
+has "pa1qgo: no symbol addresses; the module will use a kprobe" "failing kallsyms read discards the partial table"
+cap_has "kln_idmap=0x0 " "failing kallsyms read leaves idmap zero"
+cap_has "kln_clean=0x0 " "failing kallsyms read leaves clean zero"
+cap_has "kln_font=0x0 " "failing kallsyms read leaves font zero"
+cap_has "kln_random=0x0 " "failing kallsyms read leaves random zero"
 
 # Round-8: exactly one pair member in kallsyms (idmap without clean)
 # still leaves the pair unset; the gate is OR, not AND.
