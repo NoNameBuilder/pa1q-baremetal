@@ -780,7 +780,7 @@ files = {
     'namenonul.adt': node(b'rootXX', []),
     'align47.adt': (struct.pack('<II', 1, 1) + b'name'.ljust(32, b'\0')
                     + struct.pack('<I', 3) + b'xy\0'),
-    'deep40.adt': chain(40),
+    'deep90.adt': chain(90),
     'deep70.adt': chain(70),
     'reg12.adt': node(b'device-tree\0', [], node(b'pram\0', [prop(b'reg', bytes(12))]), 1),
     'proplen0.adt': node(b'device-tree\0', [prop(b'x', b'')]),
@@ -797,7 +797,7 @@ files = {
                     + b''.join(prop(b'p%d' % i, b'v\0') for i in range(24))),
     'firstlen0.adt': (struct.pack('<II', 1, 0) + b'name'.ljust(32, b'\0')
                       + struct.pack('<I', 0)),
-    'chain33.adt': chain(33),
+    'chain81.adt': chain(81),
 }
 for name, data in files.items():
     open(os.path.join(out, name), 'wb').write(data)
@@ -816,12 +816,12 @@ expect_parse_refusal namelen32 namelen32.adt --parse
 expect_parse_refusal firstnotname firstnotname.adt --parse
 expect_parse_refusal namenonul namenonul.adt --parse
 expect_parse_refusal align47 align47.adt --parse
-expect_parse_refusal deep40 deep40.adt --parse
+expect_parse_refusal deep90 deep90.adt --parse
 expect_parse_refusal secondemptyname secondemptyname.adt --parse
 expect_parse_refusal secondname32 secondname32.adt --parse
 expect_parse_refusal props25 props25.adt --parse
 expect_parse_refusal firstlen0 firstlen0.adt --parse
-expect_parse_refusal chain33 chain33.adt --parse
+expect_parse_refusal chain81 chain81.adt --parse
 rc=0
 "$out/adt-check" --reg "$out/reg12.adt" /device-tree/pram >"$out/reg12.out" 2>"$out/reg12.err" || rc=$?
 [ "$rc" = 1 ] || { echo "adt: FAIL: a 12-byte reg gave rc $rc, not 1" >&2; exit 1; }

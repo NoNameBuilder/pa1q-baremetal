@@ -20,7 +20,11 @@
 #include "adt.h"
 #include "pa1q_adt.h"
 
-#define MAX_NODES 32
+// Round-4: the builder allows 64 CPUs (pa1q_adt.c soc_valid), so a
+// generated tree carries 11 scaffold + 64 cpu nodes (+ pram) = 76.
+// This fixture parser must decode every tree the builder can emit
+// (e.g. virt-dt --cpus 21-32) instead of refusing it as unparseable.
+#define MAX_NODES 80
 #define MAX_PROPS 24
 #define MAX_PATH 192
 #define ROOT "/device-tree"
@@ -113,7 +117,7 @@ static int parse_node(const uint8_t *data, uint64_t size, uint64_t *at,
     uint32_t children;
     struct node *node;
 
-    // No depth clause: the MAX_NODES cap below refuses a chain past 32
+    // No depth clause: the MAX_NODES cap below refuses a chain past 80
     // nodes long before depth could pass ADT_MAX_DEPTH.
     if (size - *at < 8) { return -1; }
     props = rd32(data + *at);
@@ -998,6 +1002,32 @@ static void check_cpus(void) {
               "no phone cpu carries clock-frequency");
     }
     CHECK(find(&tree, ROOT "/cpus/cpu8") == NULL, "there is no ninth CPU");
+
+    // Round-4 pin: trees with 21, 32 and the maximum 64 CPUs all parse
+    // back (the old MAX_NODES=32 cap refused every tree past 21 CPUs).
+    // The qemu SoC (no redistributor stride cap) builds them; the phone
+    // SoC legitimately refuses counts its GICR window cannot hold.
+    {
+        static const uint32_t counts[] = {21, 32, 64};
+
+        params.soc = pa1q_adt_qemu_soc();
+        for (uint32_t index = 0; index < 3; index++) {
+            char last[64];
+            uint32_t cpus = counts[index];
+
+            params.cpu_count = cpus;
+            snprintf(last, sizeof(last), ROOT "/cpus/cpu%u", cpus - 1);
+            CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
+                  "a many-CPU tree builds");
+            CHECK(parse(buffer, size, &tree) == 0, "a many-CPU tree parses back");
+            CHECK(tree.count == cpus + 11, "a many-CPU tree carries every cpu node");
+            CHECK(find(&tree, last) != NULL, last);
+        }
+        params.cpu_count = 65;
+        CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) != 0,
+              "65 CPUs is refused by the builder");
+        params.soc = 0;
+    }
 
     params.cpu_count = 0;
     CHECK(pa1q_adt_build(buffer, sizeof(buffer), &params, &size) == 0,
@@ -2223,7 +2253,7 @@ static void check_rejections(void) {
     CHECK(adt_begin(&builder, "n") != 0, "one past the depth limit is refused");
     CHECK(adt_end(&builder) != 0, "the depth refusal poisons the builder");
 
-    // Decoder caps, exactly: 32 nodes / 24 props parse, one more refuses;
+    // Decoder caps, exactly: 80 nodes / 24 props parse, one more refuses;
     // a 96-char path survives untruncated (MAX_PATH is 192). Raw trees:
     // node = props+children u32s, prop = name[32] + u32 len + value.
     {
@@ -2240,7 +2270,7 @@ static void check_rejections(void) {
             (at) += 36 + (((plen) + 3u) & ~3u); \
         } while (0)
 
-        for (uint32_t nodes = 32; nodes <= 33; nodes++) {
+        for (uint32_t nodes = 80; nodes <= 81; nodes++) {
             uint64_t at = 0;
 
             memset(raw, 0, sizeof(raw));
@@ -2250,8 +2280,8 @@ static void check_rejections(void) {
                 at += 8;
                 RAW_PROP(at, "name", "n", 2);
             }
-            CHECK(parse(raw, at, &t) == (nodes == 32 ? 0 : -1),
-                  "a 32-node chain parses and a 33rd node refuses");
+            CHECK(parse(raw, at, &t) == (nodes == 80 ? 0 : -1),
+                  "an 80-node chain parses and an 81st node refuses");
         }
         for (uint32_t props = 24; props <= 25; props++) {
             uint64_t at = 0;

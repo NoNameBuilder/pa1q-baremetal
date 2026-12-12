@@ -184,6 +184,22 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
                 }
             }
         }
+        // XNU reads the mach header at its link address (start.s loads
+        // flags via _mh_execute_header; getsegdatafromheader walks the
+        // in-memory commands). The layout copies the base segment's file
+        // bytes to the kernel base, so that segment must carry the header
+        // from file offset 0 or the bytes there are payload, not a header.
+        // Scoped to kernel-VA images: the pa1q payload Mach-O is a PIC
+        // blob linked low (0x100000000) whose header page is never read
+        // at its entry, and the layout rebases it the same way.
+        for (uint32_t index = 0; index < kernel->count; index++) {
+            const struct pa1q_segment *segment = &kernel->segments[index];
+
+            if (kernel->base >= 0xffff000000000000ull &&
+                segment->address == kernel->base && segment->file_offset != 0) {
+                return PA1Q_ERR_SEGMENT;
+            }
+        }
         if (!executable || (kernel->entry & 3) || (kernel->base & (PA1Q_PAGE - 1))) {
             return PA1Q_ERR_ENTRY;
         }
@@ -812,7 +828,10 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         if (first_psci) {
             fix->psci_seen = 1;
         }
-        if (first_psci && fix->live != 0 && method != 0 && method_length >= 4 &&
+        // The payload's psciConduit requires length exactly 4 (UniXNU
+        // ArmCpu.cpp:712-715); a longer method would be rewritten here
+        // and still rejected downstream, so refuse it like the seed.
+        if (first_psci && fix->live != 0 && method != 0 && method_length == 4 &&
             fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
 
@@ -885,9 +904,13 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     // A redistributor the live tree did not place, one that starts before the
     // distributor, or a window that wraps leaves the generated pair in place:
     // a child-relative offset computed from those would describe nothing.
-    fix.gic_ok = live->gic_base != 0 && live->gic_size != 0 &&
+    // The payload's mapGic refuses a distributor under 64 KiB or a
+    // redistributor window under one 128 KiB frame (ArmCpu.cpp:441);
+    // below those floors the patched reg describes windows no consumer
+    // will map, so they are not usable here either.
+    fix.gic_ok = live->gic_base != 0 && live->gic_size >= 0x10000 &&
                  live->gic_base + live->gic_size > live->gic_base &&
-                 live->gicr_size != 0 &&
+                 live->gicr_size >= 0x20000 &&
                  live->gicr_base + live->gicr_size > live->gicr_base &&
                  live->gicr_base >= live->gic_base + live->gic_size;
     // First pass validates the whole tree, second applies the rewrite, so a
@@ -1220,7 +1243,10 @@ static int layout_prepare(const uint8_t *image, uint64_t image_size,
     } else if (declarations->has_trust) {
         return PA1Q_ERR_ADT;
     }
-    if (declarations->has_dram_base != declarations->has_dram_size) { return PA1Q_ERR_ADT; }
+    // XNU panics without the pair (arm_init.c:578-584), so both absent is
+    // as unusable as half a pair: refuse here instead of handing over a
+    // tree the kernel dies on before VM init.
+    if (!declarations->has_dram_base || !declarations->has_dram_size) { return PA1Q_ERR_ADT; }
     if (declarations->packed) { return PA1Q_ERR_ADT; } // dense ramdisks only, for now
 
     // The aggregate span, not each segment, is what the copy below adds to

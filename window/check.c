@@ -52,7 +52,7 @@ static uint64_t get64(const uint8_t *p) {
 
 #define TEXT_VMADDR 0xfffffff007004000ull
 #define TEXT_VMSIZE 0x10000ull
-#define TEXT_FILEOFF 0x1000ull
+#define TEXT_FILEOFF 0ull // header must sit at the kernel base (start.s _mh_execute_header)
 #define TEXT_FILESIZE 0x8000ull
 #define DATA_VMADDR 0xfffffff007014000ull
 #define DATA_VMSIZE 0x8000ull
@@ -106,7 +106,8 @@ static void build_macho(uint8_t *image, uint64_t entry, uint64_t data_vmaddr) {
     put32(thread + 0x0c, 68);
     put64(thread + 272, entry);
 
-    for (uint64_t index = 0; index < TEXT_FILESIZE; index++) {
+    // Pattern starts past the header+commands: file offset 0 carries them.
+    for (uint64_t index = 0x1000; index < TEXT_FILESIZE; index++) {
         image[TEXT_FILEOFF + index] = (uint8_t)(0xa0 + (index & 0x1f));
     }
     for (uint64_t index = 0; index < DATA_FILESIZE; index++) {
@@ -627,7 +628,7 @@ static void build_one_segment(uint8_t *image, uint64_t base) {
     put32(image + 0x0c, 2);
     put32(image + 0x10, 2);
     put32(image + 0x14, 72 + 288);
-    segment(image + 32, "__TEXT", base, 0x1000, 0x1000, 0x1000, 5);
+    segment(image + 32, "__TEXT", base, 0x1000, 0, 0x1000, 5);
     threads = image + 32 + 72;
     memset(threads, 0, 288);
     put32(threads + 0x00, 5);
@@ -670,6 +671,15 @@ int main(void) {
     CHECK(kernel.base == TEXT_VMADDR, "base is __TEXT");
     CHECK(kernel.end == LINK_VMADDR + LINK_VMSIZE, "end is the last segment");
     CHECK(kernel.entry == ENTRY_VMADDR, "entry is LC_UNIXTHREAD's pc");
+
+    // Round-4: the base segment must carry the header from file offset 0;
+    // XNU reads flags/load commands at the link address (start.s), so a
+    // payload segment at the base would put non-header bytes there.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 32 + 0x28, 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a base segment not starting at file offset 0 is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
 
     // The layout.
     adt_size = build_adt(&adt);
@@ -1093,7 +1103,7 @@ int main(void) {
         put32(image + 0x0c, 2);
         put32(image + 0x10, 2);
         put32(image + 0x14, 72 + 288);
-        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 32, 360, 5);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0, 360, 5);
         threads = image + 32 + 72;
         memset(threads, 0, 288);
         put32(threads + 0x00, 5);
@@ -1158,7 +1168,7 @@ int main(void) {
             put32(g + 0x0c, 2);
             put32(g + 0x10, 5);
             put32(g + 0x14, 72 + 72 + 72 + 288 + 4);
-            segment(g + 32, "__TEXT", TEXT_VMADDR, 0x8000, 0x100, 0x100, 5);
+            segment(g + 32, "__TEXT", TEXT_VMADDR, 0x8000, 0, 0x100, 5);
             segment(g + 104, "__DATA", TEXT_VMADDR + 0x10000, 0x8000, 0x100, 0x100, 3);
             segment(g + 176, "__LINKEDIT", TEXT_VMADDR + 0x18000, 0x8000, 0x100, 0x100, 1);
             memset(g + 248, 0, 288);
@@ -1287,6 +1297,7 @@ int main(void) {
     // __TEXT zeroed and __DATA made executable, the base is __DATA and
     // the count is two.
     build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    put64(image + 104 + 0x28, 0); // new base segment carries the header
     put64(image + 32 + 0x18, 0);
     put64(image + 32 + 0x20, 0);
     put64(image + 32 + 0x30, 0);
@@ -1306,6 +1317,7 @@ int main(void) {
     // A small __PAGEZERO (nonzero vmsize, no file bytes, no protection)
     // is skipped like the large one, not stored as a cheap base.
     build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    put64(image + 104 + 0x28, 0); // new base segment carries the header
     put64(image + 32 + 0x18, 0);
     put64(image + 32 + 0x20, 0x1000);
     put64(image + 32 + 0x30, 0);
@@ -1420,14 +1432,16 @@ int main(void) {
               "a dram-size without dram-base is rejected");
     }
 
-    // An ADT naming none of ramdisk/trust/dram/window: the layout succeeds
-    // with zero ramdisk/trust outputs, no placeholder is patched (the
-    // copied tree is byte-identical), and a zero window size takes the
+    // Round-4: an ADT with no dram pair is refused like half a pair:
+    // XNU panics "Unable to find 'dram-base'/'dram-size'" (arm_init.c).
+    // With the pair present but no ramdisk/trust, the layout succeeds
+    // with zero ramdisk/trust outputs and a zero window size takes the
     // default. Each absent-field patch guard would otherwise write at
     // offset zero of the tree.
     {
         struct adt_builder minimal;
         uint64_t minimal_size;
+        uint64_t zero = 0;
 
         memset(&minimal, 0, sizeof(minimal));
         adt_node(&minimal, "device-tree", 1, 1);
@@ -1437,7 +1451,19 @@ int main(void) {
         status = pa1q_layout(image, IMAGE_SIZE, minimal.bytes, minimal_size, 0, 0, 0, 0,
                              window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
                              window, &layout);
-        CHECK(status == PA1Q_OK, "an ADT naming no ramdisk/trust/dram/window lays out");
+        CHECK(status == PA1Q_ERR_ADT, "an ADT with no dram pair is rejected");
+
+        memset(&minimal, 0, sizeof(minimal));
+        adt_node(&minimal, "device-tree", 1, 1);
+        adt_node(&minimal, "chosen", 3, 1);
+        adt_prop(&minimal, "dram-base", &zero, 8);
+        adt_prop(&minimal, "dram-size", &zero, 8);
+        adt_node(&minimal, "memory-map", 1, 0);
+        minimal_size = minimal.used;
+        status = pa1q_layout(image, IMAGE_SIZE, minimal.bytes, minimal_size, 0, 0, 0, 0,
+                             window_base, PA1Q_DEFAULT_WINDOW, video, command_line,
+                             window, &layout);
+        CHECK(status == PA1Q_OK, "an ADT with a dram pair but no ramdisk/trust lays out");
         if (status == PA1Q_OK) {
             uint64_t u = 0;
             uint64_t p = 0;
@@ -1445,15 +1471,13 @@ int main(void) {
             CHECK(layout.ramdisk == 0 && layout.ramdisk_size == 0 &&
                   layout.trust == 0 && layout.trust_size == 0,
                   "absent ramdisk and trust cache report zero");
-            CHECK(memcmp(window + (layout.tree - window_base), minimal.bytes,
-                         (size_t)minimal_size) == 0,
-                  "absent ADT fields are not patched");
             CHECK(pa1q_layout_check(image, IMAGE_SIZE, minimal.bytes, minimal_size,
                                     0, 0, 0, window_base, &u, &p) == PA1Q_OK &&
                   u == layout.used,
                   "a zero window size with no ADT size takes the default");
         }
     }
+
 
     // Pointer/size agreement and null outputs: each mismatch refuses by name
     // before any byte is copied.
@@ -1742,7 +1766,7 @@ int main(void) {
         put32(image + 0x10, 2);
         put32(image + 0x14, 72 + 288);
         segment(image + 32, "__TEXT", 0xffffffffffffe000ull, 0x1000,
-                0x1000, 0x1000, 5);
+                0, 0x1000, 5);
         threads = image + 32 + 72;
         memset(threads, 0, 288);
         put32(threads + 0x00, 5);
@@ -1804,7 +1828,7 @@ int main(void) {
         put32(image + 0x10, 2);
         put32(image + 0x14, 72 + 288);
         segment(image + 32, "__TEXT", top_base, 0x1000,
-                0x1000, 0x1000, 5);
+                0, 0x1000, 5);
         threads = image + 32 + 72;
         memset(threads, 0, 288);
         put32(threads + 0x00, 5);
@@ -1869,7 +1893,7 @@ int main(void) {
         put32(image + 0x10, 2);
         put32(image + 0x14, 72 + 288);
         segment(image + 32, "__TEXT", edge_base, 0x1000,
-                0x1000, 0x1000, 5);
+                0, 0x1000, 5);
         threads = image + 32 + 72;
         memset(threads, 0, 288);
         put32(threads + 0x00, 5);
@@ -2055,7 +2079,7 @@ int main(void) {
         put32(image + 0x14, 8 + 72 + 288);
         put32(image + 32 + 0, 0x99);
         put32(image + 32 + 4, 8);
-        segment(image + 40, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        segment(image + 40, "__TEXT", TEXT_VMADDR, 0x1000, 0, 0x100, 5);
         threads = image + 112;
         memset(threads, 0, 288);
         put32(threads + 0, 5);
@@ -2074,7 +2098,7 @@ int main(void) {
         put32(image + 0x14, 12 + 72 + 288);
         put32(image + 32 + 0, 0x99);
         put32(image + 32 + 4, 12);
-        segment(image + 44, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        segment(image + 44, "__TEXT", TEXT_VMADDR, 0x1000, 0, 0x100, 5);
         threads = image + 116;
         memset(threads, 0, 288);
         put32(threads + 0, 5);
@@ -2093,7 +2117,7 @@ int main(void) {
         put32(image + 0x0c, 2);
         put32(image + 0x10, 3);
         put32(image + 0x14, 72 + 288 + 8);
-        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0x180, 8, 5);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0, 8, 5);
         threads = image + 104;
         memset(threads, 0, 288);
         put32(threads + 0, 5);
@@ -2114,7 +2138,7 @@ int main(void) {
         put32(image + 0x0c, 2);
         put32(image + 0x10, 2);
         put32(image + 0x14, 144 + 288);
-        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0x1000, 0x100, 5);
+        segment(image + 32, "__TEXT", TEXT_VMADDR, 0x1000, 0, 0x100, 5);
         put32(image + 32 + 4, 144);
         put32(image + 32 + 64, 1);
         threads = image + 176;
@@ -3130,7 +3154,7 @@ int main(void) {
         put32(edge + 0x0c, 2);
         put32(edge + 0x10, 2);
         put32(edge + 0x14, 72 + 288);
-        segment(edge + 32, "__TEXT", edge_base, 0x1000, 0x1000, 0x1000, 5);
+        segment(edge + 32, "__TEXT", edge_base, 0x1000, 0, 0x1000, 5);
         thread = edge + 32 + 72;
         memset(thread, 0, 288);
         put32(thread + 0x00, 5);

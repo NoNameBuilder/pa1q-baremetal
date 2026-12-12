@@ -640,6 +640,8 @@ int main(void) {
             {0x16000000, 0x10000, 0x15000000, 0x200000},         // redistributor below
             {0x16000000, 0, 0x16080000, 0x200000},               // zero distributor size
             {0x16000000, 0x10000, 0x16080000, 0},                // zero redistributor size
+            {0x16000000, 0xf000, 0x16080000, 0x200000},          // distributor below payload 64 KiB floor
+            {0x16000000, 0x10000, 0x16080000, 0x10000},          // redistributor below payload 128 KiB floor
         };
 
         for (uint32_t index = 0;
@@ -1676,20 +1678,29 @@ int main(void) {
             }
         }
 
-        // Conduit lengths past 4 still take the rewrite (>= 4, not == 4):
-        // an 8-byte psci-method/method is rewritten in place, not refused.
+        // Round-4: an 8-byte chosen psci-method still takes the rewrite
+        // (XNU psci_smp reads >= 3 via strncmp), but an 8-byte /psci
+        // method is refused unchanged: the payload's psciConduit
+        // requires length exactly 4 (ArmCpu.cpp:712-715).
         {
             static const char *const grown[] = { "psci-method", "method" };
+            static uint8_t grown_before[65536];
 
             for (uint32_t index = 0; index < 2; index++) {
                 CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
                 f2 = find_field(tree, size, grown[index], 4);
                 CHECK(f2 != size);
                 grow_field(tree, &size, f2, 4, 8);
+                memcpy(grown_before, tree, (size_t)size);
                 memset(&live, 0, sizeof(live));
                 live.psci_hvc = 1;
-                CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
-                CHECK(memcmp(tree + f2 + 36, "hvc", 4) == 0);
+                if (index == 0) {
+                    CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_OK);
+                    CHECK(memcmp(tree + f2 + 36, "hvc", 4) == 0);
+                } else {
+                    CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+                    CHECK(memcmp(tree, grown_before, (size_t)size) == 0);
+                }
             }
         }
 
