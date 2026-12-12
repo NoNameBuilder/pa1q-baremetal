@@ -239,11 +239,12 @@ def fix_kalloc(macho, data, check):
     for segment, name, stride, flag_off in KALLOC_SECTIONS:
         addr, size, fileoff = macho.section(segment, name)
         for other_name, other_lo, other_hi, other_vlo, other_vhi in ranges:
-            if fileoff < other_hi and other_lo < fileoff + size:
+            if size and fileoff < other_hi and other_lo < fileoff + size:
                 raise SystemExit(f'{name} overlaps {other_name}')
-            if addr < other_vhi and other_vlo < addr + size:
+            if size and addr < other_vhi and other_vlo < addr + size:
                 raise SystemExit(f'{name} overlaps {other_name} by address')
-        ranges.append((name, fileoff, fileoff + size, addr, addr + size))
+        if size:
+            ranges.append((name, fileoff, fileoff + size, addr, addr + size))
         # The view count comes from the symbols the compiler emitted next to
         # the views, so a struct change is noticed instead of mis-strided.
         count = view_count(macho, addr, size)
@@ -298,13 +299,13 @@ def check_kalloc_overlaps(macho):
         raise SystemExit(f'__fips_hmacs is {hmac_size} bytes, expected 32')
     for seg_name, sect_name, _, _ in KALLOC_SECTIONS:
         k_addr, k_size, k_off = macho.section(seg_name, sect_name)
-        if k_off < fileoff + size and fileoff < k_off + k_size:
+        if k_size and k_off < fileoff + size and fileoff < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps the hashed text')
-        if k_off < hmac_off + 32 and hmac_off < k_off + k_size:
+        if k_size and k_off < hmac_off + 32 and hmac_off < k_off + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs')
-        if k_addr < addr + size and addr < k_addr + k_size:
+        if k_size and k_addr < addr + size and addr < k_addr + k_size:
             raise SystemExit(f'{sect_name} overlaps the hashed text by address')
-        if k_addr < hmac_addr + 32 and hmac_addr < k_addr + k_size:
+        if k_size and k_addr < hmac_addr + 32 and hmac_addr < k_addr + k_size:
             raise SystemExit(f'{sect_name} overlaps __fips_hmacs by address')
     return addr, size, fileoff, hmac_addr, hmac_size, hmac_off
 

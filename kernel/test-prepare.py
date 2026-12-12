@@ -779,6 +779,12 @@ def main():
         struct.pack_into('<I', badmagic, 0, 0x01234567)
         expect_refusal(tmp, 'badmagic.macho', badmagic, 'not a 64-bit Mach-O')
 
+        # Round-34: bad magic wins over the collection kind word.
+        badmagic12 = bytearray(image)
+        struct.pack_into('<I', badmagic12, 0, 0x01234567)
+        struct.pack_into('<I', badmagic12, 12, 12)
+        expect_refusal(tmp, 'badmagic12.macho', badmagic12, ': not a 64-bit Mach-O')
+
         # Round-17: the byte-swapped magic (MH_CIGAM_64) is not
         # accepted; the tool parses little-endian only.
         cigam = bytearray(image)
@@ -1744,6 +1750,10 @@ def main():
         expect(kov_raised(FakeKov((0x6000, 80, 0x480)))
                == '__kalloc_var overlaps the hashed text',
                'a var file-overlap with the text must refuse', result)
+        # Round-34: a zero-size kalloc section overlaps nothing,
+        # even sitting inside the text file range.
+        expect(kov_raised(FakeKov((0x6000, 0, 0x480))) == '',
+               'a zero-size var inside the text file range must not refuse', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
@@ -1817,6 +1827,10 @@ def main():
         expect(ranges_raised((0x6000, 80, 0x8b1))
                == '__kalloc_var overlaps __kalloc_type',
                'a var ending one byte inside the type file range must overlap-refuse', result)
+        # Round-34: a zero-size var inside the type file range
+        # overlaps nothing.
+        expect(ranges_raised((0x6000, 0, 0x940)) == '',
+               'a zero-size var inside the type file range must not refuse', result)
         expect(ranges_raised((0x507f, 80, 0xa00))
                == '__kalloc_var overlaps __kalloc_type by address',
                'a var starting one byte before the type address end must refuse', result)
@@ -2357,6 +2371,14 @@ def main():
                == '__fips_hmacs overlaps the hashed text by address',
                'a seal field overlapping the text by one address byte must refuse',
                result)
+        # Round-34: the seal field starting on the last hashed
+        # byte, by file offset and by address, refuses too.
+        expect(seal9_raised((0x9000, 32, 0x4ff))
+               == '__fips_hmacs overlaps the hashed text',
+               'a seal field starting on the last hashed file byte must refuse', result)
+        expect(seal9_raised((0x10ff, 32, 0x600))
+               == '__fips_hmacs overlaps the hashed text by address',
+               'a seal field starting on the last hashed address byte must refuse', result)
 
         # A 10-byte file fails on the 28-byte header read, named with
         # the exact struct.error text.
