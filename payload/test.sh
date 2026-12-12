@@ -1775,3 +1775,26 @@ grep -A1 -F 'cannot write' "$here/macho.c" | grep -qxF -- '        free(payload)
 grep -qxF -- '        return 2;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-57 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-57 pins present"
+
+# Round-58: source pins for fourteen currently-equivalent
+# sites (argv array-form declaration, argv subscript
+# respellings, padding_zero truthiness form, array-decay
+# argument, three operand swaps pair-pinned at
+# repeated-CHECK sites, NULL-for-0 at a second layout
+# call, rd32/rd64/read_all signature typedefs).
+grep -qxF -- 'int main(int argc, char **argv)' "$here/check.c" &&
+grep -qxF -- '        fprintf(stderr, "usage: %s MACHO PAYLOAD.BIN\n", argv[0]);' "$here/check.c" &&
+grep -qxF -- '        CHECK(padding_zero, "the header padding to the file offset is zero");' "$here/check.c" &&
+grep -qxF -- '                         window_base, PA1Q_DEFAULT_WINDOW, video, "-v", window, &layout);' "$here/check.c" &&
+grep -B1 -F '"a misaligned command length is refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,' &&
+grep -B1 -F '"an entry past the file-backed bytes is refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,' &&
+grep -B1 -F '"an entry in a non-executable segment is refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,' &&
+grep -qxF -- '        status = pa1q_layout(copy, image_size, adt, adt_size, NULL, 0, NULL, 0,' "$here/check.c" &&
+grep -qxF -- 'static uint32_t rd32(const uint8_t *at)' "$here/check.c" &&
+grep -qxF -- 'static uint64_t rd64(const uint8_t *at)' "$here/check.c" &&
+grep -qxF -- '    if (argc != 3) {' "$here/macho.c" &&
+grep -qxF -- '        fprintf(stderr, "usage: %s PAYLOAD.BIN OUT.MACHO\n", argv[0]);' "$here/macho.c" &&
+grep -qxF -- '        fprintf(stderr, "%s: cannot write\n", argv[2]);' "$here/macho.c" &&
+grep -qxF -- 'static int read_all(const char *path, uint8_t **bytes, size_t *length)' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-58 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-58 pins present"
