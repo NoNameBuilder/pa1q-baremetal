@@ -1822,6 +1822,32 @@ def main():
                '(section __TEXT,__text lies outside its segment)',
                'a section size of 2^63 must refuse as outside its segment', result)
 
+        # Round-59: a padded LC_SEGMENT_64 (cmdsize 160 = 72+80+8)
+        # parses by its fields; the gate is at-least, not exact.
+        _padsect = struct.pack('<16s16sQQIIIIIIII', b'__text',
+                               b'__TEXT', 0x1000, 0x100, 0x200, 4, 0, 0,
+                               0x80000400, 0, 0, 0)
+        _padseg = struct.pack('<II16s4Q4I', prepare.LC_SEGMENT_64, 160,
+                              b'__TEXT', 0x1000, 0x1000, 0, 0x1000, 7, 7,
+                              1, 0) + _padsect + b'\0' * 8
+        _padimg = bytearray(0x400)
+        struct.pack_into('<7I', _padimg, 0, prepare.MH_MAGIC_64,
+                         0x0100000c, 0, 2, 1, len(_padseg), 0)
+        _padimg[32:32 + len(_padseg)] = _padseg
+        _padparsed = None
+        _raised59 = ''
+        try:
+            _padparsed = prepare.MachO(bytes(_padimg), 'padseg.macho')
+        except SystemExit as exc:
+            _raised59 = str(exc)
+        expect(_raised59 == ''
+               and list(_padparsed.sections) == [('__TEXT', '__text')]
+               and _padparsed.sections[('__TEXT', '__text')]
+               == (0x1000, 0x100, 0x200, 0, 0x1000, 0, 0x1000)
+               and _padparsed.cmds_end == 192,
+               'a padded LC_SEGMENT_64 (length 160) must parse by its '
+               'fields', result)
+
         # Round-38: the duplicate guard fires for zero-size sections
         # too (the claim check is skipped for size 0, the key check
         # is not).
