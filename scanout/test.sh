@@ -173,6 +173,7 @@ echo "scanout: --- the plane list is readable without master"
 status_of planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
 check_status planes 0
 check planes "2 planes, 2 crtcs" "planes: the list is read"
+check planes "crtc ids: 203 70" "planes: every crtc id is listed"
 check planes "crtc[0] 203: fb 394, mode 1080x2340@120" \
     "planes: the live CRTC and its fb are reported"
 check planes "crtc[1] 70: fb 0, mode invalid" \
@@ -195,6 +196,11 @@ check planes "plane 139: possible_crtcs 0x1, crtc 0, fb 0, 1 formats" \
 check planes "connector 39: DP-1, encoder 0, 0 possible encoders" \
     "planes: the idle connector reports its real (zero) encoder count"
 check_absent planes "SET_MASTER taken" "planes: no master is taken"
+status_of planezero FAKE_DRM_MODE=planezero FAKE_DRM_PAGES=contiguous -- --planes
+check_status planezero 0
+check planezero "plane 139: possible_crtcs 0," "planezero: a plane possible on no CRTC prints 0"
+check_absent planezero "plane 139: possible crtc ids" "planezero: no ids decoded from an empty mask"
+check planezero "plane 138: possible crtc ids 203" "planezero: the primary plane still decodes"
 
 echo "scanout: --- SDE marks every plane overlay, so the bound plane is used"
 status_of sdeplanes FAKE_DRM_MODE=sde FAKE_DRM_PAGES=contiguous -- --planes
@@ -267,6 +273,10 @@ status_of paintcolor FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 00ff00 --heap qcom,display --seconds 0
 check_status paintcolor 0
 check paintcolor "painted 00ff00 into fb 501" "paintcolor: the caller's colour is what paints"
+status_of crtc0paint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --crtc 0 --seconds 0
+check_status crtc0paint 0
+check crtc0paint "painted 0000ff into fb 501" "crtc0paint: a single-digit --crtc 0 still picks the panel"
 check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
     "heap: the exact pa1qgo arguments"
 # The live-mapping line names the same held buffer: its --fb-width is
@@ -322,6 +332,9 @@ check_status busy 2
 check busy "SET_MASTER: Device or resource busy" "busy: the ioctl error is reported"
 check busy "another process holds DRM master" "busy: names the real problem"
 check busy "setprop ctl.stop vendor.qti.hardware.display.composer" "busy: names the composer service"
+status_of busyhold FAKE_DRM_MODE=nomaster FAKE_DRM_PAGES=contiguous -- --paint 0000ff --hold
+check_status busyhold 2
+check busyhold "pa1qscan --paint 0000ff --hold" "busyhold: the retry advice carries the caller's --hold"
 status_of eacces FAKE_DRM_MODE=setmaster-eacces FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status eacces 2
@@ -962,6 +975,11 @@ status_of listpaintplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-he
 check_status listpaintplan 0
 check listpaintplan "dma-buf heaps:" "listpaintplan: list-heaps wins over the paint+plan conflict"
 check_absent listpaintplan "--plan records a plan" "listpaintplan: conflict not raised"
+status_of listplanescard FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --card /nonexistent --list-heaps --planes
+check_status listplanescard 0
+check listplanescard "dma-buf heaps:" "listplanescard: list-heaps wins over --planes"
+check_absent listplanescard " planes," "listplanescard: no plane list after list-heaps"
 check list "qcom,camera" "list: qcom,camera"
 check_absent list "(none)" "list: a nonempty heap dir does not print (none)"
 # Every heap file is listed exactly once, as a whole word: "system" as a
@@ -1205,6 +1223,11 @@ status_of noenc2heap FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status noenc2heap 0
 check noenc2heap "(contiguous)" "noenc2heap: paint accepts the last-listed CRTC"
+status_of noenc2plan FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/noenc2plan.txt"
+check_status noenc2plan 0
+check noenc2plan "plan written to" "noenc2plan: query finds the last-listed CRTC for a plan"
+check_absent noenc2plan "not in the resource list" "noenc2plan: no false refusal for the last entry"
 status_of noenc2replay FAKE_DRM_MODE=noenc2 FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status noenc2replay 0
@@ -1479,6 +1502,9 @@ echo "scanout: --- round-6 resource and picking boundaries"
 status_of exact32 FAKE_DRM_MODE=exact32 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status exact32 0
 check exact32 "painted 0000ff into fb 501" "exact32: 32 connectors/32 crtcs is accepted"
+status_of exact32planes FAKE_DRM_MODE=exact32 FAKE_DRM_PAGES=contiguous -- --planes
+check_status exact32planes 0
+check exact32planes "2 planes, 32 crtcs" "exact32planes: exactly MAX_IDS crtcs is accepted by --planes"
 
 status_of enczero FAKE_DRM_MODE=enczero FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status enczero 0
@@ -1734,6 +1760,11 @@ status_of zerodisp FAKE_DRM_MODE=zerodisp FAKE_DRM_PAGES=contiguous -- --paint 0
 check_status zerodisp 1
 check zerodisp "pa1qscan: crtc 203 has no mode" "zerodisp: a valid CRTC with no width is refused by name"
 check_absent zerodisp "painted" "zerodisp: nothing painted"
+status_of zerodispv FAKE_DRM_MODE=zerodispv FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status zerodispv 1
+check zerodispv "crtc 203 has no mode" "zerodispv: a valid CRTC with no height is refused by name"
+check_absent zerodispv "implausible mode" "zerodispv: zero height is not misnamed implausible"
+check_absent zerodispv "painted" "zerodispv: nothing painted"
 status_of emptyheapdir PA1Q_HEAP_DIR= -- --list-heaps
 check_absent emptyheapdir "pa1qscan: : No such" "emptyheapdir: an empty heap dir falls back to /dev/dma_heap, not the empty string"
 status_of props64planes FAKE_DRM_MODE=props64 FAKE_DRM_PAGES=contiguous -- --planes

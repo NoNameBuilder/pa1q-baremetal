@@ -194,7 +194,7 @@ static const char *mode_name(void)
         "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
         "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
-        "blobdatafail", "manyidsc2", "type3plane",
+        "blobdatafail", "manyidsc2", "type3plane", "zerodispv", "planezero",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -451,6 +451,10 @@ static void fill_mode_refresh(struct drm_mode_modeinfo *mode, int refresh)
     /* zerodisp: a valid mode whose width is zero. */
     if (strcmp(mode_name(), "zerodisp") == 0) {
         mode->hdisplay = 0;
+    }
+    /* zerodispv: a valid mode whose height is zero. */
+    if (strcmp(mode_name(), "zerodispv") == 0) {
+        mode->vdisplay = 0;
     }
 }
 
@@ -1034,6 +1038,11 @@ static int card_plane(struct drm_mode_get_plane *plane)
     plane->possible_crtcs = strcmp(mode_name(), "wrongmask") == 0
                                 ? (1u << 1)
                                 : (1u << 0);
+    /* planezero: the overlay plane is possible on no CRTC. */
+    if (strcmp(mode_name(), "planezero") == 0 &&
+        plane->plane_id == OVERLAY_PLANE) {
+        plane->possible_crtcs = 0;
+    }
     plane->gamma_size = 0;
     if (plane->plane_id == 137 && strcmp(mode_name(), "cursorplane") == 0) {
         plane->crtc_id = 0;
