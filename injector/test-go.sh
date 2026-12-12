@@ -546,6 +546,21 @@ case "$line" in
     *) check 1 "full params end with kln_random=0x4444 flags=0" ;;
 esac
 
+# R5: the exact painted jump line run.sh emits (fb geometry, depth,
+# wdt 0, quoted cmdline, --go terminator) parses and wires in one
+# invocation; the fake module then returns, which is rc1 by design.
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-row 512 --fb-width 64 --fb-height 384 --fb-depth 32 --wdt 0 --cmdline "serial=0" --go
+expect_rc 1 "the run.sh painted jump line loads and the returned jump refuses"
+for tok in fb=0xa1500000 fb_row=512 fb_width=64 fb_height=384 fb_depth=32 \
+           wdt=0 'cmdline=serial=0' go=1 bar=0 kick=0; do
+    cap_has "$tok" "painted jump line wires $tok"
+done
+
 # Round-8: trust/ramdisk params carry their own mmap bases exactly,
 # not each other's (the swapped-base mutant passed the nonzero pins).
 setup_root

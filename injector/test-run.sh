@@ -732,6 +732,15 @@ if ! grep -qF "panic-log: version" "$work/run/panic.txt" ||
 else
     echo "run-test: pass: panic.txt carries the panic-log header lines"
 fi
+# The fixture stores the real CRC32 (make_panic), so the decode is
+# CRC-good: no mismatch or unavailable warning rides into panic.txt.
+if grep -qF "crc mismatch" "$work/run/panic.txt" ||
+   grep -qF "crc check unavailable" "$work/run/panic.txt"; then
+    echo "run-test: FAIL: a CRC-good panic.txt carries a crc warning" >&2
+    fail=1
+else
+    echo "run-test: pass: panic.txt is CRC-good (no crc warning)"
+fi
 # A headless jump carries no framebuffer: the recorded jump line must
 # never name --fb (the headless branch of the fb_args selection).
 if grep -qF -- "--fb" "$work/state/jump_line" 2>/dev/null; then
@@ -782,8 +791,34 @@ run_headless_ramoops ramoops valid ok "panic: xnu verifier" || fail=1
 # Jump-status and watch paths: a loader that returns (0) or fails with an
 # unrelated code (42) never branched; --screen used to exit 0 on both.
 run_case loader-return painted yes fail "the loader returned" no no return0 || fail=1
+# The loader-return refusal fires at the jump, before any readback:
+# the only peek insmod is the pre-jump baseline head, and no fetched
+# frame or mailbox may exist for the run.
+if [ "$(grep -c . "$work/state/insmods" 2>/dev/null)" != 1 ] ||
+   [ -e "$work/run/screen.bin" ] || [ -e "$work/run/panic.bin" ]; then
+    echo "run-test: FAIL: the loader-return case fetched after the refused jump" >&2
+    fail=1
+else
+    echo "run-test: pass: a loader that returns fetches nothing past the baseline"
+fi
 run_case jump-42 painted yes fail "before the branch" no no exit42 || fail=1
 run_watch watch-ok ok ok "panic is on the panel" || fail=1
+# The watch jump line verbatim: the live-scanout fb spelling, --kick for
+# the panel refresh, --go terminator -- and none of the go-only flags
+# run.sh never emits (--bar/--trust/--ramdisk/--window/--ram-end).
+if ! grep -qF -- "--fb-pid 123 --fb-va 0x10000 --fb-row $fb_row --fb-width $fb_w --fb-height $fb_h --fb-depth 32 --kick --wdt 0 --cmdline \"serial=0\" --go" "$work/state/jump_line" 2>/dev/null; then
+    echo "run-test: FAIL: the watch jump line is wrong: $(cat "$work/state/jump_line" 2>/dev/null)" >&2
+    fail=1
+else
+    echo "run-test: pass: watch jump line carries fb-pid/geometry/kick/go verbatim"
+fi
+for _never in --bar --trust --ramdisk --window --ram-end; do
+    if grep -qF -- "$_never" "$work/state/jump_line" 2>/dev/null; then
+        echo "run-test: FAIL: the watch jump line carries never-emitted $_never: $(cat "$work/state/jump_line")" >&2
+        fail=1
+    fi
+done
+echo "run-test: pass: watch jump line carries no never-emitted go flag"
 run_watch watch-return return0 fail "the loader returned" || fail=1
 run_watch watch-42 exit42 fail "before the branch" || fail=1
 run_watch watch-jumpfail fail_jump fail "before the branch" || fail=1
@@ -1146,6 +1181,13 @@ if [ "$small_rc" -ne 1 ] || ! grep -qF "smaller than the tree pram size" "$work/
 else
     echo "run-test: pass: PANIC_SIZE=080000 refused as decimal below tree size"
 fi
+
+# R5 discovery spellings: uppercase 0X and 0x-less decimal PANIC_SIZE
+# reach the same tree-size comparison and reset -- fetch.sh accepts
+# every spelling run.sh emits, so the plan fetch size is the tree's.
+expect_plan psdisc0xcap 0 "<ramoops-pa> 0x80000" CMDLINE=-v PANIC= PANIC_SIZE=0X80000 ADT=$work/adt.fixture -- --headless --plan
+expect_plan psdiscdec 0 "<ramoops-pa> 0x80000" CMDLINE=-v PANIC= PANIC_SIZE=524288 ADT=$work/adt.fixture -- --headless --plan
+expect_plan psdisc0xsmall 1 "smaller than the tree pram size" CMDLINE=-v PANIC= PANIC_SIZE=0X40000 ADT=$work/adt.fixture -- --headless --plan
 
 # A geometry whose height*fb_row wraps shell arithmetic must be refused before
 # --plan prints it: the old code printed a fetch of 0 bytes for this run.
@@ -1616,6 +1658,11 @@ expect_plan pszbound 0 "0xa1b80000 0x3fffffffffffffff" CMDLINE=-v PANIC_SIZE=0x3
 expect_plan pszhuge 2 "PANIC_SIZE is too large" CMDLINE=-v PANIC_SIZE=0x4000000000000000 -- --plan
 expect_plan pszneg 2 "PANIC_SIZE is too large" CMDLINE=-v PANIC_SIZE=0x8000000000000000 -- --plan
 expect_plan panicwrap 2 "PANIC+PANIC_SIZE wraps past" CMDLINE=-v PANIC=0xfffffffffffff000 PANIC_SIZE=0x80000 -- --plan
+# R5 override spellings normalize before the plan prints them: an
+# uppercase 0X prefix lowercases, leading zeros strip, and bare
+# decimal stays decimal -- every emitted spelling fetch.sh accepts.
+expect_plan psz0xcap 0 "0xa1b80000 0x80000" CMDLINE=-v PANIC_SIZE=0X00080000 -- --headless --plan
+expect_plan pszlead0 0 "0xa1b80000 524288" CMDLINE=-v PANIC_SIZE=0524288 -- --headless --plan
 
 # Zero names no byte: PANIC, PANIC_SIZE and FB refuse it in the
 # validators instead of reaching fetch.sh's ADDRESS 0 refusal after
@@ -1883,6 +1930,24 @@ if [ "$adbmulti_rc" -ne 2 ] || ! grep -qF "run: ADB must be a bare command: adb 
     fail=1
 else
     echo "run-test: pass: a spaced ADB refuses by name at the parser"
+fi
+
+# R5 alignment with fetch.sh: a space inside an ADB path is one quoted
+# argv[0] (the head before the first space carries a slash), so run.sh
+# plans it quoted instead of refusing -- the same pin fetch carries.
+adbpath_rc=0
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    CMDLINE=-v ADB='/with space/adb' \
+    LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" ADT="$work/adt" OUT="$work/run" \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 "$here/run.sh" --plan >"$work/adbpath.log" 2>&1 || adbpath_rc=$?
+if [ "$adbpath_rc" -ne 0 ] || ! grep -qF "'/with space/adb' push $work/loader" "$work/adbpath.log"; then
+    echo "run-test: FAIL: spaced-path ADB gave rc=$adbpath_rc (want 0 with the quoted plan line)" >&2
+    sed -n '1,10p' "$work/adbpath.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a spaced ADB path plans quoted like fetch.sh"
 fi
 
 # Both fetch lines of a headless plan print exactly once each (a grep for

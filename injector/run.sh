@@ -991,6 +991,11 @@ mkdir -p "$out"
 "$adb" shell "$su -c id" >/dev/null 2>&1 ||
     { echo "run: no root shell; boot the phone and let Magisk come up" >&2; exit 1; }
 
+# Freshness (check_fresh above) is a point-in-time check: a source
+# touched, or an artifact replaced, between that check and these pushes
+# is not rechecked -- the push sends whatever bytes are at the path
+# then. The window covers argument parsing, the adt-check rebuild and
+# the preflight round-trips; rechecking here would only move it.
 push() {
     "$adb" push "$1" "$2" >/dev/null ||
         { echo "run: cannot push $1 to $2" >&2; exit 1; }

@@ -52,7 +52,7 @@ fi
 # the generated insmod lines), so a metacharacter in either runs on the
 # phone as root instead of refusing here. Same bare-command rule as run.sh.
 case "$su" in
-*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
+''|*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
 esac
 # ADB is argv[0] only, never interpolated, so a metacharacter cannot
 # inject -- but a bare multiword spelling ("adb -s x") can never run
@@ -73,7 +73,7 @@ case "$adb" in
     ;;
 esac
 case "$module" in
-*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
+''|*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
 esac
 
 address=$1
@@ -225,6 +225,12 @@ generate_plan >"$script"
 # the post-read gate below then names it. Past ~10^15 bytes the bound
 # would wrap shell arithmetic; saturate the cap there (no device RAM
 # range is that large, and extraction still refuses a short stream).
+# The saturation is arithmetic hygiene only, not feasibility: the plan
+# script above is generated in full before any read, one insmod line
+# per chunk, so a total past ~10^12 bytes spends unbounded host time
+# writing a script no device read can outrun. Such a total names no
+# physical RAM range and is unreachable in practice; the saturation
+# only keeps the cap arithmetic defined if generation ever finished.
 chunks=$((total / chunk))
 [ $((total % chunk)) -ne 0 ] && chunks=$((chunks + 1))
 if [ "$total" -gt 1000000000000000 ]; then

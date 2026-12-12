@@ -426,7 +426,7 @@ for missing in rm dirname; do
     ln -s "$fakes/xxd" "$rbin/xxd"
     ln -s "$fakes/strip" "$rbin/llvm-strip"
     ln -s "$fakes/make" "$rbin/make"
-    for t in gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv cat; do
+    for t in gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv cat ln; do
         [ "$t" = "$missing" ] || ln -s "$(command -v "$t")" "$rbin/$t"
     done
     printf 'stale\n' > "$inj/pa1qgo"
@@ -580,7 +580,7 @@ farm=$work/farm
 make_farm() { # <excluded tool or empty>
     rm -rf "$farm"
     mkdir -p "$farm"
-    for t in dirname rm mv cp touch grep wc od gcc g++ cat tr cmp mkdir rmdir; do
+    for t in dirname rm mv cp touch grep wc od gcc g++ cat tr cmp mkdir rmdir ln; do
         [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
     done
 }
@@ -603,7 +603,7 @@ for spec in "LD nope-ld" "OBJCOPY nope-objcopy" "XXD nope-xxd" "STRIP nope-strip
 done
 note "missing ld/objcopy/xxd/strip refuse by name"
 
-for tool in gcc g++ od grep wc; do
+for tool in gcc g++ od grep wc ln; do
     reset_case
     make_farm "$tool"
     CASE_PATH="$farm:$fakes"
@@ -612,7 +612,7 @@ for tool in gcc g++ od grep wc; do
     expect_err "build.sh: missing $tool" "missing $tool"
     expect_absent "$inj/stub.o" "missing $tool stub object"
 done
-note "missing gcc/g++/od/grep/wc refuse by name"
+note "missing gcc/g++/od/grep/wc/ln refuse by name"
 
 reset_case
 make_farm ""
@@ -1038,6 +1038,21 @@ grep -qF "another build is running ($inj/.build.lock exists)" "$errlog" ||
 expect_absent "$inj/stub.o" "lock with garbled pid stub object"
 rm -rf "$inj/.build.lock"
 note "a lock with a garbled pid file refuses for manual removal"
+
+# R5: a pid-less lock (killed between mkdir and the pid link) older
+# than a minute breaks like a dead pid; a fresh pid-less lock is the
+# first concurrent case above and still refuses untouched.
+reset_case
+mkdir "$inj/.build.lock"
+touch -d '2 hours ago' "$inj/.build.lock"
+rc=0; run_build || rc=$?
+expect_rc 0 "pid-less stale lock breaks"
+expect_present "$inj/pa1qgo" "pid-less stale lock break build output"
+expect_absent "$inj/.build.lock" "pid-less stale lock removed after the build"
+for _tmp in "$inj"/.build.lock.tmp.* "$inj"/.build.lock.ref.*; do
+    [ -e "$_tmp" ] && bad "pid link temp left behind: $_tmp"
+done
+note "a pid-less lock older than a minute breaks and the build proceeds"
 
 # R4 env spellings: a trailing slash on KERNEL_DIR, a symlink to the
 # kernel dir, and a symlink to the SYMVERS file all build; the copy

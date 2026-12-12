@@ -1192,6 +1192,16 @@ ADB='adb -s emulator-1' "$fetch" 0xa1500000 4 "$work/adbmulti.bin" >"$work/adbmu
 no_tmp_leftovers "the spaced ADB"
 echo "fetch: pass: a spaced ADB refuses by name"
 
+# R5 alignment with run.sh: an empty SU/MODULE/ADB env word is the
+# unset default in both scripts (:- spelling), never an empty command
+# reaching the device shell; the plan prints the defaults.
+empty_rc=0
+empty_out=$(SU= MODULE= ADB= "$fetch" --plan 0xa1500000 16 2>"$work/emptyenv.err") || empty_rc=$?
+[ "$empty_rc" -eq 0 ] &&
+printf '%s' "$empty_out" | grep -qF 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=16' ||
+    { echo "fetch: FAIL: empty SU/MODULE/ADB env gave rc=$empty_rc (want defaults in the plan): $(cat "$work/emptyenv.err")" >&2; exit 1; }
+echo "fetch: pass: empty SU/MODULE/ADB env words take the defaults like run.sh"
+
 # A failing extraction (the sed that mines peek lines out of the device
 # output) must not exit past cleanup under set -e, leaving the partial
 # .hex and the raw device output readable as this run's evidence.
@@ -1966,8 +1976,9 @@ echo "fetch: pass: round-41 pins present"
 # unbraced, SU/MODULE class range order, six refusal echos
 # double-quoted, ${su} braced form, plan loop done indent).
 grep -qxF -- '    echo "usage: $0 ADDRESS BYTES OUTPUT.bin" >&2' "$fetch" &&
-grep -qxF -- '*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;' "$fetch" &&
-grep -qxF -- '*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- "''|*[!A-Za-z0-9/._-]*) echo \"fetch: SU must be a bare command: \$su\" >&2; exit 2 ;;" "$fetch" &&
+grep -qxF -- "''|*[!A-Za-z0-9/._-]*) echo \"fetch: MODULE must be a plain path: \$module\" >&2; exit 2 ;;" "$fetch" &&
+grep -qxF -- '# only keeps the cap arithmetic defined if generation ever finished.' "$fetch" &&
 grep -qxF -- '    { echo "fetch: BYTES is too large" >&2; exit 2; }' "$fetch" &&
 grep -qxF -- '    echo "fetch: no root shell ($su -c id failed); is the phone booted and Magisk up?" >&2' "$fetch" &&
 grep -qxF -- '    echo "fetch: could not extract the peek lines from the device output" >&2' "$fetch" &&

@@ -31,7 +31,7 @@ strip=${STRIP:-llvm-strip}
 # Every external this script runs is checked here, before `here` needs
 # dirname and the stale-pair rm needs rm: a missing tool must refuse by
 # name (rc 1), not as a bare 127 halfway through with stale outputs.
-for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv; do
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv ln; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
 
@@ -45,28 +45,48 @@ here=$(cd "$(dirname "$0")" && pwd)
 # with its pid recorded, and the next build breaks it only on proof
 # that pid is dead (below) -- otherwise remove "$here/.build.lock" by hand.
 lockdir=$here/.build.lock
+# The pid is written to a sibling temp BEFORE the mkdir and hardlinked
+# into the lock after it: the link is one atomic syscall, so a holder
+# that dies in the mkdir-to-link gap is the only way to leave a pid-less
+# lock, and that gap holds nothing else. A pid-less lock older than a
+# minute therefore has no live owner mid-link and breaks like a dead
+# pid (below); a fresh pid-less lock still refuses.
+locktmp=$here/.build.lock.tmp.$$
 lock_refused() {
+    rm -f "$locktmp"
     echo "build.sh: another build is running ($here/.build.lock exists); refusing a concurrent build. If no build is running (a SIGKILLed build leaves the lock), remove that directory first" >&2
     exit 1
 }
+printf '%s\n' "$$" > "$locktmp" ||
+    { echo "build.sh: cannot record the build pid in $lockdir" >&2; exit 1; }
 if ! mkdir "$lockdir" 2>/dev/null; then
     # Stale break, only on proof the recorded owner is dead: the pid
-    # file it wrote after mkdir names a decimal pid whose /proc entry
-    # is gone (a reused pid would have one; a zombie keeps one, so a
-    # just-killed builder still refuses until reaped). An empty or
-    # garbled pid file -- killed between mkdir and the write -- proves
-    # nothing and keeps the manual refusal. One breaker at a time:
-    # mkdir .breaking inside the lock is the atomic claim, and the
-    # lock cannot be recreated until the claimer removes it, so the
+    # file names a decimal pid whose /proc entry is gone (a reused pid
+    # would have one; a zombie keeps one, so a just-killed builder
+    # still refuses until reaped), or the lock is pid-less and older
+    # than a minute (above). A garbled pid file proves nothing and
+    # keeps the manual refusal. One breaker at a time: mkdir
+    # .breaking inside the lock is the atomic claim, and the lock
+    # cannot be recreated until the claimer removes it, so the
     # claimer can never remove a successor's fresh lock.
     lock_pid=
     [ -f "$lockdir/pid" ] && read -r lock_pid < "$lockdir/pid" || lock_pid=
     case "$lock_pid" in
     ''|*[!0-9]*|0) lock_pid= ;;
     esac
+    lock_stale=
     if [ -n "$lock_pid" ] && [ "$lock_pid" != "$$" ] &&
-       [ -d /proc ] && [ ! -e "/proc/$lock_pid" ] &&
-       mkdir "$lockdir/.breaking" 2>/dev/null; then
+       [ -d /proc ] && [ ! -e "/proc/$lock_pid" ]; then
+        lock_stale=1
+    elif [ -z "$lock_pid" ] && [ ! -s "$lockdir/pid" ]; then
+        lock_ref=$here/.build.lock.ref.$$
+        if touch -d '60 seconds ago' "$lock_ref" 2>/dev/null &&
+           [ ! "$lockdir" -nt "$lock_ref" ]; then
+            lock_stale=1
+        fi
+        rm -f "$lock_ref"
+    fi
+    if [ -n "$lock_stale" ] && mkdir "$lockdir/.breaking" 2>/dev/null; then
         rm -f "$lockdir/pid"
         rmdir "$lockdir/.breaking"
         rmdir "$lockdir"
@@ -75,8 +95,9 @@ if ! mkdir "$lockdir" 2>/dev/null; then
         lock_refused
     fi
 fi
-printf '%s\n' "$$" > "$lockdir/pid" ||
-    { echo "build.sh: cannot record the build pid in $lockdir" >&2; rmdir "$lockdir"; exit 1; }
+ln "$locktmp" "$lockdir/pid" ||
+    { rm -f "$locktmp"; echo "build.sh: cannot record the build pid in $lockdir" >&2; rmdir "$lockdir"; exit 1; }
+rm -f "$locktmp"
 trap 'rm -f "$lockdir/pid" 2>/dev/null; rmdir "$lockdir" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
