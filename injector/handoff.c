@@ -858,6 +858,12 @@ static struct pa1q_ram_range {
     uint64_t start;
     uint64_t end;
 } ram_ranges[PA1Q_RAM_RANGES];
+// place_window()'s gap table. PA1Q_GAP_MAX gaps alone is 2064 bytes, over the
+// 2048-byte stack-frame limit (see scratch_probe above), so it lives here.
+// place_window() runs once, from single-threaded module init, and pa1q_gaps()
+// refills the table for every bank before any of it is read; nothing it calls
+// re-enters place_window().
+static struct pa1q_gap place_gaps[PA1Q_GAP_MAX];
 static int ram_range_count;
 static struct pa1q_exclude *reserved_ranges;
 static int reserved_count;
@@ -1443,7 +1449,6 @@ static uint64_t align_down_block(uint64_t value)
 static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64_t end,
                         uint64_t *base, uint64_t *size)
 {
-    struct pa1q_gap gaps[PA1Q_GAP_MAX];
     uint64_t need = pa1q_window_need(used);
     uint64_t min_window = align_up_block(used + PA1Q_BLOCK);
     int attempts = 0;
@@ -1505,7 +1510,7 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
         if (high > end) { high = end; }
         if (low >= high) { continue; }
         gap_count = pa1q_gaps(low, high, reserved_ranges, (uint32_t)reserved_count,
-                              gaps, PA1Q_GAP_MAX);
+                              place_gaps, PA1Q_GAP_MAX);
         left = gap_count;
         while (left > 0) {
             uint32_t best = PA1Q_GAP_MAX;
@@ -1516,7 +1521,7 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
             uint32_t gap;
 
             for (gap = 0; gap < gap_count; gap++) {
-                uint64_t bytes = gaps[gap].end - gaps[gap].start;
+                uint64_t bytes = place_gaps[gap].end - place_gaps[gap].start;
 
                 if (bytes >= min_window && bytes > best_bytes) {
                     best = gap;
@@ -1526,9 +1531,9 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
             if (best == PA1Q_GAP_MAX) {
                 break;
             }
-            gap_start = gaps[best].start;
-            gap_end = gaps[best].end;
-            gaps[best].end = gaps[best].start; // consume it
+            gap_start = place_gaps[best].start;
+            gap_end = place_gaps[best].end;
+            place_gaps[best].end = place_gaps[best].start; // consume it
             left--;
 
             pr_info("pa1q: gap %llx..%llx (%llu bytes)%s\n",
