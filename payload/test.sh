@@ -1473,3 +1473,14 @@ grep -qxF -- '    size_t length = 0;' "$here/macho.c" &&
 grep -qxF -- '    out = fopen(argv[2], "wb");' "$here/macho.c" ||
     { echo "payload: FAIL: a round-29 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-29 pins present"
+
+# Round-30: source pins for four currently-equivalent lines (the
+# check.c rb fopen and image_size init overwritten by read_all,
+# the macho.c length cast redundant with the size gate, the
+# vmsize complement width under size_t conversions).
+grep -qxF -- '    FILE *file = fopen(path, "rb");' "$here/check.c" &&
+grep -qxF -- '    size_t image_size = 0;' "$here/check.c" &&
+grep -qxF -- '    *length = (size_t)size;' "$here/macho.c" &&
+grep -qxF -- '    vmsize = (length + 0xfffull) & ~0xfffull;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-30 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-30 pins present"
