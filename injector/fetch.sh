@@ -54,6 +54,24 @@ fi
 case "$su" in
 *[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;
 esac
+# ADB is argv[0] only, never interpolated, so a metacharacter cannot
+# inject -- but a bare multiword spelling ("adb -s x") can never run
+# and used to read as "no root shell". Refuse that by name, like SU.
+# A space inside a path ("/with space/adb") is one quoted argv[0] and
+# stays allowed: the head before the first space carries a slash.
+case "$adb" in
+*\"*|*\'*|*\$*|*\`*|*\\*|*\|*|*\&*|*\<*|*\>*|*\(*|*\)*|*";"*|*"	"*|*"
+"*) echo "fetch: ADB must be a bare command: $adb" >&2; exit 2 ;;
+esac
+case "$adb" in
+*" "*)
+    adb_head=${adb%% *}
+    case "$adb_head" in
+    */*) ;;
+    *) echo "fetch: ADB must be a bare command: $adb" >&2; exit 2 ;;
+    esac
+    ;;
+esac
 case "$module" in
 *[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;
 esac
@@ -187,20 +205,50 @@ raw=$(mktemp) || { rm -f "$script"; echo "fetch: mktemp failed" >&2; exit 1; }
 stream=$(mktemp) || { rm -f "$script" "$raw"; echo "fetch: mktemp failed" >&2; exit 1; }
 hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fetch: mktemp failed" >&2; exit 1; }
 heads=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata"; echo "fetch: mktemp failed" >&2; exit 1; }
+statusfile=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"; echo "fetch: mktemp failed" >&2; exit 1; }
 # A signal between the xxd redirect opening $out and its completion
 # exits through this trap with a partial $out readable as evidence,
 # exactly what the stale-output sweep and the xxd-failure rm above
 # refuse. fetch_done flips only after a whole decode lands.
 fetch_done=0
 cleanup_fetch() {
-    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"
+    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads" "$statusfile"
     [ "$fetch_done" = 1 ] || rm -f -- "$out"
 }
 trap cleanup_fetch 0
 trap 'exit 1' INT TERM HUP
 generate_plan >"$script"
+# Cap the read itself, not only the extraction after it: head -c stops
+# the stream at the largest legitimate peek output (~140 bytes per
+# payload byte at CHUNK=1, plus per-chunk slack), so a mutated device
+# streaming forever fills at most that temp instead of the disk --
+# the post-read gate below then names it. Past ~10^15 bytes the bound
+# would wrap shell arithmetic; saturate the cap there (no device RAM
+# range is that large, and extraction still refuses a short stream).
+chunks=$((total / chunk))
+[ $((total % chunk)) -ne 0 ] && chunks=$((chunks + 1))
+if [ "$total" -gt 1000000000000000 ]; then
+    stream_cap=9223372036854775807
+else
+    stream_cap=$((total * 140 + chunks * 4096 + 16777216 + 1))
+fi
+# adb's exit status rides $statusfile: a pipeline reports only its
+# last command (head), so without it adb's status would be lost. The
+# reader subshell carries the
+# main trap's own INT/TERM/HUP actions (a subshell resets traps):
+# a signal killing it -- group Ctrl-C, or a harness killing the
+# reader's parent -- exits it before the status write, and the
+# missing status file below is that signal's silent rc1, through
+# cleanup like the main trap. An adb killed by a signal still writes
+# its 128+signo status and keeps the verbose refusal. SIGQUIT keeps
+# the main shell's non-interactive ignore here too (a subshell would
+# otherwise reset it to the default core-dump death and lose the
+# climb refusal the QUIT path intentionally reaches).
 status=0
-"$adb" shell "$su -c 'sh -s'" <"$script" >"$raw" || status=$?
+pipe_rc=0
+{ trap 'exit 1' INT TERM HUP; trap '' QUIT; "$adb" shell "$su -c 'sh -s'" <"$script"; printf '%s' "$?" >"$statusfile"; } |
+    head -c "$stream_cap" >"$raw" || pipe_rc=$?
+if [ -s "$statusfile" ]; then status=$(cat "$statusfile"); fi
 # The device's own words are the diagnosis (insmod's refusal, su's error):
 # adb merges the phone's stdout and stderr into $raw, so show its tail
 # before deleting it. An exit 255 with the evidence thrown away is how the
@@ -212,22 +260,26 @@ show_device_tail() {
         grep -E 'read fault|not RAM|not mappable|insmod:|rmmod:|Permission denied|ERROR' "$raw" | head -20 >&2 || true
     fi
 }
-if [ "$status" -ne 0 ]; then
-    echo "fetch: the device read failed (adb exit $status)" >&2
+# At the cap the stream was truncated by head, so adb's status is a
+# SIGPIPE artifact of our own cap: name the oversize stream first.
+# Below the cap head never truncates and the status (and any head
+# write failure, e.g. disk full) keeps its own refusal. A stream of
+# exactly the bound+1 bytes refuses here just as it did post-read.
+rawsize=$(wc -c <"$raw" | tr -d ' ')
+if [ "$rawsize" -ge "$stream_cap" ]; then
+    echo "fetch: the device output is larger than the peek stream for this range; refusing" >&2
     show_device_tail
     exit 1
 fi
-# Bound the extraction inputs before sed/awk see them: a mutated device
-# streaming gigabytes (or one line with no newline, which sed buffers
-# whole) must not OOM or spin the host after a successful adb exit.
-# The legitimate stream is at most ~140 bytes per payload byte (the
-# CHUNK=1 worst case: a timestamped header per byte) plus per-chunk
-# slack; anything past that cannot be this range's peek lines.
-chunks=$((total / chunk))
-[ $((total % chunk)) -ne 0 ] && chunks=$((chunks + 1))
-rawsize=$(wc -c <"$raw" | tr -d ' ')
-if [ "$rawsize" -gt $((total * 140 + chunks * 4096 + 16777216)) ]; then
-    echo "fetch: the device output is larger than the peek stream for this range; refusing" >&2
+if [ "$pipe_rc" -ne 0 ]; then
+    echo "fetch: cannot write the device output (head exit $pipe_rc); is the disk full?" >&2
+    exit 1
+fi
+# No status file: the reader subshell died by signal before writing
+# it (see the trap above). Silent rc1 through cleanup, like the trap.
+[ -s "$statusfile" ] || exit 1
+if [ "$status" -ne 0 ]; then
+    echo "fetch: the device read failed (adb exit $status)" >&2
     show_device_tail
     exit 1
 fi

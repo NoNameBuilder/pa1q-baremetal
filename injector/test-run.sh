@@ -1851,6 +1851,40 @@ else
     echo "run-test: pass: default \$HOME board package supplies the cmdline"
 fi
 
+# R4 census: HOME unset (and PA1Q_DEVICE/CMDLINE unset) used to die as
+# a bare "HOME: unbound variable" under set -u; it refuses by name rc1.
+nohome_rc=0
+env -u HOME -u PA1Q_DEVICE -u CMDLINE PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" ADT="$work/adt" OUT="$work/run" \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 "$here/run.sh" --plan >"$work/nohome.log" 2>&1 || nohome_rc=$?
+if [ "$nohome_rc" -ne 1 ] || ! grep -qF "run: HOME is not set and PA1Q_DEVICE is not set" "$work/nohome.log"; then
+    echo "run-test: FAIL: unset HOME gave rc=$nohome_rc (want 1 with the named refusal)" >&2
+    sed -n '1,10p' "$work/nohome.log" >&2
+    fail=1
+else
+    echo "run-test: pass: unset HOME refuses by name instead of an unbound-variable death"
+fi
+
+# R4 census: a spaced ADB can never run (it is argv[0], quoted) and
+# used to surface as "no device on adb" after planning fine. Refuse
+# rc2 by name at the SU validation site, in plan mode too.
+adbmulti_rc=0
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+    CMDLINE=-v ADB='adb -s emulator-1' \
+    LOADER="$work/loader" KERNEL="$work/kernel" \
+    MODULE="$work/module" ADT="$work/adt" OUT="$work/run" \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    WAIT=3 "$here/run.sh" --plan >"$work/adbmulti.log" 2>&1 || adbmulti_rc=$?
+if [ "$adbmulti_rc" -ne 2 ] || ! grep -qF "run: ADB must be a bare command: adb -s emulator-1" "$work/adbmulti.log"; then
+    echo "run-test: FAIL: spaced ADB gave rc=$adbmulti_rc (want 2 with the named refusal)" >&2
+    sed -n '1,10p' "$work/adbmulti.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a spaced ADB refuses by name at the parser"
+fi
+
 # Both fetch lines of a headless plan print exactly once each (a grep for
 # the size alone is satisfied by either line).
 expect_plan fetchlines 0 "" CMDLINE=-v -- --headless --plan

@@ -267,6 +267,12 @@ fi
 if [ -n "${CMDLINE:-}" ]; then
     cmdline=$CMDLINE
 else
+    # Unset HOME must refuse by name here (set -u would otherwise kill
+    # the expansion with a bare "HOME: unbound variable").
+    if [ -z "${PA1Q_DEVICE:-}" ] && [ -z "${HOME:-}" ]; then
+        echo "run: HOME is not set and PA1Q_DEVICE is not set; set PA1Q_DEVICE, or pass CMDLINE deliberately" >&2
+        exit 1
+    fi
     board_toml=${PA1Q_DEVICE:-$HOME/pa1q-kernel-build/device}/board.toml
     args_tool=$root/board/kernel-args.sh
     if [ -f "$board_toml" ] && [ -x "$args_tool" ]; then
@@ -433,6 +439,25 @@ if [ -n "${FB_PID:-}" ]; then
 fi
 case "$su" in
 ''|*[!A-Za-z0-9/._-]*) echo "run: SU must be a bare command: $su" >&2; exit 2 ;;
+esac
+# ADB is argv[0] only (always quoted), so a metacharacter cannot
+# inject -- but a bare multiword spelling ("adb -s x") can never run
+# and used to surface as a misleading "no device on adb". Refuse that
+# by name here, like SU, instead of after the push plan has printed.
+# A space inside a path ("/with space/adb") is one quoted argv[0] and
+# stays allowed: the head before the first space carries a slash.
+case "$adb" in
+*\"*|*\'*|*\$*|*\`*|*\\*|*\|*|*\&*|*\<*|*\>*|*\(*|*\)*|*";"*|*"	"*|*"
+"*) echo "run: ADB must be a bare command: $adb" >&2; exit 2 ;;
+esac
+case "$adb" in
+*" "*)
+    adb_head=${adb%% *}
+    case "$adb_head" in
+    */*) ;;
+    *) echo "run: ADB must be a bare command: $adb" >&2; exit 2 ;;
+    esac
+    ;;
 esac
 case "$module" in
 ''|*[!A-Za-z0-9/._-]*) echo "run: MODULE must be a plain path: $module" >&2; exit 2 ;;

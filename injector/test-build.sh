@@ -80,7 +80,16 @@ done
 if [ "${FAKE_XXD_FAIL:-}" = "$name" ]; then printf 'partial-xxd\n'; exit 1; fi
 len=$(wc -c < "$in" | tr -d ' ')
 if [ "${FAKE_XXD_BADLEN:-}" = "$name" ]; then len=$((len + 1)); fi
-printf 'unsigned char %s[] = {0};\nunsigned int %s_len = %s;\n' "$name" "$name" "$len"
+arr=$name
+if [ "${FAKE_XXD_BADNAME:-}" = "$name" ]; then arr=${name}WRONG; fi
+hex=$(od -v -An -tx1 "$in" | tr -d ' \n')
+body=
+while [ "${#hex}" -ge 2 ]; do
+    body="${body}0x${hex%"${hex#??}"},"
+    hex=${hex#??}
+done
+if [ "${FAKE_XXD_TRUNC:-}" = "$name" ]; then body='0x00,'; fi
+printf 'unsigned char %s[] = {%s};\nunsigned int %s_len = %s;\n' "$arr" "$body" "$name" "$len"
 printf '/*input-hex:%s*/\n' "$(od -An -tx1 "$in" | tr -d ' \n')"
 EOF
 cat > "$fakes/strip" <<'EOF'
@@ -143,6 +152,17 @@ printf 'touch %s\n' "\$*" >> "\$FAKE_LOG"
 exec $real_touch "\$@"
 EOF
 chmod +x "$touchfakes/touch"
+# A cmp that mutates the named victim after every successful compare:
+# the symvers copy race (source rewritten between cmp and mv).
+real_cmp=$(command -v cmp)
+cmpfakes=$work/cmpfakes; mkdir -p "$cmpfakes"
+cat > "$cmpfakes/cmp" <<EOF
+#!/bin/sh
+$real_cmp "\$@" || exit \$?
+if [ -n "\${FAKE_CMP_MUTATE:-}" ]; then printf 'XXXX-crcs\n' > "\$FAKE_CMP_MUTATE"; fi
+exit 0
+EOF
+chmod +x "$cmpfakes/cmp"
 
 root=$work/root
 inj=$root/injector
@@ -176,6 +196,9 @@ reset_case() {
     FAKE_CC_FAIL_LOADER=0
     FAKE_XXD_FAIL=
     FAKE_XXD_BADLEN=
+    FAKE_XXD_BADNAME=
+    FAKE_XXD_TRUNC=
+    FAKE_CMP_MUTATE=
     FAKE_STRIP_FAIL=0
     FAKE_STRIP_EMPTY=0
     FAKE_MAKE_FAIL=0
@@ -189,6 +212,8 @@ run_build() {
         FAKE_CC_FAIL="$FAKE_CC_FAIL" FAKE_MAKE_FAIL="$FAKE_MAKE_FAIL" \
         FAKE_CC_FAIL_LOADER="$FAKE_CC_FAIL_LOADER" \
         FAKE_XXD_FAIL="${FAKE_XXD_FAIL:-}" FAKE_XXD_BADLEN="${FAKE_XXD_BADLEN:-}" \
+        FAKE_XXD_BADNAME="${FAKE_XXD_BADNAME:-}" FAKE_XXD_TRUNC="${FAKE_XXD_TRUNC:-}" \
+        FAKE_CMP_MUTATE="${FAKE_CMP_MUTATE:-}" \
         FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" FAKE_STRIP_EMPTY="$FAKE_STRIP_EMPTY" \
         "$inj/build.sh" >"$outlog" 2>"$errlog"
 }
@@ -772,6 +797,53 @@ expect_absent "$inj/stub_img.h" "xxd wrong length header"
 expect_absent "$inj/.stub_img.h.tmp" "xxd wrong length temp"
 note "an xxd header with the wrong _len refuses by name"
 
+# R4: _len correct but the array name wrong (consumers declare
+# stub_img/ko_img/go_img) or the body short (one token under a true
+# _len): both refuse by the same name before publish. Before the
+# name/body verify these built rc0 -- a wrong name as a later
+# undeclared-identifier compile error, a short body as silent garbage.
+reset_case
+FAKE_XXD_BADNAME=stub_img
+rc=0; run_build || rc=$?
+expect_rc 1 "xxd wrong array name"
+expect_err "build.sh: stub_img.h does not declare the stub blob size" "xxd wrong array name"
+expect_absent "$inj/stub_img.h" "xxd wrong array name header"
+expect_absent "$inj/.stub_img.h.tmp" "xxd wrong array name temp"
+note "an xxd header with a wrong array name refuses by name"
+
+reset_case
+FAKE_XXD_TRUNC=ko_img
+rc=0; run_build || rc=$?
+expect_rc 1 "xxd truncated body"
+expect_err "build.sh: ko_img.h does not declare the module size" "xxd truncated body"
+expect_absent "$inj/ko_img.h" "xxd truncated body header"
+expect_absent "$inj/.ko_img.h.tmp" "xxd truncated body temp"
+expect_present "$inj/stub_img.h" "xxd truncated body earlier header"
+note "an xxd header with a short body under a true _len refuses by name"
+
+reset_case
+FAKE_XXD_BADNAME=go_img
+rc=0; run_build || rc=$?
+expect_rc 1 "xxd wrong go array name"
+expect_err "build.sh: go_img.h does not declare the go blob size" "xxd wrong go array name"
+expect_absent "$inj/go_img.h" "xxd wrong go array name header"
+expect_absent "$inj/.go_img.h.tmp" "xxd wrong go array name temp"
+expect_present "$inj/ko_img.h" "xxd wrong go array name earlier header"
+note "a wrong go_img array name refuses by name"
+
+# R4: SYMVERS rewritten (same size) between the copy cmp and the mv:
+# the published tree copy no longer matches the named source, so the
+# post-mv cmp refuses by name before make. The wc check alone passed
+# this (same size) and the build silently used stale CRCs.
+reset_case
+CASE_PATH=$cmpfakes:$CASE_PATH
+FAKE_CMP_MUTATE=$sym
+rc=0; run_build || rc=$?
+expect_rc 1 "symvers changed during copy"
+expect_err "build.sh: $sym changed during the copy to $kdir/Module.symvers; refusing a stale copy (rerun the build)" "symvers changed during copy"
+grep -q "^make" "$log" && bad "symvers changed during copy reached make"
+note "a SYMVERS rewritten between cmp and mv refuses by name before make"
+
 reset_case
 FAKE_CC_FAIL_LOADER=1
 rc=0; run_build || rc=$?
@@ -922,6 +994,89 @@ grep -qF "another build is running ($inj/.build.lock exists)" "$errlog" ||
 expect_absent "$inj/stub.o" "concurrent build lock stub object"
 rmdir "$inj/.build.lock"
 note "a concurrent build refuses on the held lock"
+
+# R4: a SIGKILLed build's lock names its dead pid; the next build
+# breaks it (pid recorded, /proc/<pid> gone) and proceeds, dropping
+# the lock on exit. A live pid or a garbled pid file proves nothing
+# and keeps the manual refusal with the lock untouched.
+reset_case
+dead_pid=$(sh -c 'printf %s "$$"')
+_i=0
+while [ -e "/proc/$dead_pid" ] && [ "$_i" -lt 50 ]; do sleep 0.05; _i=$((_i + 1)); done
+[ ! -e "/proc/$dead_pid" ] || bad "planted dead pid still has a /proc entry"
+mkdir "$inj/.build.lock"
+printf '%s\n' "$dead_pid" > "$inj/.build.lock/pid"
+rc=0; run_build || rc=$?
+expect_rc 0 "stale lock with dead pid breaks"
+expect_present "$inj/pa1qgo" "stale lock break build output"
+expect_absent "$inj/.build.lock" "stale lock removed after the build"
+note "a lock whose recorded pid is dead breaks and the build proceeds"
+
+reset_case
+sleep 30 &
+live_pid=$!
+mkdir "$inj/.build.lock"
+printf '%s\n' "$live_pid" > "$inj/.build.lock/pid"
+rc=0; run_build || rc=$?
+expect_rc 1 "lock with live pid"
+grep -qF "another build is running ($inj/.build.lock exists)" "$errlog" ||
+    bad "lock with live pid message"
+[ "$(cat "$inj/.build.lock/pid")" = "$live_pid" ] ||
+    bad "lock with live pid was broken or rewritten"
+expect_absent "$inj/stub.o" "lock with live pid stub object"
+kill "$live_pid" 2>/dev/null; wait "$live_pid" 2>/dev/null
+rm -rf "$inj/.build.lock"
+note "a lock whose recorded pid is alive refuses, untouched"
+
+reset_case
+mkdir "$inj/.build.lock"
+printf 'hello\n' > "$inj/.build.lock/pid"
+rc=0; run_build || rc=$?
+expect_rc 1 "lock with garbled pid"
+grep -qF "another build is running ($inj/.build.lock exists)" "$errlog" ||
+    bad "lock with garbled pid message"
+expect_absent "$inj/stub.o" "lock with garbled pid stub object"
+rm -rf "$inj/.build.lock"
+note "a lock with a garbled pid file refuses for manual removal"
+
+# R4 env spellings: a trailing slash on KERNEL_DIR, a symlink to the
+# kernel dir, and a symlink to the SYMVERS file all build; the copy
+# lands in the real tree.
+reset_case
+rc=0
+env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$kdir/" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "KERNEL_DIR trailing slash"
+cmp -s "$sym" "$kdir/Module.symvers" ||
+    bad "KERNEL_DIR trailing slash symvers copy"
+note "a trailing-slash KERNEL_DIR builds and copies"
+
+reset_case
+ln -s "$kdir" "$work/kdirlink"
+rc=0
+env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$work/kdirlink" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "KERNEL_DIR symlinked dir"
+cmp -s "$sym" "$kdir/Module.symvers" ||
+    bad "KERNEL_DIR symlinked dir symvers copy"
+note "a symlinked KERNEL_DIR builds into the real tree"
+
+reset_case
+ln -s "$sym" "$work/symlink-symvers"
+sym=$work/symlink-symvers
+rc=0; run_build || rc=$?
+expect_rc 0 "SYMVERS symlinked file"
+cmp -s "$sym" "$kdir/Module.symvers" ||
+    bad "SYMVERS symlinked file copy content"
+note "a symlinked SYMVERS file copies its target's bytes"
 
 # A symlinked KERNEL_DIR/Module.symvers must not be copied through: the
 # refusal names it and the link target stays byte-identical.

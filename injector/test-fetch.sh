@@ -1159,6 +1159,39 @@ rm -f "$junkfake"
 no_tmp_leftovers "the oversized stream"
 echo "fetch: pass: an oversized device stream is refused before extraction"
 
+# R4: the cap bounds the read itself: a device streaming forever is
+# cut at the stream cap (adb dies by SIGPIPE into the cap) and refused
+# by the same oversize name, instead of filling the disk until killed.
+# The timeout wrapper only bounds the test if the cap regresses.
+loopfake=$out/fake-adb-loop
+cat >"$loopfake" <<'EOF'
+#!/bin/sh
+if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
+    echo "uid=0(root) gid=0(root)"
+    exit 0
+fi
+while :; do printf 'pa1q: junk line streaming forever and ever\n'; done
+EOF
+chmod +x "$loopfake"
+loop_rc=0
+timeout 15 env ADB=$loopfake "$fetch" 0xa1500000 4 "$work/loop.bin" >"$work/loop.out" 2>"$work/loop.err" || loop_rc=$?
+rm -f "$loopfake"
+{ [ "$loop_rc" -eq 1 ] && [ ! -e "$work/loop.bin" ] &&
+  grep -qF "fetch: the device output is larger than the peek stream for this range; refusing" "$work/loop.err"; } ||
+    { echo "fetch: FAIL: an infinite stream gave rc=$loop_rc or an unnamed refusal: $(head -n 1 "$work/loop.err")" >&2; exit 1; }
+no_tmp_leftovers "the infinite stream"
+echo "fetch: pass: an infinite device stream is capped during the read"
+
+# R4 census: a spaced ADB can never run (argv[0], quoted) and used to
+# read as "no root shell"; refuse rc2 by name like SU.
+adbmulti_rc=0
+ADB='adb -s emulator-1' "$fetch" 0xa1500000 4 "$work/adbmulti.bin" >"$work/adbmulti.out" 2>"$work/adbmulti.err" || adbmulti_rc=$?
+{ [ "$adbmulti_rc" -eq 2 ] && [ ! -e "$work/adbmulti.bin" ] &&
+  [ "$(cat "$work/adbmulti.err")" = "fetch: ADB must be a bare command: adb -s emulator-1" ]; } ||
+    { echo "fetch: FAIL: a spaced ADB gave rc=$adbmulti_rc (want 2 with the named refusal): $(cat "$work/adbmulti.err")" >&2; exit 1; }
+no_tmp_leftovers "the spaced ADB"
+echo "fetch: pass: a spaced ADB refuses by name"
+
 # A failing extraction (the sed that mines peek lines out of the device
 # output) must not exit past cleanup under set -e, leaving the partial
 # .hex and the raw device output readable as this run's evidence.
@@ -1278,7 +1311,7 @@ chmod +x "$work/fakebin5/mktemp"
 # Every mktemp call site: failing call N refuses by name rc1 and removes
 # the intermediates already created (each guard carries its own rm list;
 # the trap is not installed yet at that point).
-for failat in 1 2 3 4 5; do
+for failat in 1 2 3 4 5 6; do
     rm -f "$FAKE_MKTEMP_COUNT"
     mkt_rc=0
     FAKE_MKTEMP_FAIL_AT=$failat PATH="$work/fakebin5:$PATH" ADB=$fake "$fetch" 0xa1500000 4096 "$work/mkt.bin" \
@@ -1778,9 +1811,9 @@ echo "fetch: pass: round-29 pins present"
 grep -qxF -- 'case "$su" in' "$fetch" &&
 grep -qxF -- '0x*|0X*)' "$fetch" &&
 grep -qxF -- '    [ "${#bhex}" -le 16 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }' "$fetch" &&
-grep -qxF -- '    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads"' "$fetch" &&
+grep -qxF -- '    rm -f "$script" "$raw" "$stream" "$hexdata" "$heads" "$statusfile"' "$fetch" &&
 grep -qxF -- 'trap '"'exit 1'"' INT TERM HUP' "$fetch" &&
-grep -qxF -- '"$adb" shell "$su -c '"'sh -s'"'" <"$script" >"$raw" || status=$?' "$fetch" &&
+grep -qxF -- '    head -c "$stream_cap" >"$raw" || pipe_rc=$?' "$fetch" &&
 grep -qxF -- '            v = v * 16 + (d - 1)' "$fetch" &&
 grep -qxF -- '        inchunk = 1; acc = 0; chunkn = $3; expect = 0' "$fetch" &&
 grep -qxF -- '    $1 == "D" {' "$fetch" &&
@@ -1953,10 +1986,10 @@ echo "fetch: pass: round-42 pins present"
 grep -qxF -- '    if [ -s "$raw" ]; then' "$fetch" &&
 grep -qxF -- "if ! awk '" "$fetch" &&
 [ "$(grep -cxF '*)' "$fetch")" = 1 ] &&
-[ "$(grep -cxF '    esac' "$fetch")" = 3 ] &&
+[ "$(grep -cxF '    esac' "$fetch")" = 4 ] &&
 grep -qxF -- '        }' "$fetch" &&
 grep -qxF -- '        fi' "$fetch" &&
-[ "$(grep -cxF 'fi' "$fetch")" = 11 ] &&
+[ "$(grep -cxF 'fi' "$fetch")" = 13 ] &&
 [ "$(grep -cxF '}' "$fetch")" = 6 ] ||
     { echo "fetch: FAIL: a round-43 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-43 pins present"
@@ -1965,12 +1998,12 @@ echo "fetch: pass: round-43 pins present"
 # sites by whole-file line counts (col0 esac, indented fi,
 # empty lines, bare comment lines, the single else, indented
 # exit 1 lines, indented show_device_tail calls).
-[ "$(grep -cxF 'esac' "$fetch")" = 6 ] &&
+[ "$(grep -cxF 'esac' "$fetch")" = 8 ] &&
 [ "$(grep -cxF '    fi' "$fetch")" = 5 ] &&
 [ "$(grep -cxF '' "$fetch")" = 13 ] &&
 [ "$(grep -cxF '#' "$fetch")" = 3 ] &&
-[ "$(grep -cxF 'else' "$fetch")" = 1 ] &&
-[ "$(grep -cxF '    exit 1' "$fetch")" = 8 ] &&
+[ "$(grep -cxF 'else' "$fetch")" = 2 ] &&
+[ "$(grep -cxF '    exit 1' "$fetch")" = 9 ] &&
 [ "$(grep -cxF '    show_device_tail' "$fetch")" = 6 ] ||
     { echo "fetch: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-44 pins present"

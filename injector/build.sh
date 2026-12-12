@@ -41,13 +41,43 @@ here=$(cd "$(dirname "$0")" && pwd)
 # two concurrent builds interleave the up-front rm, the strip/header temps
 # and the loader temps and can publish a pair mixed from both. mkdir is the
 # atomic test-and-set. The EXIT trap drops the lock on every exit, INT/TERM
-# included (they re-exit through EXIT); a SIGKILLed build leaves it behind --
-# if no build is running, remove "$here/.build.lock" by hand.
-if ! mkdir "$here/.build.lock" 2>/dev/null; then
+# included (they re-exit through EXIT); a SIGKILLed build leaves it behind
+# with its pid recorded, and the next build breaks it only on proof
+# that pid is dead (below) -- otherwise remove "$here/.build.lock" by hand.
+lockdir=$here/.build.lock
+lock_refused() {
     echo "build.sh: another build is running ($here/.build.lock exists); refusing a concurrent build. If no build is running (a SIGKILLed build leaves the lock), remove that directory first" >&2
     exit 1
+}
+if ! mkdir "$lockdir" 2>/dev/null; then
+    # Stale break, only on proof the recorded owner is dead: the pid
+    # file it wrote after mkdir names a decimal pid whose /proc entry
+    # is gone (a reused pid would have one; a zombie keeps one, so a
+    # just-killed builder still refuses until reaped). An empty or
+    # garbled pid file -- killed between mkdir and the write -- proves
+    # nothing and keeps the manual refusal. One breaker at a time:
+    # mkdir .breaking inside the lock is the atomic claim, and the
+    # lock cannot be recreated until the claimer removes it, so the
+    # claimer can never remove a successor's fresh lock.
+    lock_pid=
+    [ -f "$lockdir/pid" ] && read -r lock_pid < "$lockdir/pid" || lock_pid=
+    case "$lock_pid" in
+    ''|*[!0-9]*|0) lock_pid= ;;
+    esac
+    if [ -n "$lock_pid" ] && [ "$lock_pid" != "$$" ] &&
+       [ -d /proc ] && [ ! -e "/proc/$lock_pid" ] &&
+       mkdir "$lockdir/.breaking" 2>/dev/null; then
+        rm -f "$lockdir/pid"
+        rmdir "$lockdir/.breaking"
+        rmdir "$lockdir"
+        mkdir "$lockdir" 2>/dev/null || lock_refused
+    else
+        lock_refused
+    fi
 fi
-trap 'rmdir "$here/.build.lock" 2>/dev/null || true' EXIT
+printf '%s\n' "$$" > "$lockdir/pid" ||
+    { echo "build.sh: cannot record the build pid in $lockdir" >&2; rmdir "$lockdir"; exit 1; }
+trap 'rm -f "$lockdir/pid" 2>/dev/null; rmdir "$lockdir" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -108,9 +138,23 @@ rm -f "$here/stub.dump"
     { echo "build.sh: cannot dump the stub blob" >&2; rm -f "$here/.stub_img.h.tmp" "$here/stub_img.h"; exit 1; }
 # A truncated xxd stream can still exit 0 with a short array: the header
 # must declare the input's real size (xxd -i emits
-# "unsigned int <name>_len = <bytes>;") before it is published.
-grep -Fq "unsigned int stub_img_len = $(wc -c < "$here/stub.bin");" "$here/.stub_img.h.tmp" ||
-    { echo "build.sh: stub_img.h does not declare the stub blob size" >&2; rm -f "$here/.stub_img.h.tmp" "$here/stub_img.h"; exit 1; }
+# "unsigned int <name>_len = <bytes>;") before it is published. The
+# _len line alone does not prove the body: a renamed array fails only
+# later as an undeclared-name compile error in handoff.c/load.c/go.c,
+# and a short body under a true _len silently loads garbage. Verify
+# all three: the `unsigned char <name>[] = {` line, the _len line for
+# the input's real byte count, and one 0xNN token per input byte.
+verify_header() { # tmpfile name bytes
+    grep -Fq "unsigned char $2[] = {" "$1" &&
+    grep -Fq "unsigned int $2_len = $3;" "$1" &&
+    [ "$(grep -o '0x[0-9a-f][0-9a-f]' "$1" | wc -l | tr -d ' ')" = "$3" ]
+}
+grep_rc=0
+verify_header "$here/.stub_img.h.tmp" stub_img "$(wc -c < "$here/stub.bin" | tr -d ' ')" || grep_rc=$?
+if [ "$grep_rc" != 0 ]; then
+    echo "build.sh: stub_img.h does not declare the stub blob size" >&2
+    rm -f "$here/.stub_img.h.tmp" "$here/stub_img.h"; exit 1
+fi
 mv "$here/.stub_img.h.tmp" "$here/stub_img.h"
 
 # Same-file copy would fail outright; the tree's own Module.symvers is
@@ -130,6 +174,13 @@ if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
     cmp -s "$SYMVERS" "$KERNEL_DIR/.Module.symvers.tmp" ||
         { echo "build.sh: copied $KERNEL_DIR/.Module.symvers.tmp differs from $SYMVERS; refusing a corrupt copy" >&2; rm -f "$KERNEL_DIR/.Module.symvers.tmp"; exit 1; }
     mv "$KERNEL_DIR/.Module.symvers.tmp" "$KERNEL_DIR/Module.symvers"
+    # cmp above verified the temp against SYMVERS at copy time; a
+    # source rewritten between that cmp and the mv (same size, so
+    # the wc check below cannot see it) would leave the tree with
+    # CRCs the named SYMVERS no longer holds. Re-compare the
+    # published file and refuse by name; the next build recopies.
+    cmp -s "$SYMVERS" "$KERNEL_DIR/Module.symvers" ||
+        { echo "build.sh: $SYMVERS changed during the copy to $KERNEL_DIR/Module.symvers; refusing a stale copy (rerun the build)" >&2; exit 1; }
 fi
 symvers_bytes=$(wc -c < "$SYMVERS")
 copied_bytes=$(wc -c < "$KERNEL_DIR/Module.symvers")
@@ -168,12 +219,12 @@ done
 
 "$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/.ko_img.h.tmp" ||
     { echo "build.sh: cannot dump the module blob" >&2; rm -f "$here/.ko_img.h.tmp" "$here/ko_img.h"; exit 1; }
-grep -Fq "unsigned int ko_img_len = $(wc -c < "$here/pa1q_el1.ko");" "$here/.ko_img.h.tmp" ||
+verify_header "$here/.ko_img.h.tmp" ko_img "$(wc -c < "$here/pa1q_el1.ko" | tr -d ' ')" ||
     { echo "build.sh: ko_img.h does not declare the module size" >&2; rm -f "$here/.ko_img.h.tmp" "$here/ko_img.h"; exit 1; }
 mv "$here/.ko_img.h.tmp" "$here/ko_img.h"
 "$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/.go_img.h.tmp" ||
     { echo "build.sh: cannot dump the go blob" >&2; rm -f "$here/.go_img.h.tmp" "$here/go_img.h"; exit 1; }
-grep -Fq "unsigned int go_img_len = $(wc -c < "$here/pa1q_handoff.ko");" "$here/.go_img.h.tmp" ||
+verify_header "$here/.go_img.h.tmp" go_img "$(wc -c < "$here/pa1q_handoff.ko" | tr -d ' ')" ||
     { echo "build.sh: go_img.h does not declare the go blob size" >&2; rm -f "$here/.go_img.h.tmp" "$here/go_img.h"; exit 1; }
 mv "$here/.go_img.h.tmp" "$here/go_img.h"
 
