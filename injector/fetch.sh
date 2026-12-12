@@ -185,6 +185,19 @@ fi
 
 out=$3
 
+# Name the adb device state before the root check: unauthorized and
+# offline answer get-state rc0 with the state on stdout, and several
+# devices fail it rc1. Both used to read as "no root shell" here.
+# Daemon-start lines (a cold adb server) stay on the discarded stderr.
+adb_state=$("$adb" get-state 2>/dev/null) || {
+    adb_err=$("$adb" get-state 2>&1 >/dev/null | head -n 1)
+    echo "fetch: no device on adb (${adb_err:-adb get-state failed})" >&2
+    exit 1
+}
+adb_state=$(printf '%s' "$adb_state" | tr -d '\r')
+[ "$adb_state" = device ] ||
+    { echo "fetch: adb device state is '$adb_state', not 'device'" >&2; exit 1; }
+
 # su is Magisk's. On a freshly booted phone it is not up yet, and every peek
 # would then fail with an empty log instead of an error.
 "$adb" shell "$su -c id" >/dev/null 2>&1 || {

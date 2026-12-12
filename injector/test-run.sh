@@ -37,7 +37,18 @@ if [ -f "$state/jumped" ]; then
 fi
 
 if [ "$1" = get-state ]; then
+    if [ -f "$state/getstate_daemon" ]; then
+        printf '* daemon not running; starting now at tcp:5037\n* daemon started successfully\n' >&2
+    fi
     [ -f "$state/fail_getstate" ] && exit 1
+    if [ -f "$state/getstate_err" ]; then
+        echo "error: more than one device/emulator" >&2
+        exit 1
+    fi
+    if [ -f "$state/getstate_word" ]; then
+        cat "$state/getstate_word"
+        exit 0
+    fi
     echo device
     exit 0
 fi
@@ -359,6 +370,11 @@ run_case() {
     [ "$failjump" = no ] || : >"$work/state/fail_jump"
     case $flag in
     fail_getstate) : >"$work/state/fail_getstate" ;;
+    getstate_unauth) printf 'unauthorized\n' >"$work/state/getstate_word" ;;
+    getstate_multi) : >"$work/state/getstate_err" ;;
+    getstate_daemon) : >"$work/state/getstate_daemon" ;;
+    magick_fail) : >"$work/state/magick_fail" ;;
+    magick_empty) : >"$work/state/magick_empty" ;;
     fail_chmod) : >"$work/state/fail_chmod" ;;
     su_pre_fail) : >"$work/state/su_pre_fail" ;;
     empty_boot) : >"$work/state/empty_boot_before" ;;
@@ -877,6 +893,28 @@ if [ -e "$work/state/pushed" ] || [ -e "$work/state/chmod_done" ]; then
 else
     echo "run-test: pass: a failed get-state preflight pushes nothing"
 fi
+# Round-7: an unauthorized device answers get-state rc0 naming the
+# state: refuse by that name before any push, never as a Magisk/root
+# diagnosis after the plan.
+run_case getstate-unauth painted yes fail "adb device state is 'unauthorized'" no no getstate_unauth || fail=1
+if [ -e "$work/state/pushed" ] || [ -e "$work/state/chmod_done" ]; then
+    echo "run-test: FAIL: the unauthorized case pushed files before the device-state refusal" >&2
+    fail=1
+else
+    echo "run-test: pass: an unauthorized device pushes nothing"
+fi
+# Several devices fail get-state rc1; adb's own error line is named.
+run_case getstate-multi painted yes fail "no device on adb (error: more than one device/emulator)" no no getstate_multi || fail=1
+# A cold adb server prints daemon-start lines on get-state's stderr
+# and still answers device: the run proceeds and the lines stay out
+# of the run log.
+run_case getstate-daemon painted yes ok "run: done" no no getstate_daemon || fail=1
+if grep -qF "daemon" "$work/getstate-daemon.log"; then
+    echo "run-test: FAIL: daemon-start lines reached the run log" >&2
+    fail=1
+else
+    echo "run-test: pass: daemon-start lines stay out of the run log"
+fi
 run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empty_boot || fail=1
 # Garbage is not a boot id either: a banner/multi-line answer must not
 # stand as boot_before for a later different line to "reboot" against.
@@ -1104,6 +1142,31 @@ fi
 # chmod is a staged-input gate of its own: without +x the loader cannot run.
 run_case noperm painted yes fail "cannot make /data/local/tmp/pa1qgo executable" no no fail_chmod || fail=1
 
+# A controllable magick for the decode-failure pins below: state files
+# magick_fail (partial output, exit 1) and magick_empty (exit 0, no
+# output) shape the result; anything else delegates to the real one.
+# It lives in its own dir, prepended only by those cases, so the
+# no-magick farm case still sees no magick at all.
+real_magick=$(command -v magick || true)
+if [ -n "$real_magick" ]; then
+    mkdir -p "$work/magickbin"
+    cat >"$work/magickbin/magick" <<'EOF'
+#!/bin/sh
+out=
+for a in "$@"; do out=$a; done
+if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE/magick_fail" ]; then
+    printf 'partial-png' >"$out"
+    exit 1
+fi
+if [ -n "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE/magick_empty" ]; then
+    exit 0
+fi
+exec REALMAGICK "$@"
+EOF
+    sed -i "s|REALMAGICK|$real_magick|" "$work/magickbin/magick"
+    chmod +x "$work/magickbin/magick"
+fi
+
 # Packed frame (FB_ROW == W*4): the magick branch runs and no pitched
 # warning is printed; the pitched painted case above asserts the opposite.
 # H=384 keeps the packed geometry inside the BootProgress limits; the
@@ -1161,6 +1224,27 @@ else
     fail=1
 fi
 
+# Round-7: a magick that fails (truncated PNG stream) or exits 0
+# writing nothing refuses by name: no partial or empty screen.png is
+# left readable as evidence, and the raw frame stays.
+if [ -n "$real_magick" ]; then
+    run_case magickfail painted yes fail "magick could not decode" no no magick_fail "PATH=$work/magickbin:$work/fakebin:$PATH FB_ROW=256 H=$fb_h" || fail=1
+    if [ ! -e "$work/run/screen.png" ] && [ ! -e "$work/run/.screen.tmp.png" ] &&
+       [ "$(wc -c <"$work/run/screen.bin" | tr -d ' ')" = "$frame" ]; then
+        echo "run-test: pass: a failing magick leaves no png or temp, raw frame kept"
+    else
+        echo "run-test: FAIL: a failing magick left png/temp behind or lost the raw frame" >&2
+        fail=1
+    fi
+    run_case magickempty painted yes fail "magick could not decode" no no magick_empty "PATH=$work/magickbin:$work/fakebin:$PATH FB_ROW=256 H=$fb_h" || fail=1
+    if [ ! -e "$work/run/screen.png" ] && [ ! -e "$work/run/.screen.tmp.png" ]; then
+        echo "run-test: pass: an empty magick output publishes no png"
+    else
+        echo "run-test: FAIL: an empty magick output left a png or temp behind" >&2
+        fail=1
+    fi
+fi
+
 frame=$saved_frame
 
 # A frame whose size is not a whole number of 32768-byte chunks fetches
@@ -1173,6 +1257,21 @@ if [ "$(wc -c <"$work/run/screen.bin" | tr -d ' ')" != "$frame" ]; then
     fail=1
 else
     echo "run-test: pass: odd-size frame fetched at exactly H*FB_ROW bytes"
+fi
+frame=$saved_frame
+
+# Round-7: the minimal pitched stride (packed width*4 plus one pixel)
+# is already pitched: no packed png may be written for any row > W*4.
+saved_frame=$frame
+frame=$((fb_h * 260))
+run_case pitchedmin painted yes ok "run: done" no no "" "FB_ROW=260" || fail=1
+if grep -qxF "run: FB_ROW 260 is a pitched stride, not packed width*4 $((fb_w * 4)); keeping pitched $work/run/screen.bin, no png written" "$work/pitchedmin.log" &&
+   [ ! -e "$work/run/screen.png" ] &&
+   [ "$(wc -c <"$work/run/screen.bin" | tr -d ' ')" = "$frame" ]; then
+    echo "run-test: pass: the minimal pitched stride keeps the raw frame, no png"
+else
+    echo "run-test: FAIL: the minimal pitched stride did not keep the raw frame only" >&2
+    fail=1
 fi
 frame=$saved_frame
 

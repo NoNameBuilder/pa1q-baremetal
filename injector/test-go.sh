@@ -1355,6 +1355,117 @@ expect_rc 0 "a vendor finit retry success loads"
 cap_lines 3 "init, vendor finit, vendor success all captured"
 has "pa1qgo: module loaded" "vendor success is reported loaded"
 
+# --- round-7 pins: bar rerun census, aggregate shapes, hotplug races ---
+
+# Barpath census: a first --bar leaves the module loaded (init returns
+# 0, module stays until rmmod), so a standalone --bar rerun hits the
+# same is_loaded refusal as dry/go, before the banner and before any
+# load: no second paint, no double init. The fix for a repaint is an
+# operator rmmod, never a loader-side unload of a module this process
+# did not load.
+setup_root
+: > "$root/.module-loaded"
+go_run "$bin" --image "$image" --adt "$adt" --bar --kick --fb 0xa1500000
+expect_rc 1 "a --bar rerun with the module loaded refuses"
+has "pa1q_handoff is already loaded; rmmod it first" "bar-rerun refusal message"
+cap_lines 0 "bar rerun loads nothing (no double paint)"
+if grep -qF ", bar only" "$log"; then
+    echo "go: FAIL: a refused bar rerun printed the bar banner" >&2; fail=1
+else
+    echo "go: pass: a refused bar rerun prints no banner"
+fi
+
+# --go with the module loaded refuses before the offline sweep: no
+# affinity pin, no CPU powered off, nothing loaded (the loader-rerun
+# path through run.sh sees exactly this rc1).
+setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+: > "$root/.module-loaded"
+aff=$work/affinity
+rm -f "$aff"
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a --go rerun with the module loaded refuses"
+has "pa1q_handoff is already loaded; rmmod it first" "go-rerun refusal message"
+cap_lines 0 "go rerun loads nothing"
+[ ! -e "$aff" ]
+check $? "go rerun pins no affinity (refusal precedes the sweep)"
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu untouched after the go-rerun refusal"
+done
+
+# An empty aggregate online file parses as no primary: the sweep
+# refuses before pinning or writing anything.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1"
+printf '1\n' > "$root/sys/devices/system/cpu/cpu1/online"
+: > "$root/sys/devices/system/cpu/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "an empty aggregate online file refuses the sweep"
+has "pa1qgo: cannot parse /sys/devices/system/cpu/online ()" "empty aggregate named as unparseable"
+cap_lines 0 "empty-aggregate refusal loads nothing"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 untouched after the empty-aggregate refusal"
+
+# Per-CPU state without the trailing newline (a write-shaped file):
+# '1' reads online and is swept, '0' reads off and is left alone.
+setup_root
+mkdir -p "$root/sys/devices/system/cpu/cpu1" "$root/sys/devices/system/cpu/cpu2"
+printf '1' > "$root/sys/devices/system/cpu/cpu1/online"
+printf '0' > "$root/sys/devices/system/cpu/cpu2/online"
+go_run "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a no-newline sweep still refuses the returned jump"
+has "pa1qgo: cpu1 off" "no-newline '1' cpu1 is powered off"
+if grep -qF "pa1qgo: cpu2 off" "$log"; then
+    echo "go: FAIL: a no-newline '0' cpu2 was powered off" >&2; fail=1
+else
+    echo "go: pass: a no-newline '0' cpu2 is not written"
+fi
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 restored after the no-newline sweep refusal"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu2/online")" = "0" ]
+check $? "cpu2 stays off (never ours) after the no-newline sweep"
+
+# A per-CPU write the kernel accepts but does not apply (FAKE_CPU_LIE):
+# the loader believes each write and records the CPUs, so only the
+# final aggregate verify sees them still online and refuses.
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_CPU_LIE=1 "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a lied-to power-off sweep refuses at the aggregate verify"
+has "pa1qgo: cpu1 off" "lied cpu1 write is believed by the sweep"
+has "pa1qgo: cpu2 off" "lied cpu2 write is believed by the sweep"
+has "pa1qgo: still online: 0-2" "aggregate verify names the still-online CPUs"
+cap_lines 0 "lied-write refusal loads nothing"
+for cpu in 1 2; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu online after the lied-write refusal"
+done
+
+# Hotplug removal mid-sweep (FAKE_CPU_VANISH): cpu2's online file
+# vanishes after cpu1's write. The sweep skips the vanished CPU as
+# "no such CPU", but the aggregate still names it, so the final
+# verify refuses and restores cpu1.
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+go_run FAKE_CPU_VANISH=cpu2 "$bin" --image "$image" --adt "$adt" --go
+expect_rc 1 "a cpu vanishing mid-sweep refuses at the aggregate verify"
+has "pa1qgo: still online: 0,2" "vanished cpu2 named by the stale aggregate"
+cap_lines 0 "vanish refusal loads nothing"
+[ ! -e "$root/sys/devices/system/cpu/cpu2/online" ]
+check $? "cpu2 online file vanished mid-sweep"
+[ "$(head -c 1 "$root/sys/devices/system/cpu/cpu1/online")" = "1" ]
+check $? "cpu1 restored after the vanish refusal"
+
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
     echo "go: PASS"

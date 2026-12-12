@@ -1106,6 +1106,130 @@ expect_err "build.sh: $kdir/Module.symvers is a symlink; refusing to copy SYMVER
 grep -q "^make" "$log" && bad "symlinked dest symvers reached make"
 note "a symlinked dest Module.symvers refuses before make, target untouched"
 
+# Round-7 lattice pins: tools named in the preflight loop that no
+# earlier farm case excluded (cmp/tr/mkdir/rmdir/mv) refuse by name;
+# KERNEL_DIR/SYMVERS with spaces and by relative path build; a
+# symlinked KERNEL_DIR through a trailing slash with a symlinked
+# SYMVERS copies into the real tree; of two clangs on PATH the first
+# wins for both preflight and execution, an absolute CC beats PATH
+# and is what make inherits, and NDK_BIN is not consulted at all (the
+# PATH clang alone decides); a non-executable default clang is
+# missing, by name.
+for tool in cmp tr mkdir rmdir mv; do
+    reset_case
+    make_farm "$tool"
+    CASE_PATH="$farm:$fakes"
+    rc=0; run_build || rc=$?
+    expect_rc 1 "round7 missing $tool"
+    expect_err "build.sh: missing $tool" "round7 missing $tool"
+    expect_absent "$inj/stub.o" "round7 missing $tool stub object"
+done
+note "missing cmp/tr/mkdir/rmdir/mv refuse by name in preflight"
+
+reset_case
+kdir="$work/kdir with space"
+mkdir -p "$kdir"
+sym="$work/sym vers"
+printf 'space-crcs\n' > "$sym"
+rc=0; run_build || rc=$?
+expect_rc 0 "KERNEL_DIR/SYMVERS with spaces"
+cmp -s "$sym" "$kdir/Module.symvers" ||
+    bad "KERNEL_DIR with space symvers copy"
+expect_log "with space M=$inj" "make argv carries the spaced KERNEL_DIR quoted"
+kdir=$work/kdir
+sym=$work/Module.symvers
+note "spaced KERNEL_DIR/SYMVERS build and copy"
+
+reset_case
+mkdir -p "$work/relroot/kdir"
+printf 'rel-crcs\n' > "$work/relroot/Module.symvers"
+rc=0
+( cd "$work/relroot" && env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR=kdir SYMVERS=Module.symvers FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+    "$inj/build.sh" ) >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "relative KERNEL_DIR/SYMVERS"
+cmp -s "$work/relroot/Module.symvers" "$work/relroot/kdir/Module.symvers" ||
+    bad "relative paths symvers copy"
+note "relative KERNEL_DIR/SYMVERS build and copy"
+
+reset_case
+ln -sf "$kdir" "$work/kdirlink"
+ln -sf "$sym" "$work/symlink-symvers"
+sym=$work/symlink-symvers
+rc=0
+env PATH="$CASE_PATH" CC="$fakes/cc" LD="$fakes/ld.lld" \
+    OBJCOPY="$fakes/objcopy" XXD="$fakes/xxd" STRIP="$fakes/strip" \
+    KERNEL_DIR="$work/kdirlink/" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 FAKE_STRIP_EMPTY=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "symlinked KERNEL_DIR slash plus symlinked SYMVERS"
+cmp -s "$sym" "$kdir/Module.symvers" ||
+    bad "symlinked combo symvers copy lands in the real tree"
+sym=$work/Module.symvers
+note "a symlinked KERNEL_DIR/ plus symlinked SYMVERS combo builds"
+
+reset_case
+mkdir -p "$work/clangA" "$work/clangB"
+for side in A B; do
+    cp "$fakes/cc" "$work/clang$side/aarch64-linux-android26-clang"
+    sed -i "s/printf 'cc %s/printf 'clang$side %s/" \
+        "$work/clang$side/aarch64-linux-android26-clang"
+    chmod +x "$work/clang$side/aarch64-linux-android26-clang"
+done
+make_farm ""
+rc=0
+env -u CC -u LD -u OBJCOPY -u XXD -u STRIP \
+    PATH="$work/clangA:$work/clangB:$deffakes:$farm" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "two default clangs on PATH"
+grep -q "^clangA " "$log" ||
+    bad "the first PATH clang did not run the compiles"
+grep -q "^clangB " "$log" &&
+    bad "the second PATH clang ran despite PATH precedence"
+note "of two PATH clangs the first wins preflight and execution"
+
+reset_case
+rc=0; run_build || rc=$?
+expect_rc 0 "absolute CC happy build"
+grep -qxF "make-env CC=$fakes/cc" "$log" ||
+    bad "make did not inherit the absolute CC (a PATH clang could take the kernel build)"
+note "an absolute CC is what make inherits, PATH order aside"
+
+reset_case
+make_farm ""
+rc=0
+env -u CC -u LD -u OBJCOPY -u XXD -u STRIP NDK_BIN="$work/no-such-ndk" \
+    PATH="$deffakes:$farm" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    FAKE_STUB=good FAKE_MAKE_KO=good FAKE_CC_FAIL=0 FAKE_MAKE_FAIL=0 \
+    FAKE_CC_FAIL_LOADER=0 FAKE_STRIP_FAIL=0 \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 0 "bogus NDK_BIN with PATH defaults"
+expect_present "$inj/pa1qgo" "bogus NDK_BIN loader"
+note "NDK_BIN is not consulted; the PATH clang alone decides"
+
+reset_case
+mkdir -p "$work/noexec"
+cp "$fakes/cc" "$work/noexec/aarch64-linux-android26-clang"
+chmod 644 "$work/noexec/aarch64-linux-android26-clang"
+make_farm ""
+rc=0
+env -u CC -u LD -u OBJCOPY -u XXD -u STRIP \
+    PATH="$work/noexec:$farm" \
+    KERNEL_DIR="$kdir" SYMVERS="$sym" FAKE_LOG="$log" \
+    "$inj/build.sh" >"$outlog" 2>"$errlog" || rc=$?
+expect_rc 1 "non-executable default clang"
+expect_err "build.sh: missing aarch64-linux-android26-clang" "non-executable default clang"
+expect_absent "$inj/stub.o" "non-executable clang stub object"
+note "a non-executable default clang refuses by name"
+
 if [ "$fail" = 0 ]; then
     echo "build: pass"
 else

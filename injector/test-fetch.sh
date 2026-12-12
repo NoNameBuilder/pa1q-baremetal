@@ -29,6 +29,16 @@ export FAKE_RING=$work/ring
 fake=$out/fake-adb
 cat >"$fake" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    [ "${FAKE_DAEMON:-0}" = 1 ] &&
+        printf '* daemon not running; starting now at tcp:5037\n* daemon started successfully\n' >&2
+    if [ "${FAKE_GETSTATE_RC:-0}" != 0 ]; then
+        [ -n "${FAKE_GETSTATE_ERR:-}" ] && printf '%s\n' "$FAKE_GETSTATE_ERR" >&2
+        exit "$FAKE_GETSTATE_RC"
+    fi
+    printf '%s\n' "${FAKE_GETSTATE:-device}"
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "${FAKE_SU:-su} -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     [ "${FAKE_IDERR:-0}" = 1 ] && echo "id-warn" >&2
@@ -897,6 +907,10 @@ no_tmp_leftovers "the split/midshort/skip/empty reads"
 dying=$out/fake-adb-dying
 cat >"$dying" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1017,6 +1031,10 @@ no_tmp_leftovers "the planted read"
 noroot=$out/fake-adb-noroot
 cat >"$noroot" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     exit 1
 fi
@@ -1036,6 +1054,37 @@ case $noroot_out in
 *) echo "fetch: FAIL: a rootless phone was not refused by name: $noroot_out" >&2; exit 1 ;;
 esac
 exact_first_line "fetch: no root shell (su -c id failed); is the phone booted and Magisk up?" "$noroot_out" "a rootless phone's refusal is not the exact precheck message"
+
+# Round-7: adb device states that answer get-state rc0 (unauthorized,
+# offline) refuse by state name before the root check, never as
+# "no root shell"; an rc1 get-state names adb's own error line.
+for _st in unauthorized offline; do
+    printf 'stale\n' >"$work/devstate.bin"
+    _rc=0
+    _out=$(FAKE_GETSTATE="$_st" ADB=$fake "$fetch" 0xa1500000 4096 "$work/devstate.bin" 2>&1 >/dev/null) || _rc=$?
+    { [ "$_rc" -eq 1 ] && [ ! -e "$work/devstate.bin" ]; } ||
+        { echo "fetch: FAIL: a $_st device gave rc=$_rc or left output" >&2; exit 1; }
+    exact_first_line "fetch: adb device state is '$_st', not 'device'" "$_out" "a $_st device was not refused by state name"
+done
+echo "fetch: pass: unauthorized/offline devices refuse by state name, not as no-root"
+no_tmp_leftovers "the device-state refusals"
+printf 'stale\n' >"$work/devstate.bin"
+_rc=0
+_out=$(FAKE_GETSTATE_RC=1 FAKE_GETSTATE_ERR='error: more than one device/emulator' ADB=$fake "$fetch" 0xa1500000 4096 "$work/devstate.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/devstate.bin" ]; } ||
+    { echo "fetch: FAIL: a multi-device get-state gave rc=$_rc or left output" >&2; exit 1; }
+exact_first_line "fetch: no device on adb (error: more than one device/emulator)" "$_out" "a multi-device refusal does not name adb's error"
+echo "fetch: pass: a multi-device get-state failure names adb's error"
+no_tmp_leftovers "the multi-device refusal"
+# A cold adb server prints its daemon-start lines on get-state's
+# stderr and still answers device: the read proceeds and the lines
+# never reach fetch's stderr.
+FAKE_DAEMON=1 ADB=$fake "$fetch" 0xa1500000 4096 "$work/daemon.bin" \
+    >"$work/daemon.out" 2>"$work/daemon.err" ||
+    { echo "fetch: FAIL: a daemon-start read was refused" >&2; exit 1; }
+[ ! -s "$work/daemon.err" ] ||
+    { echo "fetch: FAIL: daemon-start lines reached fetch stderr:" >&2; cat "$work/daemon.err" >&2; exit 1; }
+echo "fetch: pass: daemon-start lines stay off fetch stderr on a cold server"
 
 # An inherited `status` must not be read as this run's adb exit code: the
 # success path never assigns it, so ${status:-0} kept the caller's value and
@@ -1161,6 +1210,10 @@ echo "fetch: pass: a signal during the decode leaves no partial output"
 junkfake=$out/fake-adb-junk
 cat >"$junkfake" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1186,6 +1239,10 @@ echo "fetch: pass: an oversized device stream is refused before extraction"
 loopfake=$out/fake-adb-loop
 cat >"$loopfake" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1301,6 +1358,10 @@ no_tmp_leftovers "the empty-ADB read"
 emptyfake=$out/fake-adb-silent
 cat >"$emptyfake" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1371,6 +1432,10 @@ no_tmp_leftovers "the call-2 mktemp refusal"
 sigfake=$out/fake-adb-sig
 cat >"$sigfake" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1586,6 +1651,10 @@ echo "fetch: pass: a failing heads awk shows the device tail"
 sigfake2=$out/fake-adb-sig2
 cat >"$sigfake2" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -1607,6 +1676,10 @@ echo "fetch: pass: SIGINT cleans up silently"
 sigfake3=$out/fake-adb-sig3
 cat >"$sigfake3" <<'EOF'
 #!/bin/sh
+if [ "$1" = get-state ]; then
+    echo device
+    exit 0
+fi
 if [ "$1" = shell ] && [ "$2" = "su -c id" ]; then
     echo "uid=0(root) gid=0(root)"
     exit 0
@@ -2025,7 +2098,7 @@ grep -qxF -- "if ! awk '" "$fetch" &&
 grep -qxF -- '        }' "$fetch" &&
 grep -qxF -- '        fi' "$fetch" &&
 [ "$(grep -cxF 'fi' "$fetch")" = 13 ] &&
-[ "$(grep -cxF '}' "$fetch")" = 6 ] ||
+[ "$(grep -cxF '}' "$fetch")" = 7 ] ||
     { echo "fetch: FAIL: a round-43 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-43 pins present"
 
@@ -2035,10 +2108,10 @@ echo "fetch: pass: round-43 pins present"
 # exit 1 lines, indented show_device_tail calls).
 [ "$(grep -cxF 'esac' "$fetch")" = 8 ] &&
 [ "$(grep -cxF '    fi' "$fetch")" = 5 ] &&
-[ "$(grep -cxF '' "$fetch")" = 13 ] &&
+[ "$(grep -cxF '' "$fetch")" = 14 ] &&
 [ "$(grep -cxF '#' "$fetch")" = 3 ] &&
 [ "$(grep -cxF 'else' "$fetch")" = 2 ] &&
-[ "$(grep -cxF '    exit 1' "$fetch")" = 9 ] &&
+[ "$(grep -cxF '    exit 1' "$fetch")" = 10 ] &&
 [ "$(grep -cxF '    show_device_tail' "$fetch")" = 6 ] ||
     { echo "fetch: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-44 pins present"

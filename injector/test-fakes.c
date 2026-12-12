@@ -49,6 +49,15 @@
  *   FAKE_CPU_FLIP      text the aggregate cpu/online file is rewritten
  *                      to at the first per-cpu online write of "0"
  *                      (mid-sweep aggregate drift).
+ *   FAKE_CPU_LIE=1     per-cpu "0" writes report success but are not
+ *                      applied (a kernel that accepts the store yet
+ *                      leaves the CPU online): only go.c's final
+ *                      aggregate verify reads the CPU back.
+ *   FAKE_CPU_VANISH=<cpuN>
+ *                      that CPU's online file is unlinked right after
+ *                      the first per-cpu write of the sweep (hotplug
+ *                      removal mid-sweep; the aggregate file keeps
+ *                      its pre-vanish contents).
  *   FAKE_PIPE_READ_EINTR first N reads from a FIFO fail EINTR
  *                      (the vendor child's error pipe).
  *   FAKE_INSMOD_SIGNAL execve of an insmod path kills the child with
@@ -144,6 +153,7 @@ static int closefail_fd = -1;
 /* FAKE_CPU_FLIP target: first per-cpu online write flips the aggregate. */
 static int flip_fd = -1;
 static int flip_done;
+static int vanish_done;
 static int pipe_read_budget = -1;
 /* FAKE_STEP3_SIGNAL arming: fd of the step-3 child's attr/current
  * setcon write (the parent only reads attr/current), and whether the
@@ -577,9 +587,22 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n) {
             return 0;
         }
     }
+    if (fd == flip_fd && flip_fd >= 0 && n > 0 &&
+        ((const char *)buf)[0] == '0' && getenv("FAKE_CPU_LIE")) {
+        cpu_aggregate_regen();
+        return (ssize_t)n;
+    }
     rc = __real_write(fd, buf, n);
     if (rc > 0 && fd == flip_fd && flip_fd >= 0 && n > 0) {
         cpu_aggregate_regen();
+        if (!vanish_done && getenv("FAKE_CPU_VANISH")) {
+            char vp[1024];
+
+            vanish_done = 1;
+            snprintf(vp, sizeof vp, "%s/sys/devices/system/cpu/%s/online",
+                     root() ? root() : ".", getenv("FAKE_CPU_VANISH"));
+            unlink(vp);
+        }
         if (!flip_done && ((const char *)buf)[0] == '0' &&
             getenv("FAKE_CPU_FLIP")) {
             flip_done = 1;

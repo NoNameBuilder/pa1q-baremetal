@@ -986,8 +986,19 @@ fi
 
 mkdir -p "$out"
 
-"$adb" get-state >/dev/null 2>&1 ||
-    { echo "run: no device on adb" >&2; exit 1; }
+# get-state's rc alone passed unauthorized/offline (rc0 with the state
+# named on stdout): name the state instead of dying later at the root
+# shell with a Magisk diagnosis. On rc1 a second capture names adb's
+# own error line (more than one device); the rc0 path keeps adb's
+# stderr (daemon-start lines) discarded.
+adb_state=$("$adb" get-state 2>/dev/null) || {
+    adb_err=$("$adb" get-state 2>&1 >/dev/null | head -n 1)
+    echo "run: no device on adb (${adb_err:-adb get-state failed})" >&2
+    exit 1
+}
+adb_state=$(printf '%s' "$adb_state" | tr -d '\r')
+[ "$adb_state" = device ] ||
+    { echo "run: adb device state is '$adb_state', not 'device'; authorize the phone and pick one device (adb devices)" >&2; exit 1; }
 "$adb" shell "$su -c id" >/dev/null 2>&1 ||
     { echo "run: no root shell; boot the phone and let Magisk come up" >&2; exit 1; }
 
@@ -1203,8 +1214,18 @@ if [ "$headless" = 0 ]; then
         # Keep the pitched raw frame and say no png was written.
         echo "run: FB_ROW $fb_row is a pitched stride, not packed width*4 $((width * 4)); keeping pitched $out/screen.bin, no png written"
     elif command -v magick >/dev/null 2>&1; then
-        magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/screen.png"
-        echo "run: screen -> $out/screen.png"
+        # Decode to a temp and publish only a non-empty PNG: magick
+        # under set -e used to exit with magick's own rc and a
+        # truncated screen.png readable as this run's evidence.
+        if magick -size "${width}x$height" -depth 8 bgra:"$out/screen.bin" "$out/.screen.tmp.png" &&
+           [ -s "$out/.screen.tmp.png" ]; then
+            mv "$out/.screen.tmp.png" "$out/screen.png"
+            echo "run: screen -> $out/screen.png"
+        else
+            rm -f "$out/.screen.tmp.png" "$out/screen.png"
+            echo "run: magick could not decode $out/screen.bin (${width}x${height} bgra); keeping the raw frame" >&2
+            exit 1
+        fi
     else
         echo "run: no magick; decode with  magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
     fi
