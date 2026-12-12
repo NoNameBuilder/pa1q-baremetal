@@ -849,6 +849,21 @@ def main():
         expect_refusal(tmp, 'textbig.macho', imgZ,
                        '(section __TEXT,__text lies outside its segment)')
 
+        # Round-40: nsects and cmdsize are full u32s (XNU loader.h
+        # segment_command_64.nsects, load_command.cmdsize).
+        imgNsec = bytearray(0x200)
+        struct.pack_into('<7I', imgNsec, 0, 0xfeedfacf, 0, 0, 2, 1, 72, 0)
+        struct.pack_into('<II', imgNsec, 32, 0x19, 72)   # LC_SEGMENT_64
+        struct.pack_into('<I', imgNsec, 96, 0x80000001)
+        expect_refusal(tmp, 'nsecshi.macho', bytes(imgNsec),
+                       '(LC_SEGMENT_64 at 32 claims 2147483649 sections in 72 bytes)')
+
+        imgL = bytearray(32 + 0x10008)
+        struct.pack_into('<7I', imgL, 0, 0xfeedfacf, 0, 0, 2, 1, 0x10008, 0)
+        struct.pack_into('<II', imgL, 32, 0x99, 0x10008)
+        expect_refusal(tmp, 'cmdlenbig.macho', bytes(imgL),
+                       ': no __DATA_CONST,__kalloc_type section')
+
         seglen = bytearray(image)
         struct.pack_into('<I', seglen, 36, 71)
         expect_refusal(tmp, 'seglen.macho', seglen, 'is shorter than its header')
@@ -1751,6 +1766,14 @@ def main():
             raised = str(exc)
         expect(raised == '' and parsed.symtab == (0, 0, 0, 0),
                'a padded LC_SYMTAB (length 32) must parse by its fields', result)
+
+        # Round-40: section fileoff is a full unsigned u32
+        # (section_64.offset in XNU loader.h).
+        minimal_hi = bytearray(minimal)
+        struct.pack_into('<I', minimal_hi, 152, 0x80000123)
+        parsed_hi = prepare.MachO(bytes(minimal_hi), 'minimalhi.macho')
+        expect(parsed_hi.sections[('__TEXT', '__text')][2] == 0x80000123,
+               'section fileoff must parse as a full unsigned u32', result)
 
         # Round-30: nsects is a full u32 too (segment_command_64 in
         # XNU loader.h): 0x10001 sections in a 72-byte command must
