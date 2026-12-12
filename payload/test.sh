@@ -1679,3 +1679,11 @@ grep -qxF -- '    long size;' "$here/macho.c" &&
 grep -qxF -- '    CHECK(rd32(image + 0x1c) == 0, "the header reserved word is zero");' "$here/check.c" ||
     { echo "payload: FAIL: a round-51 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-51 pins present"
+
+# Round-52: source pins for three remaining cast sites
+# (at[1] high byte, macho at[3] high byte, put32 high word).
+grep -qxF -- '    at[1] = (uint8_t)(value >> 8);' "$here/check.c" &&
+grep -qxF -- '    at[3] = (uint8_t)(value >> 24);' "$here/macho.c" &&
+grep -qxF -- '    put32(at + 4, (uint32_t)(value >> 32));' "$here/check.c" ||
+    { echo "payload: FAIL: a round-52 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-52 pins present"
