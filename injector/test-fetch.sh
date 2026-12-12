@@ -480,7 +480,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1738,6 +1738,25 @@ grep -qxF -- '    [ $# -eq 2 ] || usage' "$fetch" &&
 grep -qxF -- 'done <"$heads"' "$fetch" ||
     { echo "fetch: FAIL: a round-34 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-34 pins present"
+
+# Round-35: source pins for thirteen proven-equivalent lines
+# (assignment quoting x7, case word quoting x2, the dmesg
+# printf form, awk spacing x2, exp_count quoting).
+grep -qxF -- 'bytes=$2' "$fetch" &&
+grep -qxF -- '*) hex=$address ;;' "$fetch" &&
+grep -qxF -- 'address=0x$hex' "$fetch" &&
+grep -qxF -- '    bhex=${bytes#0x}' "$fetch" &&
+grep -qxF -- '    0X*) bhex=${bytes#0X} ;;' "$fetch" &&
+grep -qxF -- 'case $chunk in' "$fetch" &&
+grep -qxF -- '    case $bhex in' "$fetch" &&
+grep -qxF -- 'out=$3' "$fetch" &&
+grep -qxF -- 'script=$(mktemp) || { echo "fetch: mktemp failed" >&2; exit 1; }' "$fetch" &&
+grep -qxF -- '        printf '"'"'dmesg\n'"'"'' "$fetch" &&
+grep -qxF -- '    $1 == "H" {' "$fetch" &&
+grep -qxF -- '    END {' "$fetch" &&
+grep -qxF -- '    exp_count=$chunk' "$fetch" ||
+    { echo "fetch: FAIL: a round-35 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-35 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
