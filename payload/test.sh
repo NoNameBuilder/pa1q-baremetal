@@ -1440,3 +1440,13 @@ grep -qxF -- '        const uint8_t *args = window + (layout.args - window_base)
 grep -qxF -- '        (unsigned long)size > PA1Q_PAYLOAD_MAX) {' "$here/macho.c" ||
     { echo "payload: FAIL: a round-24 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-24 pins present"
+
+# Round-26: source pins for three currently-equivalent lines (the
+# pass-printf args offset gated by phys_base == window_base, the
+# read_all malloc cast after the size>0 gate, the adt_size init
+# overwritten by pa1q_adt_build on the rc0 path).
+grep -qxF -- '           (unsigned long long)(layout.args - window_base));' "$here/check.c" &&
+grep -qxF -- '    *bytes = malloc((size_t)size);' "$here/check.c" &&
+grep -qxF -- '    uint64_t adt_size = 0;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-26 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-26 pins present"
