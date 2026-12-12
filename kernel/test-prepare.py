@@ -2078,6 +2078,12 @@ def main():
         expect(kov_raised(FakeKov((0x1050, 80, 0x450)))
                == '__kalloc_var overlaps the hashed text',
                'a both-axis text overlap must name the file axis first', result)
+        # Round-48: a var overlapping the seal field on BOTH axes
+        # names the file axis first, like the text case above.
+        expect(kov_raised(FakeKov((0x3008, 80, 0x808)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'a both-axis seal-field overlap must name the file axis first',
+               result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
