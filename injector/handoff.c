@@ -1523,10 +1523,33 @@ static int place_window(uint64_t used, uint64_t max_size, uint64_t start, uint64
 
     if (window_force) {
         uint64_t forced = align_down_block(max_size);
+        uint64_t bank_end = 0;
 
-        // A forced base must still stop at the next reserved region: memremap()
-        // rejects a range that spans a no-map hole, and the tree's size is only
-        // an upper bound. Cap the window at the hole that holds the base.
+        // A forced base must sit in a RAM bank, and the advertised window
+        // must stop at that bank's end: memremap() rejects a range that
+        // spans a no-map hole between banks, and the tree's size is only
+        // an upper bound. Cap the window at the end of the bank that
+        // holds the base, clamped to the global bounds, before the
+        // reserved regions below narrow it further.
+        for (index = 0; index < ram_range_count; index++) {
+            uint64_t low = ram_ranges[index].start;
+            uint64_t high = ram_ranges[index].end;
+
+            if (low < start) { low = start; }
+            if (high > end) { high = end; }
+            if (window_force >= low && window_force < high) {
+                bank_end = high;
+                break;
+            }
+        }
+        if (!bank_end) {
+            return -ENOMEM;
+        }
+        if (align_down_block(bank_end - window_force) < forced) {
+            forced = align_down_block(bank_end - window_force);
+        }
+
+        // A forced base must still stop at the next reserved region.
         for (index = 0; index < reserved_count; index++) {
             uint64_t at = reserved_ranges[index].start;
 
