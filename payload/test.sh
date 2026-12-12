@@ -1457,3 +1457,11 @@ echo "payload: pass: round-26 pins present"
 grep -qxF -- '    CHECK(layout.args == align_up64(layout.phys_base + (kernel.end - kernel.base), 16384),' "$here/check.c" ||
     { echo "payload: FAIL: a round-27 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-27 pins present"
+
+# Round-28: source pins for two currently-equivalent lines (the
+# put32 byte-2 shift for every value the oracle fabricates, the
+# code_size init overwritten by read_all on the success path).
+grep -qxF -- '    at[2] = (uint8_t)(value >> 16);' "$here/check.c" &&
+grep -qxF -- '    size_t code_size = 0;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-28 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-28 pins present"
