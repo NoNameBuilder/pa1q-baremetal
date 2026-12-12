@@ -481,6 +481,19 @@ if [ "$chunk_rc" -ne 2 ] || [ -n "$chunk_out" ] ||
    [ "$(cat "$work/badchunk_.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=4_096 gave rc=$chunk_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+# Round-40: a dash-leading OUTPUT is swept with rm -- before the
+# refusal, so no stale file survives as evidence and the refusal
+# itself still prints.
+mkdir -p "$work/dashout"
+printf stale >"$work/dashout/-n"
+printf stale >"$work/dashout/-n.hex"
+_dash_rc=0
+_dash_out=$(cd "$work/dashout" && "$fetch" NOTHEX 4096 -n 2>"$work/badaddr_dash.err") || _dash_rc=$?
+if [ "$_dash_rc" -ne 2 ] || [ -n "$_dash_out" ] ||
+   [ "$(cat "$work/badaddr_dash.err")" != "fetch: ADDRESS is not hexadecimal" ] ||
+   [ -e "$work/dashout/-n" ] || [ -e "$work/dashout/-n.hex" ]; then
+    echo "fetch: FAIL: dash OUTPUT sweep gave rc=$_dash_rc or left stale files" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
@@ -1705,7 +1718,7 @@ echo "fetch: pass: round-30 pins present"
 # fallback form, hexval init, generate_plan redirection, stream
 # redirection order, xxd flag order).
 grep -qxF -- 'case "$module" in' "$fetch" &&
-grep -qxF -- '        rm -f "$3" "$3.hex"' "$fetch" &&
+grep -qxF -- '        rm -f -- "$3" "$3.hex"' "$fetch" &&
 grep -qxF -- '0x*) hex=${address#0x} ;;' "$fetch" &&
 grep -qxF -- '0X*) hex=${address#0X} ;;' "$fetch" &&
 grep -qxF -- '[ -n "$hex" ] || hex=0' "$fetch" &&
@@ -1807,10 +1820,24 @@ grep -qxF -- '*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2
 grep -qxF -- '"$adb" shell "$su -c id" >/dev/null 2>&1 || {' "$fetch" &&
 grep -qxF -- 'cleanup_fetch() {' "$fetch" &&
 [ "$(grep -cxF '        heads_bad=1' "$fetch")" = 2 ] &&
-grep -qxF -- '    rm -f "$out"' "$fetch" &&
+grep -qxF -- '    rm -f -- "$out"' "$fetch" &&
 grep -qxF -- 'adb=${ADB:-adb}' "$fetch" ||
     { echo "fetch: FAIL: a round-39 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-39 pins present"
+
+# Round-40: source pins for seven proven-equivalent sites (su and
+# module assignments unquoted, usage and show_device_tail
+# definitions unspaced, CHUNK cap echo double-quoted, bhex refusal
+# alternatives in order, plan exit spacing).
+grep -qxF -- 'su=${SU:-su}' "$fetch" &&
+grep -qxF -- 'module=${MODULE:-/data/local/tmp/pa1q_handoff.ko}' "$fetch" &&
+grep -qxF -- 'usage() {' "$fetch" &&
+grep -qxF -- 'show_device_tail() {' "$fetch" &&
+grep -qxF -- '    echo "fetch: CHUNK must be 1..32768" >&2' "$fetch" &&
+grep -qxF -- '    '"'"''"'"'|*[!0-9a-fA-F]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- '    exit 0' "$fetch" ||
+    { echo "fetch: FAIL: a round-40 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-40 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0

@@ -38,7 +38,7 @@ else
     # leave no old file readable as this run's evidence. A call with extra
     # arguments names its output at $3 too, so sweep that before refusing.
     if [ $# -ge 3 ]; then
-        rm -f "$3" "$3.hex"
+        rm -f -- "$3" "$3.hex"
     fi
     [ $# -eq 3 ] || usage
 fi
@@ -289,7 +289,7 @@ fi
 # chunks to cover exactly total, so the digit total is already 2*total.
 xxd -r -p "$hexdata" >"$out" || {
     echo "fetch: xxd failed to decode the read; output removed" >&2
-    rm -f "$out"
+    rm -f -- "$out"
     exit 1
 }
 printf 'fetch: %s bytes from %s -> %s\n' "$total" "$address" "$out"
