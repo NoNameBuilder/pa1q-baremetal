@@ -23,7 +23,7 @@
  * loader's context, so copy_from_user is the reader; the buffers must stay
  * mapped until init returns (the loader is blocked in the syscall).
  *
- * Parameters, all unsigned longs except cmdline:
+ * Parameters, all unsigned longs except cmdline and go/bar/kick/wdt (uint):
  *
  *   image=ADDR image_len=N         the Mach-O (required)
  *   adt=ADDR adt_len=N             the Apple device tree (required)
@@ -44,7 +44,7 @@
  *                                  refuses a mapping that is not one physically
  *                                  contiguous PFN run. Both are required
  *                                  together, and they are exclusive with fb=.
- *   cmdline="..."                  boot-args (default "-v")
+ *   cmdline="..."                  boot-args (default "debug=0x14e")
  *   go=1                           verify the loader powered the other CPUs
  *                                  off (sysfs), and enter the stub
  *   bar=1                          paint the fb= region and return; no window,
@@ -108,6 +108,15 @@ struct trans_pgd_info {
 #include "../window/pa1q_video.h"
 #include "../window/pa1q_window.h"
 #include "../window/pa1q_screen.h"
+
+// page_is_ram() is __weak EXPORT_SYMBOL_GPL in vmlinux (kernel/resource.c),
+// so it is absent from every Module.symvers and modpost refuses a strong
+// undefined reference to it. Declared weak here, the loader resolves it from
+// the vmlinux ksymtab at insmod (kernel/module/main.c resolve_symbol_wait())
+// despite the missing symvers entry. The weak reference is NULL only on a
+// kernel without page_is_ram(), where range_is_ram() then lets the
+// DT-reserved check alone decide.
+extern int page_is_ram(unsigned long pfn) __attribute__((weak));
 
 // The stub's stack is ordinary RAM. The stub never touches SP and XNU installs
 // its own early stack, so the pages need no particular address: alloc_pages()
@@ -1014,7 +1023,7 @@ static int range_is_ram(uint64_t pa, uint64_t bytes)
         // forward) instead of re-walking the tree per page -- a 64 MiB
         // no-map framebuffer is 16384 pages. Landed pages re-run
         // pfn_valid() and page_is_ram() above.
-        if (!page_is_ram(pfn)) {
+        if (!page_is_ram || !page_is_ram(pfn)) {
             uint64_t at = pfn == first ? pa : pfn << PAGE_SHIFT;
             uint64_t end = dt_reserved_end(at);
             uint64_t jump;

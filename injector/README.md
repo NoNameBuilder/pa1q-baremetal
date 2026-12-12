@@ -236,7 +236,7 @@ touches CMA, because the jump is about to replace Linux.
 ### Kernel boot arguments
 
 The only channel is `boot_args.CommandLine`, filled from `--cmdline` (the
-module's `cmdline` parameter defaults to `-v`). The ADT carries no boot-args
+module's `cmdline` parameter defaults to `debug=0x14e`). The ADT carries no boot-args
 property and this image has no compiled-in default, so any switch the payload
 reads (`sheng-smp=1`, `cpus=N`) has to be in that string. The generated tree
 always lists all eight CPUs; without `sheng-smp=1` the payload still brings up
