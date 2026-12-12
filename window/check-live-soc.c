@@ -410,6 +410,18 @@ int main(void) {
     CHECK(dump.method_length == 4);
     CHECK(strcmp(dump.method, "smc") == 0);
 
+    // Round-30: the live walker children precheck divides by the
+    // 8-byte node header: a dense zero-property tree passes.
+    {
+        uint32_t words[12] = {0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8_t dense[48];
+
+        memcpy(dense, words, sizeof(dense));
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(dense, sizeof(dense), &live) == PA1Q_OK);
+    }
+
     // A live stride with no property to land in must be refused: keeping the
     // generated spacing would name the wrong redistributor frames.
     {

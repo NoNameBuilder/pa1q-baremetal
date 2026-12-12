@@ -2099,6 +2099,14 @@ int main(void) {
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a 12-byte memory size property is rejected");
 
+            // Round-30: short is rejected too (length != 8, not > 8).
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "darwinboot-memory-size", buf12, 4);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 4-byte memory size property is rejected");
+
             memset(&b, 0, sizeof(b));
             adt_node(&b, "device-tree", 1, 1);
             adt_node(&b, "chosen", 2, 0);
@@ -2421,6 +2429,34 @@ int main(void) {
                   !decl.has_trust,
                   "a TrustCache on chosen is not recorded");
         }
+
+        // Round-30: a RAMDisk directly on chosen is not recorded,
+        // and a second dram-size on one chosen node refuses.
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0, 0};
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "RAMDisk", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK &&
+                  !decl.has_ramdisk,
+                  "a RAMDisk on chosen is not recorded");
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 3, 0);
+            adt_prop(&b, "dram-size", &zero, 8);
+            adt_prop(&b, "dram-size", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two dram-size properties on one chosen node are rejected");
+        }
+
+        // Round-30: a null buffer refuses instead of dereferencing.
+        CHECK(pa1q_scan_adt(0, 8, &decl) == PA1Q_ERR_ADT,
+              "a null ADT buffer is refused");
 
         // A06: a second PackedRAMDisk anywhere refuses (the packed
         // flag is global, not per-node).
