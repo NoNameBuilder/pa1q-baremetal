@@ -1406,3 +1406,19 @@ grep -qxF -- '        copy = malloc(image_size + 4096);' "$here/check.c" &&
 grep -qxF -- '    uint8_t *payload = NULL;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-21 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-21 pins present"
+
+# Round-22: a one-byte fread into mkpayload refuses as not-a-payload
+# (the != size compare, not == 0), and source pins for four more
+# currently-equivalent lines.
+rc=0; LD_PRELOAD="$out/onebyte.so" "$mk" "$out/phone.bin" "$fakebin/partread.macho" \
+    >"$fakebin/partread.out" 2>"$fakebin/partread.err" || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/partread.macho" ] && [ ! -s "$fakebin/partread.out" ] &&
+    grep -qxF "$out/phone.bin: not a payload of 1..65536 bytes" "$fakebin/partread.err" || {
+    echo "payload: FAIL: a 1-byte payload fread gave rc $rc (want 1, no macho, not-a-payload)" >&2; exit 1; }
+echo "payload: pass: a partial payload fread into mkpayload refuses by name"
+[ "$(grep -cF 'memcpy(copy, image, image_size);' "$here/check.c")" = 9 ] &&
+[ "$(grep -cF 'if (image[i] != 0) { regs_zero = 0; break; }' "$here/check.c")" = 2 ] &&
+grep -qxF -- '    at[3] = (uint8_t)(value >> 24);' "$here/check.c" &&
+grep -qxF -- '                (unsigned long long)PA1Q_PAYLOAD_MAX);' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-22 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-22 pins present"
