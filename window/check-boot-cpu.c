@@ -135,6 +135,16 @@ static void wr32(uint8_t *at, uint32_t value) {
     at[3] = (uint8_t)(value >> 24);
 }
 
+// Append one property to a hand-built tree (buffer pre-zeroed, so the
+// name field tail and value padding stay zero).
+static void add_prop(uint8_t *tree, uint64_t *off, const char *name,
+                     const void *value, uint32_t length) {
+    memcpy(tree + *off, name, strlen(name));
+    wr32(tree + *off + 32, length);
+    memcpy(tree + *off + 36, value, length);
+    *off += 36 + ((length + 3u) & ~3u);
+}
+
 // Offset of the first property whose 32-byte name field is `name` and whose
 // length cell is `length`, or size when there is none. Locates fixture byte
 // patches by content, not by a magic offset a builder change would stale.
@@ -544,6 +554,31 @@ int main(void) {
         CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == PA1Q_ERR_ADT);
         CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
         CHECK(rd32(tree + find_prop(tree, size, "reg", 4) + 36) == reg_before);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // Round-19: a wrong-length first "state" then a correct
+        // second refuses. The seen flag, not the recorded pointer,
+        // is what refuses here: the first state leaves it null.
+        static uint8_t dup[512];
+        uint64_t dup_size = 0;
+        uint32_t zero = 0;
+
+        memset(dup, 0, sizeof(dup));
+        wr32(dup + dup_size, 1);
+        wr32(dup + dup_size + 4, 1);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "device-tree", 12);
+        wr32(dup + dup_size, 5);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "cpu0", 5);
+        add_prop(dup, &dup_size, "device_type", "cpu", 4);
+        add_prop(dup, &dup_size, "reg", &zero, 4);
+        add_prop(dup, &dup_size, "state", "wait", 4);
+        add_prop(dup, &dup_size, "state", "waiting", 8);
+        CHECK(pa1q_adt_cpu_count(dup, dup_size) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_boot_cpu(dup, dup_size, 0) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_cpu_regs(dup, dup_size, real, 1) == PA1Q_ERR_ADT);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
