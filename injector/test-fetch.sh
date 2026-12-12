@@ -1853,6 +1853,23 @@ grep -qxF -- '    echo "       $0 --plan ADDRESS BYTES" >&2' "$fetch" ||
     { echo "fetch: FAIL: a round-41 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-41 pins present"
 
+# Round-42: source pins for eleven proven-equivalent sites ($0
+# unbraced, SU/MODULE class range order, six refusal echos
+# double-quoted, ${su} braced form, plan loop done indent).
+grep -qxF -- '    echo "usage: $0 ADDRESS BYTES OUTPUT.bin" >&2' "$fetch" &&
+grep -qxF -- '*[!A-Za-z0-9/._-]*) echo "fetch: SU must be a bare command: $su" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- '*[!A-Za-z0-9/._-]*) echo "fetch: MODULE must be a plain path: $module" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- '    { echo "fetch: BYTES is too large" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- '    echo "fetch: no root shell ($su -c id failed); is the phone booted and Magisk up?" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: could not extract the peek lines from the device output" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: peek lines are out of order or incomplete within a chunk" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: could not read the peek chunk headers" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: the device answered with the wrong chunk addresses" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: xxd failed to decode the read; output removed" >&2' "$fetch" &&
+grep -qxF -- '    done' "$fetch" ||
+    { echo "fetch: FAIL: a round-42 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-42 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
