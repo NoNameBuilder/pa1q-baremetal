@@ -1588,3 +1588,18 @@ grep -qxF -- '    memset(&params, 0, sizeof(params));' "$here/check.c" &&
 grep -qxF -- '              "commands past the file are refused");' "$here/check.c" ||
     { echo "payload: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-44 pins present"
+
+# Round-45: source pins for eight currently-equivalent sites
+# (rewind on a fresh stream in both readers, align_up mask
+# form, rd32/rd64 composition forms, a tautological args
+# CHECK string, the VMADDR macro use, and command += 72).
+grep -qxF -- '    rewind(file);' "$here/check.c" &&
+grep -qxF -- '    return (value + alignment - 1) & ~(alignment - 1);' "$here/check.c" &&
+grep -qxF -- '           ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);' "$here/check.c" &&
+grep -qxF -- '    return rd32(at) | ((uint64_t)rd32(at + 4) << 32);' "$here/check.c" &&
+grep -qxF -- '          "the args sit exactly 16 KiB-aligned after the segment");' "$here/check.c" &&
+grep -qxF -- '    rewind(file);' "$here/macho.c" &&
+grep -qxF -- '    put64(command + 24, PA1Q_PAYLOAD_VMADDR);' "$here/macho.c" &&
+grep -qxF -- '    command += 72;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-45 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-45 pins present"
