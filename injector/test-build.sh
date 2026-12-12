@@ -28,13 +28,18 @@ for a in "$@"; do
     if [ "$prev" = -o ]; then out=$a; fi
     prev=$a
 done
+# A failing loader cc mimics the real truncation bug: it creates
+# (partial) output at its -o path, then exits 1. On the pre-fix
+# build.sh that -o is the final artifact, leaving a 0-byte loader
+# that run.sh's freshness check accepts, so the absent-final
+# assertions below FAIL by name when the fix is reverted.
 case "${FAKE_CC_FAIL_LOADER:-0}" in
 0) ;;
-1) case "$*" in *load.c|*go.c) exit 3 ;; esac ;;
-load) case "$out" in */pa1qload) exit 3 ;; esac ;;
-load-static) case "$out" in */pa1qload-static) exit 3 ;; esac ;;
-go) case "$out" in */pa1qgo) exit 3 ;; esac ;;
-go-static) case "$out" in */pa1qgo-static) exit 3 ;; esac ;;
+1) case "$*" in *load.c|*go.c) : > "$out"; exit 1 ;; esac ;;
+load) case "$out" in */pa1qload|*/.pa1qload.tmp) : > "$out"; exit 1 ;; esac ;;
+load-static) case "$out" in */pa1qload-static|*/.pa1qload-static.tmp) : > "$out"; exit 1 ;; esac ;;
+go) case "$out" in */pa1qgo|*/.pa1qgo.tmp) : > "$out"; exit 1 ;; esac ;;
+go-static) case "$out" in */pa1qgo-static|*/.pa1qgo-static.tmp) : > "$out"; exit 1 ;; esac ;;
 esac
 printf 'fake-cc-output\n' > "$out"
 EOF
@@ -72,6 +77,7 @@ for a in "$@"; do
     in=$a
     prev=$a
 done
+if [ "${FAKE_XXD_FAIL:-}" = "$name" ]; then printf 'partial-xxd\n'; exit 1; fi
 printf 'unsigned char %s[] = {0};\nunsigned int %s_len = 0;\n' "$name" "$name"
 printf '/*input-hex:%s*/\n' "$(od -An -tx1 "$in" | tr -d ' \n')"
 EOF
@@ -140,6 +146,7 @@ FAKE_STUB=good
 FAKE_MAKE_KO=good
 FAKE_CC_FAIL=0
 FAKE_MAKE_FAIL=0
+FAKE_XXD_FAIL=
 
 reset_case() {
     rm -rf "$root" "$kdir"
@@ -157,6 +164,7 @@ reset_case() {
     FAKE_MAKE_KO=good
     FAKE_CC_FAIL=0
     FAKE_CC_FAIL_LOADER=0
+    FAKE_XXD_FAIL=
     FAKE_STRIP_FAIL=0
     FAKE_STRIP_EMPTY=0
     FAKE_MAKE_FAIL=0
@@ -169,6 +177,7 @@ run_build() {
         FAKE_STUB="$FAKE_STUB" FAKE_MAKE_KO="$FAKE_MAKE_KO" \
         FAKE_CC_FAIL="$FAKE_CC_FAIL" FAKE_MAKE_FAIL="$FAKE_MAKE_FAIL" \
         FAKE_CC_FAIL_LOADER="$FAKE_CC_FAIL_LOADER" \
+        FAKE_XXD_FAIL="${FAKE_XXD_FAIL:-}" \
         FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" FAKE_STRIP_EMPTY="$FAKE_STRIP_EMPTY" \
         "$inj/build.sh" >"$outlog" 2>"$errlog"
 }
@@ -234,10 +243,14 @@ expect_log "-d -o $inj/pa1q_el1.ko $inj/pa1q_el1.full.ko" "strip el1"
 expect_log "-d -o $inj/pa1q_handoff.ko $inj/pa1q_handoff.full.ko" "strip handoff"
 expect_log "-o $inj/stub.o $inj/../stub/entry.S" "stub compile output"
 expect_log "-C $kdir M=$inj ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules" "make argv"
-expect_log "-Os -Wall -Wextra -Werror -s -o $inj/pa1qload $inj/load.c" "loader load"
-expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/pa1qload-static $inj/load.c" "loader load static"
-expect_log "-Os -Wall -Wextra -Werror -s -o $inj/pa1qgo $inj/go.c" "loader go"
-expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/pa1qgo-static $inj/go.c" "loader go static"
+expect_log "-Os -Wall -Wextra -Werror -s -o $inj/.pa1qload.tmp $inj/load.c" "loader load"
+expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/.pa1qload-static.tmp $inj/load.c" "loader load static"
+expect_log "-Os -Wall -Wextra -Werror -s -o $inj/.pa1qgo.tmp $inj/go.c" "loader go"
+expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/.pa1qgo-static.tmp $inj/go.c" "loader go static"
+for f in .stub_img.h.tmp .ko_img.h.tmp .go_img.h.tmp \
+         .pa1qload.tmp .pa1qload-static.tmp .pa1qgo.tmp .pa1qgo-static.tmp; do
+    expect_absent "$inj/$f" "happy temp $f"
+done
 [ "$(grep -c -- '-static' "$log")" = 2 ] ||
     bad "static loader count is not exactly 2"
 cmp -s "$sym" "$kdir/Module.symvers" ||
@@ -346,17 +359,21 @@ expect_rc 0 "touch log happy path"
 expect_log "touch $kdir/Module.symvers" "Module.symvers touched for modpost"
 note "the Module.symvers touch runs"
 
-# A loader compile failure: the up-front rm already cleared the stale
-# pair, the handoff module built before the loaders stays, and no
-# loader is left behind (pa1qload builds before pa1qgo).
+# A loader compile failure: the fake cc creates partial output at
+# its -o path then exits 1 (the real truncation bug). The up-front
+# rm already cleared the stale pair, the handoff module built
+# before the loaders stays, and no loader or temp is left behind
+# (pa1qload builds before pa1qgo).
 reset_case
 printf 'stale\n' > "$inj/pa1qgo"
 printf 'stale\n' > "$inj/pa1qload"
 FAKE_CC_FAIL_LOADER=load
 rc=0; run_build || rc=$?
-expect_rc 3 "loader failure propagation"
+expect_rc 1 "loader failure propagation"
+expect_err "build.sh: cannot build pa1qload" "loader failure"
 expect_absent "$inj/pa1qgo" "loader failure stale go removed"
 expect_absent "$inj/pa1qload" "loader failure load absent"
+expect_absent "$inj/.pa1qload.tmp" "loader failure load temp"
 expect_present "$inj/pa1q_handoff.ko" "loader failure keeps the built handoff module"
 note "a loader failure leaves no stale or partial pair"
 
@@ -522,7 +539,7 @@ farm=$work/farm
 make_farm() { # <excluded tool or empty>
     rm -rf "$farm"
     mkdir -p "$farm"
-    for t in dirname rm cp touch grep wc od gcc g++ cat tr; do
+    for t in dirname rm mv cp touch grep wc od gcc g++ cat tr; do
         [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
     done
 }
@@ -621,21 +638,55 @@ expect_rc 0 "default tool names empty"
 expect_present "$inj/pa1qgo" "empty tool vars loader"
 note "default tool names resolve with the tool vars unset or empty"
 
-# Each loader compile propagates its own failure: no output is built
-# past a failed one, and the last loader's failure still exits 3.
+# Each loader compile failure (fake cc truncates its -o output,
+# then exits 1) exits 1 by name, leaves neither final nor temp,
+# and builds nothing past the failed one.
 for spec in "load pa1qload" "load-static pa1qload-static" "go pa1qgo" "go-static pa1qgo-static"; do
     reset_case
     set -- $spec
     FAKE_CC_FAIL_LOADER=$1
     rc=0; run_build || rc=$?
-    expect_rc 3 "loader $1 failure"
+    expect_rc 1 "loader $1 failure"
+    expect_err "build.sh: cannot build $2" "loader $1 failure"
     expect_absent "$inj/$2" "loader $1 output"
+    expect_absent "$inj/.$2.tmp" "loader $1 temp"
     if [ "$1" = go-static ]; then
         expect_present "$inj/pa1qload" "loader go-static earlier load"
         expect_present "$inj/pa1qgo" "loader go-static earlier go"
     fi
 done
-note "each loader compile failure exits with its status, output absent"
+note "each loader compile failure exits 1 by name, final and temp absent"
+
+# Atomic regression (phonedeath): a failing cc that truncates its
+# output must leave NO final artifact, even though a previous good
+# loader was on disk. Semantics match the up-front rm: the stale
+# final is invalidated, never preserved, so run.sh freshness
+# cannot accept it. Reverting the temp+mv fix makes this FAIL.
+reset_case
+printf 'previous-good\n' > "$inj/pa1qgo-static"
+printf 'previous-good\n' > "$inj/pa1qgo"
+FAKE_CC_FAIL_LOADER=go-static
+rc=0; run_build || rc=$?
+expect_rc 1 "atomic cc truncation pa1qgo-static"
+expect_err "build.sh: cannot build pa1qgo-static" "atomic cc truncation pa1qgo-static"
+expect_absent "$inj/pa1qgo-static" "atomic cc truncation final"
+expect_absent "$inj/.pa1qgo-static.tmp" "atomic cc truncation temp"
+expect_present "$inj/pa1qgo" "atomic cc truncation earlier go"
+note "a truncating failing cc leaves no final or temp loader"
+
+# Atomic xxd: a failing xxd (partial stdout, exit 1) leaves neither
+# the header nor its temp; earlier headers stay, later ones absent.
+reset_case
+printf 'previous-good\n' > "$inj/ko_img.h"
+FAKE_XXD_FAIL=ko_img
+rc=0; run_build || rc=$?
+expect_rc 1 "atomic xxd failure ko_img"
+expect_err "build.sh: cannot dump the module blob" "atomic xxd failure ko_img"
+expect_absent "$inj/ko_img.h" "atomic xxd ko header"
+expect_absent "$inj/.ko_img.h.tmp" "atomic xxd ko temp"
+expect_absent "$inj/go_img.h" "atomic xxd go header"
+expect_present "$inj/stub_img.h" "atomic xxd earlier stub header"
+note "a failing xxd leaves no final or temp header"
 
 # The up-front rm list, whole: every planted stale output is gone even
 # when the very first compile fails.
@@ -678,10 +729,11 @@ note "a failing strip exits with its status"
 reset_case
 FAKE_CC_FAIL_LOADER=1
 rc=0; run_build || rc=$?
-expect_rc 3 "loader compile failure propagation"
+expect_rc 1 "loader compile failure propagation"
 expect_present "$inj/go_img.h" "loader failure headers done"
 expect_absent "$inj/pa1qgo" "loader failure go loader"
-note "a failing loader compile exits with its status"
+expect_absent "$inj/.pa1qload.tmp" "loader failure load temp"
+note "a failing loader compile exits 1"
 
 reset_case
 printf 'x\n' > "$work/kfile"
