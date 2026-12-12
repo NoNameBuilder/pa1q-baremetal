@@ -44,8 +44,17 @@ rm -f "$out/pa1q-overlay.dtb" "$out/pa1q-overlay.check.dts"
 
 fail=0
 # need PATTERN COUNT WHAT
+# Trimmed-line equality: a pattern inside a string value (for example
+# note = "qcom,mdss-dsi-panel-width = <0x438>;") is not the property.
 need() {
-    n=$(grep -c -F -- "$1" "$out/pa1q-overlay.check.dts" || true)
+    n=$(NEED_PAT="$1" awk '
+        BEGIN { pat = ENVIRON["NEED_PAT"] }
+        {
+            sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
+            if ($0 == pat) c++
+        }
+        END { print c + 0 }
+    ' "$out/pa1q-overlay.check.dts" 2>/dev/null || true)
     # A grep error (missing decompiled DTS) yields an empty count, and
     # `[ "" -ne N ]` errors false in the if below -- every need would pass.
     case $n in
@@ -112,11 +121,22 @@ need 'spi-max-frequency = <0x989680>;' 1 "touch spi frequency"
 # entries (each must carry its rail's own name/min/max pair). An
 # unanchored walk counted a complete block anywhere in the tree, so
 # facts moved onto the panel parent, into a timing child, or an
-# entry moved to the root all passed.
+# entry moved to the root all passed. Singleton panel/touch facts
+# are anchored the same way: the panel type/reset/backlight facts
+# must sit on the panel-name node itself, and the touch io/CS/irq/
+# max/spi facts on the stm_spi node itself. The timings container
+# must sit under that panel-name node, every direct child of it
+# counts (a widthless child is a block, not invisible), and each
+# block's framerate value must match the rate in its node name.
+# Property tests are trimmed-line equalities (or anchored at the
+# line start), so a pattern inside a string value never counts.
 assoc=$(awk '
     function clear(dd) {
-        w[dd] = h[dd] = f[dd] = sw[dd] = sh[dd] = lm[dd] = en[dd] = 0
+        w[dd] = h[dd] = sw[dd] = sh[dd] = lm[dd] = en[dd] = 0
+        fr[dd] = ""
         sn[dd] = ""; smn[dd] = ""; smx[dd] = ""; nm[dd] = ""
+        ptype[dd] = preset[dd] = pblmax[dd] = pbldef[dd] = 0
+        tio[dd] = tcs[dd] = tirq[dd] = tmaxc[dd] = tspi[dd] = 0
     }
     function nodename(line,  parts, n) {
         sub(/[ \t]*\{[ \t]*$/, "", line)
@@ -124,10 +144,21 @@ assoc=$(awk '
         n = split(line, parts, /[ \t]+/)
         return parts[n]
     }
-    function closeblk(  ok) {
-        if (nm[d - 1] == "qcom,mdss-dsi-display-timings" && w[d]) {
+    function expectedrate(name) {
+        if (name == "fhd120hs") return "<0x78>"
+        if (name == "fhd80hs") return "<0x50>"
+        if (name == "fhd60hs") return "<0x3c>"
+        if (name == "fhd48hs") return "<0x30>"
+        if (name == "fhd30hs") return "<0x1e>"
+        if (name == "fhd24hs") return "<0x18>"
+        if (name == "fhd10hs") return "<0x0a>"
+        return ""
+    }
+    function closeblk(  ok, exprate) {
+        if (nm[d - 1] == "qcom,mdss-dsi-display-timings") {
             tnb++
-            ok = h[d] && f[d] && sw[d] && sh[d] && lm[d] && en[d]
+            exprate = expectedrate(nm[d])
+            ok = w[d] && h[d] && exprate != "" && fr[d] == exprate && sw[d] && sh[d] && lm[d] && en[d]
             if (!ok) tbad++
         }
         if (nm[d - 1] == "dsi_panel_pwr_supply" && sn[d] != "") {
@@ -141,41 +172,90 @@ assoc=$(awk '
             else ok = 0
             if (!ok) sbad++
         }
+        if (panelid && id[d] == panelid) {
+            paneldone = 1
+            panelbad = (ptype[d] && preset[d] && pblmax[d] && pbldef[d]) ? 0 : 1
+        }
+        if (touchid && id[d] == touchid) {
+            touchdone = 1
+            touchbad = (tio[d] && tcs[d] && tirq[d] && tmaxc[d] && tspi[d]) ? 0 : 1
+        }
         d--
     }
-    BEGIN { d = 0; tnb = 0; tbad = 0; snb = 0; sbad = 0 }
+    BEGIN {
+        d = 0; tnb = 0; tbad = 0; snb = 0; sbad = 0
+        nopen = 0; panelid = 0; touchid = 0; tnc = 0
+        panelbad = 1; touchbad = 1; paneldone = 0; touchdone = 0
+    }
     {
-        if ($0 ~ /\{[ \t]*$/) { d++; clear(d); nm[d] = nodename($0); next }
+        t = $0
+        sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
+        if ($0 ~ /\{[ \t]*$/) {
+            d++; clear(d); id[d] = ++nopen; nm[d] = nodename($0)
+            if (nm[d] == "qcom,mdss-dsi-display-timings") tpar[++tnc] = id[d - 1]
+            next
+        }
         if ($0 ~ /\};[ \t]*$/) { if (d > 0) closeblk(); next }
-        if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) w[d] = 1
-        if (index($0, "qcom,mdss-dsi-panel-height = <0x924>;")) h[d] = 1
-        if (index($0, "qcom,mdss-dsi-panel-framerate = <")) f[d] = 1
-        if (index($0, "qcom,mdss-dsc-slice-width = <0x21c>;")) sw[d] = 1
-        if (index($0, "qcom,mdss-dsc-slice-height = <0x3c>;")) sh[d] = 1
-        if (index($0, "qcom,lm-split = <0x21c 0x21c>;")) lm[d] = 1
-        if (index($0, "qcom,mdss-dsc-encoders = <0x02>;")) en[d] = 1
-        if (index($0, "qcom,supply-name")) {
-            match($0, /"[^"]*"/); sn[d] = substr($0, RSTART, RLENGTH)
+        if (t == "qcom,mdss-dsi-panel-name = \"PA1_S6E3FAE_AMB616FL03\";") panelid = id[d]
+        if (t == "compatible = \"stm_spi\";") touchid = id[d]
+        if (t == "qcom,mdss-dsi-panel-type = \"dsi_cmd_mode\";") ptype[d] = 1
+        if (t == "qcom,platform-reset-gpio = <0x07 0x62 0x00>;") preset[d] = 1
+        if (t == "qcom,mdss-dsi-bl-max-level = <0xfff>;") pblmax[d] = 1
+        if (t == "qcom,mdss-brightness-default-level = <0x9f6>;") pbldef[d] = 1
+        if (t == "trusted-touch-io-bases = <0xa90000>;") tio[d] = 1
+        if (t == "gpio_spi_cs = <0x07 0x33 0x00>;") tcs[d] = 1
+        if (t == "gpio_irq = <0x07 0xa2 0x2001>;") tirq[d] = 1
+        if (t == "max_coords = <0x1000 0x1000>;") tmaxc[d] = 1
+        if (t == "spi-max-frequency = <0x989680>;") tspi[d] = 1
+        if (t == "qcom,mdss-dsi-panel-width = <0x438>;") w[d] = 1
+        if (t == "qcom,mdss-dsi-panel-height = <0x924>;") h[d] = 1
+        if (t ~ /^qcom,mdss-dsi-panel-framerate = <[^>]*>;$/ && match(t, /<[^>]*>/))
+            fr[d] = substr(t, RSTART, RLENGTH)
+        if (t == "qcom,mdss-dsc-slice-width = <0x21c>;") sw[d] = 1
+        if (t == "qcom,mdss-dsc-slice-height = <0x3c>;") sh[d] = 1
+        if (t == "qcom,lm-split = <0x21c 0x21c>;") lm[d] = 1
+        if (t == "qcom,mdss-dsc-encoders = <0x02>;") en[d] = 1
+        if (t ~ /^qcom,supply-name = "[^"]*";$/) {
+            match(t, /"[^"]*"/); sn[d] = substr(t, RSTART, RLENGTH)
         }
-        if (index($0, "qcom,supply-min-voltage = <")) {
-            match($0, /<[^>]*>/); smn[d] = substr($0, RSTART, RLENGTH)
+        if (t ~ /^qcom,supply-min-voltage = <[^>]*>;$/ && match(t, /<[^>]*>/)) {
+            smn[d] = substr(t, RSTART, RLENGTH)
         }
-        if (index($0, "qcom,supply-max-voltage = <")) {
-            match($0, /<[^>]*>/); smx[d] = substr($0, RSTART, RLENGTH)
+        if (t ~ /^qcom,supply-max-voltage = <[^>]*>;$/ && match(t, /<[^>]*>/)) {
+            smx[d] = substr(t, RSTART, RLENGTH)
         }
     }
-    END { print tnb, tbad, snb, sbad }
+    END {
+        if (tnc == 0) tparbad = 1
+        for (i = 1; i <= tnc; i++) if (tpar[i] != panelid) tparbad = 1
+        print tnb, tbad, snb, sbad, panelbad + 0, touchbad + 0, tparbad + 0
+    }
 ' "$out/pa1q-overlay.check.dts" || true)
 tnb=$(printf %s "$assoc" | cut -d" " -f1)
 tbad=$(printf %s "$assoc" | cut -d" " -f2)
 snb=$(printf %s "$assoc" | cut -d" " -f3)
 sbad=$(printf %s "$assoc" | cut -d" " -f4)
+panelbad=$(printf %s "$assoc" | cut -d" " -f5)
+touchbad=$(printf %s "$assoc" | cut -d" " -f6)
+tparbad=$(printf %s "$assoc" | cut -d" " -f7)
 if [ "$tnb" != 7 ] || [ "$tbad" != 0 ]; then
     echo "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found $tnb ($tbad incomplete)"
     fail=1
 fi
 if [ "$snb" != 4 ] || [ "$sbad" != 0 ]; then
     echo "FAIL: supply entries: want 4 entries each carrying its own name/min/max, found $snb ($sbad mismatched)"
+    fail=1
+fi
+if [ "$panelbad" != 0 ]; then
+    echo "FAIL: panel node: want type/reset/bl-max/bl-default on the panel-name node"
+    fail=1
+fi
+if [ "$touchbad" != 0 ]; then
+    echo "FAIL: touch node: want io/CS/irq/max/spi on the stm_spi node"
+    fail=1
+fi
+if [ "$tparbad" != 0 ]; then
+    echo "FAIL: timings parent: want the timings container under the panel-name node"
     fail=1
 fi
 

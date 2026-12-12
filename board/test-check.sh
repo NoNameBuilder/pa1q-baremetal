@@ -453,9 +453,10 @@ if [ "$rc" != 1 ] || ! grep -qF "cannot count" "$work/nowrite.log" || grep -qF "
     echo "board-check-test: FAIL: a no-write decompile gave rc $rc without the cannot-count refusal" >&2
     fail=1
 fi
-# Every need refuses by name (36 FAIL lines, not an early exit after
-# the first), and the first names its pattern unswapped.
-if [ "$(grep -c '^FAIL:' "$work/nowrite.log")" != 36 ] ||
+# Every need refuses by name (39 FAIL lines: 34 needs, timing,
+# supply, panel node, touch node, timings parent; not an early exit
+# after the first), and the first names its pattern unswapped.
+if [ "$(grep -c '^FAIL:' "$work/nowrite.log")" != 39 ] ||
     ! grep -qxF "FAIL: panel name: cannot count 'qcom,mdss-dsi-panel-name = \"PA1_S6E3FAE_AMB616FL03\";' in the decompiled overlay" "$work/nowrite.log"; then
     echo "board-check-test: FAIL: a no-write decompile did not refuse every need by name" >&2
     fail=1
@@ -1310,8 +1311,8 @@ mv "$work/widthclear-src/tmp2.dts" "$work/widthclear-src/pa1q-overlay.dts"
 [ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/widthclear-src/pa1q-overlay.dts")" = 7 ] ||
     { echo "board-check-test: FAIL: widthclear fixture lost the width count" >&2; exit 1; }
 scratch_refuse widthclear "FAIL: timing blocks:"
-if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 6 (0 incomplete)" "$work/widthclear.log"; then
-    echo "board-check-test: FAIL: the widthclear timing line is not exactly found 6 (0 incomplete)" >&2
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 7 (1 incomplete)" "$work/widthclear.log"; then
+    echo "board-check-test: FAIL: the widthclear timing line is not exactly found 7 (1 incomplete)" >&2
     fail=1
 fi
 
@@ -1714,6 +1715,156 @@ if [ "$rc" != 1 ] ||
     ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/fwfit.log" ||
     [ -e "$work/fwfit-out/pa1q-candidate.dtb" ]; then
     echo "board-check-test: FAIL: an over-file-end claim gave rc $rc or left a candidate.dtb" >&2
+    fail=1
+fi
+
+# --- boardcheck2 pins: singleton facts belong to their anchor node,
+# the timings container belongs under the panel-name node, every
+# direct timings child counts, each block's framerate matches its
+# node-name rate, and a pattern inside a string value never counts.
+
+# Move one property line to another node, keeping its global count
+# at 1: delete the first occurrence, reinsert after the anchor line.
+move_line() { # NAME PATTERN ANCHOR REFUSAL
+    mk_scratch "$1"
+    awk -v pat="$2" 'BEGIN { d = 0 }
+        { if (!d && index($0, pat)) { d = 1; next } print }' \
+        "$work/$1-src/pa1q-overlay.dts" >"$work/$1-src/tmp.dts"
+    awk -v pat="$2" -v anch="$3" '{ print; if (!n && index($0, anch)) { print pat; n = 1 } }' \
+        "$work/$1-src/tmp.dts" >"$work/$1-src/tmp2.dts"
+    mv "$work/$1-src/tmp2.dts" "$work/$1-src/pa1q-overlay.dts"
+    [ "$(grep -c -F -- "$2" "$work/$1-src/pa1q-overlay.dts")" = 1 ] ||
+        { echo "board-check-test: FAIL: $1 fixture lost the count" >&2; exit 1; }
+    scratch_refuse "$1" "$4"
+}
+
+# D1 panel: each singleton moved off the panel-name node (type and
+# reset onto the touch node, bl-max and bl-default into a timing
+# child) keeps its count but must refuse on the panel node.
+move_line paneltype 'qcom,mdss-dsi-panel-type = "dsi_cmd_mode";' \
+    'touchscreen@0 {' "FAIL: panel node:"
+move_line panelreset 'qcom,platform-reset-gpio = <0x07 0x62 0x00>;' \
+    'touchscreen@0 {' "FAIL: panel node:"
+move_line panelblmax 'qcom,mdss-dsi-bl-max-level = <0xfff>;' \
+    'fhd120hs {' "FAIL: panel node:"
+move_line panelbldef 'qcom,mdss-brightness-default-level = <0x9f6>;' \
+    'fhd120hs {' "FAIL: panel node:"
+
+# D1 touch: each singleton moved onto the panel node (count kept)
+# must refuse on the stm_spi node.
+move_line touchio 'trusted-touch-io-bases = <0xa90000>;' \
+    'qcom,mdss-dsi-panel-name' "FAIL: touch node:"
+move_line touchcs 'gpio_spi_cs = <0x07 0x33 0x00>;' \
+    'qcom,mdss-dsi-panel-name' "FAIL: touch node:"
+move_line touchirq 'gpio_irq = <0x07 0xa2 0x2001>;' \
+    'qcom,mdss-dsi-panel-name' "FAIL: touch node:"
+move_line touchmaxc 'max_coords = <0x1000 0x1000>;' \
+    'qcom,mdss-dsi-panel-name' "FAIL: touch node:"
+move_line touchspi 'spi-max-frequency = <0x989680>;' \
+    'qcom,mdss-dsi-panel-name' "FAIL: touch node:"
+
+# D2a: the whole timings container moved under the touchscreen
+# node. Counts and per-block facts survive; only the parent refuses.
+mk_scratch timingsparent
+awk -v out="$work/timingsparent-block.txt" 'BEGIN { inb = 0; dep = 0 }
+    { if (!inb && index($0, "qcom,mdss-dsi-display-timings {")) { inb = 1; dep = 1; print > out; next }
+      if (inb == 1) { print > out
+          if ($0 ~ /\{[ \t]*$/) dep++
+          else if ($0 ~ /\};[ \t]*$/) dep--
+          if (dep == 0) inb = 2 } }' "$work/timingsparent-src/pa1q-overlay.dts"
+awk 'BEGIN { inb = 0; dep = 0 }
+    { if (!inb && index($0, "qcom,mdss-dsi-display-timings {")) { inb = 1; dep = 1; next }
+      if (inb == 1) {
+          if ($0 ~ /\{[ \t]*$/) dep++
+          else if ($0 ~ /\};[ \t]*$/) dep--
+          if (dep == 0) inb = 2
+          next }
+      print }' "$work/timingsparent-src/pa1q-overlay.dts" >"$work/timingsparent-src/tmp.dts"
+awk -v blk="$work/timingsparent-block.txt" 'BEGIN { n = 0
+        while ((getline l < blk) > 0) lines[++n] = l
+        close(blk) }
+    { print; if (!d && index($0, "status = \"ok\";")) {
+          for (i = 1; i <= n; i++) print lines[i]
+          d = 1 } }' "$work/timingsparent-src/tmp.dts" >"$work/timingsparent-src/tmp2.dts"
+mv "$work/timingsparent-src/tmp2.dts" "$work/timingsparent-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/timingsparent-src/pa1q-overlay.dts")" = 7 ] ||
+    { echo "board-check-test: FAIL: timingsparent fixture lost the width count" >&2; exit 1; }
+scratch_refuse timingsparent "FAIL: timings parent:"
+if grep -qF "FAIL: timing blocks:" "$work/timingsparent.log"; then
+    echo "board-check-test: FAIL: the timingsparent fixture also tripped timing blocks (parent not isolated)" >&2
+    fail=1
+fi
+
+# D2b: swapping the 0x78/0x50 framerate values keeps both counts;
+# only the per-block name/rate match refuses (2 incomplete).
+mk_scratch rateswap
+sed -i \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0x78>;/qcom,mdss-dsi-panel-framerate = <0xaaaa>;/' \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0x50>;/qcom,mdss-dsi-panel-framerate = <0x78>;/' \
+    -e 's/qcom,mdss-dsi-panel-framerate = <0xaaaa>;/qcom,mdss-dsi-panel-framerate = <0x50>;/' \
+    "$work/rateswap-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-framerate = <0x78>;' "$work/rateswap-src/pa1q-overlay.dts")" = 1 ] &&
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-framerate = <0x50>;' "$work/rateswap-src/pa1q-overlay.dts")" = 1 ] ||
+    { echo "board-check-test: FAIL: rateswap fixture lost a framerate count" >&2; exit 1; }
+scratch_refuse rateswap "FAIL: timing blocks:"
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 7 (2 incomplete)" "$work/rateswap.log"; then
+    echo "board-check-test: FAIL: the rateswap timing line is not exactly found 7 (2 incomplete)" >&2
+    fail=1
+fi
+
+# D2c: a widthless eighth child of the timings container counts as
+# a block (found 8), never invisible.
+mk_scratch widthless
+awk 'BEGIN { inb = 0 }
+    { print
+      if (!inb && index($0, "fhd10hs {")) inb = 1
+      else if (inb == 1 && $0 ~ /\};[ \t]*$/) {
+          print "\t\t\t\t\tspare {"
+          print "\t\t\t\t\t\tqcom,default-topology-index = <0x00>;"
+          print "\t\t\t\t\t};"
+          inb = 2 } }' "$work/widthless-src/pa1q-overlay.dts" >"$work/widthless-src/tmp.dts"
+mv "$work/widthless-src/tmp.dts" "$work/widthless-src/pa1q-overlay.dts"
+grep -qF 'spare {' "$work/widthless-src/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: widthless fixture not built" >&2; exit 1; }
+scratch_refuse widthless "FAIL: timing blocks:"
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 8 (1 incomplete)" "$work/widthless.log"; then
+    echo "board-check-test: FAIL: the widthless timing line is not exactly found 8 (1 incomplete)" >&2
+    fail=1
+fi
+
+# D3 need(): the first timing width corrupted, the correct pattern
+# supplied only inside a string value in the same block. The width
+# need must refuse by name (and the walker too).
+mk_scratch widthnote
+awk 'BEGIN { d = 0 } { if (!d && index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { sub(/<0x438>/, "<0x439>"); d = 1 } print }' \
+    "$work/widthnote-src/pa1q-overlay.dts" >"$work/widthnote-src/tmp.dts"
+awk '{ print; if (!d && index($0, "qcom,mdss-dsi-panel-framerate = <0x78>;")) { print "\t\t\t\t\t\tnote = \"qcom,mdss-dsi-panel-width = <0x438>;\";"; d = 1 } }' \
+    "$work/widthnote-src/tmp.dts" >"$work/widthnote-src/tmp2.dts"
+mv "$work/widthnote-src/tmp2.dts" "$work/widthnote-src/pa1q-overlay.dts"
+grep -qF 'note = "qcom,mdss-dsi-panel-width = <0x438>;"' "$work/widthnote-src/pa1q-overlay.dts" ||
+    { echo "board-check-test: FAIL: widthnote fixture not built" >&2; exit 1; }
+scratch_refuse widthnote "FAIL: panel width 1080:"
+
+# D3 walker only: the second block's width deleted, the correct
+# width compensated onto the panel parent (need count kept), and
+# the pattern supplied inside a string in that block. Only the
+# walker refuses, exactly found 7 (1 incomplete).
+mk_scratch notewidth
+awk 'BEGIN { d = 0 }
+    { if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) { d++; if (d == 2) next } print }' \
+    "$work/notewidth-src/pa1q-overlay.dts" >"$work/notewidth-src/tmp.dts"
+awk '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-name")) {
+          print "\t\t\t\t\t\tqcom,mdss-dsi-panel-width = <0x438>;"; n = 1 } }' \
+    "$work/notewidth-src/tmp.dts" >"$work/notewidth-src/tmp2.dts"
+awk '{ print; if (!d && index($0, "qcom,mdss-dsi-panel-framerate = <0x50>;")) { print "\t\t\t\t\t\tnote = \"qcom,mdss-dsi-panel-width = <0x438>;\";"; d = 1 } }' \
+    "$work/notewidth-src/tmp2.dts" >"$work/notewidth-src/tmp3.dts"
+mv "$work/notewidth-src/tmp3.dts" "$work/notewidth-src/pa1q-overlay.dts"
+[ "$(grep -c -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$work/notewidth-src/pa1q-overlay.dts")" = 8 ] ||
+    { echo "board-check-test: FAIL: notewidth fixture lost the width count" >&2; exit 1; }
+scratch_refuse notewidth "FAIL: timing blocks:"
+if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/height/rate/DSC, found 7 (1 incomplete)" "$work/notewidth.log" ||
+    grep -qF "FAIL: panel width 1080:" "$work/notewidth.log"; then
+    echo "board-check-test: FAIL: the notewidth timing line is not exactly found 7 (1 incomplete) alone" >&2
     fail=1
 fi
 
