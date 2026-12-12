@@ -1784,6 +1784,17 @@ def main():
         expect(raised == '' and parsed25.symtab == (0, 0, 0, 0),
                'an unaligned LC_SYMTAB (length 25) must parse like the kernel loader', result)
 
+        # Round-42: symbol kinds store whole (N_TYPE|N_EXT, XNU
+        # nlist.h — consumers mask themselves), and ncmds stores
+        # as parsed.
+        bootimg42, _ = build()
+        bootparsed42 = prepare.MachO(bootimg42, 'bootkind42.macho')
+        expect(any(kind == 0x0f for _, kind in
+                   bootparsed42.symbols['_source_corecrypto14_bootstrap']),
+               'the bootstrap symbol kind must parse whole (N_SECT|N_EXT)', result)
+        expect(bootparsed42.ncmds == 3,
+               'ncmds must be stored as parsed', result)
+
         # Round-40: section fileoff is a full unsigned u32
         # (section_64.offset in XNU loader.h).
         minimal_hi = bytearray(minimal)
