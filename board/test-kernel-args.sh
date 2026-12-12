@@ -65,14 +65,13 @@ fi
 grep -q "has no kernel_args array" "$work/empty.err" ||
     { echo "FAIL: an empty kernel_args array was not refused by name" >&2; fail=1; }
 
-# 4b. Malformed key/header names match nothing (has-no, rc1, empty
-# stdout): an unterminated quoted key, a space-separated dotless key,
-# and a mixed-quote header. Accepting any of them would boot -v alone.
-for spec in badquote dotless badhdr; do
+# 4b. Malformed key names match nothing (has-no, rc1, empty stdout):
+# an unterminated quoted key and a space-separated dotless key.
+# Accepting any of them would boot -v alone.
+for spec in badquote dotless; do
     case $spec in
         badquote) printf '%s\n' '"kernel_args=["-v"]' >"$work/$spec.toml" ;;
         dotless) printf '%s\n' 'payload kernel_args=["-v"]' >"$work/$spec.toml" ;;
-        badhdr) printf '%s\n' '["payload'"'"']' 'kernel_args=["-v"]' >"$work/$spec.toml" ;;
     esac
     rc=0; "$tool" "$work/$spec.toml" >"$work/$spec.out" 2>"$work/$spec.err" || rc=$?
     if [ "$rc" != 1 ]; then
@@ -84,6 +83,20 @@ for spec in badquote dotless badhdr; do
     grep -q "has no kernel_args array" "$work/$spec.err" ||
         { echo "FAIL: $spec was not refused by name" >&2; fail=1; }
 done
+# 4c. A mixed-quote header is a bad table header, not merely a name
+# that matches nothing: tomllib rejects ["payload'] ("Illegal
+# character" on the unterminated basic string), so the refusal is
+# the bad-header channel and nothing is printed.
+printf '%s\n' '["payload'"'"']' 'kernel_args=["-v"]' >"$work/badhdr.toml"
+rc=0; "$tool" "$work/badhdr.toml" >"$work/badhdr.out" 2>"$work/badhdr.err" || rc=$?
+if [ "$rc" != 1 ]; then
+    echo "FAIL: badhdr gave rc $rc, not 1" >&2; fail=1
+fi
+if [ -s "$work/badhdr.out" ]; then
+    echo "FAIL: badhdr printed a list" >&2; fail=1
+fi
+grep -q "bad table header" "$work/badhdr.err" ||
+    { echo "FAIL: badhdr was not refused by name" >&2; fail=1; }
 
 # 5. A comment inside the array ends the line's content: a ']' in the comment
 #    must not close the array early, and a quoted word in it is not a value.
@@ -512,7 +525,10 @@ expect_ok sqhash 'a#b x]y -v' 'single-quoted hash and bracket values' <<'EOF'
 kernel_args=['a#b','x]y','-v']
 EOF
 
-expect_rc payspace 1 'spaced payload name' 'has no kernel_args array' <<'EOF'
+# [pay load] is not a dotted key at all (tomllib: "Expected ']' at
+# the end of a table declaration"), so it refuses as a bad header,
+# not as a valid non-payload table holding no array.
+expect_rc payspace 1 'spaced payload name' 'bad table header' <<'EOF'
 [pay load]
 kernel_args=["-v"]
 EOF
@@ -1306,6 +1322,120 @@ expect_ok r9hdrsqclose '-no_corpses' 'closing bracket inside a single-quoted hea
 [payload]
 kernel_args=["-no_corpses"]
 EOF
+
+# Model-fuzz round vs tomllib: F1 unterminated-quote header fallback,
+# F2 header inner name as a dotted key, F3 invalid UTF-8 tokens,
+# F4a array-table headers.
+# F1: tomllib rejects ["payload] (unterminated basic string). The
+# old first-']' fallback named a non-payload table and let the root
+# list print rc0; a quote-unterminated header is a bad header.
+expect_rc f1rootbad 1 'F1 root list then unterminated-quote header' 'bad table header' <<'EOF'
+kernel_args=["root"]
+["payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc f1latebad 1 'F1 unterminated-quote header after a valid payload list' 'bad table header' <<'EOF'
+[payload]
+kernel_args=["-v"]
+["x]
+EOF
+
+# F2: tomllib rejects "[ ]", "[a.]" and "["a"b"]"; [""] is a valid
+# empty quoted key. Bare segments are A-Za-z0-9_- only ([a@b] rejects).
+expect_rc f2space 1 'F2 empty bare header name' 'bad table header' <<'EOF'
+[ ]
+kernel_args=["-v"]
+EOF
+
+expect_rc f2traildot 1 'F2 trailing-dot header name' 'bad table header' <<'EOF'
+[a.]
+kernel_args=["-v"]
+EOF
+
+expect_rc f2midjunk 1 'F2 junk after quoted header segment' 'bad table header' <<'EOF'
+["a"b"]
+kernel_args=["-v"]
+EOF
+
+expect_rc f2midjunk2 1 'F2 junk after quoted header segment without a trailing quote' 'bad table header' <<'EOF'
+["a"b]
+kernel_args=["-v"]
+EOF
+
+expect_rc f2badbare 1 'F2 invalid bare header character' 'bad table header' <<'EOF'
+[a@b]
+kernel_args=["-v"]
+EOF
+
+expect_ok f2emptyq '-v' 'F2 empty quoted header name stays valid' <<'EOF'
+[""]
+kernel_args=["wrong"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+# F4a: tomllib accepts [[other]] array-table headers (spaced, and a
+# ']' inside a quoted name is still content); [[other] rejects.
+expect_ok f4aother '-v' 'F4a array-table other header' <<'EOF'
+[[other]]
+kernel_args=["wrong"]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok f4aspaced '-v' 'F4a spaced array-table header' <<'EOF'
+[[ other ]]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok f4aquotedclose '-v' 'F4a closing bracket inside a quoted array-table name' <<'EOF'
+[["x]y"]]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc f4asingle 1 'F4a array-table header with a single close' 'bad table header' <<'EOF'
+[[other]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc f4apayload 1 'F4a array-table payload is not the payload table' 'has no kernel_args array' <<'EOF'
+[[payload]]
+kernel_args=["-v"]
+EOF
+
+# F3: tomllib rejects invalid UTF-8 in a token outright; the token
+# must refuse malformed here, never print verbatim. Valid multibyte
+# (2-byte é, 4-byte emoji) still passes.
+for spec in f3ff f3overlong f3trunc f3surrogate f3cont; do
+    case $spec in
+        f3ff) printf '[payload]\nkernel_args=["a\377b"]\n' >"$work/$spec.toml" ;;
+        f3overlong) printf '[payload]\nkernel_args=["a\300\257b"]\n' >"$work/$spec.toml" ;;
+        f3trunc) printf '[payload]\nkernel_args=["a\303b"]\n' >"$work/$spec.toml" ;;
+        f3surrogate) printf '[payload]\nkernel_args=["a\355\240\200b"]\n' >"$work/$spec.toml" ;;
+        f3cont) printf '[payload]\nkernel_args=["a\200b"]\n' >"$work/$spec.toml" ;;
+    esac
+    rc=0; "$tool" "$work/$spec.toml" >"$work/$spec.out" 2>"$work/$spec.err" || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo "FAIL: $spec gave rc $rc, not 1" >&2; fail=1
+    fi
+    if [ -s "$work/$spec.out" ]; then
+        echo "FAIL: $spec printed a list" >&2; fail=1
+    fi
+    grep -q "malformed kernel_args array" "$work/$spec.err" ||
+        { echo "FAIL: $spec was not refused by name" >&2; fail=1; }
+done
+
+printf '[payload]\nkernel_args=["a\303\251b"]\n' >"$work/f3valid2.toml"
+got=$("$tool" "$work/f3valid2.toml") || { echo "FAIL: F3 valid 2-byte token rejected" >&2; fail=1; }
+[ "$got" = "$(printf 'a\303\251b')" ] || { echo "FAIL: F3 valid 2-byte token changed" >&2; fail=1; }
+
+printf '[payload]\nkernel_args=["a\360\237\230\200b"]\n' >"$work/f3valid4.toml"
+got=$("$tool" "$work/f3valid4.toml") || { echo "FAIL: F3 valid 4-byte token rejected" >&2; fail=1; }
+[ "$got" = "$(printf 'a\360\237\230\200b')" ] || { echo "FAIL: F3 valid 4-byte token changed" >&2; fail=1; }
 
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

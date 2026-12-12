@@ -50,6 +50,38 @@ esac
 # bytes (injector/params.h strlen), and a multibyte character must not
 # let a 1024-byte joined list pass as 512 characters.
 line=$(LC_ALL=C awk '
+    BEGIN { for (u8i = 1; u8i < 256; u8i++) u8byte[sprintf("%c", u8i)] = u8i }
+    # Strict UTF-8 check (RFC 3629): lead ranges, continuation bytes,
+    # overlong forms, surrogates, and values above U+10FFFF refuse.
+    # LC_ALL=C makes length()/substr() byte-wise, so the byte table
+    # above maps each single byte to its numeric value.
+    function utf8ok(s,   n, i, c, by, need, code, j, b2) {
+        n = length(s); i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (!(c in u8byte)) return 0
+            by = u8byte[c]
+            if (by < 128) { i++; continue }
+            if (by >= 194 && by <= 223) { need = 1; code = by - 192 }
+            else if (by >= 224 && by <= 239) { need = 2; code = by - 224 }
+            else if (by >= 240 && by <= 244) { need = 3; code = by - 240 }
+            else return 0
+            if (i + need > n) return 0
+            for (j = 1; j <= need; j++) {
+                c = substr(s, i + j, 1)
+                if (!(c in u8byte)) return 0
+                b2 = u8byte[c]
+                if (b2 < 128 || b2 > 191) return 0
+                code = code * 64 + (b2 - 128)
+            }
+            if (need == 2 && code < 2048) return 0
+            if (need == 3 && code < 65536) return 0
+            if (code > 1114111) return 0
+            if (code >= 55296 && code <= 57343) return 0
+            i += need + 1
+        }
+        return 1
+    }
     function value(s,   inner, out, i, c, nxt) {
         inner = substr(s, RSTART + 1, RLENGTH - 2)
         # The single quote is named by code (39): a literal one would end
@@ -99,6 +131,10 @@ line=$(LC_ALL=C awk '
                     c = substr(s, i, 1)
                     if (c == "." || c == " " || c == "\t") break
                     if (c == "\"" || c == sprintf("%c", 39)) { kn = 99; return }
+                    # A bare TOML key is A-Za-z0-9_- only (tomllib
+                    # rejects any other bare byte); quoted segments
+                    # above carry any other character literally.
+                    if (c !~ /^[A-Za-z0-9_-]$/) { kn = 99; return }
                     cur = cur c; i++
                 }
                 if (cur == "") { kn = 99; return }
@@ -118,15 +154,18 @@ line=$(LC_ALL=C awk '
     /^[[:space:]]*\[/ {
         if (!(opening && !opened)) {
             # Scan to the closing bracket outside quotes: a ']' inside a
-            # quoted name (["x]y"]) is content, not the close. If no
-            # outside-quote close exists (an unterminated quote), fall
-            # back to the first ']' so a mixed-quote header still names
-            # a (non-payload) table rather than a bad header.
+            # quoted name (["x]y"]) is content, not the close. An array
+            # table ([[other]]) closes with ']]' outside quotes. If no
+            # outside-quote close exists (an unterminated or mixed
+            # quote, which tomllib rejects), the header is bad: never
+            # fall back to a ']' inside the unterminated quote, which
+            # would let a root list stand in for a malformed file.
             hdr_open = index($0, "[")
-            hdr_q = ""; hdr_close = 0; hdr_first = 0
-            for (hdr_i = hdr_open + 1; hdr_i <= length($0); hdr_i++) {
+            hdr_arr = (substr($0, hdr_open + 1, 1) == "[")
+            hdr_inner0 = hdr_open + 1 + hdr_arr
+            hdr_q = ""; hdr_close = 0
+            for (hdr_i = hdr_inner0; hdr_i <= length($0); hdr_i++) {
                 hdr_c = substr($0, hdr_i, 1)
-                if (hdr_c == "]" && !hdr_first) hdr_first = hdr_i
                 if (hdr_q != "") {
                     if (hdr_q == "\"" && hdr_c == "\\") { hdr_i++; continue }
                     if (hdr_c == hdr_q) hdr_q = ""
@@ -135,19 +174,26 @@ line=$(LC_ALL=C awk '
                 if (hdr_c == "\"" || hdr_c == sprintf("%c", 39)) { hdr_q = hdr_c; continue }
                 if (hdr_c == "]") { hdr_close = hdr_i; break }
             }
-            if (!hdr_close) hdr_close = hdr_first
-            if (!hdr_close || hdr_close == hdr_open + 1) bad_hdr = 1
-            else if (substr($0, hdr_close + 1) !~ /^[[:space:]]*(#.*)?$/) bad_hdr = 1
-            t = hdr_close ? substr($0, hdr_open + 1, hdr_close - hdr_open - 1) : ""
-            sub(/^[[:space:]]+/, "", t)
-            sub(/[[:space:]]+$/, "", t)
-            # A quoted header name is one segment: spaces just inside
-            # the quotes are part of the name, not header whitespace.
-            if (length(t) >= 2 && ((substr(t, 1, 1) == "\"" && substr(t, length(t), 1) == "\"") || (substr(t, 1, 1) == sprintf("%c", 39) && substr(t, length(t), 1) == sprintf("%c", 39))))
-                t = substr(t, 2, length(t) - 2)
-            table = t
+            if (!hdr_close || hdr_q != "") bad_hdr = 1
+            hdr_end = hdr_close
+            if (hdr_arr && hdr_close) {
+                if (substr($0, hdr_close + 1, 1) == "]") hdr_end = hdr_close + 1
+                else bad_hdr = 1
+            }
+            if (hdr_close && substr($0, hdr_end + 1) !~ /^[[:space:]]*(#.*)?$/) bad_hdr = 1
+            t = hdr_close ? substr($0, hdr_inner0, hdr_close - hdr_inner0) : ""
+            # The inner name must be a dotted key: bare or quoted
+            # segments joined by single dots (keyparse: kn = 99 on an
+            # empty segment, a trailing dot, or junk after a quoted
+            # segment). [""] is one empty quoted segment and stays
+            # valid; "[ ]", "[a.]" and "["a"b"]" refuse as bad headers.
+            # A quoted segment is literal: spaces or dots inside the
+            # quotes are name content, not key structure.
+            keyparse(t)
+            if (kn == 99) bad_hdr = 1
+            table = (kn == 1 && !hdr_arr) ? k1 : ""
             any_table = 1
-            if (t == "payload") payload_table = 1
+            if (!hdr_arr && kn == 1 && k1 == "payload") payload_table = 1
             if (inside) bad_arr = 1
             next
         }
@@ -209,6 +255,11 @@ line=$(LC_ALL=C awk '
                 if (!after_value && nc != 0) bad = 1
             }
             if (v == "") bad = 1
+            # TOML text is UTF-8: a token carrying invalid UTF-8
+            # (a lone \xff, an overlong or truncated sequence) is
+            # malformed, never emitted verbatim. Valid multibyte
+            # characters pass utf8ok unchanged.
+            if (!utf8ok(v)) bad = 1
             if (v ~ /[[:space:]]/ || v ~ /[[:cntrl:]]/) bad = 1
             if (v ~ /["$\\;|&<>()`]/) bad = 1
             if (index(v, sprintf("%c", 39)) > 0) bad = 1
