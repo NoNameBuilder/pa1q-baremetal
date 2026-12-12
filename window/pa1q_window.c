@@ -479,6 +479,8 @@ struct live_soc_fix {
     int pram;
     uint64_t pram_pa;
     uint64_t pram_size;
+    int chosen_seen; // a second depth-1 chosen refuses (XNU reads the first)
+    int pram_seen;   // a second depth-1 pram refuses (XNU reads the first)
     int pram_set; // rewrite pram.reg with pram_set_pa/size on the write pass
     uint64_t pram_set_pa;
     uint64_t pram_set_size;
@@ -628,6 +630,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     }
     if (name != 0 && name_length != 0 && depth == 1 &&
         name_is(name, name_length, "chosen") != 0) {
+        if (fix->chosen_seen) { return -1; }
+        fix->chosen_seen = 1;
         // The newer xnu-12377 gic line reads the conduit from here; this
         // payload's ArmCpu reads /psci/method. Keep both in step. The live
         // value is at most three letters, so the length never changes.
@@ -671,6 +675,11 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
             }
             fix->psci_node = 1;
         }
+    }
+    if (name != 0 && name_length != 0 && depth == 1 &&
+        name_is(name, name_length, "pram") != 0) {
+        if (fix->pram_seen) { return -1; }
+        fix->pram_seen = 1;
     }
     if (name != 0 && name_length != 0 && depth == 1 &&
         name_is(name, name_length, "pram") != 0 &&
@@ -769,6 +778,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     offset = 0;
     fix.arm_io = fix.intc = fix.psci_chosen = fix.psci_node = 0;
     fix.timebase = fix.model = fix.stride = 0;
+    fix.chosen_seen = fix.pram_seen = 0;
     fix.write = 1;
     if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;

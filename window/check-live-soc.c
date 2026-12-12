@@ -1533,8 +1533,9 @@ int main(void) {
                   pa3 == 0x1000 && bytes3 == 0x2000);
         }
         {
-            // Two depth-1 pram siblings: the reader takes the LAST one
-            // (unconditional assign), not the first.
+            // Two depth-1 pram siblings refuse: XNU reads the first
+            // pram node, so a last-wins read-back would name a region
+            // the panic path never writes through.
             uint8_t regA[16];
             uint8_t regB[16];
             uint64_t n3;
@@ -1558,8 +1559,7 @@ int main(void) {
             tnameb("pram");
             tpropb("reg", regB, 16);
             n3 = tlen3;
-            CHECK(pa1q_adt_pram(tb2, n3, &pa3, &bytes3) == PA1Q_OK &&
-                  pa3 == 0x3000 && bytes3 == 0x4000);
+            CHECK(pa1q_adt_pram(tb2, n3, &pa3, &bytes3) == PA1Q_ERR_ADT);
         }
 
         // Both conduit properties take all three letters of "hvc".
@@ -1736,6 +1736,77 @@ int main(void) {
         tpropb("psci-method", four, 4);
         n = tlen3;
         CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+    }
+
+    // Round-21: duplicate method, random-seed and
+    // embedded-panic-log-size properties refuse, as do two
+    // depth-1 chosen nodes (XNU reads the first, so the embedded
+    // size read back must not silently come from the second).
+    {
+        uint8_t four[4] = { 's', 'm', 'c', 0 };
+        uint8_t seed64[64] = { 0 };
+        uint64_t n = 0;
+        uint64_t emb = 0;
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = 1;
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(2);
+        tnameb("device-tree");
+        tw32b(2);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("psci-method", four, 4);
+        tw32b(3);
+        tw32b(0);
+        tnameb("psci");
+        tpropb("method", four, 4);
+        tpropb("method", four, 4);
+        n = tlen3;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.seed = seed64;
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(1);
+        tnameb("device-tree");
+        tw32b(3);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("random-seed", seed64, 64);
+        tpropb("random-seed", seed64, 64);
+        n = tlen3;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(1);
+        tnameb("device-tree");
+        tw32b(3);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("embedded-panic-log-size", four, 4);
+        tpropb("embedded-panic-log-size", four, 4);
+        n = tlen3;
+        CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_ERR_ADT);
+
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(2);
+        tnameb("device-tree");
+        tw32b(2);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("embedded-panic-log-size", four, 4);
+        tw32b(2);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("embedded-panic-log-size", four, 4);
+        n = tlen3;
+        CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_ERR_ADT);
     }
 
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
