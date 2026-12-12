@@ -128,12 +128,81 @@ links against anything like it today.
   single-LOAD like `bdwlan.elf`), byte-exact extraction checks, and
   named refusals for every truncation class. Run: `wifi/test.sh`.
 
+## Linux milestone 1 (2026-12-12): android15-6.6 tree audit
+
+Read-only audit of `~/pa1q-kernel/android15-6.6`. No driver code.
+
+| Needed piece | In tree? | Evidence |
+|---|---|---|
+| ath12k driver | yes, complete | `drivers/net/wireless/ath/ath12k/Makefile:2-22` (core/hal/wmi/mac/qmi/dp/ce/hw/mhi/pci/...) |
+| WCN7850 PCI match | yes | `pci.c:40` `WCN7850_DEVICE_ID 0x1107`, table `pci.c:44`, hw_rev pick `pci.c:1256-1264` |
+| WCN7850 hw params | yes | `hw.c:907-964`: dir `WCN7850/hw2.0` (`:912`), board_size 256 KiB, `download_calib=false` (`:946`), WLFW ins id 1 (`:919`) |
+| PCIe root driver for Sun | **no** | stock DT binds `qcom,pci-msm` (`dtb09.dts:21361`); `pcie-qcom.c` match table ends at `qcom,pcie-sm8550` (`:1636`) — no sm8750, and `qcom,pci-msm` appears nowhere under `drivers/`. Stock binder is vendor `pci-msm-drv.ko`, not in this tree. `PCIE_QCOM=y` alone binds nothing on pa1q |
+| MHI host + fw load | yes | `drivers/bus/mhi/host/`; ath12k registers controller and hands MHI the amss path as `fw_image` with `fbc_download=true` (`ath12k/mhi.c:350,360-366,380`); MHI core boots from `fw_image` (`host/boot.c:425`) |
+| QRTR over MHI | yes | `net/qrtr/mhi.c`; `config QRTR_MHI` at `net/qrtr/Kconfig:31` |
+| QMI WLFW client | yes | `ath12k/qmi.c`: target-cap (`:2212`), mem-request response (`:2070`), board/regdb load (`:2825`), m3 info (`:2544`) |
+| Remoteproc for wifi | not used | ath12k has no remoteproc path; the part self-boots over PCIe/MHI. Sun DT has no wpss node either |
+| DT reserved memory | ath12k ignores it | zero `of_parse`/`of_property` hits in `ath12k/*.c`; host memory comes from QMI mem-requests (`qmi.c:2070`ff) via `dma_alloc_coherent`. Samsung's 32 MiB `cnss_wlan_region` (dtbo entry 37, `:13958`) is a CNSS-platform property; whether Samsung `amss20.bin` expects fixed MSA addresses is unproven |
+
+### Config symbols for the BUILD owner
+
+A Linux fragment needs (all citations in-tree):
+
+- `CONFIG_ATH12K` — `ath/ath12k/Kconfig:2-9`. Depends on
+  `MAC80211 && HAS_DMA && PCI` and `CRYPTO_MICHAEL_MIC`; selects
+  `QCOM_QMI_HELPERS`, `MHI_BUS`, `QRTR`, `QRTR_MHI`.
+- `CONFIG_CFG80211` (`net/wireless/Kconfig:20`) and `CONFIG_MAC80211`
+  (`net/mac80211/Kconfig:2`, depends on CFG80211 at `:4`).
+- `CONFIG_CRYPTO_MICHAEL_MIC` (`crypto/Kconfig:1023`).
+- `CONFIG_MHI_BUS` (`drivers/bus/mhi/host/Kconfig:8`),
+  `CONFIG_QRTR` (`net/qrtr/Kconfig:5`), `CONFIG_QRTR_MHI` (`:31`,
+  depends on MHI_BUS), `CONFIG_QCOM_QMI_HELPERS`
+  (`drivers/soc/qcom/Kconfig:113`, depends on NET) — the last four
+  arrive via ATH12K selects; listed so the fragment can pin them.
+- `CONFIG_PCIE_QCOM=y` (`drivers/pci/controller/dwc/Kconfig:268`) —
+  necessary, **not sufficient**: no sm8750 match entry exists.
+- Optional: `CONFIG_ATH12K_DEBUG` (`ath/ath12k/Kconfig:17`).
+
+Current state: `arch/arm64/configs/gki_defconfig:316` has only
+`PCIE_QCOM=y` of this set. Upstream `arm64/configs/defconfig` has
+CFG80211/MAC80211/PCIE_QCOM/CRYPTO_MICHAEL_MIC but no ATH12K and no
+QRTR_MHI. `pa1q-kernel-build/device/configs/pa1q_defconfig` is an XNU
+config (36 `CONFIG_XNU_*` lines), no Linux symbols at all.
+
+### Firmware naming map (ath12k request vs blobs on disk)
+
+ath12k requests everything under `ath12k/WCN7850/hw2.0/`
+(`core.h:846-847`, `hw.h:75-83`). Samsung ships `firmware/kiwi/`.
+
+| ath12k wants | Role in tree | On Samsung disk | Verdict |
+|---|---|---|---|
+| `amss.bin` | MHI `fw_image`, loaded by host (`mhi.c:360-366`) | `amss20.bin` | Same role/shape (ELF32, 24 LOADs). Rename/repack needed; MHI FBC acceptance of Samsung's NULL-PHDR quirks unproven |
+| `m3.bin` | **hard-required**: missing file fails boot (`qmi.c:2506-2513`, called at `:2854`) | nothing named `m3.bin` anywhere searched | **Gap.** `phy_ucode20.elf` equivalence unproven (see residuals) |
+| `board-2.bin` | IE container, magic `QCA-ATH12K-BOARD` (`hw.h:77`, `core.c:252`), entry name from firmware-reported ids (`core.c:96-100`) | `bdwlan.elf` (+`.elf1/.elf2/.elf10`) | Raw ELF, no IE magic, no embedded board name — cannot serve unwrapped. Whether wrapping the payload works is unproven |
+| `regdb.bin` | QMI file download (`qmi.c:2426`) | `regdb.bin` | Same name, exists. Format compatibility unproven |
+| `caldata.bin` | calibration, only if `download_calib` | — | Not requested for WCN7850 (`hw.c:946`) |
+
+**Variant selection.** ath12k's board_id comes from the firmware
+target-cap response (`qmi.c:2254-2261`, default fallback `:2217`) —
+not from DT. Samsung's DT board-id 3 selects the dtbo overlay; it is a
+different namespace and must not be fed to ath12k. Which QMI board_id
+pa1q's firmware reports, and which `bdwlan.elf` suffix (`""`, `1`, `2`,
+`10`) it expects: **no evidence on disk. Explicit unknown.**
+
+**CDZIF blobs are on disk now** (`~/dzif/vendor_ext/firmware/kiwi/`,
+pre-existing extraction): `bdwlan.elf` and `regdb.bin` are byte-identical
+to CZF1 (sha256 match); `amss20.bin` differs (6,451,264 vs 6,426,688
+bytes; version `WLAN.HMT.2.0.c3-01013` vs CZF1's `c3-00424`; same entry
+`0x17a4300`, same 24 LOAD paddrs, sizes drift from segment 12 on);
+`phy_ucode20.elf` differs by hash. `fwparse.py` parses the CDZIF blobs
+in the same shapes. No parser gap was proven this round, so
+`fwparse.py` is unchanged.
+
 ## Not established (residuals)
 
-- CDZIF's own vendor partition was not extracted (the AP is a 30 GB
-  tar); the blobs above are CZF1's. Chip identity is cross-proven three
-  ways (CDZIF dtbo `0x1107`, ath12k `0x1107`, CZF1 `7850` strings), but
-  blob-for-blob identity between CDZIF and CZF1 is unproven.
+- Blobs above are CZF1 when cited by size/hash; CDZIF equivalents exist
+  at `~/dzif/vendor_ext/firmware/kiwi/` and differ as noted in the
+  Linux section. Prefer CDZIF blobs for a CDZIF-based build.
 - `bdwlan.elf1`, `.elf2`, `.elf10` also exist on disk; which board data
   a given pa1q board-id selects is unknown.
 - `regdb.bin` record format: only the country-entry repetition at the
