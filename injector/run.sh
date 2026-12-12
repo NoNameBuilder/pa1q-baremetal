@@ -152,14 +152,17 @@ check_fresh() {
         echo "run: missing $artifact; build it first: $hint" >&2
         exit 1
     fi
+    # Order matters: a stale artifact is named before its own emptiness
+    # (a dummy planted by a caller can be both), an empty or non-ELF
+    # artifact is named rc2 next, and only then does a missing source
+    # refuse -- a deleted source must not pass silently, but must not
+    # mask either more specific refusal above.
     for src in "$@"; do
         if [ -e "$src" ] && [ "$src" -nt "$artifact" ]; then
             echo "run: $artifact is older than $src; rebuild it first: $hint" >&2
             exit 1
         fi
     done
-    # A 0-byte product of a failed build is newer than its sources and
-    # passes the -nt check above; refuse it (and a non-ELF loader) here.
     if [ ! -s "$artifact" ]; then
         echo "run: $artifact is empty; rebuild it first: $hint" >&2
         exit 2
@@ -169,6 +172,12 @@ check_fresh() {
         echo "run: $artifact is not an ELF binary; rebuild it first: $hint" >&2
         exit 2
     fi
+    for src in "$@"; do
+        if [ ! -e "$src" ]; then
+            echo "run: missing source $src needed to vouch for $artifact; rebuild it first: $hint" >&2
+            exit 1
+        fi
+    done
 }
 if [ -z "${MODULE:-}" ]; then
     check_fresh "$module" \

@@ -2009,6 +2009,18 @@ fresh_restore() {
         rm -f "$_fs_path"
     fi
 }
+# Generated headers (stub_img.h/go_img.h) are build products a cleaned
+# tree may lack; check_fresh now refuses a missing source instead of
+# skipping it, so plant ancient placeholders for this section and
+# restore the real absence/contents afterwards.
+_gen_had=""
+for _gen in "$here/go_img.h" "$here/stub_img.h"; do
+    if [ -f "$_gen" ]; then
+        cp "$_gen" "$_gen.freshbak"; touch -r "$_gen" "$_gen.freshref"
+        _gen_had="$_gen_had $_gen"
+    fi
+    : >"$_gen"; touch -d '2000-01-01 00:00:00' "$_gen"
+done
 fresh_save "$loader_default"
 : >"$loader_default"; touch "$loader_default"
 fresh_rc=0
@@ -2302,7 +2314,7 @@ done
 echo "run-test: pass: stale default loader refused for params.h and go_img.h"
 made_dummy=0
 if [ ! -f "$loader_default" ]; then
-    : >"$loader_default"; made_dummy=1
+    printf '\177ELFxxxxxxxxxxxx' >"$loader_default"; made_dummy=1
 fi
 touch -r "$work/module" "$work/ref"
 touch -d 'next hour' "$work/module"
@@ -2320,6 +2332,15 @@ if [ "$fresh_rc" -eq 0 ] || ! grep -qF "pa1qgo-static is older than" "$work/fres
 else
     echo "run-test: pass: stale default loader vs the module refused"
 fi
+
+for _gen in "$here/go_img.h" "$here/stub_img.h"; do
+    case " $_gen_had" in
+        *" $_gen"*)
+            cp "$_gen.freshbak" "$_gen"; touch -r "$_gen.freshref" "$_gen"
+            rm -f "$_gen.freshbak" "$_gen.freshref" ;;
+        *) rm -f "$_gen" ;;
+    esac
+done
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
