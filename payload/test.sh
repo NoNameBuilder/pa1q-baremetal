@@ -1662,3 +1662,20 @@ grep -qxF -- '    command = header + 32;' "$here/macho.c" &&
 grep -qxF -- '    int ok = out != NULL &&' "$here/macho.c" ||
     { echo "payload: FAIL: a round-50 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-50 pins present"
+
+# Round-51: source pins for nine currently-equivalent
+# sites (literal respellings, PA1Q_OK comparison, cast
+# removal, explicit null, long/int64_t, reserved-word
+# comparison), plus the check.c put32 cast twin.
+grep -qxF -- '#define PA1Q_PAYLOAD_FILEOFF 0x4000ull' "$here/macho.c" &&
+grep -qxF -- '    put32(header + 0x04, 0x0100000c);       // CPU_TYPE_ARM64' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 56, 5);                 // maxprot: read, execute' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 8, 6);                  // ARM_THREAD_STATE64' "$here/macho.c" &&
+grep -qxF -- '        *bytes = NULL;' "$here/check.c" &&
+grep -qxF -- '    CHECK(read_all(argv[1], &image, &image_size) == 0, "the Mach-O reads");' "$here/check.c" &&
+grep -qxF -- '    put32(at, (uint32_t)value);' "$here/macho.c" &&
+grep -qxF -- '    put32(at, (uint32_t)value);' "$here/check.c" &&
+grep -qxF -- '    long size;' "$here/macho.c" &&
+grep -qxF -- '    CHECK(rd32(image + 0x1c) == 0, "the header reserved word is zero");' "$here/check.c" ||
+    { echo "payload: FAIL: a round-51 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-51 pins present"
