@@ -1889,3 +1889,25 @@ grep -A1 -F 'static int read_all(const char *path, uint8_t **bytes, size_t *leng
 grep -A1 -F 'int main(int argc, char **argv)' "$here/macho.c" | grep -qxF -- '{' ||
     { echo "payload: FAIL: a round-62 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-62 pins present"
+
+# Round-63: source pins for fourteen currently-equivalent
+# sites (function opening-brace respelled with a trailing
+# comment in both files, CHECK macro closing-brace padding,
+# DeviceTreeLength CHECK indent, SPDX identifier in both
+# files).
+grep -A1 -F 'static uint64_t align_up64(uint64_t value, uint64_t alignment)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static void put32(uint8_t *at, uint32_t value)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static void put64(uint8_t *at, uint64_t value)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static uint16_t rd16(const uint8_t *at)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static uint32_t rd32(const uint8_t *at)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static uint64_t rd64(const uint8_t *at)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'int main(int argc, char **argv)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static void put32(uint8_t *at, uint32_t value)' "$here/macho.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static void put64(uint8_t *at, uint64_t value)' "$here/macho.c" | grep -qxF -- '{' &&
+grep -A1 -F 'static int read_all(const char *path, uint8_t **bytes, size_t *length)' "$here/macho.c" | grep -qxF -- '{' &&
+grep -qxF -- '        }                                                                             \' "$here/check.c" &&
+grep -qxF -- '        CHECK(rd32(args + 0x68) == adt_size, "boot_args DeviceTreeLength is the ADT length");' "$here/check.c" &&
+grep -qxF -- '// SPDX-License-Identifier: BSD-2-Clause-Patent' "$here/check.c" &&
+grep -qxF -- '// SPDX-License-Identifier: BSD-2-Clause-Patent' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-63 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-63 pins present"
