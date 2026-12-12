@@ -78,7 +78,9 @@ for a in "$@"; do
     prev=$a
 done
 if [ "${FAKE_XXD_FAIL:-}" = "$name" ]; then printf 'partial-xxd\n'; exit 1; fi
-printf 'unsigned char %s[] = {0};\nunsigned int %s_len = 0;\n' "$name" "$name"
+len=$(wc -c < "$in" | tr -d ' ')
+if [ "${FAKE_XXD_BADLEN:-}" = "$name" ]; then len=$((len + 1)); fi
+printf 'unsigned char %s[] = {0};\nunsigned int %s_len = %s;\n' "$name" "$name" "$len"
 printf '/*input-hex:%s*/\n' "$(od -An -tx1 "$in" | tr -d ' \n')"
 EOF
 cat > "$fakes/strip" <<'EOF'
@@ -107,15 +109,23 @@ for a in "$@"; do
 done
 case "${FAKE_MAKE_KO:-good}" in
 good)
-    printf 'el1-ko-bytes\n' > "$dir/pa1q_el1.ko"
-    printf 'handoff-ko-bytes\n' > "$dir/pa1q_handoff.ko"
+    printf '\177ELF-el1-ko-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$dir/pa1q_el1.ko"
+    printf '\177ELF-handoff-ko-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$dir/pa1q_handoff.ko"
+    ;;
+nonelf)
+    printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' > "$dir/pa1q_el1.ko"
+    printf '\177ELF-handoff-ko-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$dir/pa1q_handoff.ko"
+    ;;
+shortelf)
+    printf '\177ELFtiny\n' > "$dir/pa1q_el1.ko"
+    printf '\177ELF-handoff-ko-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$dir/pa1q_handoff.ko"
     ;;
 empty)
     : > "$dir/pa1q_el1.ko"
     : > "$dir/pa1q_handoff.ko"
     ;;
 empty2)
-    printf 'el1-ko-bytes\n' > "$dir/pa1q_el1.ko"
+    printf '\177ELF-el1-ko-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$dir/pa1q_el1.ko"
     : > "$dir/pa1q_handoff.ko"
     ;;
 none) ;;
@@ -165,6 +175,7 @@ reset_case() {
     FAKE_CC_FAIL=0
     FAKE_CC_FAIL_LOADER=0
     FAKE_XXD_FAIL=
+    FAKE_XXD_BADLEN=
     FAKE_STRIP_FAIL=0
     FAKE_STRIP_EMPTY=0
     FAKE_MAKE_FAIL=0
@@ -177,7 +188,7 @@ run_build() {
         FAKE_STUB="$FAKE_STUB" FAKE_MAKE_KO="$FAKE_MAKE_KO" \
         FAKE_CC_FAIL="$FAKE_CC_FAIL" FAKE_MAKE_FAIL="$FAKE_MAKE_FAIL" \
         FAKE_CC_FAIL_LOADER="$FAKE_CC_FAIL_LOADER" \
-        FAKE_XXD_FAIL="${FAKE_XXD_FAIL:-}" \
+        FAKE_XXD_FAIL="${FAKE_XXD_FAIL:-}" FAKE_XXD_BADLEN="${FAKE_XXD_BADLEN:-}" \
         FAKE_STRIP_FAIL="$FAKE_STRIP_FAIL" FAKE_STRIP_EMPTY="$FAKE_STRIP_EMPTY" \
         "$inj/build.sh" >"$outlog" 2>"$errlog"
 }
@@ -239,8 +250,8 @@ expect_log "LLVM=1" "make llvm"
 expect_log "CROSS_COMPILE=aarch64-linux-gnu-" "make cross"
 expect_log "HOSTCC=gcc" "make hostcc"
 expect_log "HOSTCXX=g++" "make hostcxx"
-expect_log "-d -o $inj/pa1q_el1.ko $inj/pa1q_el1.full.ko" "strip el1"
-expect_log "-d -o $inj/pa1q_handoff.ko $inj/pa1q_handoff.full.ko" "strip handoff"
+expect_log "-d -o $inj/.pa1q_el1.ko.tmp $inj/pa1q_el1.full.ko" "strip el1"
+expect_log "-d -o $inj/.pa1q_handoff.ko.tmp $inj/pa1q_handoff.full.ko" "strip handoff"
 expect_log "-o $inj/stub.o $inj/../stub/entry.S" "stub compile output"
 expect_log "-C $kdir M=$inj ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules" "make argv"
 expect_log "-Os -Wall -Wextra -Werror -s -o $inj/.pa1qload.tmp $inj/load.c" "loader load"
@@ -248,6 +259,7 @@ expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/.pa1qload-static.tmp $i
 expect_log "-Os -Wall -Wextra -Werror -s -o $inj/.pa1qgo.tmp $inj/go.c" "loader go"
 expect_log "-static -Os -Wall -Wextra -Werror -s -o $inj/.pa1qgo-static.tmp $inj/go.c" "loader go static"
 for f in .stub_img.h.tmp .ko_img.h.tmp .go_img.h.tmp \
+         .pa1q_el1.ko.tmp .pa1q_handoff.ko.tmp \
          .pa1qload.tmp .pa1qload-static.tmp .pa1qgo.tmp .pa1qgo-static.tmp; do
     expect_absent "$inj/$f" "happy temp $f"
 done
@@ -389,7 +401,7 @@ for missing in rm dirname; do
     ln -s "$fakes/xxd" "$rbin/xxd"
     ln -s "$fakes/strip" "$rbin/llvm-strip"
     ln -s "$fakes/make" "$rbin/make"
-    for t in gcc g++ od grep wc cp touch dirname rm tr cat; do
+    for t in gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv cat; do
         [ "$t" = "$missing" ] || ln -s "$(command -v "$t")" "$rbin/$t"
     done
     printf 'stale\n' > "$inj/pa1qgo"
@@ -498,6 +510,8 @@ FAKE_MAKE_KO=empty
 rc=0; run_build || rc=$?
 expect_rc 1 "empty ko"
 expect_err "build.sh: pa1q_el1.ko is missing or empty after make/strip" "empty ko"
+expect_absent "$inj/pa1q_el1.ko" "empty ko final"
+expect_absent "$inj/.pa1q_el1.ko.tmp" "empty ko temp"
 expect_absent "$inj/go_img.h" "empty ko go header"
 expect_absent "$inj/pa1qgo" "empty ko loader"
 note "an empty .ko refuses by name before embedding"
@@ -507,6 +521,8 @@ FAKE_STRIP_EMPTY=1
 rc=0; run_build || rc=$?
 expect_rc 1 "strip emptied ko"
 expect_err "build.sh: pa1q_el1.ko is missing or empty after make/strip" "strip emptied ko"
+expect_absent "$inj/pa1q_el1.ko" "strip emptied ko final"
+expect_absent "$inj/.pa1q_el1.ko.tmp" "strip emptied ko temp"
 expect_absent "$inj/go_img.h" "strip emptied ko go header"
 expect_absent "$inj/pa1qgo" "strip emptied ko loader"
 note "a strip that empties the .ko refuses by name (the full copy is not the guard)"
@@ -539,7 +555,7 @@ farm=$work/farm
 make_farm() { # <excluded tool or empty>
     rm -rf "$farm"
     mkdir -p "$farm"
-    for t in dirname rm mv cp touch grep wc od gcc g++ cat tr; do
+    for t in dirname rm mv cp touch grep wc od gcc g++ cat tr cmp mkdir rmdir; do
         [ "$t" = "$1" ] || ln -s "$(command -v "$t")" "$farm/$t"
     done
 }
@@ -721,10 +737,40 @@ note "an empty second module refuses by name"
 reset_case
 FAKE_STRIP_FAIL=1
 rc=0; run_build || rc=$?
-expect_rc 3 "strip failure propagation"
+expect_rc 1 "strip failure propagation"
+expect_err "build.sh: cannot strip pa1q_el1.ko" "strip failure"
 expect_absent "$inj/ko_img.h" "strip failure header"
 expect_absent "$inj/pa1qgo" "strip failure loader"
-note "a failing strip exits with its status"
+expect_absent "$inj/pa1q_el1.ko" "strip failure final ko"
+expect_absent "$inj/.pa1q_el1.ko.tmp" "strip failure temp ko"
+note "a failing strip exits 1 by name, final and temp absent"
+
+# D1: a stripped module that is not a >=64-byte ELF is refused by name
+# (size and head in the message), final and temp absent. Each disjunct
+# isolated: non-ELF at full size, and ELF magic below the size floor.
+for mode in nonelf shortelf; do
+    reset_case
+    FAKE_MAKE_KO=$mode
+    rc=0; run_build || rc=$?
+    expect_rc 1 "$mode ko"
+    _kb=$(wc -c < "$inj/pa1q_el1.full.ko" | tr -d ' ')
+    _kh=$(od -An -tx1 -N4 "$inj/pa1q_el1.full.ko" | tr -d ' \n')
+    expect_err "build.sh: pa1q_el1.ko is $_kb bytes with head $_kh after strip, not an ELF module (>=64 bytes, ELF magic); refusing it" "$mode ko"
+    expect_absent "$inj/pa1q_el1.ko" "$mode ko final"
+    expect_absent "$inj/.pa1q_el1.ko.tmp" "$mode ko temp"
+    expect_absent "$inj/pa1qgo" "$mode ko loader"
+done
+note "a non-ELF or short stripped .ko refuses by name (both disjuncts)"
+
+# D3: an xxd stream declaring the wrong length refuses before publish.
+reset_case
+FAKE_XXD_BADLEN=stub_img
+rc=0; run_build || rc=$?
+expect_rc 1 "xxd wrong length"
+expect_err "build.sh: stub_img.h does not declare the stub blob size" "xxd wrong length"
+expect_absent "$inj/stub_img.h" "xxd wrong length header"
+expect_absent "$inj/.stub_img.h.tmp" "xxd wrong length temp"
+note "an xxd header with the wrong _len refuses by name"
 
 reset_case
 FAKE_CC_FAIL_LOADER=1
@@ -864,6 +910,31 @@ printf 'injector: %s/pa1q_el1.ko\ninjector: %s/pa1q_handoff.ko (32 bytes of stub
 cmp -s "$work/expected.out" "$outlog" ||
     { bad "multibyte stub stdout is not the exact byte count"; cat "$outlog" >&2; }
 note "the stub size in stdout counts bytes, not characters"
+
+# One build at a time: a held .build.lock refuses a concurrent build by
+# name before the up-front rm can interleave the two builds' outputs.
+reset_case
+mkdir "$inj/.build.lock"
+rc=0; run_build || rc=$?
+expect_rc 1 "concurrent build lock"
+grep -qF "another build is running ($inj/.build.lock exists)" "$errlog" ||
+    bad "concurrent build lock message"
+expect_absent "$inj/stub.o" "concurrent build lock stub object"
+rmdir "$inj/.build.lock"
+note "a concurrent build refuses on the held lock"
+
+# A symlinked KERNEL_DIR/Module.symvers must not be copied through: the
+# refusal names it and the link target stays byte-identical.
+reset_case
+printf 'elsewhere-crcs\n' > "$work/symvers-target"
+ln -s "$work/symvers-target" "$kdir/Module.symvers"
+rc=0; run_build || rc=$?
+expect_rc 1 "symlinked dest symvers"
+expect_err "build.sh: $kdir/Module.symvers is a symlink; refusing to copy SYMVERS through it" "symlinked dest symvers"
+[ "$(cat "$work/symvers-target")" = elsewhere-crcs ] ||
+    bad "symlinked dest symvers target changed"
+grep -q "^make" "$log" && bad "symlinked dest symvers reached make"
+note "a symlinked dest Module.symvers refuses before make, target untouched"
 
 if [ "$fail" = 0 ]; then
     echo "build: pass"
