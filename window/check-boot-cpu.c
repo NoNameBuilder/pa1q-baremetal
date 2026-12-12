@@ -280,6 +280,8 @@ int main(void) {
     CHECK(pa1q_adt_cpu_count(0, size) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 8) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 0) == PA1Q_OK);
+    // Round-39: a null scan output refuses before any deref.
+    CHECK(pa1q_scan_adt(tree, size, NULL) == PA1Q_ERR_ADT);
     // set_pram needs a tree that names a pram node: on the panic-less tree an
     // immediate ERR says nothing about the wrap clause, because the no-pram
     // refusal behind it returns the same code. With pram present, only the
