@@ -57,7 +57,7 @@ sed 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x0 0x0 0x0>/' 
     "$work/tree.dts" >"$work/zerogic.dts"
 "$dtc" -I dts -O dtb -o "$work/zerogic.dtb" "$work/zerogic.dts" 2>/dev/null
 
-# A zero timebase is present but divides by zero in the module.
+# A zero timebase is present; CNTFRQ_EL0 carries it, so it is a note.
 sed 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0>/' \
     "$work/tree.dts" >"$work/zerotb.dts"
 "$dtc" -I dts -O dtb -o "$work/zerotb.dtb" "$work/zerotb.dts" 2>/dev/null
@@ -76,6 +76,26 @@ variant() { # NAME, sed script
     [ -s "$work/$1.dtb" ] ||
         { echo "live-dt-test: FAIL: variant $1 produced no dtb" >&2; exit 1; }
 }
+# Large-count variants: generated sed replacements (literal \n between
+# one-line nodes; dtc expands them in the dtb the checker decompiles).
+memcells_for() { # N -> $memcells, N addr/size pairs
+    memcells=""; _i=0
+    while [ "$_i" -lt "$1" ]; do
+        memcells="${memcells}0x80000000 0x10000 "
+        _i=$((_i + 1))
+    done
+}
+memcells_for 60; mem60cells=$memcells
+memcells_for 48; mem48cells=$memcells
+resnodes_for() { # N -> $resnodes, N one-line reserved-memory children
+    resnodes=""; _i=0
+    while [ "$_i" -lt "$1" ]; do
+        resnodes="${resnodes}        region$_i { reg = <0x10000000 0x1000>; };\n"
+        _i=$((_i + 1))
+    done
+}
+resnodes_for 126; res126nodes=$resnodes
+resnodes_for 125; res125nodes=$resnodes
 # Parent /soc carries 2/1 cells; the node and root keep 1/1, so only the
 # parent-first width reads this 2/1-encoded reg correctly.
 variant wide2 's/    soc {/    soc {\n        #address-cells = <2>;\n        #size-cells = <1>;/
@@ -90,7 +110,8 @@ variant fivecell 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x1710
 variant swappedreg 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x17180000 0x200000 0x17100000 0x10000>/'
 # First timebase cell zero, second nonzero: the handoff reads cell 0 only.
 variant tbsecond 's/timebase-frequency = <0x124f800>/timebase-frequency = <0x0 0x124f800>/'
-# Stride shapes: one usable cell passes; zero and three-cell values refuse.
+# Stride shapes: one usable cell passes; a zero value is a note (the
+# generated stride is kept); a reversed/high-nonzero value refuses.
 variant stride1 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x40000>/'
 variant stride00 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x00 0x00>/'
 variant stride3 's/redistributor-stride = <0x00 0x40000>/redistributor-stride = <0x0 0x40000 0x1>/'
@@ -217,7 +238,7 @@ variant socmodel '/model = "Test | SoC";/d
 s/    soc {/    soc {\n        model = "SocModel";/'
 variant emptymodel 's/model = "Test | SoC"/model = ""/' 
 # Timebase sources: a nonzero second cell cannot save a zero first,
-# a soc-local timebase is not a source, and /cpus wins the refusal
+# a soc-local timebase is not a source, and /cpus wins the note
 # message when every source is zero.
 variant timersec 's/        timebase-frequency = <0x124f800>;//
 s/    soc {/    soc {\n        timer {\n            compatible = "arm,armv8-timer";\n            clock-frequency = <0x0 0x124f800>;\n        };/' 
@@ -262,6 +283,27 @@ s/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x80000000>/'
 variant memsc0root 's/^    #size-cells = <1>;/    #size-cells = <0>;/
 s/    soc {/    soc {\n        #address-cells = <1>;\n        #size-cells = <1>;/' 
 variant memstraddle 's/reg = <0x80000000 0x80000000>/reg = <0x80000000 0x0 0x90000000>/'
+# Audit D2/D3/D5 pins. Ramoops: an empty node refuses; alloc-ranges and a
+# usable reg pass; a one-page reg refuses (size <= 0x1000).
+variant ramoopsempty 's/    soc {/    reserved-memory {\n        ramoops-region {\n        };\n    };\n    soc {/'
+variant ramoopsalloc 's/    soc {/    reserved-memory {\n        ramoops-region {\n            alloc-ranges = <0x80000000 0x100000>;\n        };\n    };\n    soc {/'
+variant ramoopsreg 's/    soc {/    reserved-memory {\n        ramoops-region {\n            reg = <0x80000000 0x2000>;\n        };\n    };\n    soc {/'
+variant ramoopssmall 's/    soc {/    reserved-memory {\n        ramoops-region {\n            reg = <0x80000000 0x1000>;\n        };\n    };\n    soc {/'
+# Reserved-memory child count: 125 passes, 126 refuses (cap 128-3).
+variant reserved126 "s/    soc {/    reserved-memory {\n${res126nodes}    };\n    soc {/"
+variant reserved125 "s/    soc {/    reserved-memory {\n${res125nodes}    };\n    soc {/"
+# Cpu regs: children exist but none countable refuses; the good shapes
+# (device_type "cpu" one cell, typeless two cells) pass.
+variant cpuregsbad 's/        timebase-frequency = <0x124f800>;/        timebase-frequency = <0x124f800>;\n        cpu@0 {\n            reg = <0x0 0x0 0x0>;\n        };/' 
+variant cpuregsgood 's/        timebase-frequency = <0x124f800>;/        timebase-frequency = <0x124f800>;\n        cpu@0 {\n            device_type = "cpu";\n            reg = <0x101>;\n        };\n        cpu@1 {\n            reg = <0x0 0x102>;\n        };/' 
+# Ranges translation: a monotonic offset changes no verdict; swapping
+# the two windows through ranges, or missing ranges entirely, refuses.
+variant rangesmono 's/    soc {/    soc {\n        ranges = <0x17000000 0x18000000 0x1000000>;/' 
+variant rangesinv 's/    soc {/    soc {\n        ranges = <0x17100000 0x17180000 0x10000 0x17180000 0x17100000 0x200000>;/' 
+variant rangesmiss 's/    soc {/    soc {\n        ranges = <0x18000000 0x18000000 0x100000>;/' 
+# Memory window count: 48 passes, 60 refuses (PA1Q_RAM_RANGES).
+variant mem60 "s/reg = <0x80000000 0x80000000>/reg = <${mem60cells}>/"
+variant mem48 "s/reg = <0x80000000 0x80000000>/reg = <${mem48cells}>/"
 # Only the first GIC node is evaluated, in both directions.
 variant twogicssecond 's/        psci {/        interrupt-controller@17101000 {\n            compatible = "arm,gic-v3";\n            reg = <0x0 0x0 0x0 0x0>;\n        };\n        psci {/'
 variant twogicsfirst 's/reg = <0x17100000 0x10000 0x17180000 0x200000>/reg = <0x0 0x0 0x0 0x0>/
@@ -304,6 +346,21 @@ fi
 [ -s "$work/labelled.dtb" ] ||
     { echo "live-dt-test: FAIL: labelled variant produced no dtb" >&2; exit 1; }
 
+# Two labels on one node, like the phone tree: dtc -@ keeps both labels in
+# the dtb symbols, so the checker's decompile shows both prefixes and the
+# strip loop must remove every one or the paths gain a label component.
+sed 's/        interrupt-controller@17100000 {/        intc: gic0: interrupt-controller@17100000 {/
+s/        qcom,gh-watchdog {/        wdt: watchdog0: qcom,gh-watchdog {/' \
+    "$work/tree.dts" >"$work/multilabel.dts"
+if cmp -s "$work/multilabel.dts" "$work/tree.dts"; then
+    echo "live-dt-test: FAIL: multilabel variant did not change the tree" >&2
+    exit 1
+fi
+"$dtc" -@ -I dts -O dtb -o "$work/multilabel.dtb" "$work/multilabel.dts" 2>/dev/null ||
+    { echo "live-dt-test: FAIL: multilabel variant does not compile" >&2; exit 1; }
+[ -s "$work/multilabel.dtb" ] ||
+    { echo "live-dt-test: FAIL: multilabel variant produced no dtb" >&2; exit 1; }
+
 fail=0
 if ! OUT="$work" "$here/check-live-dt.sh" "$work/good.dtb" >"$work/good.log" 2>&1; then
     echo "live-dt-test: FAIL: a good tree was refused" >&2
@@ -330,12 +387,13 @@ if OUT="$work" "$here/check-live-dt.sh" "$work/zerogic.dtb" >"$work/zerogic.log"
 fi
 grep -qF "has no usable address/size windows" "$work/zerogic.log" ||
     { echo "live-dt-test: FAIL: the zero-GIC tree was not refused on its reg" >&2; fail=1; }
-if OUT="$work" "$here/check-live-dt.sh" "$work/zerotb.dtb" >"$work/zerotb.log" 2>&1; then
-    echo "live-dt-test: FAIL: a zero timebase-frequency was accepted" >&2
+if ! OUT="$work" "$here/check-live-dt.sh" "$work/zerotb.dtb" >"$work/zerotb.log" 2>&1; then
+    echo "live-dt-test: FAIL: a zero timebase-frequency was refused" >&2
+    sed -n '1,20p' "$work/zerotb.log" >&2
     fail=1
 fi
-grep -qxF "live-dt: FAIL: /cpus timebase-frequency <0x00> is zero" "$work/zerotb.log" ||
-    { echo "live-dt-test: FAIL: the zero-timebase tree was not refused on its exact zero line" >&2; fail=1; }
+grep -qF "live-dt: note: /cpus timebase-frequency <0x00> is zero; CNTFRQ_EL0 carries it" "$work/zerotb.log" ||
+    { echo "live-dt-test: FAIL: the zero-timebase tree was not noted on its exact zero line" >&2; fail=1; }
 if grep -qF "is zero" "$work/good.log"; then
     echo "live-dt-test: FAIL: the good tree carries a spurious zero-source note" >&2; fail=1
 fi
@@ -375,9 +433,15 @@ accepted fivecell
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/fivecell.log" ||
     { echo "live-dt-test: FAIL: a ragged trailing GIC cell refused the tree" >&2; fail=1; }
 refused swappedreg "windows are not distributor-then-redistributor"
-refused tbsecond "is zero"
+accepted tbsecond
+grep -qF "is zero; CNTFRQ_EL0 carries it" "$work/tbsecond.log" ||
+    { echo "live-dt-test: FAIL: a zero-only timebase was not noted as CNTFRQ-carried" >&2; fail=1; }
 accepted stride1
-refused stride00 "redistributor-stride"
+accepted stride00
+grep -qF "redistributor-stride" "$work/stride00.log" ||
+    { echo "live-dt-test: FAIL: a zero stride was not named in its note" >&2; fail=1; }
+grep -qF "is zero; the generated value is kept" "$work/stride00.log" ||
+    { echo "live-dt-test: FAIL: a zero stride was not noted as keeping the generated value" >&2; fail=1; }
 # Three cells: the handoff reads the first two as the 64-bit stride.
 accepted stride3
 accepted hvc
@@ -523,19 +587,36 @@ grep -qF "is a placeholder" "$work/memac0.log" ||
 accepted memsecond
 grep -qF "pass: /memory@80000000 reg" "$work/memsecond.log" ||
     { echo "live-dt-test: FAIL: a usable second memory window was not passed" >&2; fail=1; }
-# Model and timebase sources.
-refused nomodel "root has no model"
-refused socmodel "root has no model"
-refused emptymodel "root has no model"
-refused timersec "is zero"
+# Model and timebase sources. A missing model keeps the generated one,
+# and a zero-only timebase is carried by CNTFRQ_EL0: both are notes.
+accepted nomodel
+grep -qF "root has no model; the generated model kept" "$work/nomodel.log" ||
+    { echo "live-dt-test: FAIL: a missing model was not noted as keeping the generated model" >&2; fail=1; }
+accepted socmodel
+grep -qF "generated model kept" "$work/socmodel.log" ||
+    { echo "live-dt-test: FAIL: a soc-only model was not noted as keeping the generated model" >&2; fail=1; }
+accepted emptymodel
+grep -qF "generated model kept" "$work/emptymodel.log" ||
+    { echo "live-dt-test: FAIL: an empty model was not noted as keeping the generated model" >&2; fail=1; }
+accepted timersec
+grep -qF "is zero; CNTFRQ_EL0 carries it" "$work/timersec.log" ||
+    { echo "live-dt-test: FAIL: a zero-only timer clock was not noted as CNTFRQ-carried" >&2; fail=1; }
 accepted soctb
 grep -qF "note: no timebase source; CNTFRQ_EL0 carries it" "$work/soctb.log" ||
     { echo "live-dt-test: FAIL: a sourceless timebase was not noted as CNTFRQ-carried" >&2; fail=1; }
-refused bothtbzero "cpus timebase-frequency"
-refused twotimers "is zero"
-# Round-2 pins (see the variant definitions): byte-form model refuses
+accepted bothtbzero
+grep -qF "cpus timebase-frequency" "$work/bothtbzero.log" ||
+    { echo "live-dt-test: FAIL: two zero timebase sources were not noted by their first source" >&2; fail=1; }
+grep -qF "is zero; CNTFRQ_EL0 carries it" "$work/bothtbzero.log" ||
+    { echo "live-dt-test: FAIL: two zero timebase sources were not noted as CNTFRQ-carried" >&2; fail=1; }
+accepted twotimers
+grep -qF "is zero; CNTFRQ_EL0 carries it" "$work/twotimers.log" ||
+    { echo "live-dt-test: FAIL: a zero first timer clock was not noted as CNTFRQ-carried" >&2; fail=1; }
+# Round-2 pins (see the variant definitions): byte-form model notes
 # like an absent one; the rest mirror one handoff read each.
-refused bytemodel "root has no model"
+accepted bytemodel
+grep -qF "generated model kept" "$work/bytemodel.log" ||
+    { echo "live-dt-test: FAIL: a byte-form model was not noted as keeping the generated model" >&2; fail=1; }
 accepted semimodel
 grep -qF 'root model "a;b"' "$work/semimodel.log" ||
     { echo "live-dt-test: FAIL: a semicolon inside the model string was cut" >&2; fail=1; }
@@ -545,7 +626,9 @@ grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/wdtat1f.log" ||
 accepted psci2char
 grep -qF 'pass: /soc/psci method "sm"' "$work/psci2char.log" ||
     { echo "live-dt-test: FAIL: a two-char PSCI method was not read as usable" >&2; fail=1; }
-refused stridezero "is not a usable value"
+accepted stridezero
+grep -qF "is zero; the generated value is kept" "$work/stridezero.log" ||
+    { echo "live-dt-test: FAIL: a one-cell zero stride was not noted as keeping the generated value" >&2; fail=1; }
 accepted gicfake
 grep -qF "note: no arm,gic-v3 node; the generated GIC is kept" "$work/gicfake.log" ||
     { echo "live-dt-test: FAIL: a GIC compatible inside the model string counted as a GIC" >&2; fail=1; }
@@ -613,6 +696,39 @@ grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/labelled.log" ||
     { echo "live-dt-test: FAIL: a labelled watchdog node was missed by name" >&2; fail=1; }
 grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/labelled.log" ||
     { echo "live-dt-test: FAIL: a labelled GIC node kept its label in the path" >&2; fail=1; }
+# Two labels on one node: every label prefix must be stripped, or the
+# watchdog name and GIC path below gain a label component.
+accepted multilabel
+grep -qF "live-dt: pass: qcom,gh-watchdog present" "$work/multilabel.log" ||
+    { echo "live-dt-test: FAIL: a two-label watchdog node was missed by name" >&2; fail=1; }
+grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/multilabel.log" ||
+    { echo "live-dt-test: FAIL: a two-label GIC node kept a label in the path" >&2; fail=1; }
+# Audit D2/D3/D5 pins (see the variant definitions).
+refused ramoopsempty "ramoops region is unusable"
+refused ramoopssmall "ramoops region is unusable"
+accepted ramoopsalloc
+grep -qF "alloc-ranges/size resolves the ramoops region" "$work/ramoopsalloc.log" ||
+    { echo "live-dt-test: FAIL: an alloc-ranges ramoops node was not noted as runtime-resolved" >&2; fail=1; }
+accepted ramoopsreg
+grep -qF "pass: /reserved-memory/ramoops-region ramoops reg" "$work/ramoopsreg.log" ||
+    { echo "live-dt-test: FAIL: a usable ramoops reg was not passed" >&2; fail=1; }
+refused reserved126 "more than 125"
+accepted reserved125
+grep -qF "has 125 reserved regions" "$work/reserved125.log" ||
+    { echo "live-dt-test: FAIL: 125 reserved regions were not counted at the cap boundary" >&2; fail=1; }
+refused cpuregsbad "no usable cpu reg"
+accepted cpuregsgood
+grep -qF "usable cpu reg(s)" "$work/cpuregsgood.log" ||
+    { echo "live-dt-test: FAIL: countable cpu regs were not passed" >&2; fail=1; }
+accepted rangesmono
+grep -qF "pass: /soc/interrupt-controller@17100000 reg" "$work/rangesmono.log" ||
+    { echo "live-dt-test: FAIL: a monotonic ranges offset changed the GIC verdict" >&2; fail=1; }
+refused rangesinv "windows are not distributor-then-redistributor"
+refused rangesmiss "windows are not distributor-then-redistributor"
+accepted mem48
+grep -qF "pass: /memory@80000000 reg" "$work/mem48.log" ||
+    { echo "live-dt-test: FAIL: 48 usable memory windows were not passed" >&2; fail=1; }
+refused mem60 "usable memory windows, more than 48"
 # Argument count is exact: an explicit empty path is an error (2), not the
 # no-tree skip, and a second argument is never silently ignored.
 rc=0; OUT="$work" "$here/check-live-dt.sh" "" >"$work/argcempty.log" 2>&1 || rc=$?
