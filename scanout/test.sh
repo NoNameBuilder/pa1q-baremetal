@@ -508,6 +508,18 @@ check_status hijunkplan 1
 check hijunkplan "not a plan file" "hijunkplan: junk in the high nibble is junk, not a digit"
 check_absent hijunkplan "SETCRTC: Invalid argument" "hijunkplan: junk is refused at parse, not at the ioctl"
 check_absent hijunkplan "painted" "hijunkplan: nothing painted"
+sed 's/^crtc 203/crtc \t203/' "$out/plan.txt" > "$out/tabplan.txt"
+status_of tabplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/tabplan.txt" --seconds 0
+check_status tabplan 1
+check tabplan "not a plan file" "tabplan: a tab after the crtc keyword is junk, not space"
+check_absent tabplan "painted" "tabplan: nothing painted"
+sed 's/^plane 138/planeX138/' "$out/plan.txt" > "$out/planx.txt"
+status_of planx FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/planx.txt" --seconds 0
+check_status planx 1
+check planx "not a plan file" "planx: the plane keyword needs its space"
+check_absent planx "painted" "planx: nothing painted"
 grep -v '^detail ' "$out/plan.txt" | sed 's/^format 0$/format 1/' > "$out/nodetail.txt"
 status_of nodetailplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/nodetail.txt" --seconds 0
@@ -976,6 +988,11 @@ status_of manyidsc2direct FAKE_DRM_MODE=manyidsc2 FAKE_DRM_PAGES=contiguous -- \
 check_status manyidsc2direct 1
 check manyidsc2direct "too many connectors or crtcs" "manyidsc2direct: direct paint refuses the oversized second crtc total"
 check_absent manyidsc2direct "painted" "manyidsc2direct: nothing painted"
+status_of manyidsc3 FAKE_DRM_MODE=manyidsc3 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status manyidsc3 1
+check manyidsc3 "too many connectors or crtcs" "manyidsc3: direct paint refuses the oversized second connector total"
+check_absent manyidsc3 "painted" "manyidsc3: nothing painted"
 status_of manypaint FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status manypaint 1
@@ -1199,6 +1216,25 @@ else
     fail=1
 fi
 
+# Round-20: the heap fd closes before the hold, so a held paint
+# does not keep the heap file open.
+LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+    FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+    "$out/pa1qscan" --paint 0000ff --heap qcom,display --hold \
+    >"$out/heapclose.log" 2>&1 &
+heapclose_pid=$!
+sleep 1
+if [ -d "/proc/$heapclose_pid/fd" ] && \
+   ls -l "/proc/$heapclose_pid/fd" 2>/dev/null | grep -qF "qcom,display"; then
+    echo "scanout: FAIL: heapclose: the heap fd stays open during the hold" >&2
+    fail=1
+else
+    echo "scanout: pass: heapclose: the heap fd is closed before holding"
+fi
+kill "$heapclose_pid" 2>/dev/null || true
+wait "$heapclose_pid" 2>/dev/null || true
+check heapclose "painted 0000ff into fb 501" "heapclose: the held paint was painted before holding"
+
 echo "scanout: --- IN_FORMATS blob guards"
 # A blob that lists only ARGB8888, or XRGB8888 under a nonlinear modifier,
 # refuses the modeset; an unreadable blob (bad version, wild offset, short)
@@ -1210,6 +1246,11 @@ for blobmode in blobargb blobnonlinear blobwrap blob64x; do
     check "$blobmode" "primary plane 138: linear modifier not listed (plane 138 does not list XRGB8888 linear)" "$blobmode: refused before SETCRTC"
     check_absent "$blobmode" "painted" "$blobmode: nothing painted"
 done
+status_of blobloopx FAKE_DRM_MODE=blobloopx FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status blobloopx 1
+check blobloopx "plane 138 does not list XRGB8888 linear" "blobloopx: formats past the count are not searched"
+check_absent blobloopx "painted" "blobloopx: nothing painted"
 for blobmode in blobbadver blobbadoff blobshort; do
     status_of "$blobmode" FAKE_DRM_MODE=$blobmode FAKE_DRM_PAGES=contiguous -- \
         --paint 0000ff --heap qcom,display --seconds 0
@@ -1239,6 +1280,11 @@ status_of wrongmask FAKE_DRM_MODE=wrongmask FAKE_DRM_PAGES=contiguous -- \
 check_status wrongmask 0
 check wrongmask "primary plane 0: unknown (crtc 203: no plane is marked primary and none is bound)" "wrongmask: planes possible only on another CRTC are invisible"
 check wrongmask "painted 0000ff into fb 501" "wrongmask: the modeset goes through"
+status_of maskswap FAKE_DRM_MODE=maskswap FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/maskswap.txt"
+check_status maskswap 0
+check maskswap "primary plane 138: ok" "maskswap: the plane follows its crtc to index 1"
+check maskswap "plan written to" "maskswap: the plan is written"
 status_of manyfmts FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status manyfmts 0
@@ -1605,6 +1651,9 @@ check crtcoffnodsi "no CRTC with a valid mode" "crtcoffnodsi: an encoder-less DS
 status_of twofb FAKE_DRM_MODE=twofb FAKE_DRM_PAGES=contiguous --
 check_status twofb 0
 check twofb "fb 394" "twofb: the first mode's fb id is taken"
+status_of twovalid0 FAKE_DRM_MODE=twovalid0 FAKE_DRM_PAGES=contiguous --
+check_status twovalid0 0
+check twovalid0 "panel connector 68 on crtc 203, fb 0" "twovalid0: the first valid CRTC wins the fallback scan"
 
 status_of fbzero FAKE_DRM_MODE=fbzero FAKE_DRM_PAGES=contiguous --
 check_status fbzero 0
@@ -1830,6 +1879,13 @@ status_of exactmodevdumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- --p
 check_status exactmodevdumb 1
 check exactmodevdumb "1080x16384 pitch 4352" "exactmodevdumb: exactly 16384 tall is accepted by the dumb surface"
 check_absent exactmodevdumb "implausible mode 1080x16384" "exactmodevdumb: the boundary height is not implausible"
+awk '/^mode /{print substr($0,1,33) "0040" substr($0,38); next} {print}' \
+    "$out/plan.txt" > "$out/heige.txt"
+status_of heapheige FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/heige.txt" --seconds 0
+check_status heapheige 1
+check heapheige "71303168 bytes, 1088x16384" "heapheige: exactly 16384 tall is accepted by the heap surface"
+check_absent heapheige "implausible mode" "heapheige: the boundary height is not implausible"
 status_of zerodisp FAKE_DRM_MODE=zerodisp FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status zerodisp 1
 check zerodisp "pa1qscan: crtc 203 has no mode" "zerodisp: a valid CRTC with no width is refused by name"

@@ -195,7 +195,8 @@ static const char *mode_name(void)
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
         "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
         "blobdatafail", "manyidsc2", "type3plane", "zerodispv", "planezero",
-        "connhdmi", "ghostlist",
+        "connhdmi", "ghostlist", "twovalid0", "blobloopx", "maskswap",
+        "manyidsc3",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -542,6 +543,30 @@ static int card_resources(struct drm_mode_card_res *res)
         return 0;
     }
 
+    /* manyidsc3: as manyidsc2 mirrored -- the filling call reports
+     * 40 connectors and 2 crtcs. */
+    if (!strcmp(mode_name(), "manyidsc3") && res->connector_id_ptr) {
+        uint32_t index;
+        uint32_t *conn = (void *)(uintptr_t)res->connector_id_ptr;
+        uint32_t *crtc = (void *)(uintptr_t)res->crtc_id_ptr;
+
+        for (index = 0; conn && index < res->count_connectors && index < 40; index++) {
+            conn[index] = 1000 + index;
+        }
+        for (index = 0; crtc && index < res->count_crtcs && index < 40; index++) {
+            crtc[index] = 2000 + index;
+        }
+        res->count_connectors = 40;
+        res->count_crtcs = 2;
+        res->count_encoders = 1;
+        res->count_fbs = 0;
+        res->min_width = 0;
+        res->min_height = 0;
+        res->max_width = 20480;
+        res->max_height = 8640;
+        return 0;
+    }
+
     /* exact32: exactly MAX_IDS ids, the panel pair first. */
     if (!strcmp(mode_name(), "exact32")) {
         if (res->connector_id_ptr) {
@@ -592,7 +617,8 @@ static int card_resources(struct drm_mode_card_res *res)
     } else if (strcmp(m, "twodsi") == 0) {
         conn_ids = twodsi_connectors;
         conn_n = 3;
-    } else if (strcmp(m, "twofb") == 0 || strcmp(m, "fbswap") == 0) {
+    } else if (strcmp(m, "twofb") == 0 || strcmp(m, "fbswap") == 0 ||
+               strcmp(m, "maskswap") == 0) {
         res_crtcs = swapped_crtcs;
     } else if (strcmp(m, "noenc2") == 0) {
         res_crtcs = swapped_crtcs;
@@ -804,6 +830,7 @@ static int card_connector(struct drm_mode_get_connector *conn)
     conn->connection = connection;
     conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt &&
                         strcmp(mode, "encfailfirst") != 0 &&
+                        strcmp(mode, "twovalid0") != 0 &&
                         strcmp(mode, "encfailoff") != 0)
                            ? DSI_ENCODER
                            : 0;
@@ -1040,8 +1067,9 @@ static int card_plane(struct drm_mode_get_plane *plane)
         errno = EIO;
         return -1;
     }
-    /* wrongmask: both planes possible only on CRTC index 1, never 203. */
-    plane->possible_crtcs = strcmp(mode_name(), "wrongmask") == 0
+    /* wrongmask/maskswap: both planes possible only on CRTC index 1. */
+    plane->possible_crtcs = strcmp(mode_name(), "wrongmask") == 0 ||
+                            strcmp(mode_name(), "maskswap") == 0
                                 ? (1u << 1)
                                 : (1u << 0);
     /* planezero: the overlay plane is possible on no CRTC. */
@@ -1496,10 +1524,11 @@ static int card_blob(struct drm_mode_get_blob *blob)
                                          : MODIFIERS_OFFSET;
         data.formats[0] = DRM_FORMAT_XRGB8888;
         data.formats[1] = DRM_FORMAT_ARGB8888;
-        if (strcmp(m, "blobargb") == 0) {
+        if (strcmp(m, "blobargb") == 0 || strcmp(m, "blobloopx") == 0) {
             data.formats[0] = DRM_FORMAT_ARGB8888;
         }
-        data.mod.formats = strcmp(m, "blobwrap") == 0 ? (1ull << 16) : 0x3;
+        data.mod.formats = strcmp(m, "blobloopx") == 0 ? 0x8 :
+                           strcmp(m, "blobwrap") == 0 ? (1ull << 16) : 0x3;
         data.mod.offset = strcmp(m, "blobwrap") == 0 ? 0xfffffff0u : 0;
         data.mod.modifier = strcmp(m, "blobnonlinear") == 0
                                 ? 0x0500000000000001ull
@@ -1573,7 +1602,7 @@ static int card_crtc(struct drm_mode_crtc *crtc)
         crtc->fb_id = 0;
         /* twofb: this CRTC is valid but frameless; the panel CRTC after
          * it carries the live fb, so the fallback scan must pass it. */
-        if (strcmp(mode, "twofb") == 0) {
+        if (strcmp(mode, "twofb") == 0 || strcmp(mode, "twovalid0") == 0) {
             crtc->mode_valid = 1;
             fill_mode(&crtc->mode);
         }
@@ -1621,7 +1650,7 @@ static int card_crtc(struct drm_mode_crtc *crtc)
     crtc->fb_id = LIVE_FB;
     /* fbzero: valid mode but no fb bound -- the fallback scan's first
      * valid CRTC is taken even without an fb preference hit. */
-    if (strcmp(mode, "fbzero") == 0) {
+    if (strcmp(mode, "fbzero") == 0 || strcmp(mode, "twovalid0") == 0) {
         crtc->fb_id = 0;
     }
     return 0;
