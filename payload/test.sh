@@ -1911,3 +1911,25 @@ grep -qxF -- '// SPDX-License-Identifier: BSD-2-Clause-Patent' "$here/check.c" &
 grep -qxF -- '// SPDX-License-Identifier: BSD-2-Clause-Patent' "$here/macho.c" ||
     { echo "payload: FAIL: a round-63 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-63 pins present"
+
+# Round-64: source pins for fourteen currently-equivalent
+# sites (CHECK macro line padding before the continuation
+# backslash on lines 44-48, three indent respellings,
+# three closing-brace trailing comments, two comment
+# wordings, one blank line).
+grep -qxF -- '#define CHECK(condition, what)                                                        \' "$here/check.c" &&
+grep -qxF -- '    do {                                                                              \' "$here/check.c" &&
+grep -qxF -- '        if (!(condition)) {                                                           \' "$here/check.c" &&
+grep -qxF -- '            printf("FAIL: %s\n", what);                                               \' "$here/check.c" &&
+grep -qxF -- '            goto fail;                                                                \' "$here/check.c" &&
+grep -qxF -- '        for (i = 384; i < 392 && i < image_size; i++) {' "$here/check.c" &&
+grep -A1 -F '        for (i = 120; i < 376 && i < image_size; i++) {' "$here/check.c" | grep -qxF -- '            if (image[i] != 0) { regs_zero = 0; break; }' &&
+grep -A1 -F '        for (i = 384; i < 392 && i < image_size; i++) {' "$here/check.c" | grep -qxF -- '            if (image[i] != 0) { regs_zero = 0; break; }' &&
+grep -A1 -F '    return (value + alignment - 1) & ~(alignment - 1);' "$here/check.c" | grep -qxF -- '}' &&
+grep -A1 -F '    at[3] = (uint8_t)(value >> 24);' "$here/check.c" | grep -qxF -- '}' &&
+grep -A1 -F '    at[3] = (uint8_t)(value >> 24);' "$here/macho.c" | grep -qxF -- '}' &&
+grep -qxF -- '// The loader parses a 64-bit arm64 Mach-O: one file-backed, executable' "$here/macho.c" &&
+grep -qxF -- '// Host check for the first-jump payload: the Mach-O the layout reads, the' "$here/check.c" &&
+grep -A1 -F '    put32(header + 0x18, 0);                // flags' "$here/macho.c" | grep -qxF -- '' ||
+    { echo "payload: FAIL: a round-64 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-64 pins present"
