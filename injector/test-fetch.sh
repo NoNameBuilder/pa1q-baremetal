@@ -437,7 +437,7 @@ for bad_addr in nothex 1x2 0x '' 1g 1G 0x1z a150_0000 +100 0x+100; do
         echo "fetch: FAIL: ADDRESS='$bad_addr' gave rc=$_rc, want rc2 not-hexadecimal" >&2; exit 1
     fi
 done
-for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5 0x1:2; do
+for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5 0x1:2 0x1G 1_2; do
     _rc=0
     _out=$("$fetch" --plan 0xa1b80000 "$bad_bytes" 2>"$work/badbytes.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -475,10 +475,16 @@ if [ "$chunkm_rc" -ne 2 ] || [ -n "$chunkm_out" ] ||
    [ "$(cat "$work/badchunkm.err")" != "fetch: CHUNK must be a decimal number" ]; then
     echo "fetch: FAIL: CHUNK=-1 gave rc=$chunkm_rc, want rc2 decimal refusal" >&2; exit 1
 fi
+chunk_rc=0
+chunk_out=$(CHUNK=4_096 "$fetch" --plan 0xa1500000 4096 2>"$work/badchunk_.err") || chunk_rc=$?
+if [ "$chunk_rc" -ne 2 ] || [ -n "$chunk_out" ] ||
+   [ "$(cat "$work/badchunk_.err")" != "fetch: CHUNK must be a decimal number" ]; then
+    echo "fetch: FAIL: CHUNK=4_096 gave rc=$chunk_rc, want rc2 decimal refusal" >&2; exit 1
+fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id' 'su^id' 'su{id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id' 'su^id' 'su{id' 'su}id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -486,7 +492,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id' 'mod?id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id' 'mod?id' 'mod}id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1763,6 +1769,21 @@ grep -qxF -- '    END {' "$fetch" &&
 grep -qxF -- '    exp_count=$chunk' "$fetch" ||
     { echo "fetch: FAIL: a round-35 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-35 pins present"
+
+# Round-36/37/38: behavioral class pins landed in the bad lists
+# and CHUNK blocks above. Round-38 source pins for seven
+# proven-equivalent lines (mktemp-guard rm orders x3, exp_count
+# spacing, insmod printf quoting, tail echo form, function
+# definition spacing).
+grep -qxF -- 'stream=$(mktemp) || { rm -f "$script" "$raw"; echo "fetch: mktemp failed" >&2; exit 1; }' "$fetch" &&
+grep -qxF -- 'heads=$(mktemp) || { rm -f "$script" "$raw" "$stream" "$hexdata"; echo "fetch: mktemp failed" >&2; exit 1; }' "$fetch" &&
+grep -qxF -- 'raw=$(mktemp) || { rm -f "$script"; echo "fetch: mktemp failed" >&2; exit 1; }' "$fetch" &&
+grep -qxF -- '        exp_count=$((total - exp_off))' "$fetch" &&
+grep -qxF -- '        printf '"'"'insmod %s peek=0x%x peek_bytes=%d\n'"'"' \' "$fetch" &&
+grep -qxF -- '        echo "fetch: device output (tail):" >&2' "$fetch" &&
+grep -qxF -- 'generate_plan() {' "$fetch" ||
+    { echo "fetch: FAIL: a round-38 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-38 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
