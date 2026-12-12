@@ -1704,6 +1704,20 @@ grep -qxF -- 'if ! awk '"'"'$1 == "H" { print $2, $3 }'"'"' "$stream" >"$heads";
     { echo "fetch: FAIL: a round-32 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-32 pins present"
 
+# Round-33: source pins for seven proven-equivalent lines (case
+# word quoting, plan assignment quoting, shift default, count
+# quoting, sentinel compare quoting, mktemp-guard rm order,
+# printf form).
+grep -qxF -- 'case $address in' "$fetch" &&
+grep -qxF -- '    plan=1' "$fetch" &&
+grep -qxF -- '    shift' "$fetch" &&
+grep -qxF -- '    [ $# -eq 3 ] || usage' "$fetch" &&
+grep -qxF -- '[ "$hex" != 0 ] || { echo "fetch: ADDRESS 0 is the module'"'"'s no-peek sentinel; refusing" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- 'hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fetch: mktemp failed" >&2; exit 1; }' "$fetch" &&
+grep -qxF -- '        printf '"'"'dmesg -C\n'"'"'' "$fetch" ||
+    { echo "fetch: FAIL: a round-33 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-33 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
