@@ -1899,6 +1899,26 @@ echo "fetch: pass: round-43 pins present"
     { echo "fetch: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-44 pins present"
 
+# Round-45: source pins for fourteen proven-equivalent sites
+# (shebang spacing and comment text — comments are ignored in
+# parsing, and binfmt_script skips blanks after #!).
+grep -qxF -- '#!/bin/sh' "$fetch" &&
+grep -qxF -- '# Read a physical range off the phone through the module'"'"'s peek diagnostic.' "$fetch" &&
+grep -qxF -- '#   ./fetch.sh ADDRESS BYTES OUTPUT.bin' "$fetch" &&
+grep -qxF -- '# The range is read in 32 KiB chunks: one peek prints 32-byte hex lines to' "$fetch" &&
+grep -qxF -- '# no address is computed on the phone.' "$fetch" &&
+grep -qxF -- '    # Remove stale output before every validation below: a refusal must' "$fetch" &&
+grep -qxF -- '# SU and MODULE land unquoted in the device shell text (the su -c string,' "$fetch" &&
+grep -qxF -- '# Strip one optional 0x, then demand digits only: "0x" and "1x2" passed the' "$fetch" &&
+grep -qxF -- '# peek=0 is the module'"'"'s no-peek sentinel (the `if (peek)` gate in handoff.c):' "$fetch" &&
+grep -qxF -- '    # Decimal, not the shell'"'"'s leading-zero octal: 0100 must be 100 bytes' "$fetch" &&
+grep -qxF -- '# su is Magisk'"'"'s. On a freshly booted phone it is not up yet, and every peek' "$fetch" &&
+grep -qxF -- '# Header address/count and data offset are \+ (the module always prints' "$fetch" &&
+grep -qxF -- '# three. Payload goes to $hexdata only for lines in sequence.' "$fetch" &&
+grep -qxF -- '# chunks to cover exactly total, so the digit total is already 2*total.' "$fetch" ||
+    { echo "fetch: FAIL: a round-45 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-45 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
