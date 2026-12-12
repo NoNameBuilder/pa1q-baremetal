@@ -242,6 +242,7 @@ check_status dumb 0
 check dumb "painted 0000ff into fb 500, 1080x2340 pitch 4352" "dumb: painted its own buffer (pitch is dumb.pitch, aligned)"
 check dumb "fake-drm: SETCRTC fb 500 conn 68 conn_count 1" "dumb: SETCRTC carries fb 500, connector 68, count 1"
 check dumb "NOT contiguous" "dumb: reports the scatter"
+check dumb "2 runs (NOT contiguous)" "dumb: plural runs"
 check dumb "not one physical run" "dumb: tells the caller XNU cannot use it"
 check dumb "pa1qscan --list-heaps" "dumb: points at the heap path"
 
@@ -306,6 +307,12 @@ check_status busy 2
 check busy "SET_MASTER: Device or resource busy" "busy: the ioctl error is reported"
 check busy "another process holds DRM master" "busy: names the real problem"
 check busy "setprop ctl.stop vendor.qti.hardware.display.composer" "busy: names the composer service"
+status_of eacces FAKE_DRM_MODE=setmaster-eacces FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status eacces 2
+check eacces "SET_MASTER: Permission denied" "eacces: a non-busy master failure is reported plainly"
+check_absent eacces "another process holds DRM master" "eacces: no busy advice for a permission failure"
+check_absent eacces "setprop ctl.stop" "eacces: no composer advice for a permission failure"
 
 echo "scanout: --- the PFN is hidden"
 status_of hidden FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=hidden -- \
@@ -435,6 +442,12 @@ status_of planq FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status planq 0
 check planq "primary plane 138: ok" "plan: the live plane is checked"
 check planq "plan written to $out/plan.txt" "plan: written"
+sed 's/^connector /connectorX/' "$out/plan.txt" > "$out/connx.txt"
+status_of connxplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/connx.txt" --seconds 0
+check_status connxplan 1
+check connxplan "not a plan file" "connxplan: a connectorX line poisons the plan"
+check_absent connxplan "painted" "connxplan: nothing painted"
 check_absent planq "SET_MASTER taken" "planq: no master is taken"
 if grep -qxF "plane 138" "$out/plan.txt" &&
     grep -qxF "format 0" "$out/plan.txt" &&
@@ -762,6 +775,12 @@ status_of conn0plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/conn0.txt"
 check_status conn0plan 1
 check conn0plan "not a plan file" "conn0plan: connector 0 is refused as malformed, not stale"
+sed 's/^connector 68$/connector 39/' "$out/plan.txt" > "$out/connlast.txt"
+status_of connlastplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/connlast.txt" --seconds 0
+check_status connlastplan 0
+check connlastplan "crtc 203, connector 39, mode 1080x2340@120" "connlastplan: the last connector in the list is found"
+check connlastplan "painted 0000ff into fb 501" "connlastplan: the modeset goes through"
 { printf 'mode zz\n'; cat "$out/plan.txt"; } > "$out/prependmode.txt"
 status_of prependplan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/prependmode.txt"
@@ -887,6 +906,10 @@ check_status manyplanespaint 0
 check manyplanespaint "primary plane 0: unknown (GETPLANERESOURCES: Argument list too long)" \
     "manyplanespaint: a plane-list failure under paint is unknown, not a guessed plane"
 check manyplanespaint "painted 0000ff into fb 501" "manyplanespaint: the modeset goes through"
+status_of planespaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes --paint 0000ff
+check_status planespaint 0
+check planespaint "2 planes, 2 crtcs" "planespaint: --planes wins over --paint"
+check_absent planespaint "painted" "planespaint: nothing painted"
 status_of firstplanes FAKE_DRM_MODE=firstplanes FAKE_DRM_PAGES=contiguous -- --planes
 check_status firstplanes 1
 check firstplanes "GETPLANERESOURCES: Argument list too long" \
@@ -1147,6 +1170,9 @@ check badcrtc "crtc[2] 999: GETCRTC: No such file or directory" "badcrtc: a bogu
 status_of badconn FAKE_DRM_MODE=badconn FAKE_DRM_PAGES=contiguous -- --planes
 check_status badconn 0
 check badconn "connector 999: GETCONNECTOR: No such file or directory" "badconn: a bogus connector id is reported in place"
+status_of badconnq FAKE_DRM_MODE=badconn FAKE_DRM_PAGES=contiguous --
+check_status badconnq 0
+check badconnq "connector 999 ?-0 unknown" "badconnq: the query line carries the bogus id"
 status_of badprop FAKE_DRM_MODE=badprop FAKE_DRM_PAGES=contiguous -- --planes
 check_status badprop 0
 check badprop "plane 138: type 1 (primary), IN_FORMATS 300, a property name was unreadable" "badprop: an unknown property id marks the plane"
@@ -1189,6 +1215,11 @@ status_of dumbfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_CREATE_
 check_status dumbfail 1
 check dumbfail "CREATE_DUMB: Invalid argument" "dumbfail: the ioctl error is reported"
 check_absent dumbfail "painted" "dumbfail: nothing painted"
+status_of addfbdfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_ADDFB=1 -- \
+    --paint 0000ff --seconds 0
+check_status addfbdfail 1
+check addfbdfail "pa1qscan: ADDFB: Invalid argument" "addfbdfail: the ADDFB error is reported"
+check_absent addfbdfail "painted" "addfbdfail: nothing painted"
 status_of mapfail FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_FAIL_MAP_DUMB=1 -- \
     --paint 0000ff --seconds 0
 check_status mapfail 1
@@ -1515,6 +1546,17 @@ status_of longheap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap "$longheap" --seconds 0
 check_status longheap 1
 check longheap "pa1qscan: heap path too long" "longheap: an over-long heap name is refused"
+heap255=$(printf 'a%.0s' $(seq 1 $((255 - ${#heaps} - 1))))
+status_of heap255 FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap "$heap255" --seconds 0
+check_status heap255 1
+check heap255 "No such file or directory" "heap255: a 255-byte heap path is tried, not refused early"
+check_absent heap255 "heap path too long" "heap255: the exact-fit path is not too long"
+heap256=$(printf 'a%.0s' $(seq 1 $((256 - ${#heaps} - 1))))
+status_of heap256 FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap "$heap256" --seconds 0
+check_status heap256 1
+check heap256 "pa1qscan: heap path too long" "heap256: a 256-byte heap path is refused"
 status_of hexpa FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous FAKE_DRM_PA=0X90000000 -- \
     --paint 0000ff --heap system --seconds 0
 check_status hexpa 0
@@ -1588,6 +1630,10 @@ status_of blobexact65536 FAKE_DRM_MODE=blobexact65536 FAKE_DRM_PAGES=contiguous 
 check_status blobexact65536 0
 check blobexact65536 "primary plane 138: ok (plane 138: XRGB8888 linear)" "blobexact65536: a blob at the exact cap is accepted"
 check_absent blobexact65536 "IN_FORMATS blob is 65536 bytes" "blobexact65536: the exact cap is not refused"
+status_of bloblen0 FAKE_DRM_MODE=bloblen0 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status bloblen0 0
+check bloblen0 "primary plane 138: unknown (IN_FORMATS blob is 0 bytes)" "bloblen0: a zero-length blob is unknown, tried anyway"
+check bloblen0 "painted 0000ff into fb 501" "bloblen0: the modeset goes through"
 status_of blobmodcount FAKE_DRM_MODE=blobmodcount FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status blobmodcount 0
 check blobmodcount "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodcount: a modifier count past the blob is unreadable, not walked"

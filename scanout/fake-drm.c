@@ -23,8 +23,8 @@
  *                   wrongmask | manyfmts | fmt64 | blobargb |
  *                   blobnonlinear | blobbadver | blobbadoff |
  *                   blobshort | blobbig | blobshrink
- *   FAKE_FAIL_CREATE_DUMB / FAKE_FAIL_MAP_DUMB / FAKE_FAIL_ADDFB2 /
- *   FAKE_FAIL_PRIME /
+ *   FAKE_FAIL_CREATE_DUMB / FAKE_FAIL_MAP_DUMB / FAKE_FAIL_ADDFB /
+ *   FAKE_FAIL_ADDFB2 / FAKE_FAIL_PRIME /
  *   FAKE_FAIL_HEAP_ALLOC / FAKE_FAIL_PAGEMAP_OPEN
  *                   =1 makes that call fail EINVAL (EACCES for pagemap)
  *   FAKE_DRM_PAGES  contiguous (default) | scattered | hidden | partial |
@@ -192,6 +192,7 @@ static const char *mode_name(void)
         "firstbigconn", "blobmodcount", "firstplanes", "setcrtc-eacces",
         "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
+        "setmaster-eacces", "bloblen0",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -1233,6 +1234,11 @@ static int card_blob(struct drm_mode_get_blob *blob)
     uint32_t count_modifiers;
     uint32_t length;
 
+    if (strcmp(mode_name(), "bloblen0") == 0) {
+        /* A zero-length blob on every call. */
+        blob->length = 0;
+        return 0;
+    }
     if (is_sde()) {
         static struct {
             struct drm_format_modifier_blob head;
@@ -1696,6 +1702,10 @@ static int card_ioctl(int fd, unsigned long req, void *arg)
      * a non-owner does not succeed, and close() releases it. */
     switch (req) {
     case DRM_IOCTL_SET_MASTER:
+        if (strcmp(mode_name(), "setmaster-eacces") == 0) {
+            errno = EACCES;
+            return -1;
+        }
         if (master_fd == fd) {
             return 0;
         }
@@ -1766,6 +1776,10 @@ static int card_ioctl(int fd, unsigned long req, void *arg)
     case DRM_IOCTL_MODE_ADDFB: {
         struct drm_mode_fb_cmd *fb = arg;
 
+        if (fail_knob("FAKE_FAIL_ADDFB")) {
+            errno = EINVAL;
+            return -1;
+        }
         /* The dumb pitch the card handed out, 32bpp/24depth, handle 1:
          * a caller recomputing pitch or depth must fail here. */
         if (!fb->width || !fb->height || fb->bpp != 32 || fb->depth != 24 ||
