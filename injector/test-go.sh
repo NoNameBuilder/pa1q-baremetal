@@ -297,6 +297,61 @@ go_run "$bin" --image "$image" --adt "$adt" --fb-pid 2147483648 --fb-va 0x1000
 expect_rc 2 "a --fb-pid over INT_MAX exits 2"
 has "pa1qgo: --fb-pid 2147483648 exceeds INT_MAX" "fb-pid overflow message"
 
+# D1: a frame ending past ULONG_MAX wraps; the module refuses it only
+# after the --go sweep, so refuse here with no load attempt. Default
+# frame is 1080*4*2340 = 10108800 bytes; 0xffffffffff65d000 is the first
+# 4096-aligned --fb whose 10108800-byte frame runs past ULONG_MAX.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xffffffffff65d000
+expect_rc 2 "a wrapping --fb exits 2"
+has "pa1qgo: --fb ffffffffff65d000 + 10108800 bytes wraps" "wrapping --fb message"
+cap_lines 0 "wrapping --fb loads nothing"
+
+# The --fb-va span is page-rounded: 10108800 rounds to 10108928, and
+# 0xffffffffff65c000 is the first aligned va that span overruns.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100 --fb-va 0xffffffffff65c000
+expect_rc 2 "a wrapping --fb-va exits 2"
+has "pa1qgo: --fb-va ffffffffff65c000 + 10108928 bytes wraps" "wrapping --fb-va message"
+cap_lines 0 "wrapping --fb-va loads nothing"
+
+# Boundary: fb == ULONG_MAX-frame would accept (frame > ULONG_MAX-fb is
+# false) but that value is never 4096-aligned (frame is a multiple of 4,
+# so ULONG_MAX-frame cannot be), so the greatest aligned --fb below it
+# is the accept boundary; the next aligned value refuses, pinned above.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xffffffffff65c000
+expect_rc 0 "the boundary --fb below ULONG_MAX-frame loads"
+cap_has "fb=0xffffffffff65c000 " "boundary --fb value wired"
+
+# D2: with both named, --window must sit below the seeded bank's high end
+# (--ram-end); at or above it the module can only fail late with -ENOMEM.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --window 0x400000 --ram-end 0x200000
+expect_rc 2 "a --window above --ram-end exits 2"
+has "pa1qgo: --window 400000 must be below --ram-end 200000" "window-above-ram-end message"
+cap_lines 0 "window-above-ram-end loads nothing"
+
+go_run "$bin" --image "$image" --adt "$adt" --window 0x400000 --ram-end 0x400000
+expect_rc 2 "a --window equal to --ram-end exits 2"
+has "pa1qgo: --window 400000 must be below --ram-end 400000" "window-equal-ram-end message"
+cap_lines 0 "window-equal-ram-end loads nothing"
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --window 0x200000 --ram-end 0x400000
+expect_rc 0 "a --window below --ram-end loads"
+cap_has "window=0x200000 " "window below ram-end wired"
+cap_has "ram_end=0x400000 " "ram-end below-window case wired"
+
+# --bar returns before any window work in the module, so D2 exempts it.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --bar --window 0x400000 --ram-end 0x200000
+expect_rc 0 "--bar with --window at or above --ram-end loads"
+has ", bar only" "bar window/ram-end banner"
+cap_has "bar=1 " "bar window/ram-end wires bar=1"
+cap_has "window=0x400000 " "bar window/ram-end wires window"
+cap_has "ram_end=0x200000 " "bar window/ram-end wires ram_end"
+
 # --kick is satisfied by the --fb-pid/--fb-va pair too, not only --fb.
 setup_root
 go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100 --fb-va 0x1000 --kick

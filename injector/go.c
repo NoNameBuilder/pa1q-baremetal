@@ -875,6 +875,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: --window %lx is not 2 MiB aligned\n", window);
         return 2;
     }
+    // With a named --ram-end the module seeds the single bank
+    // [memstart, ram_end) and a forced window must sit below its high end,
+    // so window >= ram_end could only fail there with -ENOMEM. A lone tiny
+    // --ram-end is not refused: the loader has no memstart to compare it
+    // against. --bar returns before any window work in the module, so it
+    // is exempt.
+    if (!bar && window && ram_end && window >= ram_end) {
+        fprintf(stderr, "pa1qgo: --window %lx must be below --ram-end %lx\n",
+                window, ram_end);
+        return 2;
+    }
     if (fb && (fb & 4095UL)) {
         fprintf(stderr, "pa1qgo: --fb %lx is not 4096 aligned\n", fb);
         return 2;
@@ -887,6 +898,7 @@ int main(int argc, char **argv)
         unsigned long eff_width = fb_width ? fb_width : 1080;
         unsigned long eff_height = fb_height ? fb_height : 2340;
         unsigned long eff_row;
+        unsigned long frame;
 
         if (eff_width < 18 || eff_width > 8192 ||
             eff_height < 294 || eff_height > 8192) {
@@ -903,6 +915,25 @@ int main(int argc, char **argv)
                     "pa1qgo: framebuffer geometry %lux%lux%lu is outside the module limits\n",
                     eff_width, eff_height, eff_row);
             return 2;
+        }
+        // The module refuses a frame whose end wraps the address space
+        // (pa1q_video.c, handoff.c's fb_va span check), but only after
+        // the --go offline sweep; refuse here instead. The checks above
+        // bound eff_row <= 32768 and eff_height <= 8192, so this product
+        // cannot overflow (and passed <= 64 MiB just above).
+        frame = eff_row * eff_height;
+        if (fb && frame > ULONG_MAX - fb) {
+            fprintf(stderr, "pa1qgo: --fb %lx + %lu bytes wraps\n", fb, frame);
+            return 2;
+        }
+        if (fb_va) {
+            unsigned long span = (frame + 4095UL) & ~4095UL;
+
+            if (span > ULONG_MAX - fb_va) {
+                fprintf(stderr, "pa1qgo: --fb-va %lx + %lu bytes wraps\n",
+                        fb_va, span);
+                return 2;
+            }
         }
     }
     if (is_loaded()) {
