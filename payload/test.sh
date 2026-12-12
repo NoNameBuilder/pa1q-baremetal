@@ -982,19 +982,22 @@ rc=0; "$fakebin/check-asan" "$out/pa1q-test.macho" "$out/flipped.bin" \
     sed -n '1,3p' "$fakebin/cfasan2.err" >&2; exit 1; }
 echo "payload: pass: check frees the window on a post-allocation CHECK failure (ASan clean)"
 
-# Round-14: the fail label also frees copy. A 1-byte payload fails
-# inside the copy block (entry+8 past the 1-byte filesize), with
-# copy allocated; the ASan build must exit 1 with only the FAIL line.
+# Round-14: the fail label also frees copy. The copy block's entry+8
+# self-test is skipped for code_size <= 8 (entry+8 is then outside the
+# segment file bytes), so a 1-byte payload mkpayload accepts must now
+# pass check clean; the ASan build must exit 0 with no stderr. The
+# post-allocation fail-label freeing itself is covered by the flipped
+# payload window case above.
 printf x >"$fakebin/one.bin"
 "$mk" "$fakebin/one.bin" "$fakebin/one.macho" >/dev/null 2>&1 || {
     echo "payload: FAIL: mkpayload refused a 1-byte payload" >&2; exit 1; }
 rc=0; "$fakebin/check-asan" "$fakebin/one.macho" "$fakebin/one.bin" \
     >"$fakebin/cfasan3.out" 2>"$fakebin/cfasan3.err" || rc=$?
-[ "$rc" = 1 ] && grep -qxF "FAIL: an entry eight bytes in parses" "$fakebin/cfasan3.out" &&
+[ "$rc" = 0 ] && grep -qF "payload: pass" "$fakebin/cfasan3.out" &&
     [ ! -s "$fakebin/cfasan3.err" ] || {
     echo "payload: FAIL: the ASan check on a 1-byte payload gave rc $rc or stray output" >&2
     sed -n '1,3p' "$fakebin/cfasan3.err" >&2; exit 1; }
-echo "payload: pass: check frees the copy on a CHECK failure inside the copy block (ASan clean)"
+echo "payload: pass: check accepts the 1-byte payload mkpayload emits (ASan clean)"
 
 # Round-14 source pins: no crafted input separates these lines from
 # neighbouring logic, so pin the exact lines (round-5 precedent).

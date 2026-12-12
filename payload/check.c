@@ -314,7 +314,10 @@ int main(int argc, char **argv)
               "overlapping segments are refused");
 
         /* Entry offset inside the segment propagates to the physical entry:
-         * the rebasing is physBase + (entry - base), not physBase alone. */
+         * the rebasing is physBase + (entry - base), not physBase alone.
+         * Skipped for code_size <= 8: an entry at base+8 is then outside
+         * the segment file bytes and the parser rightly refuses it. */
+        if (code_size > 8) {
         memcpy(copy, image, image_size);
         put64(copy + 104 + 272, kernel.base + 8);
         CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_OK,
@@ -329,6 +332,7 @@ int main(int argc, char **argv)
         CHECK(memcmp(window + (mutated_layout.entry - window_base),
                      code + 8, code_size - 8) == 0,
               "the code follows the offset entry");
+        }
 
         free(copy);
         copy = NULL;
