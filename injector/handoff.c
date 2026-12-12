@@ -941,6 +941,11 @@ static int range_is_ram(uint64_t pa, uint64_t bytes)
         if (!pfn_valid(pfn)) {
             return 0;
         }
+        // pfn_valid() alone is not System RAM: a valid PFN in a hole can
+        // still lack an iomem System RAM resource (page_is_ram()).
+        if (!page_is_ram(pfn)) {
+            return 0;
+        }
         if (pfn == last) {
             return 1;
         }
@@ -963,12 +968,18 @@ static uint64_t reserved_bytes_at(uint64_t pa)
     return 0;
 }
 
-static void add_ram_range(uint64_t start, uint64_t end)
+static int add_ram_range(uint64_t start, uint64_t end)
 {
     int index;
 
-    if (end <= start || ram_range_count == PA1Q_RAM_RANGES) {
-        return;
+    // An empty range is no range, not an error; a nonzero range that
+    // does not fit the table is, so the caller can refuse instead of
+    // searching a silently truncated map.
+    if (end <= start) {
+        return 0;
+    }
+    if (ram_range_count == PA1Q_RAM_RANGES) {
+        return -ENOSPC;
     }
     for (index = ram_range_count;
          index > 0 && ram_ranges[index - 1].end < end; index--) {
@@ -977,6 +988,7 @@ static void add_ram_range(uint64_t start, uint64_t end)
     ram_ranges[index].start = start;
     ram_ranges[index].end = end;
     ram_range_count++;
+    return 0;
 }
 
 // The DRAM the window must fit in. The bootloader patches the device tree's
@@ -990,7 +1002,9 @@ static uint64_t dram_bounds(uint64_t *low)
 {
     struct device_node *node;
     struct resource resource;
-    uint64_t start = 0;
+    // ~0ull, not 0: a bank starting at 0 is a real bank, and 0 would
+    // read as "unset" for every later bank and give away the low bound.
+    uint64_t start = ~0ull;
     uint64_t end = 0;
     int index;
 
@@ -1008,7 +1022,11 @@ static uint64_t dram_bounds(uint64_t *low)
                 // fills it at runtime.
                 continue;
             }
-            add_ram_range(first, last);
+            if (add_ram_range(first, last)) {
+                pr_err("pa1q: more than %d memory ranges; refusing\n",
+                       PA1Q_RAM_RANGES);
+                return 0;
+            }
         }
         // No of_node_put here: the for_each_node_by_type increment puts this
         // node's reference when it fetches the next one.
@@ -1018,15 +1036,19 @@ static uint64_t dram_bounds(uint64_t *low)
             pr_info("pa1q: memory %llx..%llx (device tree)\n",
                     (unsigned long long)ram_ranges[index].start,
                     (unsigned long long)ram_ranges[index].end);
-            if (start == 0 || ram_ranges[index].start < start) {
+            if (ram_ranges[index].start < start) {
                 start = ram_ranges[index].start;
+            }
+            if (ram_ranges[index].end > end) {
+                end = ram_ranges[index].end;
             }
         }
         *low = start;
-        // add_ram_range() keeps the list sorted by end, so the top of DRAM
-        // is the last range's end, not the first one's: returning [0] would
-        // clamp every later bank at the smallest range's end.
-        return ram_ranges[ram_range_count - 1].end;
+        // Largest end tracked explicitly above, not read off the list:
+        // add_ram_range() sorts descending by end, so [0] is the largest
+        // and the last element the smallest. Returning the last element
+        // clamped every bank above the smallest end in place_window().
+        return end;
     }
 
     pr_warn("pa1q: the device tree has no usable /memory range; reading iomem\n");
@@ -1070,9 +1092,12 @@ static uint64_t dram_bounds(uint64_t *low)
 }
 
 // The regions inside /memory that are not RAM to us: the bootloader's splash
-// carveout, the trusted-UI VM, and every reserved-memory child with a fixed
-// reg. Children sized at boot (size/alloc-ranges) have no address to exclude;
-// their pages are reserved, so alloc_contig_range() refuses a window over them.
+// carveout, the trusted-UI VM, and every reserved-memory child. Every reg
+// tuple of a child counts (a multi-tuple reg is several regions), and a
+// child with no tuple was sized at boot (size/alloc-ranges): the early scan
+// registered its chosen base/size, so of_reserved_mem_lookup() recovers the
+// address there. A child the scan never registered has neither and stays
+// unexcluded here, with its pages still reserved against the allocator.
 // The allocator would refuse their pages, but the *window* is what XNU will treat
 // as RAM, so it must not cover them either. "reusable" is a Linux promise, not
 // ours: a remote VM or the bootloader may still own those bytes, so they are
@@ -1093,9 +1118,19 @@ static int collect_reserved(void)
     }
     for_each_child_of_node(parent, node) {
         struct resource resource;
+        struct reserved_mem *rmem;
+        int tuple;
 
-        if (of_address_to_resource(node, 0, &resource) == 0) {
+        for (tuple = 0;
+             of_address_to_resource(node, tuple, &resource) == 0;
+             tuple++) {
             count++;
+        }
+        if (tuple == 0) {
+            rmem = of_reserved_mem_lookup(node);
+            if (rmem && rmem->size) {
+                count++;
+            }
         }
     }
     // Three slots belong to the live framebuffer, the panic region and the
@@ -1118,28 +1153,56 @@ static int collect_reserved(void)
     }
     for_each_child_of_node(parent, node) {
         struct resource resource;
+        struct reserved_mem *rmem;
+        int tuple;
+        int fallback = 0;
 
-        if (of_address_to_resource(node, 0, &resource) != 0) {
-            continue;
+        // Same enumeration as the count pass above, so index can only
+        // pass the allocation if the tree grew between the passes.
+        for (tuple = 0; ; tuple++) {
+            uint64_t range_start;
+            uint64_t range_end;
+
+            if (of_address_to_resource(node, tuple, &resource) == 0) {
+                range_start = (uint64_t)resource.start;
+                // Saturate instead of wrapping: end+1 at the top of the
+                // address space would invert the range and the gap walker
+                // would silently drop the exclusion entirely.
+                range_end = resource.end == ~(uint64_t)0 ?
+                    ~(uint64_t)0 : (uint64_t)resource.end + 1;
+            } else if (tuple == 0) {
+                rmem = of_reserved_mem_lookup(node);
+                if (!rmem || !rmem->size) {
+                    break;
+                }
+                fallback = 1;
+                range_start = (uint64_t)rmem->base;
+                // Saturating end, as for a reg tuple above.
+                range_end = (uint64_t)rmem->size >
+                        ~(uint64_t)0 - range_start ?
+                    ~(uint64_t)0 :
+                    range_start + (uint64_t)rmem->size;
+            } else {
+                break;
+            }
+            if (index >= count + 3) {
+                pr_err("pa1q: reserved-memory grew during collection; refusing\n");
+                of_node_put(node);
+                of_node_put(parent);
+                kvfree(ranges);
+                return -ENOSPC;
+            }
+            ranges[index].start = range_start;
+            ranges[index].end = range_end;
+            pr_info("pa1q: reserved %llx..%llx %s\n",
+                    (unsigned long long)range_start,
+                    (unsigned long long)range_end,
+                    node->name ? node->name : "?");
+            index++;
+            if (fallback) {
+                break;
+            }
         }
-        if (index >= count + 3) {
-            pr_err("pa1q: reserved-memory grew during collection; refusing\n");
-            of_node_put(node);
-            of_node_put(parent);
-            kvfree(ranges);
-            return -ENOSPC;
-        }
-        ranges[index].start = (uint64_t)resource.start;
-        // Saturate instead of wrapping: end+1 at the top of the address
-        // space would invert the range and the gap walker would silently
-        // drop the exclusion entirely.
-        ranges[index].end = resource.end == ~(uint64_t)0 ?
-            ~(uint64_t)0 : (uint64_t)resource.end + 1;
-        pr_info("pa1q: reserved %llx..%llx %s\n",
-                (unsigned long long)resource.start,
-                (unsigned long long)ranges[index].end,
-                node->name ? node->name : "?");
-        index++;
     }
     of_node_put(parent);
     reserved_ranges = ranges;
