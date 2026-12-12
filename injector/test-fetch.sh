@@ -1676,6 +1676,22 @@ grep -qxF -- '    exp_off=$((exp_off + exp_count))' "$fetch" ||
     { echo "fetch: FAIL: a round-30 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-30 pins present"
 
+# Round-31: source pins for nine proven-equivalent lines (module
+# case quoting, sweep operand order, ADDRESS arm order, the hex
+# fallback form, hexval init, generate_plan redirection, stream
+# redirection order, xxd flag order).
+grep -qxF -- 'case "$module" in' "$fetch" &&
+grep -qxF -- '        rm -f "$3" "$3.hex"' "$fetch" &&
+grep -qxF -- '0x*) hex=${address#0x} ;;' "$fetch" &&
+grep -qxF -- '0X*) hex=${address#0X} ;;' "$fetch" &&
+grep -qxF -- '[ -n "$hex" ] || hex=0' "$fetch" &&
+grep -qxF -- '        v = 0' "$fetch" &&
+grep -qxF -- 'generate_plan >"$script"' "$fetch" &&
+grep -qxF -- '        <"$raw" >"$stream"; then' "$fetch" &&
+grep -qxF -- 'xxd -r -p "$hexdata" >"$out" || {' "$fetch" ||
+    { echo "fetch: FAIL: a round-31 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-31 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
