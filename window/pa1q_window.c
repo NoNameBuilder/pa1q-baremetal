@@ -883,6 +883,7 @@ int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size
     candidate = (memory_end - size) & ~(PA1Q_BLOCK - 1);
     for (;;) {
         int clear = 1;
+        uint64_t blocked_start = 0;
 
         if (candidate < memory_start) { break; }
         for (uint32_t index = 0; index < count; index++) {
@@ -890,6 +891,7 @@ int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size
             if (ranges_overlap(candidate, size, exclude[index].start,
                                exclude[index].end - exclude[index].start)) {
                 clear = 0;
+                blocked_start = exclude[index].start;
                 break;
             }
         }
@@ -897,8 +899,19 @@ int pa1q_choose_window(uint64_t memory_start, uint64_t memory_end, uint64_t size
             *base = candidate;
             return PA1Q_OK;
         }
-        if (candidate < PA1Q_BLOCK) { break; }
-        candidate -= PA1Q_BLOCK;
+        // Step straight below the blocking exclusion instead of
+        // one block at a time: a crafted memory map with a huge
+        // span and a covering exclusion took ~10^12 iterations.
+        // The next candidate must end at or below blocked_start,
+        // and overlap means blocked_start < candidate + size, so
+        // this strictly decreases.
+        if (blocked_start < size) { break; }
+        {
+            uint64_t next = (blocked_start - size) & ~(PA1Q_BLOCK - 1);
+
+            if (next >= candidate) { break; }
+            candidate = next;
+        }
     }
     return PA1Q_ERR_WINDOW;
 }
