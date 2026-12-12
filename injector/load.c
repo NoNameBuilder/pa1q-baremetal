@@ -70,10 +70,20 @@ static int write_file(const char *path, const char *s) {
     while (done < len) {
         ssize_t w = write(fd, s + done, len - done);
         if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { close(fd); return -1; }
+        if (w <= 0) {
+            int error = w == 0 ? EIO : (errno ? errno : EIO);
+            close(fd);
+            errno = error;
+            return -1;
+        }
         done += (size_t)w;
     }
-    return close(fd) == 0 ? 0 : -1;
+    if (close(fd) != 0) {
+        int error = errno ? errno : EIO;
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 
 static int module_loaded(void) {
@@ -202,9 +212,15 @@ static int wait_child(pid_t pid, int *status) {
 static int ko_path_matches(void) {
     char chunk[4096];
     size_t done = 0;
-    int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 
     if (fd < 0) return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)ko_img_len) {
+        close(fd);
+        return 0;
+    }
     for (;;) {
         ssize_t r = read(fd, chunk, sizeof chunk);
         if (r < 0 && errno == EINTR) continue;
@@ -251,7 +267,7 @@ static int try_exec_insmod(void) {
             INSFAIL(failed);
         }
         if (!ko_path_matches()) {
-            say("    %s contents differ from the embedded image\n", KO_PATH);
+            say("    %s contents unreadable or differ from the embedded image\n", KO_PATH);
             INSFAIL(EIO);
         }
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
@@ -331,7 +347,8 @@ static int write_ko(void) {
         ssize_t w = write(fd, ko_img + done, ko_img_len - done);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
-            say("short write to %s (%s)\n", KO_PATH, strerror(errno));
+            int error = w == 0 ? EIO : (errno ? errno : EIO);
+            say("short write to %s (%s)\n", KO_PATH, strerror(error));
             close(fd);
             return -1;
         }
@@ -397,23 +414,24 @@ int main(void) {
         return 0;
     }
 
+    /* fd < 0 (write_ko failed): the file-based rungs (1, 3, 4) are
+     * gated off, but init_module from memory still runs, like
+     * go.c's load_module. */
     int fd = write_ko();
-    if (fd < 0) {
-        /* A truncated image would only be refused by the loader anyway. */
-        return 1;
-    }
 
     int rc = 0;
     int first_err = 0;
     const char *how = NULL;
 
-    say("\n[1] finit_module(fd) from current context\n");
-    rc = try_finit(fd);
-    if (rc && !first_err) first_err = rc;
-    say("    -> %d %s\n", rc, errname(rc));
-    if (!rc) how = "finit_module, current context";
+    if (fd >= 0) {
+        say("\n[1] finit_module(fd) from current context\n");
+        rc = try_finit(fd);
+        if (rc && !first_err) first_err = rc;
+        say("    -> %d %s\n", rc, errname(rc));
+        if (!rc) how = "finit_module, current context";
+    }
 
-    if (rc) {
+    if (fd < 0 || rc) {
         say("[2] init_module(image) from current context\n");
         rc = try_init_module();
         if (rc && !first_err) first_err = rc;
@@ -421,7 +439,7 @@ int main(void) {
         if (!rc) how = "init_module, current context";
     }
 
-    if (rc) {
+    if (rc && fd >= 0) {
         say("[3] setcon(%s) then finit_module\n", ctx_vendor);
         pid_t pid = fork();
         if (pid == 0) {
@@ -434,21 +452,30 @@ int main(void) {
             _exit(e ? 1 : 0);
         }
         int st = 0;
-        if (wait_child(pid, &st) == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        if (pid < 0) {
+            say("    fork failed: %s\n", strerror(errno));
+            rc = EPERM;
+            if (!first_err) first_err = EPERM;
+        } else if (wait_child(pid, &st) == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
             rc = 0;
             how = "finit_module as vendor_modprobe";
         } else {
+            if (WIFSIGNALED(st))
+                say("    vendor finit child killed by signal %d\n",
+                    WTERMSIG(st));
             rc = EPERM;
             if (!first_err) first_err = EPERM;
         }
     }
 
-    if (rc) {
+    if (rc && fd >= 0) {
         say("[4] exec insmod with exec transition\n");
         int e = try_exec_insmod();
-        if (e == 0 && module_loaded()) {
+        if (module_loaded()) {
             rc = 0;
             how = "insmod as vendor_modprobe";
+            if (e)
+                say("    -> %d %s (module loaded anyway)\n", e, errname(e));
         } else {
             say("    -> failed (%s)\n", errname(e));
             rc = EPERM;
@@ -456,7 +483,8 @@ int main(void) {
         }
     }
 
-    close(fd);
+    if (fd >= 0)
+        close(fd);
 
     int loaded = module_loaded();
     if (!rc && loaded) {

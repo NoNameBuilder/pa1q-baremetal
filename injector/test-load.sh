@@ -308,39 +308,54 @@ has "    -> failed (EIO (insmod child failed; its own error is above))" "nonzero
 setup_root
 printf 'keepme' > "$work/target.txt"
 ln -s "$work/target.txt" "$kop"
-load_run "$bin"
+load_run FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "a symlinked KO_PATH refuses in write_ko"
 has "cannot create $kop: Too many levels of symbolic links" "write_ko symlink refusal"
 [ "$(cat "$work/target.txt")" = "keepme" ]
 check $? "write_ko symlink target is untouched"
-cap_lines 0 "write_ko refusal makes no syscall attempt"
+cap_lines 1 "write_ko refusal attempts only init_module"
 rm -f "$kop"
 
 setup_root
 mkfifo "$kop"
-load_run "$bin"
+load_run FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "a FIFO KO_PATH refuses in write_ko"
 has "cannot prepare $kop: not a regular file" "FIFO refusal named"
-cap_lines 0 "FIFO refusal makes no syscall attempt"
+cap_lines 1 "FIFO refusal attempts only init_module"
 rm -f "$kop"
 
 setup_root
 printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
-load_run FAKE_KO_SWAP=1 "$bin"
+load_run FAKE_KO_SWAP=1 FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "a swapped reopen refuses in write_ko"
 has "cannot reopen $kop read-only as written: Input/output error" "reopen mismatch reports EIO, not stale errno"
-cap_lines 0 "reopen mismatch makes no syscall attempt"
+cap_lines 1 "reopen mismatch attempts only init_module"
 rm -f "$kop"
 
 setup_root
 printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
 load_run FAKE_KO_SWAP_LATE=1 FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "a KO swapped after the pin refuses at the insmod step"
-has "$kop contents differ from the embedded image" "insmod content mismatch named"
+has "$kop contents unreadable or differ from the embedded image" "insmod content mismatch named"
 has "    -> failed (EIO (insmod child failed; its own error is above))" "content mismatch surfaces as step-4 EIO"
 cap_order "finit init finit" "content mismatch attempts no delete"
 ! grep -qF "exec path=/vendor/bin/insmod" "$work/syscalls"
 check $? "content mismatch never execs insmod"
+rm -f "$kop"
+
+# A FIFO swapped in after the pin: ko_path_matches opens O_NONBLOCK
+# and refuses on fstat (not a regular file) instead of blocking.
+setup_root
+rm -f "$work/syscalls"
+mkfifo "$root/swap.ko"
+load_run FAKE_KO_SWAP_LATE=1 FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
+expect_rc 1 "a FIFO KO swapped after the pin refuses at the insmod step"
+has "$kop contents unreadable or differ from the embedded image" "insmod FIFO mismatch named as unreadable contents"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "FIFO mismatch surfaces as step-4 EIO"
+cap_order "finit init finit" "FIFO mismatch attempts no delete"
+! grep -qF "exec path=/vendor/bin/insmod" "$work/syscalls"
+check $? "FIFO mismatch never execs insmod"
 rm -f "$kop"
 
 # --- write-loop faults ----------------------------------------------------------
@@ -379,16 +394,17 @@ check $? "the EINTR-retried write produces the exact image bytes"
 
 setup_root
 load_run FAKE_WRITE_FAULT="pa1q_el1.ko:fail" "$bin"
-expect_rc 1 "a failing KO write refuses before any syscall"
+expect_rc 0 "a failing KO write still loads via init_module"
 has "short write to $kop (Input/output error)" "KO write failure is named"
-cap_lines 0 "KO write failure makes no syscall attempt"
+has "MODULE INJECTION WORKS (init_module, current context)" "write-fail init_module verdict"
+cap_order "init delete" "write-fail reaches init_module, skipping file rungs 1/3/4"
 rm -f "$kop"
 
 setup_root
-load_run FAKE_WRITE_FAULT="pa1q_el1.ko:zero" "$bin"
-expect_rc 1 "a zero-byte KO write refuses before any syscall"
-has "short write to $kop (" "zero-byte KO write is named as a short write"
-cap_lines 0 "zero-byte KO write makes no syscall attempt"
+load_run FAKE_WRITE_FAULT="pa1q_el1.ko:zero" FAKE_INIT_ERR=1 "$bin"
+expect_rc 1 "a zero-byte KO write with init_module refused exits 1"
+has "short write to $kop (Input/output error)" "zero-byte KO write maps to EIO"
+cap_lines 1 "zero-byte KO write attempts only init_module"
 rm -f "$kop"
 
 setup_root
@@ -466,21 +482,21 @@ check $? "an empty modules_disabled file prints an empty line"
 
 # KO write/reopen pins: each perturbed field on the reopened fd, a
 # failing writer fstat, a failing reopen and a failing reopened
-# fstat all refuse before any syscall.
+# fstat all refuse the file rungs; only init_module is attempted.
 for pinmode in dev ino size reopenfail afterfstatfail; do
     setup_root
-    load_run FAKE_KO_PIN_MODE=$pinmode "$bin"
+    load_run FAKE_KO_PIN_MODE=$pinmode FAKE_INIT_ERR=1 "$bin"
     expect_rc 1 "KO pin mode $pinmode refuses"
     has "cannot reopen $kop read-only as written: Input/output error" "KO pin mode $pinmode reopen refusal"
-    cap_lines 0 "KO pin mode $pinmode makes no syscall attempt"
+    cap_lines 1 "KO pin mode $pinmode attempts only init_module"
     rm -f "$kop"
 done
 
 setup_root
-load_run FAKE_KO_PIN_MODE=fstatfail "$bin"
+load_run FAKE_KO_PIN_MODE=fstatfail FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "KO writer fstat failure refuses"
 has "cannot prepare $kop: Input/output error" "KO writer fstat failure refusal"
-cap_lines 0 "KO writer fstat failure makes no syscall attempt"
+cap_lines 1 "KO writer fstat failure attempts only init_module"
 rm -f "$kop"
 
 # The written KO is forced to 0644 even under a restrictive umask (the
@@ -574,10 +590,10 @@ expect_rc 0 "insmod run for ctx-value check still loads"
 check $? "attr/exec writes the exact vendor ctx"
 
 setup_root
-load_run FAKE_KO_PIN_MODE=afterfstatfail FAKE_KO_PIN_ERR=13 "$bin"
+load_run FAKE_KO_PIN_MODE=afterfstatfail FAKE_KO_PIN_ERR=13 FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "reopened-KO fstat failure with EACCES refuses"
 has "cannot reopen $kop read-only as written: Permission denied" "reopened-KO fstat errno is preserved, not preset EIO"
-cap_lines 0 "reopened-KO fstat EACCES failure makes no syscall attempt"
+cap_lines 1 "reopened-KO fstat EACCES failure attempts only init_module"
 
 setup_root
 load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_EXIT=0 "$bin"
@@ -587,10 +603,10 @@ grep -qF "syscall returned success but no /sys/module/pa1q_el1" "$log"; [ $? -ne
 check $? "insmod exit 0 with no module is not reported as unexpected syscall success"
 
 setup_root
-load_run FAKE_KO_PIN_MODE=closefail "$bin"
+load_run FAKE_KO_PIN_MODE=closefail FAKE_INIT_ERR=1 "$bin"
 expect_rc 1 "a failing KO writer close refuses before reopening"
 has "cannot prepare $kop: Input/output error" "KO writer close failure is named"
-cap_lines 0 "KO writer close failure makes no syscall attempt"
+cap_lines 1 "KO writer close failure attempts only init_module"
 
 if [ "$fail" -eq 0 ]; then
     rm -rf "$work"
