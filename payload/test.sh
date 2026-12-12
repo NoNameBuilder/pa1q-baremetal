@@ -1410,6 +1410,7 @@ echo "payload: pass: round-21 pins present"
 # Round-22: a one-byte fread into mkpayload refuses as not-a-payload
 # (the != size compare, not == 0), and source pins for four more
 # currently-equivalent lines.
+rm -f "$fakebin/partread.macho"
 rc=0; LD_PRELOAD="$out/onebyte.so" "$mk" "$out/phone.bin" "$fakebin/partread.macho" \
     >"$fakebin/partread.out" 2>"$fakebin/partread.err" || rc=$?
 [ "$rc" = 1 ] && [ ! -e "$fakebin/partread.macho" ] && [ ! -s "$fakebin/partread.out" ] &&
@@ -1422,3 +1423,11 @@ grep -qxF -- '    at[3] = (uint8_t)(value >> 24);' "$here/check.c" &&
 grep -qxF -- '                (unsigned long long)PA1Q_PAYLOAD_MAX);' "$here/macho.c" ||
     { echo "payload: FAIL: a round-22 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-22 pins present"
+
+# Round-23: source pins for two currently-equivalent lines (code
+# memcmp offset gated by the entry==phys_base check, ADT buffer size
+# far above the fixed built size).
+grep -qxF -- '    CHECK(memcmp(window + (layout.entry - window_base), code, code_size) == 0,' "$here/check.c" &&
+grep -qxF -- '    CHECK(pa1q_adt_build(adt, sizeof(adt), &params, &adt_size) == 0, "the ADT builds");' "$here/check.c" ||
+    { echo "payload: FAIL: a round-23 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-23 pins present"
