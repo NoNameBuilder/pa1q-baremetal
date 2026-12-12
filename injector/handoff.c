@@ -925,26 +925,115 @@ static void resolve_ramoops(void)
             (unsigned long long)(ramoops_bytes - PA1Q_PAGE));
 }
 
-// Is every page of [pa, pa + bytes) System RAM? A hole in the middle of a
-// caller-named framebuffer would make the first/last-page test call the range
-// WB and then clean a device or absent page.
+// End (exclusive, saturating as in collect_reserved()) of the DT
+// reserved-memory region holding pa, or pa when none holds it, so
+// dt_reserved_end(pa) <= pa means "no such region". Enumeration mirrors
+// collect_reserved(): every reg tuple of a /reserved-memory child counts,
+// and a child with no tuple (size/alloc-ranges, sized at boot) falls back
+// to of_reserved_mem_lookup(). A no-map child is registered top-level as
+// plain `reserved`, never System RAM, so page_is_ram() rejects it forever
+// despite pfn_valid(); this is the other half of "is RAM". A framebuffer
+// in a deliberate no-map spare is therefore accepted again, as the
+// pfn_valid()-only check before page_is_ram() accepted it.
+static uint64_t dt_reserved_end(uint64_t pa)
+{
+    struct device_node *parent;
+    struct device_node *node;
+
+    parent = of_find_node_by_name(NULL, "reserved-memory");
+    if (!parent) {
+        return pa;
+    }
+    for_each_child_of_node(parent, node) {
+        struct resource resource;
+        struct reserved_mem *rmem;
+        int tuple;
+        int fallback = 0;
+
+        for (tuple = 0; ; tuple++) {
+            uint64_t range_start;
+            uint64_t range_end;
+
+            if (of_address_to_resource(node, tuple, &resource) == 0) {
+                range_start = (uint64_t)resource.start;
+                // Saturating end, as in collect_reserved().
+                range_end = resource.end == ~(uint64_t)0 ?
+                    ~(uint64_t)0 : (uint64_t)resource.end + 1;
+            } else if (tuple == 0) {
+                rmem = of_reserved_mem_lookup(node);
+                if (!rmem || !rmem->size) {
+                    break;
+                }
+                fallback = 1;
+                range_start = (uint64_t)rmem->base;
+                range_end = (uint64_t)rmem->size >
+                        ~(uint64_t)0 - range_start ?
+                    ~(uint64_t)0 :
+                    range_start + (uint64_t)rmem->size;
+            } else {
+                break;
+            }
+            if (pa >= range_start && pa < range_end) {
+                of_node_put(node);
+                of_node_put(parent);
+                return range_end;
+            }
+            if (fallback) {
+                break;
+            }
+        }
+    }
+    of_node_put(parent);
+    return pa;
+}
+
+// Is every page of [pa, pa + bytes) RAM: System RAM, or a DT
+// reserved-memory region (see dt_reserved_end())? A hole in the middle of
+// a caller-named framebuffer would make the first/last-page test call the
+// range WB and then clean a device or absent page.
 static int range_is_ram(uint64_t pa, uint64_t bytes)
 {
     uint64_t pfn;
+    uint64_t first;
     uint64_t last;
 
     if (bytes == 0 || pa + bytes < pa) {
         return 0;
     }
+    first = pa >> PAGE_SHIFT;
     last = (pa + bytes - 1) >> PAGE_SHIFT;
-    for (pfn = pa >> PAGE_SHIFT; ; pfn++) {
+    for (pfn = first; ; pfn++) {
         if (!pfn_valid(pfn)) {
             return 0;
         }
-        // pfn_valid() alone is not System RAM: a valid PFN in a hole can
-        // still lack an iomem System RAM resource (page_is_ram()).
+        // pfn_valid() alone is not RAM: a valid PFN in a hole can still
+        // lack an iomem System RAM resource (page_is_ram()) and any DT
+        // reserved region, and stays refused. A page in a DT region is
+        // accepted without one; jump to that region's end aligned DOWN
+        // to a page (never past the last page, never less than a page
+        // forward) instead of re-walking the tree per page -- a 64 MiB
+        // no-map framebuffer is 16384 pages. Landed pages re-run
+        // pfn_valid() and page_is_ram() above.
         if (!page_is_ram(pfn)) {
-            return 0;
+            uint64_t at = pfn == first ? pa : pfn << PAGE_SHIFT;
+            uint64_t end = dt_reserved_end(at);
+            uint64_t jump;
+
+            if (end <= at) {
+                return 0;
+            }
+            if (pfn == last) {
+                return 1;
+            }
+            jump = (end & PAGE_MASK) >> PAGE_SHIFT;
+            if (jump > last) {
+                jump = last;
+            }
+            if (jump <= pfn) {
+                jump = pfn + 1;
+            }
+            pfn = jump - 1;
+            continue;
         }
         if (pfn == last) {
             return 1;
