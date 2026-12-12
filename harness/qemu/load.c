@@ -151,6 +151,7 @@ int main(int argc, char **argv) {
     uint64_t image_bytes;
     uint64_t vector_symbol;
     char path[4096];
+    char tmp_path[4096];
     FILE *file;
     int status;
 
@@ -316,14 +317,21 @@ int main(int argc, char **argv) {
     }
 
     if (snprintf(path, sizeof(path), "%s/window.bin", output_dir) >=
-        (int)sizeof(path)) {
+            (int)sizeof(path) ||
+        snprintf(tmp_path, sizeof(tmp_path), "%s/window.bin.tmp", output_dir) >=
+            (int)sizeof(tmp_path)) {
         fprintf(stderr, "load: output path too long\n");
         free(window);
         free(image);
         free(adt);
         return 2;
     }
-    file = fopen(path, "wb");
+    // Publish via temp+rename, like virt-dt.c: fopen(window.bin, "wb")
+    // truncates first, so a kill or short write mid-publish left a
+    // partial window and destroyed a prior good one in the same dir.
+    // Consumers read only after rc 0 today, but the partial state was
+    // on disk in a reused out dir; rename makes each file whole.
+    file = fopen(tmp_path, "wb");
     if (file == NULL) {
         perror(path);
         free(window);
@@ -340,11 +348,20 @@ int main(int argc, char **argv) {
 
         if (!written || !closed) {
             fprintf(stderr, "load: cannot write %s\n", path);
+            remove(tmp_path);
             free(window);
             free(image);
             free(adt);
             return 1;
         }
+    }
+    if (rename(tmp_path, path) != 0) {
+        fprintf(stderr, "load: cannot rename %s to %s\n", tmp_path, path);
+        remove(tmp_path);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
     }
 
     if (pa1q_parse_kernel(image, image_size, &parsed) != PA1Q_OK) {
@@ -366,14 +383,17 @@ int main(int argc, char **argv) {
     }
 
     if (snprintf(path, sizeof(path), "%s/layout.env", output_dir) >=
-        (int)sizeof(path)) {
+            (int)sizeof(path) ||
+        snprintf(tmp_path, sizeof(tmp_path), "%s/layout.env.tmp", output_dir) >=
+            (int)sizeof(tmp_path)) {
         fprintf(stderr, "load: output path too long\n");
         free(window);
         free(image);
         free(adt);
         return 2;
     }
-    file = fopen(path, "w");
+    // Temp+rename publish, same rationale as window.bin above.
+    file = fopen(tmp_path, "w");
     if (file == NULL) {
         perror(path);
         free(window);
@@ -405,11 +425,20 @@ int main(int argc, char **argv) {
             // boot.sh sources this file: a short write would surface there as a
             // missing NEED, not as this write failing.
             fprintf(stderr, "load: cannot write %s\n", path);
+            remove(tmp_path);
             free(window);
             free(image);
             free(adt);
             return 1;
         }
+    }
+    if (rename(tmp_path, path) != 0) {
+        fprintf(stderr, "load: cannot rename %s to %s\n", tmp_path, path);
+        remove(tmp_path);
+        free(window);
+        free(image);
+        free(adt);
+        return 1;
     }
 
     printf("load: window %llx+%llx, kernel phys %llx, args %llx, tree %llx, used %llx, need %llx\n",

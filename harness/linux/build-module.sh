@@ -11,6 +11,13 @@
 # Environment: KERNEL_BUILD (out/kernel), OUT (harness/linux/out), NDK_BIN.
 set -eu
 
+# Same kconfig path knobs as build-kernel.sh: the injector make can
+# run syncconfig, which honors KCONFIG_CONFIG & friends from the
+# environment (confdata.c getenv, no empty check; Makefile ?= cannot
+# override a defined empty). Unset, not cleared.
+unset KCONFIG_CONFIG KCONFIG_AUTOCONFIG KCONFIG_AUTOHEADER KCONFIG_RUSTCCFG
+
+command -v dirname >/dev/null 2>&1 || { echo "build-module: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${OUT:-"$here/out"}
@@ -55,7 +62,7 @@ case $build_abs/ in
     ;;
 esac
 
-for tool in find cp wc dd od tr rm mkdir mv; do
+for tool in dirname find cp wc dd od tr rm mkdir mv; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-module: missing $tool" >&2; exit 1; }
 done
 

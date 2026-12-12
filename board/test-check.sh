@@ -9,6 +9,7 @@
 # (usage forms, missing-dtc precedence) always run; the rest skips
 # without dtc.
 set -eu
+command -v dirname >/dev/null 2>&1 || { echo "board-check-test: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
 dtc=${DTC:-dtc}
@@ -1209,6 +1210,25 @@ for t in mkdir rm cat grep awk cut wc tr od dd; do
     fi
 done
 
+# Missing dirname refuses by name before here is computed (rc 1),
+# never a bare 127 at the first line.
+farmnd=$work/farm-no-dirname
+rm -rf "$farmnd"
+mkdir -p "$farmnd"
+for t in mkdir rm cat grep awk cut wc tr od dd; do
+    ln -sf "$(command -v "$t")" "$farmnd/$t" ||
+        { echo "board-check-test: FAIL: cannot farm $t" >&2; exit 1; }
+done
+ln -sf "$real_dtc" "$farmnd/dtc"
+rc=0
+PATH="$farmnd" OUT="$work/farm-no-dirname-out" "$here/check.sh" \
+    >"$work/farm-no-dirname.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "board: missing dirname" "$work/farm-no-dirname.log"; then
+    echo "board-check-test: FAIL: missing dirname gave rc $rc without its exact refusal" >&2
+    cat "$work/farm-no-dirname.log" >&2
+    fail=1
+fi
+
 # A read-only (444) firmware file is readable enough: the refusal is
 # on unreadability, not writability. Non-root only: uid 0 writes anyway.
 if [ "$(id -u)" != 0 ]; then
@@ -1890,6 +1910,58 @@ if ! grep -qxF "FAIL: timing blocks: want 7 timing nodes each carrying width/hei
     echo "board-check-test: FAIL: the notewidth timing line is not exactly found 7 (1 incomplete) alone" >&2
     fail=1
 fi
+
+# Round-3 robustness: brace/quote bait inside string values in a
+# timing block changes nothing (dtc emits them escaped on the
+# property line, never as structure), and a CRLF or
+# no-trailing-newline decompile still parses (trailing \r trimmed
+# in both parsers; awk reads an unterminated final record).
+mk_scratch bracenote
+awk '{ print; if (!n && index($0, "qcom,mdss-dsi-panel-framerate = <0x78>;")) {
+          print "\t\t\t\t\t\tx-note = \"{ }; not a node\";";
+          print "\t\t\t\t\t\tx-note2 = \"};\";";
+          print "\t\t\t\t\t\tx-note3 = \"qcom,mdss-dsi-panel-width = <0x438>;\";"; n = 1 } }' \
+    "$work/bracenote-src/pa1q-overlay.dts" >"$work/bracenote-src/tmp.dts"
+mv "$work/bracenote-src/tmp.dts" "$work/bracenote-src/pa1q-overlay.dts"
+rc=0
+OUT="$work/bracenote-out" "$work/bracenote-src/check.sh" >"$work/bracenote.log" 2>&1 || rc=$?
+if [ "$rc" != 0 ] ||
+    ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/bracenote.log"; then
+    echo "board-check-test: FAIL: brace bait in strings gave rc $rc" >&2
+    cat "$work/bracenote.log" >&2
+    fail=1
+fi
+for _mode in crlf nonl; do
+    cat >"$work/dtc-$_mode.sh" <<EOF
+#!/bin/sh
+"$real_dtc" "\$@"
+_rc=\$?
+_prev=; _out=; _omode=
+for _a in "\$@"; do
+    case \$_prev in -o) _out=\$_a ;; -O) _omode=\$_a ;; esac
+    _prev=\$_a
+done
+if [ \$_rc -eq 0 ] && [ "\$_omode" = dts ] && [ -n "\$_out" ]; then
+    case $_mode in
+    crlf)
+        awk '{ printf "%s\\r\\n", \$0 }' "\$_out" >"\$_out.x" && mv "\$_out.x" "\$_out" ;;
+    nonl)
+        _c=\$(cat "\$_out"); printf %s "\$_c" >"\$_out" ;;
+    esac
+fi
+exit \$_rc
+EOF
+    chmod +x "$work/dtc-$_mode.sh"
+    rc=0
+    OUT="$work/$_mode-out" DTC="$work/dtc-$_mode.sh" "$here/check.sh" \
+        >"$work/$_mode.log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ] ||
+        ! grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/$_mode.log"; then
+        echo "board-check-test: FAIL: a $_mode decompile gave rc $rc" >&2
+        cat "$work/$_mode.log" >&2
+        fail=1
+    fi
+done
 
 [ "$fail" -eq 0 ] || exit 1
 echo "board-check-test: pass"

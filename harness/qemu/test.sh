@@ -25,6 +25,7 @@ set -eu
 # collation so a locale cannot reorder digits against letters.
 export LC_ALL=C
 
+command -v dirname >/dev/null 2>&1 || { echo "qemu-load: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${OUT:-"$here/out"}
@@ -1530,7 +1531,9 @@ PA1Q_VIDEO=0x50000000 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" \
 }
 echo "qemu-load: pass: the boot_args video base carries the framebuffer"
 # An output path filling the 4096 buffer exactly refuses by name.
-longdir=$(printf 'a%.0s' $(seq 1 4085))
+# (The .tmp publish path is 4 chars longer than the final one, so
+# the boundary sits 4 chars lower than the window.bin path alone.)
+longdir=$(printf 'a%.0s' $(seq 1 4081))
 _rc=0
 "$out/load" "$kernel" "$out/virt.adt" "$longdir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
@@ -1542,7 +1545,7 @@ fi
 echo "qemu-load: pass: a buffer-filling output path is refused by name"
 # One char shorter fits the 4096 buffer: the refusal is the fopen
 # perror (rc1), not the too-long rc2.
-longdir=$(printf 'a%.0s' $(seq 1 4084))
+longdir=$(printf 'a%.0s' $(seq 1 4080))
 _rc=0
 "$out/load" "$kernel" "$out/virt.adt" "$longdir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
@@ -1891,11 +1894,14 @@ fi
     exit 1
 }
 echo "qemu-load: pass: a 1024-char cmdline fails the layout writing nothing"
-# Both output writes refuse by name: window.bin onto /dev/full, and
-# layout.env as a directory or onto /dev/full.
+# Both output writes publish via temp+rename and refuse by name: a
+# write onto /dev/full (via the .tmp symlink) fails by name, removes
+# the temp, and leaves a prior good output untouched; layout.env as
+# a directory fails at the rename by name.
 rm -rf "$probe_dir"
 mkdir -p "$probe_dir"
-ln -s /dev/full "$probe_dir/window.bin"
+printf 'prior-good-window' >"$probe_dir/window.bin"
+ln -s /dev/full "$probe_dir/window.bin.tmp"
 _rc=0
 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
@@ -1904,21 +1910,31 @@ if [ "$_rc" != 1 ] || ! grep -qxF "load: cannot write $probe_dir/window.bin" "$o
     cat "$out/probe.err" >&2
     exit 1
 fi
-echo "qemu-load: pass: window.bin onto /dev/full is refused by name"
+[ "$(cat "$probe_dir/window.bin")" = "prior-good-window" ] &&
+    [ ! -e "$probe_dir/window.bin.tmp" ] || {
+    echo "qemu-load: FAIL: a failed window write clobbered the prior window.bin" >&2
+    exit 1
+}
+echo "qemu-load: pass: window.bin onto /dev/full is refused by name, prior output kept"
 rm -rf "$probe_dir"
 mkdir -p "$probe_dir/layout.env"
 _rc=0
 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
-if [ "$_rc" != 1 ] || ! grep -qxF "$probe_dir/layout.env: Is a directory" "$out/probe.err"; then
+if [ "$_rc" != 1 ] || ! grep -qxF "load: cannot rename $probe_dir/layout.env.tmp to $probe_dir/layout.env" "$out/probe.err"; then
     echo "qemu-load: FAIL: layout.env as a directory gave rc=$_rc" >&2
     cat "$out/probe.err" >&2
     exit 1
 fi
+[ -d "$probe_dir/layout.env" ] && [ ! -e "$probe_dir/layout.env.tmp" ] || {
+    echo "qemu-load: FAIL: a failed layout rename left a temp behind" >&2
+    exit 1
+}
 echo "qemu-load: pass: layout.env as a directory fails by name"
 rm -rf "$probe_dir"
 mkdir -p "$probe_dir"
-ln -s /dev/full "$probe_dir/layout.env"
+printf 'prior-good-layout' >"$probe_dir/layout.env"
+ln -s /dev/full "$probe_dir/layout.env.tmp"
 _rc=0
 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
@@ -1927,7 +1943,12 @@ if [ "$_rc" != 1 ] || ! grep -qxF "load: cannot write $probe_dir/layout.env" "$o
     cat "$out/probe.err" >&2
     exit 1
 fi
-echo "qemu-load: pass: layout.env onto /dev/full is refused by name"
+[ "$(cat "$probe_dir/layout.env")" = "prior-good-layout" ] &&
+    [ ! -e "$probe_dir/layout.env.tmp" ] || {
+    echo "qemu-load: FAIL: a failed layout write clobbered the prior layout.env" >&2
+    exit 1
+}
+echo "qemu-load: pass: layout.env onto /dev/full is refused by name, prior output kept"
 # The window buffer is calloc-zeroed: under MALLOC_PERTURB_ a plain
 # malloc would leave pattern bytes past the used region.
 rm -rf "$probe_dir"
@@ -3062,6 +3083,21 @@ if [ "$_rc" != 1 ] || ! grep -qxF "qemu-boot: missing head" "$out/nohead.err"; t
     exit 1
 fi
 echo "qemu-load: pass: a missing head is refused by name"
+# dirname is boot.sh's first external: a PATH without it refuses by
+# name at the pre-guard, never a bare 127 before the tool loop.
+mkdir -p "$out/nodirname-bin"
+_oldpath=$PATH
+_rc=0
+PATH="$out/nodirname-bin" CC="$cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" \
+    QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    "$here/boot.sh" >"$out/nodirname.out" 2>"$out/nodirname.err" || _rc=$?
+PATH="$_oldpath"
+if [ "$_rc" != 1 ] || ! grep -qxF "qemu-boot: missing dirname" "$out/nodirname.err"; then
+    echo "qemu-load: FAIL: a missing dirname gave rc=$_rc without its refusal" >&2
+    cat "$out/nodirname.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a missing dirname is refused by name"
 # The kernel default is the repo out/ path: an empty PA1Q_KERNEL picks
 # it and names it when absent (skipped where a built kernel sits there).
 _default_kernel="$(cd "$here/../.." && pwd)/out/kernel/pa1q-kernel.macho"

@@ -12,6 +12,15 @@
 # Environment: JOBS (10), OUT (harness/linux/out), NDK_BIN.
 set -eu
 
+# kconfig honors these path knobs straight from the environment
+# (scripts/kconfig/confdata.c conf_get_*name: getenv with no empty
+# check), and Makefile's KCONFIG_CONFIG ?= .config cannot override a
+# defined-but-empty value -- so they must be unset, not cleared to
+# empty, or a caller value redirects the config/autoconf paths away
+# from the tree copied and size-checked below.
+unset KCONFIG_CONFIG KCONFIG_AUTOCONFIG KCONFIG_AUTOHEADER KCONFIG_RUSTCCFG
+
+command -v dirname >/dev/null 2>&1 || { echo "build-kernel: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 src=${PA1Q_KERNEL_SRC:-}
 out=${OUT:-"$here/out"}
@@ -39,7 +48,7 @@ build=$out/kernel
 # -s, not -f: an empty .config passed existence, olddefconfig expanded it to
 # defaults, and the script reported success for a generic kernel.
 [ -s "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
-for tool in make git find cp wc dd od tr rm grep mkdir mv basename; do
+for tool in dirname make git find cp wc dd od tr rm grep mkdir mv basename; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
 done
 # LLVM=1 makes kbuild use the whole NDK LLVM suite, not clang alone: a

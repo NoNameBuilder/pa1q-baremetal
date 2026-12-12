@@ -32,6 +32,7 @@
 # injector/stub.bin (from injector/build.sh).
 set -eu
 
+command -v dirname >/dev/null 2>&1 || { echo "qemu-boot: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${OUT:-"$here/out"}
@@ -88,7 +89,7 @@ nvram_size=${NVRAM_SIZE:-}
 # test.sh points it at oversized fixtures to pin the size gate below.
 stub_file=${STUB_BIN:-"$root/injector/stub.bin"}
 
-for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
+for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu" wc tr cp mkdir rm head; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
 done
 [ -f "$kernel" ] || { echo "qemu-boot: missing kernel $kernel" >&2; exit 1; }

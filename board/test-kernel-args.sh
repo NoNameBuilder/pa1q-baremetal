@@ -6,6 +6,7 @@
 #
 # OUT names the work directory (default out/).
 set -eu
+command -v dirname >/dev/null 2>&1 || { echo "kernel-args-test: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-"$here/out"}
 work=$out/kernel-args-test
@@ -1704,6 +1705,18 @@ ignored=]
 [payload]
 kernel_args=["-v"]
 EOF
+
+# Missing awk refuses by name (rc 1), never a bare 127 from the
+# command substitution or a misleading has-no-array line.
+mkdir -p "$work/noawkbin"
+rc=0
+PATH="$work/noawkbin" "$tool" "$work/board.toml" >"$work/noawk.out" 2>"$work/noawk.err" || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "kernel-args: missing awk" "$work/noawk.err" ||
+    [ -s "$work/noawk.out" ]; then
+    echo "FAIL: missing awk gave rc $rc without its refusal" >&2
+    cat "$work/noawk.err" >&2
+    fail=1
+fi
 
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

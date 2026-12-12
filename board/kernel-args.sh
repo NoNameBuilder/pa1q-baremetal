@@ -49,6 +49,7 @@ esac
 # LC_ALL=C keeps length() a byte count below: the 1023 cap in END is
 # bytes (injector/params.h strlen), and a multibyte character must not
 # let a 1024-byte joined list pass as 512 characters.
+command -v awk >/dev/null 2>&1 || { echo "kernel-args: missing awk" >&2; exit 1; }
 line=$(LC_ALL=C awk '
     BEGIN { for (u8i = 1; u8i < 256; u8i++) u8byte[sprintf("%c", u8i)] = u8i; dq = "\""; sq = sprintf("%c", 39) }
     # Strict UTF-8 check (RFC 3629): lead ranges, continuation bytes,

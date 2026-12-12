@@ -13,6 +13,7 @@
 # touches a phone.
 set -eu
 
+command -v dirname >/dev/null 2>&1 || { echo "board: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 dts="$here/pa1q-overlay.dts"
 out=${OUT:-"$here/out"}
@@ -21,7 +22,7 @@ dtc=${DTC:-dtc}
 # Every later external guarded by name up front: a missing dd/awk/cut
 # otherwise surfaced as a bare 127 (or a misleading count FAIL) halfway
 # through, after dtc had already compiled the overlay.
-for tool in "$dtc" mkdir rm cat awk cut wc tr grep od dd; do
+for tool in "$dtc" dirname mkdir rm cat awk cut wc tr grep od dd; do
     command -v "$tool" >/dev/null 2>&1 || { echo "board: missing $tool" >&2; exit 1; }
 done
 # Only the documented forms run: a typoed first argument used to fall through
@@ -55,6 +56,7 @@ need() {
     n=$(NEED_PAT="$1" awk '
         BEGIN { pat = ENVIRON["NEED_PAT"] }
         {
+            sub(/\r$/, "")
             sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
             if ($0 == pat) c++
         }
@@ -193,6 +195,7 @@ assoc=$(awk '
         panelbad = 1; touchbad = 1; paneldone = 0; touchdone = 0
     }
     {
+        sub(/\r$/, "")
         t = $0
         sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
         if ($0 ~ /\{[ \t]*$/) {
