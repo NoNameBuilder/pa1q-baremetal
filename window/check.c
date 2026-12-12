@@ -2074,6 +2074,15 @@ int main(void) {
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a 12-byte TrustCache property is rejected");
 
+            // Round-26: RAMDisk carries the same exact length.
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte RAMDisk property is rejected");
+
             memset(&b, 0, sizeof(b));
             adt_node(&b, "device-tree", 1, 1);
             adt_node(&b, "chosen", 2, 0);

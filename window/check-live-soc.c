@@ -334,6 +334,30 @@ int main(void) {
     CHECK(dump.ranges_base == live.gic_base);
     // The span ends at the redistributors, from the live tree alone.
     CHECK(dump.ranges_span == live.gicr_base + live.gicr_size - live.gic_base);
+
+    // Round-26: the ranges base cell is a full u64: a GIC base
+    // past 4 GiB round-trips through the live rewrite.
+    {
+        static uint8_t bigtree[65536];
+        struct pa1q_adt_live_soc biglive;
+        struct dump bigdump;
+        uint64_t bigsize = 0;
+        uint64_t bigoff = 0;
+
+        memset(&biglive, 0, sizeof(biglive));
+        biglive.gic_base = 0x109000000ull;
+        biglive.gic_size = 0x00020000;
+        biglive.gicr_base = 0x1090a0000ull;
+        biglive.gicr_size = 0x00100000;
+        biglive.gicr_stride = 0x00020000;
+        biglive.timebase = 24000000;
+        biglive.psci_hvc = 1;
+        CHECK(pa1q_adt_build(bigtree, sizeof(bigtree), &params, &bigsize) == 0);
+        CHECK(pa1q_adt_set_live_soc(bigtree, bigsize, &biglive) == PA1Q_OK);
+        memset(&bigdump, 0, sizeof(bigdump));
+        CHECK(walk_read(bigtree, bigsize, &bigoff, &bigdump) == 0);
+        CHECK(bigdump.ranges_base == biglive.gic_base);
+    }
     CHECK(dump.have_reg);
     CHECK(dump.intc[0] == 0);
     CHECK(dump.intc[1] == live.gic_size);
@@ -639,6 +663,12 @@ int main(void) {
         CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK);
         CHECK(pa == 0x880b02000ull);
         CHECK(bytes == 0x80000);
+        // Round-26: pram cells are full u64: a size past 4 GiB
+        // round-trips, then the pair returns to the phone values.
+        CHECK(pa1q_adt_set_pram(tree, size, 0x90000000ull, 0x1000080000ull) == PA1Q_OK);
+        CHECK(pa1q_adt_pram(tree, size, &pa, &bytes) == PA1Q_OK &&
+              pa == 0x90000000ull && bytes == 0x1000080000ull);
+        CHECK(pa1q_adt_set_pram(tree, size, 0x880b02000ull, 0x80000) == PA1Q_OK);
 
         // embedded-panic-log-size reads back from the same tree: pe_init
         // maps nothing when it does not fit inside pram.reg, so the
