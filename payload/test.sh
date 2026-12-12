@@ -1396,3 +1396,13 @@ grep -qxF -- '            put32(copy + 392 + 4, 32 + past - 392);' "$here/check.
 grep -qxF -- '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||' "$here/macho.c" ||
     { echo "payload: FAIL: a round-20 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-20 pins present"
+
+# Round-21: source pins for four currently-equivalent lines (check.c
+# fseek return, phys_base gated by its equality check, copy slack size,
+# payload NULL init never read before assignment).
+grep -qxF -- '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" &&
+grep -qxF -- '    CHECK(layout.entry == layout.phys_base, "the physical entry follows physBase");' "$here/check.c" &&
+grep -qxF -- '        copy = malloc(image_size + 4096);' "$here/check.c" &&
+grep -qxF -- '    uint8_t *payload = NULL;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-21 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-21 pins present"
