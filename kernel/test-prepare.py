@@ -1782,6 +1782,9 @@ def main():
 
         expect(kov_raised(FakeKovEmptyText((0x6000, 80, 0x3f0))) == '',
                'an empty text segment overlaps no kalloc section', result)
+        # Round-36: the address axis of the empty-text guard.
+        expect(kov_raised(FakeKovEmptyText((0xfc0, 80, 0xa00))) == '',
+               'an empty text address range overlaps no kalloc section', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
@@ -2449,6 +2452,28 @@ def main():
             raised9 = str(exc)
         expect(raised9 == '',
                'an empty text segment overlaps no seal field', result)
+        # Round-36: the address axis of the seal empty-text guard,
+        # and a one-symbol symtab without bootstrap sealing nothing.
+        seal9_empty = prepare.fix_seal(FakeSeal9Empty((0xff0, 32, 0x600)),
+                                       bytearray(0x5000), False)
+        expect(seal9_empty['code_bytes'] == 0
+               and seal9_empty['hmac_sha256'] ==
+               hmac.digest(b'\0', b'', 'sha256').hex(),
+               'an empty text address range overlaps no seal field', result)
+
+        class FakeNoBoot1(FakeSeal9):
+            def __init__(self):
+                super().__init__((0x9000, 32, 0x600))
+                self.symbols = {}
+
+        seal1 = 'unset'
+        raised1 = ''
+        try:
+            seal1 = prepare.fix_seal(FakeNoBoot1(), bytearray(0x5000), False)
+        except SystemExit as exc:
+            raised1 = str(exc)
+        expect(raised1 == '' and seal1 is None,
+               'a one-symbol symtab without bootstrap seals nothing', result)
 
         # A 10-byte file fails on the 28-byte header read, named with
         # the exact struct.error text.
