@@ -31,11 +31,25 @@ strip=${STRIP:-llvm-strip}
 # Every external this script runs is checked here, before `here` needs
 # dirname and the stale-pair rm needs rm: a missing tool must refuse by
 # name (rc 1), not as a bare 127 halfway through with stale outputs.
-for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc cp touch dirname rm mv; do
+for tool in "$cc" "$ld" "$objcopy" "$xxd" "$strip" make gcc g++ od grep wc cp touch cmp tr mkdir rmdir dirname rm mv; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build.sh: missing $tool" >&2; exit 1; }
 done
 
 here=$(cd "$(dirname "$0")" && pwd)
+
+# One build at a time in this directory: the outputs share fixed names, so
+# two concurrent builds interleave the up-front rm, the strip/header temps
+# and the loader temps and can publish a pair mixed from both. mkdir is the
+# atomic test-and-set. The EXIT trap drops the lock on every exit, INT/TERM
+# included (they re-exit through EXIT); a SIGKILLed build leaves it behind --
+# if no build is running, remove "$here/.build.lock" by hand.
+if ! mkdir "$here/.build.lock" 2>/dev/null; then
+    echo "build.sh: another build is running ($here/.build.lock exists); refusing a concurrent build. If no build is running (a SIGKILLed build leaves the lock), remove that directory first" >&2
+    exit 1
+fi
+trap 'rmdir "$here/.build.lock" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # A failed rebuild must not leave the previous pair behind: run.sh's
 # freshness check would accept a stale loader built from older sources.
@@ -49,7 +63,8 @@ rm -f "$here/stub.o" "$here/stub.elf" "$here/stub.bin" "$here/stub.dump" \
       "$here/pa1qload" "$here/pa1qload-static" \
       "$here/pa1qgo" "$here/pa1qgo-static" \
       "$here/.pa1qload.tmp" "$here/.pa1qload-static.tmp" \
-      "$here/.pa1qgo.tmp" "$here/.pa1qgo-static.tmp"
+      "$here/.pa1qgo.tmp" "$here/.pa1qgo-static.tmp" \
+      "$here/.pa1q_el1.ko.tmp" "$here/.pa1q_handoff.ko.tmp"
 
 # The stub the module copies into the window: the .stub section alone, as a
 # position-independent blob. It has to be linked first: the section is
@@ -91,6 +106,11 @@ rm -f "$here/stub.dump"
 
 "$xxd" -i -n stub_img "$here/stub.bin" > "$here/.stub_img.h.tmp" ||
     { echo "build.sh: cannot dump the stub blob" >&2; rm -f "$here/.stub_img.h.tmp" "$here/stub_img.h"; exit 1; }
+# A truncated xxd stream can still exit 0 with a short array: the header
+# must declare the input's real size (xxd -i emits
+# "unsigned int <name>_len = <bytes>;") before it is published.
+grep -Fq "unsigned int stub_img_len = $(wc -c < "$here/stub.bin");" "$here/.stub_img.h.tmp" ||
+    { echo "build.sh: stub_img.h does not declare the stub blob size" >&2; rm -f "$here/.stub_img.h.tmp" "$here/stub_img.h"; exit 1; }
 mv "$here/.stub_img.h.tmp" "$here/stub_img.h"
 
 # Same-file copy would fail outright; the tree's own Module.symvers is
@@ -98,8 +118,18 @@ mv "$here/.stub_img.h.tmp" "$here/stub_img.h"
 # then fails on every symbol as undefined, without naming this file).
 [ -f "$SYMVERS" ] && [ -s "$SYMVERS" ] ||
     { echo "build.sh: SYMVERS $SYMVERS is missing or empty" >&2; exit 1; }
+# A symlinked dest would send the copy (and the touch below) outside the
+# tree modpost reads; refuse it instead of following it.
+if [ -L "$KERNEL_DIR/Module.symvers" ]; then
+    echo "build.sh: $KERNEL_DIR/Module.symvers is a symlink; refusing to copy SYMVERS through it" >&2
+    exit 1
+fi
 if [ ! "$SYMVERS" -ef "$KERNEL_DIR/Module.symvers" ]; then
-    cp "$SYMVERS" "$KERNEL_DIR/Module.symvers"
+    cp "$SYMVERS" "$KERNEL_DIR/.Module.symvers.tmp" ||
+        { echo "build.sh: cannot copy SYMVERS to $KERNEL_DIR/.Module.symvers.tmp" >&2; rm -f "$KERNEL_DIR/.Module.symvers.tmp"; exit 1; }
+    cmp -s "$SYMVERS" "$KERNEL_DIR/.Module.symvers.tmp" ||
+        { echo "build.sh: copied $KERNEL_DIR/.Module.symvers.tmp differs from $SYMVERS; refusing a corrupt copy" >&2; rm -f "$KERNEL_DIR/.Module.symvers.tmp"; exit 1; }
+    mv "$KERNEL_DIR/.Module.symvers.tmp" "$KERNEL_DIR/Module.symvers"
 fi
 symvers_bytes=$(wc -c < "$SYMVERS")
 copied_bytes=$(wc -c < "$KERNEL_DIR/Module.symvers")
@@ -116,18 +146,35 @@ make -C "$KERNEL_DIR" M="$here" ARCH=arm64 LLVM=1 \
      CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++ modules
 
 # The modules are linked with debug sections; they are not needed on the phone.
+# Strip to a temp and verify before publishing: in place, a strip that
+# truncates or empties the output leaves a fresh-looking final module
+# behind that run.sh's freshness check would accept. A valid ELF64 module
+# is at least a 64-byte Elf64_Ehdr with the ELF magic.
 for module in pa1q_el1 pa1q_handoff; do
     cp "$here/$module.ko" "$here/$module.full.ko"
-    "$strip" -d -o "$here/$module.ko" "$here/$module.full.ko"
-    [ -s "$here/$module.ko" ] ||
-        { echo "build.sh: $module.ko is missing or empty after make/strip" >&2; exit 1; }
+    "$strip" -d -o "$here/.$module.ko.tmp" "$here/$module.full.ko" ||
+        { echo "build.sh: cannot strip $module.ko" >&2; rm -f "$here/.$module.ko.tmp" "$here/$module.ko"; exit 1; }
+    [ -s "$here/.$module.ko.tmp" ] ||
+        { echo "build.sh: $module.ko is missing or empty after make/strip" >&2; rm -f "$here/.$module.ko.tmp" "$here/$module.ko"; exit 1; }
+    stripped_bytes=$(wc -c < "$here/.$module.ko.tmp")
+    head4=$(od -An -tx1 -N4 "$here/.$module.ko.tmp" | tr -d ' \n')
+    if [ "$stripped_bytes" -lt 64 ] || [ "$head4" != 7f454c46 ]; then
+        echo "build.sh: $module.ko is $stripped_bytes bytes with head $head4 after strip, not an ELF module (>=64 bytes, ELF magic); refusing it" >&2
+        rm -f "$here/.$module.ko.tmp" "$here/$module.ko"
+        exit 1
+    fi
+    mv "$here/.$module.ko.tmp" "$here/$module.ko"
 done
 
 "$xxd" -i -n ko_img "$here/pa1q_el1.ko" > "$here/.ko_img.h.tmp" ||
     { echo "build.sh: cannot dump the module blob" >&2; rm -f "$here/.ko_img.h.tmp" "$here/ko_img.h"; exit 1; }
+grep -Fq "unsigned int ko_img_len = $(wc -c < "$here/pa1q_el1.ko");" "$here/.ko_img.h.tmp" ||
+    { echo "build.sh: ko_img.h does not declare the module size" >&2; rm -f "$here/.ko_img.h.tmp" "$here/ko_img.h"; exit 1; }
 mv "$here/.ko_img.h.tmp" "$here/ko_img.h"
 "$xxd" -i -n go_img "$here/pa1q_handoff.ko" > "$here/.go_img.h.tmp" ||
     { echo "build.sh: cannot dump the go blob" >&2; rm -f "$here/.go_img.h.tmp" "$here/go_img.h"; exit 1; }
+grep -Fq "unsigned int go_img_len = $(wc -c < "$here/pa1q_handoff.ko");" "$here/.go_img.h.tmp" ||
+    { echo "build.sh: go_img.h does not declare the go blob size" >&2; rm -f "$here/.go_img.h.tmp" "$here/go_img.h"; exit 1; }
 mv "$here/.go_img.h.tmp" "$here/go_img.h"
 
 # Atomic loaders: $cc -o final truncates final in place on failure,
