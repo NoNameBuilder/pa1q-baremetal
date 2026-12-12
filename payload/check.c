@@ -24,7 +24,8 @@ static int read_all(const char *path, uint8_t **bytes, size_t *length)
     if (file == NULL) {
         return -1;
     }
-    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {
+    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||
+        (unsigned long)size > PA1Q_MAX_WINDOW) {
         fclose(file);
         return -1;
     }

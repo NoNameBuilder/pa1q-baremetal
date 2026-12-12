@@ -1400,7 +1400,8 @@ echo "payload: pass: round-20 pins present"
 # Round-21: source pins for four currently-equivalent lines (check.c
 # fseek return, phys_base gated by its equality check, copy slack size,
 # payload NULL init never read before assignment).
-grep -qxF -- '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" &&
+grep -qxF -- '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||' "$here/check.c" &&
+grep -qxF -- '        (unsigned long)size > PA1Q_MAX_WINDOW) {' "$here/check.c" &&
 grep -qxF -- '    CHECK(layout.entry == layout.phys_base, "the physical entry follows physBase");' "$here/check.c" &&
 grep -qxF -- '        copy = malloc(image_size + 4096);' "$here/check.c" &&
 grep -qxF -- '    uint8_t *payload = NULL;' "$here/macho.c" ||
@@ -1828,7 +1829,7 @@ echo "payload: pass: round-59 pins present"
 # files context-pinned, parenthesized read_all and
 # diagnostic returns context-pinned, macro while(0)
 # terminator, (void)free(copy)).
-grep -A1 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" | grep -qxF -- '        fclose(file);' &&
+grep -A2 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||' "$here/check.c" | grep -qxF -- '        fclose(file);' &&
 grep -A1 -F '    if (*bytes == NULL || fread(*bytes, 1, (size_t)size, file) != (size_t)size) {' "$here/check.c" | grep -qxF -- '        fclose(file);' &&
 grep -A1 -F '    if (file == NULL) {' "$here/check.c" | grep -qxF -- '        return -1;' &&
 grep -A1 -F '    *length = (size_t)size;' "$here/check.c" | grep -qxF -- '    return 0;' &&
@@ -1873,7 +1874,7 @@ echo "payload: pass: round-61 pins present"
 # (void)free respellings on happy and fail paths in both
 # files, first include pairs swapped in both files, two
 # comment wordings, function opening-brace lines).
-grep -A2 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" | grep -qxF -- '        return -1;' &&
+grep -A3 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||' "$here/check.c" | grep -qxF -- '        return -1;' &&
 grep -A1 -F '        *bytes = NULL;' "$here/check.c" | grep -qxF -- '        return -1;' &&
 grep -qF '    do {' "$here/check.c" &&
 grep -qF '            goto fail;' "$here/check.c" &&
@@ -1933,3 +1934,18 @@ grep -qxF -- '// Host check for the first-jump payload: the Mach-O the layout re
 grep -A1 -F '    put32(header + 0x18, 0);                // flags' "$here/macho.c" | grep -qxF -- '' ||
     { echo "payload: FAIL: a round-64 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-64 pins present"
+
+# Round-65: a directory as the Mach-O refuses by name, not an
+# ASan allocation-size abort: ftell on a directory is LONG_MAX,
+# so read_all caps the size at PA1Q_MAX_WINDOW before malloc
+# (macho.c caps at PA1Q_PAYLOAD_MAX the same way). Uncapped,
+# ASan aborts on the LONG_MAX allocation; capped, stderr
+# stays empty and the FAIL line prints.
+rc=0; "$out/check-asan" "$out" "$out/phone.bin" \
+    >"$out/dirascheck.log" 2>"$out/dirascheck.err" || rc=$?
+[ "$rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$out/dirascheck.log" &&
+    [ ! -s "$out/dirascheck.err" ] ||
+    { echo "payload: FAIL: a directory Mach-O gave rc $rc or stderr noise" >&2; exit 1; }
+grep -qxF -- '        (unsigned long)size > PA1Q_MAX_WINDOW) {' "$here/check.c" ||
+    { echo "payload: FAIL: a round-65 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-65 directory Mach-O refuses by name"
