@@ -2476,6 +2476,31 @@ def main():
                and struct.unpack_from('<I', data67, 0xa00 + 72)[0] == 0x160,
                'only KT_DATA_ONLY bit 0x08 may clear; bit 0x100 must survive', result)
 
+        # Round-69: no XNU kalloc flag at 0x200 (kalloc.h runs
+        # KT_PTR_ARRAY 0x80 then KT_NOEARLY 0x2000): a 0x268
+        # word clears only 0x08, leaving 0x260.
+        class FakeKT200:
+            symbols = {}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x900),
+                ('__DATA_CONST', '__kalloc_var'): (0x6000, 80, 0xa00),
+            }
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+        data69 = bytearray(0x3000)
+        for off69 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', data69, off69, 0x268)
+        raised69 = ''
+        try:
+            views69, changed69 = prepare.fix_kalloc(FakeKT200(), data69, False)
+        except SystemExit as exc:
+            raised69 = str(exc); views69 = changed69 = -1
+        expect(raised69 == '' and views69 == 3 and changed69 == 3
+               and struct.unpack_from('<I', data69, 0x900 + 40)[0] == 0x260
+               and struct.unpack_from('<I', data69, 0x900 + 104)[0] == 0x260
+               and struct.unpack_from('<I', data69, 0xa00 + 72)[0] == 0x260,
+               'only KT_DATA_ONLY bit 0x08 may clear; bit 0x200 must survive', result)
+
         # Round-65: two still-data-only views with a matched seal
         # fail --check (the changed count is not a boolean).
         img65, _ = build()
