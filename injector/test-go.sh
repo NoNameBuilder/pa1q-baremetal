@@ -164,9 +164,15 @@ expect_rc 2 "a tab-prefixed --window exits 2"
 has "pa1qgo: not a number: $tabwin" "tab-prefixed --window is named"
 
 setup_root
-go_run "$bin" --image "$image" --adt "$adt" --window 010
-expect_rc 0 "--window 010 reads octal"
-cap_has "window=0x8 " "--window 010 wires window=0x8, not decimal 10"
+go_run "$bin" --image "$image" --adt "$adt" --window 010000000
+expect_rc 0 "--window 010000000 reads octal"
+cap_has "window=0x200000 " "--window 010000000 wires window=0x200000, not decimal 10000000"
+
+# A set window must be 2 MiB aligned (handoff.c refuses it late); the
+# octal pin above uses the aligned 0x200000 so it still reaches the load.
+go_run "$bin" --image "$image" --adt "$adt" --window 0x1000
+expect_rc 2 "an unaligned --window exits 2"
+has "pa1qgo: --window 1000 is not 2 MiB aligned" "unaligned --window message"
 
 for bad in 0x10 12x -1 +1 " 1" "" 99999999999999999999999999; do
     go_run "$bin" --image "$image" --adt "$adt" --fb-pid "$bad" --fb-va 0x1000
@@ -268,6 +274,28 @@ for geom in "--fb-width 1080" "--fb-height 2340" "--fb-depth 32"; do
     expect_rc 2 "geometry [$geom] without --fb exits 2"
     has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry [$geom] message"
 done
+
+# Effective geometry mirrors the module's BootProgress subset: an explicit
+# tiny height refuses here instead of in the module after the sweep.
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-height 16
+expect_rc 2 "a framebuffer height of 16 exits 2"
+has "pa1qgo: framebuffer geometry 1080x16 is outside the module limits" "tiny-height geometry message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-width 1080 --fb-height 2340 --fb-row 100
+expect_rc 2 "a pitch below width*4 exits 2"
+has "pa1qgo: framebuffer geometry 1080x2340x100 is outside the module limits" "short-pitch geometry message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500800
+expect_rc 2 "an unaligned --fb exits 2"
+has "pa1qgo: --fb a1500800 is not 4096 aligned" "unaligned --fb message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 100 --fb-va 0x1800
+expect_rc 2 "an unaligned --fb-va exits 2"
+has "pa1qgo: --fb-va 1800 is not 4096 aligned" "unaligned --fb-va message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb-pid 2147483648 --fb-va 0x1000
+expect_rc 2 "a --fb-pid over INT_MAX exits 2"
+has "pa1qgo: --fb-pid 2147483648 exceeds INT_MAX" "fb-pid overflow message"
 
 # --kick is satisfied by the --fb-pid/--fb-va pair too, not only --fb.
 setup_root
@@ -503,14 +531,23 @@ expect_rc 0 "CLI clean wins over kallsyms"
 has "pa1qgo: symbols passed in: idmap ffff000080000000 clean 2222 font ffff000080002000 random ffff000080003000" "CLI clean wins, rest from kallsyms"
 cap_has "kln_clean=0x2222 " "CLI clean wired"
 
-# Round-8: one CLI symbol alone does not trip the symbols-passed
-# print (the gate needs the pair), but the value still wires through.
+# One CLI symbol alone (hidden kallsyms completes nothing) is an
+# incomplete replay: refuse before formatting, naming the missing half.
 setup_root
 go_run "$bin" --image "$image" --adt "$adt" --kln-idmap 0x1111
-expect_rc 0 "a single CLI symbol still loads"
-has "pa1qgo: no symbol addresses; the module will use a kprobe" "single CLI symbol leaves the print gate closed"
-cap_has "kln_idmap=0x1111 " "single CLI idmap still wired"
-cap_has "kln_clean=0x0 " "single CLI idmap leaves clean zero"
+expect_rc 2 "a single CLI --kln-idmap exits 2"
+has "pa1qgo: incomplete --kln-* replay; missing: --kln-clean" "single CLI idmap names missing clean"
+cap_lines 0 "single CLI idmap loads nothing"
+
+go_run "$bin" --image "$image" --adt "$adt" --kln-font 0x3333
+expect_rc 2 "a lone --kln-font exits 2"
+has "pa1qgo: incomplete --kln-* replay; missing: --kln-idmap --kln-clean" "lone font names both missing"
+
+# kln_random alone is exempt: it seeds independently of the replay pair.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --kln-random 0x4444
+expect_rc 0 "a lone --kln-random still loads"
+cap_has "kln_random=0x4444 " "lone random still wired"
 
 setup_root
 go_run "$bin" --image "$image" --adt "$adt" --fb-pid 0100 --fb-va 0x7f000000
@@ -1051,10 +1088,27 @@ else
 fi
 has "MemAvailable: 654321 kB" "the real MemAvailable field is printed"
 
-# Banner precedence: --go beats --bar in the banner text.
+# go+bar are exclusive, refused in validation before the offline sweep:
+# no CPU is powered off and nothing loads (the module would refuse both
+# only after offlining every other CPU).
 setup_root
+for cpu in 1 2 3; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
 go_run "$bin" --image "$image" --adt "$adt" --go --bar
-has ", ARMED" "go+bar banner says ARMED, not bar only"
+expect_rc 2 "go+bar exits 2"
+has "pa1qgo: --go and --bar are exclusive" "go+bar exclusivity message"
+cap_lines 0 "go+bar loads nothing"
+if grep -qF "cpu1 off" "$log"; then
+    echo "go: FAIL: go+bar powered cpu1 off before refusing" >&2; fail=1
+else
+    echo "go: pass: go+bar powers no CPU off"
+fi
+for cpu in 1 2 3; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu untouched after the go+bar refusal"
+done
 
 # Dry runs never touch CPUs: no affinity pin, no power-off sweep.
 setup_root

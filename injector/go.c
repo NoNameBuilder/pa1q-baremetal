@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -831,6 +832,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: --cmdline must not contain quotes or whitespace other than space\n");
         return 2;
     }
+    // The module refuses go+bar too (handoff.c:1934), but only after the
+    // offline sweep below; refuse here, before any CPU is powered off.
+    if (go && bar) {
+        fprintf(stderr, "pa1qgo: --go and --bar are exclusive\n");
+        return 2;
+    }
     if (!!fb_pid != !!fb_va) {
         fprintf(stderr, "pa1qgo: --fb-pid and --fb-va must be given together\n");
         return 2;
@@ -851,6 +858,52 @@ int main(int argc, char **argv)
         (fb_row || fb_width || fb_height || fb_depth || kick)) {
         fprintf(stderr, "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid\n");
         return 2;
+    }
+    // Mirror the module's late refusals here, for values this loader knows:
+    // width/height/pitch/frame limits from pa1q_video_setup (pa1q_video.c:
+    // 42-71) tightened to the BootProgress subset pa1q_video_boot_args and
+    // handoff.c:2431-2432 enforce (w 18..8192, h 294..8192, pitch <=32768,
+    // frame <=64 MiB); pitch %4 and pitch >= width*4 from both. Page
+    // alignment: handoff.c:2444 (fb), :705 (fb_va); window 2 MiB: :2525.
+    // fb_pid: handoff.c:717 casts to pid_t, so over INT_MAX it aliases.
+    // No DRAM/window-fit check: the loader cannot know either.
+    if (fb_pid > INT_MAX) {
+        fprintf(stderr, "pa1qgo: --fb-pid %lu exceeds INT_MAX\n", fb_pid);
+        return 2;
+    }
+    if (window && (window & ((2UL << 20) - 1))) {
+        fprintf(stderr, "pa1qgo: --window %lx is not 2 MiB aligned\n", window);
+        return 2;
+    }
+    if (fb && (fb & 4095UL)) {
+        fprintf(stderr, "pa1qgo: --fb %lx is not 4096 aligned\n", fb);
+        return 2;
+    }
+    if (fb_va && (fb_va & 4095UL)) {
+        fprintf(stderr, "pa1qgo: --fb-va %lx is not 4096 aligned\n", fb_va);
+        return 2;
+    }
+    if (fb || fb_pid) {
+        unsigned long eff_width = fb_width ? fb_width : 1080;
+        unsigned long eff_height = fb_height ? fb_height : 2340;
+        unsigned long eff_row;
+
+        if (eff_width < 18 || eff_width > 8192 ||
+            eff_height < 294 || eff_height > 8192) {
+            fprintf(stderr,
+                    "pa1qgo: framebuffer geometry %lux%lu is outside the module limits\n",
+                    eff_width, eff_height);
+            return 2;
+        }
+        // Width/height are bounded above, so width*4 cannot wrap here.
+        eff_row = fb_row ? fb_row : eff_width * 4;
+        if (eff_row > 32768 || (eff_row & 3) || eff_row < eff_width * 4 ||
+            eff_row * eff_height > (64UL << 20)) {
+            fprintf(stderr,
+                    "pa1qgo: framebuffer geometry %lux%lux%lu is outside the module limits\n",
+                    eff_width, eff_height, eff_row);
+            return 2;
+        }
     }
     if (is_loaded()) {
         fprintf(stderr, "%s is already loaded; rmmod it first\n", MOD_NAME);
@@ -897,6 +950,22 @@ int main(int argc, char **argv)
         // even when the others were replayed, because a replay that omits it
         // would silently keep the tree's fixture seed.
         read_kallsyms(&p);
+        // A replay is both addresses or none (handoff.c:1949-1955), and on
+        // this phone kallsyms is hidden so nothing completes a subset the
+        // operator typed. Refuse after completion, before formatting;
+        // kln_random alone is exempt (it seeds independently, :549).
+        if ((p.kln_idmap || p.kln_clean || p.kln_font) &&
+            !(p.kln_idmap && p.kln_clean)) {
+            fprintf(stderr, "pa1qgo: incomplete --kln-* replay; missing:");
+            if (!p.kln_idmap) {
+                fprintf(stderr, " --kln-idmap");
+            }
+            if (!p.kln_clean) {
+                fprintf(stderr, " --kln-clean");
+            }
+            fprintf(stderr, "\n");
+            return 2;
+        }
         if (p.kln_idmap && p.kln_clean) {
             printf("pa1qgo: symbols passed in: idmap %lx clean %lx font %lx random %lx\n",
                    p.kln_idmap, p.kln_clean, p.kln_font,
@@ -926,6 +995,11 @@ int main(int argc, char **argv)
     }
     if (go && offline_others() != 0) {
         fprintf(stderr, "pa1qgo: CPUs not powered off; refusing the jump\n");
+        // offline_others' early returns skip its internal restore, and a
+        // retry sweep can fail there with sweep-1 CPUs still recorded.
+        // online_restore drains the list, so this is a no-op when the
+        // sweep already restored.
+        online_restore();
         return 1;
     }
     meminfo("memory before:");
@@ -940,6 +1014,7 @@ int main(int argc, char **argv)
             // before retrying the load.
             if (go && offline_others() != 0) {
                 fprintf(stderr, "pa1qgo: CPUs not powered off; refusing the jump\n");
+                online_restore();
                 return 1;
             }
         }
