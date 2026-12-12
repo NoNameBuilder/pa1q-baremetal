@@ -1885,6 +1885,20 @@ grep -qxF -- '        fi' "$fetch" &&
     { echo "fetch: FAIL: a round-43 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-43 pins present"
 
+# Round-44: source pins for seven proven-equivalent whitespace
+# sites by whole-file line counts (col0 esac, indented fi,
+# empty lines, bare comment lines, the single else, indented
+# exit 1 lines, indented show_device_tail calls).
+[ "$(grep -cxF 'esac' "$fetch")" = 6 ] &&
+[ "$(grep -cxF '    fi' "$fetch")" = 5 ] &&
+[ "$(grep -cxF '' "$fetch")" = 12 ] &&
+[ "$(grep -cxF '#' "$fetch")" = 3 ] &&
+[ "$(grep -cxF 'else' "$fetch")" = 1 ] &&
+[ "$(grep -cxF '    exit 1' "$fetch")" = 7 ] &&
+[ "$(grep -cxF '    show_device_tail' "$fetch")" = 5 ] ||
+    { echo "fetch: FAIL: a round-44 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-44 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
