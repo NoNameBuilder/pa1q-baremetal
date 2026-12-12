@@ -1866,3 +1866,26 @@ grep -qF '#define CHECK(condition, what)' "$here/check.c" &&
 grep -A1 -F '#include <stdlib.h>' "$here/macho.c" | grep -qxF -- '#include <string.h>' ||
     { echo "payload: FAIL: a round-61 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-61 pins present"
+
+# Round-62: source pins for fourteen currently-equivalent
+# sites (parenthesized returns on the read_all fseek and
+# fread branches in check.c, CHECK macro do/goto lines,
+# (void)free respellings on happy and fail paths in both
+# files, first include pairs swapped in both files, two
+# comment wordings, function opening-brace lines).
+grep -A2 -F '    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0) {' "$here/check.c" | grep -qxF -- '        return -1;' &&
+grep -A1 -F '        *bytes = NULL;' "$here/check.c" | grep -qxF -- '        return -1;' &&
+grep -qF '    do {' "$here/check.c" &&
+grep -qF '            goto fail;' "$here/check.c" &&
+grep -A2 -F '           (unsigned long long)(layout.args - window_base));' "$here/check.c" | grep -qxF -- '    free(code);' &&
+grep -A3 -F '           (unsigned long long)(layout.args - window_base));' "$here/check.c" | grep -qxF -- '    free(image);' &&
+grep -A1 -Fx 'fail:' "$here/check.c" | grep -qxF -- '    free(copy);' &&
+grep -A2 -Fx 'fail:' "$here/check.c" | grep -qxF -- '    free(window);' &&
+grep -A1 -F '#include <stdio.h>' "$here/check.c" | grep -qxF -- '#include <stdlib.h>' &&
+grep -A1 -F '#include <stdint.h>' "$here/macho.c" | grep -qxF -- '#include <stdio.h>' &&
+grep -qxF -- '// stages (built here, so the check does not depend on adt/out).' "$here/check.c" &&
+grep -qxF -- '// window base, so the payload itself must be position independent.' "$here/macho.c" &&
+grep -A1 -F 'static int read_all(const char *path, uint8_t **bytes, size_t *length)' "$here/check.c" | grep -qxF -- '{' &&
+grep -A1 -F 'int main(int argc, char **argv)' "$here/macho.c" | grep -qxF -- '{' ||
+    { echo "payload: FAIL: a round-62 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-62 pins present"
