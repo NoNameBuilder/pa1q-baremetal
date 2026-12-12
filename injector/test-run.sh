@@ -290,6 +290,10 @@ run_case() {
     : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
     make_frame "$work/state/frame_after" "$mode"
+    # The mailbox a never-painted run fetches for diagnosis: a valid panic
+    # so the fetch succeeds and its bytes can be checked after the run.
+    zeros "$work/state/panic_before" "$panic_size"
+    make_panic "$work/state/panic_after" "panic: residual mailbox"
     [ "$failpush" = no ] || : >"$work/state/fail_push"
     [ "$failjump" = no ] || : >"$work/state/fail_jump"
     case $flag in
@@ -425,6 +429,73 @@ run_headless_ramoops() {
         "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
 
     check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
+}
+
+# A painted run at geometry inside the BootProgress limits (the shared
+# run_case fixture is H=16, which the gate refuses rc2 before the jump,
+# so it cannot reach the stub branches at all): W=64 H=384 pitch 256 is
+# a 98304-byte frame, three 32768 chunks. MODE is the frame after the
+# jump (bar, unchanged, painted); DISCOVER=1 leaves PANIC unset, so the
+# mailbox address must come from the module after the reboot.
+run_case_mailbox() {
+    name=$1 mode=$2 discover=$3 expect=$4 want=$5
+    rm -rf "$work/run" "$work/state"
+    mkdir -p "$work/run" "$work/state"
+    printf 'boot-a\n' >"$work/state/boot_id"
+    printf 'yes\n' >"$work/state/reboot"
+    : >"$work/state/su_lag"
+    _mb_saved_frame=$frame
+    frame=98304
+    zeros "$work/state/frame_before" "$frame"
+    make_frame "$work/state/frame_after" "$mode"
+    frame=$_mb_saved_frame
+    zeros "$work/state/panic_before" "$panic_size"
+    make_panic "$work/state/panic_after" "panic: residual mailbox"
+
+    rc=0
+    if [ "$discover" = 1 ]; then
+        env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+            FAKE_FB=0xa1500000 FAKE_PANIC=0x880b02000 FAKE_PANIC_SIZE="$panic_size" \
+            FAKE_RAMOOPS=0x880b02000 FAKE_RAMOOPS_SIZE=0x200000 \
+            LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
+            MODULE="$work/module" OUT="$work/run" \
+            FB=0xa1500000 FB_ROW=256 H=384 W=64 WAIT=3 \
+            "$here/run.sh" >"$work/$name.log" 2>&1 || rc=$?
+    else
+        env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
+            FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
+            LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+            MODULE="$work/module" OUT="$work/run" \
+            PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+            FB=0xa1500000 FB_ROW=256 H=384 W=64 WAIT=3 \
+            "$here/run.sh" >"$work/$name.log" 2>&1 || rc=$?
+    fi
+
+    check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
+}
+
+# NAME LOG: a never-painted run fetched the mailbox before exiting 1.
+# The fetch is pinned three ways: the fetched line names panic.bin, the
+# file is exactly the mailbox size holding the residual panic text, and
+# the peek count grew by the mailbox's 16 chunks (baseline head 1 +
+# frame 3 + mailbox 16 = 20 insmods).
+check_mailbox_fetched() {
+    _mf_name=$1 _mf_log=$2
+    if ! grep -qF "fetched panic mailbox -> $work/run/panic.bin" "$work/$_mf_log" ||
+       [ "$(wc -c <"$work/run/panic.bin" 2>/dev/null | tr -d ' ')" != "$panic_size" ] ||
+       ! grep -a -qF "panic: residual mailbox" "$work/run/panic.bin" 2>/dev/null; then
+        echo "run-test: FAIL: $_mf_name did not fetch the panic mailbox to panic.bin" >&2
+        sed -n '1,10p' "$work/$_mf_log" >&2
+        fail=1
+        return
+    fi
+    echo "run-test: pass: $_mf_name fetched the panic mailbox to panic.bin"
+    if [ "$(grep -c . "$work/state/insmods" 2>/dev/null)" != 20 ]; then
+        echo "run-test: FAIL: $_mf_name made $(grep -c . "$work/state/insmods" 2>/dev/null) peek insmods (want 20: head 1 + frame 3 + mailbox 16)" >&2
+        fail=1
+    else
+        echo "run-test: pass: $_mf_name mailbox fetch is 16 peek chunks (20 insmods total)"
+    fi
 }
 
 check() {
@@ -597,6 +668,23 @@ else
 fi
 run_case unchanged unchanged yes fail "no takeover" || fail=1
 run_case bar bar yes fail "stub bar" || fail=1
+# The never-painted branches fetch the mailbox before exiting 1, at
+# geometry that reaches them: stub bar, unchanged frame, and the same
+# stub bar with the address discovered after the reboot.
+run_case_mailbox stubfetch bar 0 fail "stub bar" || fail=1
+check_mailbox_fetched stubfetch stubfetch.log
+run_case_mailbox unchangedfetch unchanged 0 fail "no takeover" || fail=1
+check_mailbox_fetched unchangedfetch unchangedfetch.log
+run_case_mailbox stubdisc bar 1 fail "stub bar" || fail=1
+check_mailbox_fetched stubdisc stubdisc.log
+# A painted run that painted never touches the mailbox.
+run_case_mailbox paintedok painted 0 ok "run: done" || fail=1
+if grep -qF "fetched panic mailbox" "$work/paintedok.log" || [ -e "$work/run/panic.bin" ]; then
+    echo "run-test: FAIL: a painted run fetched the panic mailbox" >&2
+    fail=1
+else
+    echo "run-test: pass: a painted run fetches no panic mailbox"
+fi
 run_case no-reboot painted no fail "did not reboot" || fail=1
 run_case push-fail painted yes fail "cannot push" yes || fail=1
 # A loader refusal before the branch exits 1 through su, not adb's 255: it

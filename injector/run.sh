@@ -653,6 +653,30 @@ ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"
 # device copy — never the caller's ambient MODULE, which here is the
 # host path this script stages from.
 fetch_panic() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
+# Belt and suspenders for a painted run that never painted (below): a
+# framebuffer normally makes BootProgress halt before SavePanicInfo
+# fills the mailbox, so this fetches stale bytes -- but a geometry edge
+# the gates missed, or a future BootProgress change, can switch
+# channels, and the mailbox is then the only record. Best-effort: the
+# painted verdict stands either way, so callers test this in a
+# condition and exit 1 regardless. With no PANIC preset the address is
+# discovered from the module here, after the reboot -- the pre-jump
+# discovery block is headless-only and stays so, because a painted run
+# must still jump with no ramoops line to learn from.
+fetch_panic_mailbox() {
+    if [ "$panic_discover" = 1 ] && [ -z "$panic" ]; then
+        found=$("$adb" shell "$su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'" 2>/dev/null |
+            sed -n 's/.*pa1q: ramoops \([0-9a-fA-F][0-9a-fA-F]*\)+\([0-9a-fA-F][0-9a-fA-F]*\).*/\1 \2/p' |
+            tail -n 1)
+        [ -n "$found" ] ||
+            { echo "run: the module named no ramoops region; cannot fetch the panic mailbox" >&2; return 1; }
+        panic=0x${found%% *}
+        ramoops_size=$((0x${found#* }))
+        [ "$ramoops_size" -ge "$((panic_size))" ] ||
+            { echo "run: ramoops slice $ramoops_size bytes is smaller than the tree pram size $panic_size; cannot fetch the panic mailbox" >&2; return 1; }
+    fi
+    fetch_panic
+}
 fetch_screen() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
 # A painted run has no log, so its proof is the frame: one chunk before the
 # jump must differ afterwards. The stub writes its bar over the first 1/16, so
@@ -870,10 +894,16 @@ if [ "$headless" = 0 ]; then
     # starting with the stub's bar, means XNU never painted it.
     if screen_unchanged; then
         echo "run: the frame is unchanged from before the jump; no takeover" >&2
+        if fetch_panic_mailbox; then
+            echo "run: fetched panic mailbox -> $out/panic.bin" >&2
+        fi
         exit 1
     fi
     if screen_is_stub_bar; then
         echo "run: the frame still holds the stub bar; XNU never painted" >&2
+        if fetch_panic_mailbox; then
+            echo "run: fetched panic mailbox -> $out/panic.bin" >&2
+        fi
         exit 1
     fi
     if [ "$fb_row" -ne $((width * 4)) ]; then
