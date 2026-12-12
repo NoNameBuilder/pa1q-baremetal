@@ -596,6 +596,8 @@ static int resolve_fb_pages(unsigned long pid, struct mm_struct *mm,
             pid, va);
     pages = kmalloc_array(FB_GUP_PAGES, sizeof(*pages), GFP_KERNEL);
     if (!pages) {
+        pr_err("pa1q: fb_va=%lx: cannot allocate the page table for the resolve\n",
+               va);
         return -ENOMEM;
     }
     while (offset < span) {
@@ -2044,6 +2046,30 @@ static int __init pa1q_handoff_init(void)
         return 0;
     }
 
+    // The jump rewrites TTBR0_EL1 and branches at EL1 with one core up, so
+    // refuse a wrong EL or a second online core here, before any symbol
+    // lookup, allocation or paint: after the work below the refusal would
+    // unwind half-built state for the same answer. Go-only: a dry run and
+    // the bar paint must stay usable on a multi-core, EL2-hosted testbed.
+    // The rechecks at the stop point stay: they run under
+    // cpu_hotplug_disable(), which closes the cpu_up-in-flight race this
+    // early, unlocked check cannot.
+    if (go) {
+        uint64_t el;
+
+        asm volatile("mrs %0, CurrentEL" : "=r"(el));
+        if ((el >> 2) != 1) {
+            pr_err("pa1q: running at EL%llu, not EL1; refusing\n",
+                   (unsigned long long)(el >> 2));
+            return -ENODEV;
+        }
+        if (num_online_cpus() != 1) {
+            pr_err("pa1q: %d CPUs online; the loader must power the others off first\n",
+                   num_online_cpus());
+            return -EBUSY;
+        }
+    }
+
     // The stub is embedded at build time. One page holds it (it goes in the
     // last page of the pageblock-aligned claim, above the layout's bytes), and
     // an empty blob would leave the caller jumping into whatever was there.
@@ -2108,6 +2134,7 @@ static int __init pa1q_handoff_init(void)
         pr_info("pa1q: using the exported kallsyms_lookup_name\n");
 #endif
         if (!kln) {
+            pr_err("pa1q: no kallsyms_lookup_name resolved\n");
             return -EINVAL;
         }
         idmap_page = (int (*)(struct trans_pgd_info *, phys_addr_t *, unsigned long *, void *))
@@ -2196,6 +2223,8 @@ static int __init pa1q_handoff_init(void)
     // block the claim needs.
     adt = vmalloc(adt_len);
     if (!adt) {
+        pr_err("pa1q: cannot allocate %lu bytes for the device tree\n",
+               adt_len);
         status = -ENOMEM;
         goto out;
     }
@@ -2547,18 +2576,30 @@ static int __init pa1q_handoff_init(void)
             // Outside them BootProgress unbinds and its panic path writes
             // the HEADLESS log instead -- which a painted run never reads
             // back, so the panic text is lost on the next jump. Refuse
-            // here, where the operator can fix the geometry or rerun
-            // --headless; jumping anyway silently strands the evidence.
+            // here only on the jump, where operator can fix geometry or
+            // rerun --headless; jumping anyway silently strands evidence.
+            // A bar/dry run writes no boot_args and never jumps, so the
+            // limits do not apply: warn and let the paint test run (the
+            // setup bounds above still refuse unsafe painting geometry,
+            // and pa1q_video_boot_args zeroes this geometry for the
+            // jump path regardless).
             if (fb_width > 8192 || fb_height > 8192 || fb_row > 32768 ||
                 fb_bytes > (64ull << 20) || fb_width < 18 || fb_height < 294) {
-                pr_err("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
-                        "BootProgress geometry limits; refusing the jump "
-                        "(painted runs never read the headless log this "
-                        "geometry switches panic output to)\n",
+                if (go) {
+                    pr_err("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
+                            "BootProgress geometry limits; refusing the jump "
+                            "(painted runs never read the headless log this "
+                            "geometry switches panic output to)\n",
+                            fb_width, fb_height, fb_row,
+                            (unsigned long long)fb_bytes);
+                    status = -EINVAL;
+                    goto out;
+                }
+                pr_warn("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
+                        "BootProgress geometry limits; a jump would refuse, "
+                        "this %s run paints anyway\n",
                         fb_width, fb_height, fb_row,
-                        (unsigned long long)fb_bytes);
-                status = -EINVAL;
-                goto out;
+                        (unsigned long long)fb_bytes, bar ? "bar" : "dry");
             }
             // The mapping is page based, so an offset inside a page cannot be
             // represented; refusing beats painting the wrong bytes.
@@ -2683,6 +2724,8 @@ static int __init pa1q_handoff_init(void)
         }
         commands = vmalloc(header_len);
         if (!commands) {
+            pr_err("pa1q: cannot allocate %llu bytes for the load commands\n",
+                   (unsigned long long)header_len);
             status = -ENOMEM;
             goto out;
         }
@@ -2770,6 +2813,19 @@ static int __init pa1q_handoff_init(void)
         status = -EINVAL;
         goto out;
     }
+    // The bar is painted through its own mapping; a framebuffer region that
+    // overlaps the window would be painted into the payload instead of the
+    // panel, and XNU's console would overwrite it. The placement excludes it,
+    // so an overlap here means the claim could not respect it: refuse the jump
+    // rather than branch into a console that cannot work. Checked here,
+    // before the image copies: the claim is final now, so nothing below
+    // can move the window out of the framebuffer.
+    if (pa1q_video_overlaps(&frame, base, size, 0)) {
+        pr_err("pa1q: the framebuffer %lx+%llu overlaps the window; refusing the jump\n",
+               (unsigned long)frame.base, (unsigned long long)frame.bytes);
+        status = -EINVAL;
+        goto out;
+    }
 
     // The window is out of the allocator now, so the buffers below cannot
     // fragment it. Copy them in, then lay the whole thing out once in scratch:
@@ -2779,6 +2835,9 @@ static int __init pa1q_handoff_init(void)
     trust = trust_len ? vmalloc(trust_len) : NULL;
     ramdisk = ramdisk_len ? vmalloc(ramdisk_len) : NULL;
     if (!image || (trust_len && !trust) || (ramdisk_len && !ramdisk)) {
+        pr_err("pa1q: cannot allocate the loader buffers (image %llu trust %llu ramdisk %llu)\n",
+               (unsigned long long)image_len, (unsigned long long)trust_len,
+               (unsigned long long)ramdisk_len);
         status = -ENOMEM;
         goto out;
     }
@@ -2826,6 +2885,7 @@ static int __init pa1q_handoff_init(void)
         }
     }
     if (!scratch) {
+        pr_err("pa1q: cannot allocate the layout scratch\n");
         status = -ENOMEM;
         goto out;
     }
@@ -2843,18 +2903,6 @@ static int __init pa1q_handoff_init(void)
         goto out;
     }
     screen_log("entry %llx", (unsigned long long)layout.entry);
-
-    // The bar is painted through its own mapping; a framebuffer region that
-    // overlaps the window would be painted into the payload instead of the
-    // panel, and XNU's console would overwrite it. The placement excludes it,
-    // so an overlap here means the claim could not respect it: refuse the jump
-    // rather than branch into a console that cannot work.
-    if (pa1q_video_overlaps(&frame, base, size, 0)) {
-        pr_err("pa1q: the framebuffer %lx+%llu overlaps the window; refusing the jump\n",
-               (unsigned long)frame.base, (unsigned long long)frame.bytes);
-        status = -EINVAL;
-        goto out;
-    }
 
     pr_info("pa1q: kernel image %llu bytes, entry %llx\n",
             (unsigned long long)image_len, (unsigned long long)layout.entry);
@@ -3005,8 +3053,6 @@ static int __init pa1q_handoff_init(void)
     // Orange: the payload, boot_args, ADT and stub contract are in the window.
     screen_stage(PA1Q_STAGE_LAYOUT, "[2] window laid out");
 
-    pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
-            (unsigned long long)stub_pa, (unsigned long long)stack_top);
     // of_find_node_by_name() may sleep, so decide here, while the kernel is
     // still whole; the post-stop path may only store registers.
     if (!wdt) {
@@ -3081,6 +3127,11 @@ static int __init pa1q_handoff_init(void)
             goto out;
         }
     }
+    // Past every refusal that can still unwind: this must stay the last
+    // "about to jump" line in dmesg, never a promise the checks below the
+    // old position (EL, CPUs, migration) then broke.
+    pr_info("pa1q: entering the stub at %llx (stack %llx)\n",
+            (unsigned long long)stub_pa, (unsigned long long)stack_top);
     local_irq_disable();
     // From here an IRQ, FIQ or SError has no CPU that can handle it: the
     // vectors live in the Linux image this jump is about to replace, and the
