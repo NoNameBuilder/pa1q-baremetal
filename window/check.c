@@ -2083,6 +2083,15 @@ int main(void) {
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a 12-byte RAMDisk property is rejected");
 
+            // Round-29: PackedRAMDisk carries the same exact length.
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "PackedRAMDisk", pair, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte PackedRAMDisk property is rejected");
+
             memset(&b, 0, sizeof(b));
             adt_node(&b, "device-tree", 1, 1);
             adt_node(&b, "chosen", 2, 0);
@@ -2384,6 +2393,33 @@ int main(void) {
             adt_prop(&b, "dram-base", &zero, 8);
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a dram-base on the root node is rejected");
+        }
+
+        // Round-29: dram-size on the root node refuses too.
+        {
+            struct adt_builder b;
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 2, 0);
+            adt_prop(&b, "dram-size", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a dram-size on the root node is rejected");
+        }
+
+        // Round-29: a TrustCache directly on chosen is not the
+        // memory-map property either.
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0, 0};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "TrustCache", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK &&
+                  !decl.has_trust,
+                  "a TrustCache on chosen is not recorded");
         }
 
         // A06: a second PackedRAMDisk anywhere refuses (the packed
