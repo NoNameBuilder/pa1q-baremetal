@@ -1839,6 +1839,20 @@ grep -qxF -- '    exit 0' "$fetch" ||
     { echo "fetch: FAIL: a round-40 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-40 pins present"
 
+# Round-41: source pins for seven proven-equivalent sites (chunk
+# assignment unquoted, decimal BYTES alternatives in order,
+# $status unbraced, wrap echo double-quoted, three indented
+# exit 2 lines, four indented awk closings, usage $0 unbraced).
+grep -qxF -- 'chunk=${CHUNK:-32768}' "$fetch" &&
+grep -qxF -- '    '"'"''"'"'|*[!0-9]*) echo "fetch: BYTES is not a number" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- '    echo "fetch: the device read failed (adb exit $status)" >&2' "$fetch" &&
+grep -qxF -- '    echo "fetch: ADDRESS+BYTES wraps past the 64-bit address space" >&2' "$fetch" &&
+[ "$(grep -cxF '    exit 2' "$fetch")" = 3 ] &&
+[ "$(grep -cxF '    }' "$fetch")" = 4 ] &&
+grep -qxF -- '    echo "       $0 --plan ADDRESS BYTES" >&2' "$fetch" ||
+    { echo "fetch: FAIL: a round-41 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-41 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
