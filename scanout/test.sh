@@ -150,6 +150,7 @@ echo "scanout: --- the card answers, the panel is on"
 status_of query FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous --
 check_status query 0
 check query "connector 68 DSI-1 connected mode 1080x2340@120" "query: DSI connector and mode"
+check query "connector ids: 68 39" "query: every connector id is listed"
 check query "connector 39 DP-1 disconnected" "query: the idle connector is reported"
 check query "panel connector 68 on crtc 203, fb 394, mode 1080x2340" "query: live crtc and fb"
 check query "dma-buf heaps:" "query: heaps are listed"
@@ -162,6 +163,11 @@ status_of noconn FAKE_DRM_MODE=noconn FAKE_DRM_PAGES=contiguous --
 check_status noconn 0
 check noconn "connector ids: (none)" "noconn: a zero-connector card prints (none)"
 check noconn "no connector bound" "noconn: no connector bound is reported"
+status_of noconnplan FAKE_DRM_MODE=noconn FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/noconnplan.txt"
+check_status noconnplan 1
+check noconnplan "no connector bound, nothing to record" "noconnplan: a connectorless plan is refused, not written unwinnable"
+check_absent noconnplan "plan written to" "noconnplan: no success line for the refused plan"
 
 echo "scanout: --- the plane list is readable without master"
 status_of planes FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --planes
@@ -257,6 +263,10 @@ status_of heap FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status heap 0
 check heap "10183680 bytes, 1088x2340 pitch 4352" "heap: composer geometry"
 check heap "(contiguous)" "heap: one physical run"
+status_of paintcolor FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 00ff00 --heap qcom,display --seconds 0
+check_status paintcolor 0
+check paintcolor "painted 00ff00 into fb 501" "paintcolor: the caller's colour is what paints"
 check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
     "heap: the exact pa1qgo arguments"
 # The live-mapping line names the same held buffer: its --fb-width is
@@ -453,6 +463,17 @@ status_of connxplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status connxplan 1
 check connxplan "not a plan file" "connxplan: a connectorX line poisons the plan"
 check_absent connxplan "painted" "connxplan: nothing painted"
+sed '/^mode /s/0$/:/' "$out/plan.txt" > "$out/hexplan.txt"
+status_of hexdigitplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/hexplan.txt" --seconds 0
+check_status hexdigitplan 1
+check hexdigitplan "not a plan file" "hexdigitplan: a colon in the mode hex is junk, not a digit"
+check_absent hexdigitplan "painted" "hexdigitplan: nothing painted"
+grep -v '^detail ' "$out/plan.txt" | sed 's/^format 0$/format 1/' > "$out/nodetail.txt"
+status_of nodetailplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/nodetail.txt" --seconds 0
+check_status nodetailplan 1
+check nodetailplan "the plan says this modeset cannot work: no detail recorded" "nodetailplan: a refused format with no detail line still reports"
 status_of badplanpath FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --query --plan "$out/no-dir/plan.txt"
 check_status badplanpath 1
@@ -899,6 +920,11 @@ check manyids "too many resources" "manyids: query refuses the oversized second 
 status_of manyidsc2 FAKE_DRM_MODE=manyidsc2 FAKE_DRM_PAGES=contiguous --
 check_status manyidsc2 1
 check manyidsc2 "too many resources" "manyidsc2: query refuses the oversized second crtc total"
+status_of manyidsc2direct FAKE_DRM_MODE=manyidsc2 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status manyidsc2direct 1
+check manyidsc2direct "too many connectors or crtcs" "manyidsc2direct: direct paint refuses the oversized second crtc total"
+check_absent manyidsc2direct "painted" "manyidsc2direct: nothing painted"
 status_of manypaint FAKE_DRM_MODE=manyids FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/plan.txt" --seconds 0
 check_status manypaint 1
@@ -1186,6 +1212,9 @@ check noenc2replay "painted 0000ff into fb 501" "noenc2replay: replay finds the 
 status_of threemodes FAKE_DRM_MODE=threemodes FAKE_DRM_PAGES=contiguous --
 check_status threemodes 0
 check threemodes "connector 68 DSI-1 connected mode 1080x2340@120 (1080x2340x120xcmdHS) (+2)" "threemodes: two further modes are counted"
+status_of twomodes FAKE_DRM_MODE=twomodes FAKE_DRM_PAGES=contiguous --
+check_status twomodes 0
+check twomodes "connector 68 DSI-1 connected mode 1080x2340@120 (1080x2340x120xcmdHS) (+1)" "twomodes: one further mode is counted"
 
 echo "scanout: --- --planes per-item failures are reported, not fatal"
 status_of badcrtc FAKE_DRM_MODE=badcrtc FAKE_DRM_PAGES=contiguous -- --planes

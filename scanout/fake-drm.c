@@ -180,6 +180,7 @@ static const char *mode_name(void)
         "dsi", "sde", "none", "nodsi", "nomaster", "nomode", "noenc",
         "unknown", "crtc-off", "unbound", "setcrtc-fail", "nofmt", "nomod",
         "noblob", "manyids", "manyplanes", "sde-unbound", "threemodes",
+        "twomodes",
         "badcrtc", "badconn", "badprop", "manyprops", "manyenc",
         "virtfirst", "virtfirst2", "noenc2", "primaryfirst", "wrongmask",
         "manyfmts", "fmt64", "blobargb", "blobnonlinear", "blobbadver",
@@ -852,7 +853,8 @@ static int card_connector(struct drm_mode_get_connector *conn)
         fill_mode(&info);
         memcpy((void *)(uintptr_t)conn->modes_ptr, &info, sizeof info);
     }
-    conn->count_modes = strcmp(mode, "threemodes") == 0 ? 3 : 1;
+    conn->count_modes = strcmp(mode, "threemodes") == 0 ? 3 :
+                        strcmp(mode, "twomodes") == 0 ? 2 : 1;
     return 0;
 }
 

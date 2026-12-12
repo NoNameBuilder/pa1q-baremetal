@@ -963,6 +963,12 @@ static int plan_write(const char *path, const struct panel *panel,
     size_t index;
     int status = 0;
 
+    if (panel->connector_id == 0) {
+        /* A connectorless panel's plan can never replay: plan_read
+         * refuses connector 0 as malformed. Say so, write nothing. */
+        fprintf(stderr, "pa1qscan: %s: no connector bound, nothing to record\n", path);
+        return -1;
+    }
     file = fopen(path, "w");
     if (!file) {
         fprintf(stderr, "pa1qscan: %s: %s\n", path, strerror(errno));
