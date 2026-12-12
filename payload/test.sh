@@ -1603,3 +1603,10 @@ grep -qxF -- '    put64(command + 24, PA1Q_PAYLOAD_VMADDR);' "$here/macho.c" &&
 grep -qxF -- '    command += 72;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-45 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-45 pins present"
+
+# Round-46: source pins for two failure-only CHECK strings
+# in the mutated-copy block (never printed on passing runs).
+grep -qxF -- '              "a misaligned command length is refused");' "$here/check.c" &&
+grep -qxF -- '              "a trailing command past sizeofcmds is refused");' "$here/check.c" ||
+    { echo "payload: FAIL: a round-46 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-46 pins present"
