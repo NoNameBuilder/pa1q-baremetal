@@ -49,7 +49,7 @@ function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         name = line
         sub(/\{[ \t]*$/, "", name)
         name = trim(name)
-        sub(/^[A-Za-z0-9_]+:[ \t]*/, "", name)
+        while (sub(/^[A-Za-z0-9_]+:[ \t]*/, "", name)) { }
         depth++
         stack[depth] = trim(name)
         # A node row per se: an empty node (the watchdog often has no
