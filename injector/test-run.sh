@@ -235,7 +235,14 @@ cc=${CC:-cc}
     --seed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f ||
     { echo "run-test: cannot build the ADT fixture" >&2; exit 1; }
 
-frame=65536
+# Painted fixture geometry, inside the BootProgress limits run.sh refuses
+# outside (w>=18, h>=294, pitch>=w*4, pitch%4==0, pitch*h<=64MiB): pitch
+# 512 is a pitched stride (packed would be 64*4=256); the frame is
+# 384*512=196608 bytes, six 32768-byte peek chunks.
+fb_w=64
+fb_h=384
+fb_row=512
+frame=$((fb_h * fb_row))
 panic=0xa1b80000
 panic_size=$((0x80000))
 
@@ -266,6 +273,12 @@ make_panic() {
         le32 0                     # other length
     } | dd of="$file" conv=notrunc 2>/dev/null
     printf '%s' "$text" | dd of="$file" bs=1 seek=169 conv=notrunc 2>/dev/null
+    # Store the real CRC32 over bytes [8,size): a zero crc makes
+    # panic-log.sh prepend a mismatch warning line to panic.txt, which
+    # shifts the 40-line head pin in the manylines case by one line.
+    if _crc=$(python3 -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], "rb").read()[8:]))' "$file" 2>/dev/null); then
+        le32 "$_crc" | dd of="$file" bs=1 seek=4 conv=notrunc 2>/dev/null
+    fi
 }
 
 # frame_FILE MODE writes the frame bytes served after the jump.
@@ -329,7 +342,7 @@ run_case() {
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-        FB=0xa1500000 FB_ROW=4096 H=16 W=64 $waitenv $extra \
+        FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w $waitenv $extra \
         "$here/run.sh" >"$work/$name.log" 2>&1 || rc=$?
 
     check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
@@ -390,7 +403,7 @@ L$(printf %02d "$i")"
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-        FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 $extra \
+        FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 $extra \
         "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
 
     check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
@@ -425,16 +438,16 @@ run_headless_ramoops() {
         FAKE_RAMOOPS=0x880b02000 FAKE_RAMOOPS_SIZE=$ram_size \
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
         MODULE="$work/module" OUT="$work/run" \
-        FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+        FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
         "$here/run.sh" --headless >"$work/$name.log" 2>&1 || rc=$?
 
     check "$name" "$expect" "$want" "$rc" "$work/run/panic.before"
 }
 
-# A painted run at geometry inside the BootProgress limits (the shared
-# run_case fixture is H=16, which the gate refuses rc2 before the jump,
-# so it cannot reach the stub branches at all): W=64 H=384 pitch 256 is
-# a 98304-byte frame, three 32768 chunks. MODE is the frame after the
+# A painted run at packed geometry inside the BootProgress limits:
+# W=64 H=384 pitch 256 is a 98304-byte frame, three 32768 chunks, so the
+# mailbox peek count below stays head 1 + frame 3 + mailbox 16 = 20.
+# MODE is the frame after the
 # jump (bar, unchanged, painted); DISCOVER=1 leaves PANIC unset, so the
 # mailbox address must come from the module after the reboot.
 run_case_mailbox() {
@@ -546,7 +559,7 @@ run_watch() {
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-        FB_PID=123 FB_VA=0x100 FB_ROW=4096 H=16 W=64 WAIT=3 \
+        FB_PID=123 FB_VA=0x100 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
         "$here/run.sh" --screen >"$work/$name.log" 2>&1 || rc=$?
     check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
 }
@@ -626,7 +639,7 @@ fi
 # The recorded jump line pins every argument the loader receives, not just
 # the presence of a --go substring: fb spelling, geometry, wdt, the board
 # fixture's cmdline and the --go terminator.
-if ! grep -qF -- '--fb 0xa1500000 --fb-row 4096 --fb-width 64 --fb-height 16 --fb-depth 32 --wdt 0 --cmdline "serial=0" --go' "$work/state/jump_line" 2>/dev/null; then
+if ! grep -qF -- "--fb 0xa1500000 --fb-row $fb_row --fb-width $fb_w --fb-height $fb_h --fb-depth 32 --wdt 0 --cmdline \"serial=0\" --go" "$work/state/jump_line" 2>/dev/null; then
     echo "run-test: FAIL: the painted jump line is wrong: $(cat "$work/state/jump_line" 2>/dev/null)" >&2
     fail=1
 else
@@ -648,7 +661,7 @@ fi
 # Round-6: the pitched-stride line is exact (stride, packed width and the
 # kept file all named), and get-state output is suppressed (no bare
 # "device" line reaches the log).
-if grep -qxF "run: FB_ROW 4096 is a pitched stride, not packed width*4 256; keeping pitched $work/run/screen.bin, no png written" "$work/painted.log"; then
+if grep -qxF "run: FB_ROW $fb_row is a pitched stride, not packed width*4 $((fb_w * 4)); keeping pitched $work/run/screen.bin, no png written" "$work/painted.log"; then
     echo "run-test: pass: the pitched-stride line is exact"
 else
     echo "run-test: FAIL: no exact pitched-stride line in the painted log" >&2
@@ -933,7 +946,11 @@ run_case noperm painted yes fail "cannot make /data/local/tmp/pa1qgo executable"
 
 # Packed frame (FB_ROW == W*4): the magick branch runs and no pitched
 # warning is printed; the pitched painted case above asserts the opposite.
-run_case packed painted yes ok "run: done" no no "" "FB_ROW=256 H=128" || fail=1
+# H=384 keeps the packed geometry inside the BootProgress limits; the
+# fake frame is the packed 384*256=98304 bytes this geometry fetches.
+saved_frame=$frame
+frame=$((fb_w * 4 * fb_h))
+run_case packed painted yes ok "run: done" no no "" "FB_ROW=256 H=$fb_h" || fail=1
 if grep -qF "pitched stride, not packed width*4" "$work/packed.log"; then
     echo "run-test: FAIL: a packed frame printed the pitched warning" >&2
     fail=1
@@ -948,13 +965,13 @@ if command -v magick >/dev/null 2>&1; then
     if [ -s "$work/run/screen.png" ]; then
         echo "run-test: pass: packed frame wrote screen.png"
         # The PNG is W x H, not transposed: IHDR width/height are
-        # big-endian u32 at offset 16 (64 x 128 in the packed case).
+        # big-endian u32 at offset 16 (64 x 384 in the packed case).
         _dims=$(od -An -tx1 -j 16 -N 8 "$work/run/screen.png" | tr -d ' \n')
-        if [ "$_dims" != "0000004000000080" ]; then
-            echo "run-test: FAIL: screen.png IHDR dims are $_dims (want 00000040 00000080)" >&2
+        if [ "$_dims" != "0000004000000180" ]; then
+            echo "run-test: FAIL: screen.png IHDR dims are $_dims (want 00000040 00000180)" >&2
             fail=1
         else
-            echo "run-test: pass: screen.png IHDR dims are 64x128 (not transposed)"
+            echo "run-test: pass: screen.png IHDR dims are 64x384 (not transposed)"
         fi
     else
         echo "run-test: FAIL: packed frame wrote no screen.png" >&2
@@ -975,7 +992,7 @@ for _dir in /usr/bin /bin /usr/local/bin /usr/sbin /sbin; do
         ln -sf "$_tool" "$work/nomagbin/${_tool##*/}" 2>/dev/null || true
     done
 done
-run_case packednomag painted yes ok "run: done" no no "" "PATH=$work/fakebin:$work/nomagbin FB_ROW=256 H=128" || fail=1
+run_case packednomag painted yes ok "run: done" no no "" "PATH=$work/fakebin:$work/nomagbin FB_ROW=256 H=$fb_h" || fail=1
 if grep -qF "no magick" "$work/packednomag.log" && [ ! -e "$work/run/screen.png" ]; then
     echo "run-test: pass: a packed frame without magick keeps the raw frame"
 else
@@ -984,13 +1001,15 @@ else
     fail=1
 fi
 
+frame=$saved_frame
+
 # A frame whose size is not a whole number of 32768-byte chunks fetches
-# exactly H*FB_ROW bytes (65600 here, past the fake's usual 65536 frame).
+# exactly H*FB_ROW bytes (1574400 here: H=384 at pitch 4100).
 saved_frame=$frame
-frame=65600
+frame=$((fb_h * 4100))
 run_case oddsize painted yes ok "run: done" no no "" "FB_ROW=4100" || fail=1
-if [ "$(wc -c <"$work/run/screen.bin" | tr -d ' ')" != 65600 ]; then
-    echo "run-test: FAIL: odd-size screen.bin is $(wc -c <"$work/run/screen.bin") bytes, want 65600" >&2
+if [ "$(wc -c <"$work/run/screen.bin" | tr -d ' ')" != "$frame" ]; then
+    echo "run-test: FAIL: odd-size screen.bin is $(wc -c <"$work/run/screen.bin") bytes, want $frame" >&2
     fail=1
 else
     echo "run-test: pass: odd-size frame fetched at exactly H*FB_ROW bytes"
@@ -1006,7 +1025,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
     CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel.bad" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --headless >"$work/badkernel.log" 2>&1 || badk_rc=$?
 if [ "$badk_rc" -eq 0 ] || ! grep -qF "has no DT panic region" "$work/badkernel.log"; then
     echo "run-test: FAIL: a kernel without DT panic region gave rc=$badk_rc (want refusal)" >&2
@@ -1024,7 +1043,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
     CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
     MODULE="$work/module" OUT="$work/run" PANIC_SIZE=0x40000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --headless >"$work/smallpanic.log" 2>&1 || small_rc=$?
 if [ "$small_rc" -ne 1 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic.log"; then
     echo "run-test: FAIL: PANIC_SIZE below the tree pram size gave rc=$small_rc (want refusal)" >&2
@@ -1042,7 +1061,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
     CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt.fixture" \
     MODULE="$work/module" OUT="$work/run" PANIC_SIZE=080000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --headless >"$work/smallpanic0.log" 2>&1 || small_rc=$?
 if [ "$small_rc" -ne 1 ] || ! grep -qF "smaller than the tree pram size" "$work/smallpanic0.log"; then
     echo "run-test: FAIL: PANIC_SIZE=080000 gave rc=$small_rc (want the smaller-than-tree refusal)" >&2
@@ -1073,7 +1092,7 @@ fi
 screen_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=a1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=a1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --screen --plan >"$work/screenfb.log" 2>&1 || screen_rc=$?
 if [ "$screen_rc" -ne 2 ] || ! grep -qF "does not scan" "$work/screenfb.log"; then
     echo "run-test: FAIL: --screen with bare-hex FB gave rc=$screen_rc (want 2 with the scan warning)" >&2
@@ -1091,7 +1110,7 @@ PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
     CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" >"$work/fbdefault.log" 2>&1 || fbdefault_rc=$?
 if [ "$fbdefault_rc" -ne 2 ] || ! grep -qF "blind peek" "$work/fbdefault.log"; then
     echo "run-test: FAIL: default FB gave rc=$fbdefault_rc (want 2 with the blind-peek refusal)" >&2
@@ -1208,7 +1227,7 @@ fi
 bare_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=a1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=a1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --plan >"$work/bare.log" 2>&1 || bare_rc=$?
 if [ "$bare_rc" -ne 0 ] || ! grep -qF -- "--fb 0xa1500000" "$work/bare.log"; then
     echo "run-test: FAIL: bare FB gave rc=$bare_rc (want --fb 0xa1500000 in the plan)" >&2
@@ -1222,7 +1241,7 @@ fi
 bareva_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB_PID=123 FB_VA=0100 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB_PID=123 FB_VA=0100 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --screen --plan >"$work/bareva.log" 2>&1 || bareva_rc=$?
 if [ "$bareva_rc" -ne 0 ] || ! grep -qF -- "--fb-va 0x0100" "$work/bareva.log"; then
     echo "run-test: FAIL: bare FB_VA gave rc=$bareva_rc (want --fb-va 0x0100 in the plan)" >&2
@@ -1309,7 +1328,7 @@ expect_plan module-meta 2 "MODULE must be a plain path" CMDLINE=-v 'MODULE=x;y' 
 expect_plan moduleus 0 "--go" CMDLINE=-v MODULE=$work/mo_dule -- --plan
 expect_plan moduledot 0 "--go" CMDLINE=-v MODULE=$work/mod.ule -- --plan
 expect_plan wdt-meta 2 "WDT must be a decimal number" CMDLINE=-v 'WDT=8;x' -- --plan
-expect_plan declead 0 "--fb-pid 123 --fb-va 0x0100 --fb-row 4352 --fb-width 64 --fb-height 16 --fb-depth 32 --kick" CMDLINE=-v FB_PID=0123 FB_VA=0100 W=0064 H=0016 FB_ROW=04352 -- --screen --plan
+expect_plan declead 0 "--fb-pid 123 --fb-va 0x0100 --fb-row 4352 --fb-width 64 --fb-height 384 --fb-depth 32 --kick" CMDLINE=-v FB_PID=0123 FB_VA=0100 W=0064 H=0384 FB_ROW=04352 -- --screen --plan
 
 # CMDLINE/KLN separators and the argument parser itself.
 expect_plan cmdmeta 2 "shell metacharacters" 'CMDLINE=-v;id' -- --plan
@@ -1369,9 +1388,11 @@ SU='x y' expect_plan su-space 2 "SU must be a bare command" CMDLINE=-v -- --plan
 unset SU
 expect_plan module-dollar 2 "MODULE must be a plain path" CMDLINE=-v 'MODULE=x$y' -- --plan
 
-# Watch-mode exemptions: a sub-baseline frame and WAIT=0 are refused for
-# readback runs but legal for --screen (no baseline, no wait loop).
-expect_plan screen-subbase 0 "--go" CMDLINE=-v FB=0xa1600000 W=1 FB_ROW=4 H=1 -- --screen --plan
+# Watch-mode exemptions: WAIT=0 is refused for readback runs but legal
+# for --screen (no wait loop). A sub-baseline frame is legal for
+# --screen too, but the BootProgress gate has no watch exemption: at
+# W=1 H=1 it refuses rc2 by name before the scanout branch.
+expect_plan screen-subbase 2 "outside the BootProgress limits" CMDLINE=-v FB=0xa1600000 W=1 FB_ROW=4 H=1 -- --screen --plan
 expect_plan screen-wait0 0 "--go" CMDLINE=-v FB=0xa1600000 WAIT=0 -- --screen --plan
 expect_plan screenbare 2 "does not scan" CMDLINE=-v -- --screen
 # The FB_VA readback refusal fires on VA alone (before the pair check);
@@ -1379,13 +1400,13 @@ expect_plan screenbare 2 "does not scan" CMDLINE=-v -- --screen
 expect_plan vaonlyread 2 "have no readback" CMDLINE=-v FB_VA=0x100 -- --plan
 expect_plan pidonlyplan 2 "must be set together" CMDLINE=-v FB_PID=123 -- --plan
 
-# BootProgress warning: each disjunct isolated (only width>8192 was
+# BootProgress refusal: each disjunct isolated (only width>8192 was
 # pinned, through the bpwarn case below which also trips pitch).
-expect_plan bp-h 0 "outside the BootProgress limits" CMDLINE=-v H=9000 -- --plan
-expect_plan bp-row 0 "outside the BootProgress limits" CMDLINE=-v W=1088 H=1470 FB_ROW=40000 -- --plan
-expect_plan bp-frame 0 "outside the BootProgress limits" CMDLINE=-v H=8192 FB_ROW=16384 -- --plan
-expect_plan bp-wsmall 0 "outside the BootProgress limits" CMDLINE=-v W=17 -- --plan
-expect_plan bp-hsmall 0 "outside the BootProgress limits" CMDLINE=-v H=293 -- --plan
+expect_plan bp-h 2 "outside the BootProgress limits" CMDLINE=-v H=9000 -- --plan
+expect_plan bp-row 2 "outside the BootProgress limits" CMDLINE=-v W=1088 H=1470 FB_ROW=40000 -- --plan
+expect_plan bp-frame 2 "outside the BootProgress limits" CMDLINE=-v H=8192 FB_ROW=16384 -- --plan
+expect_plan bp-wsmall 2 "outside the BootProgress limits" CMDLINE=-v W=17 -- --plan
+expect_plan bp-hsmall 2 "outside the BootProgress limits" CMDLINE=-v H=293 -- --plan
 
 # KICK=1 on a painted plan adds --kick; 0X spellings survive untouched
 # (the loader's base-0 parser reads them), and 0X spare still refuses.
@@ -1419,25 +1440,25 @@ expect_plan boardnoexec 1 "no board package" CMDLINE= -- --plan
 chmod +x "$here/../board/kernel-args.sh"
 
 # Geometry: each digit/maxima disjunct, the 256 MiB cap, and the
-# BootProgress warning (warn-only by design: rc0 with the warning named).
+# BootProgress refusal (rc2 with the refusal named, before any plan).
 expect_plan wdigit 2 "at most five digits" CMDLINE=-v W=100000 -- --plan
 expect_plan rowdigit 2 "at most five digits" CMDLINE=-v FB_ROW=100000 -- --plan
 expect_plan hmax 2 "exceed the module maxima" CMDLINE=-v H=20000 -- --plan
 expect_plan rowmax 2 "exceed the module maxima" CMDLINE=-v FB_ROW=70000 -- --plan
 expect_plan framecap 2 "256 MiB frame cap" CMDLINE=-v W=1088 H=16384 FB_ROW=20000 -- --plan
-expect_plan bpwarn 0 "outside the BootProgress limits" CMDLINE=-v W=9000 FB_ROW=36000 -- --plan
-# Round-11: the warning goes to stderr only, not the plan on stdout.
+expect_plan bpwarn 2 "outside the BootProgress limits" CMDLINE=-v W=9000 FB_ROW=36000 -- --plan
+# Round-11: the refusal goes to stderr only, not the plan on stdout.
 _bp_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
     WAIT=3 W=9000 FB_ROW=36000 "$here/run.sh" --plan \
     >"$work/bpsep.out" 2>"$work/bpsep.err" || _bp_rc=$?
-if [ "$_bp_rc" != 0 ] || ! grep -qF "outside the BootProgress limits" "$work/bpsep.err" ||
+if [ "$_bp_rc" != 2 ] || ! grep -qF "outside the BootProgress limits" "$work/bpsep.err" ||
    grep -qF "outside the BootProgress limits" "$work/bpsep.out"; then
-    echo "run-test: FAIL: BootProgress warning is not on stderr only (rc $_bp_rc)" >&2
+    echo "run-test: FAIL: BootProgress refusal is not on stderr only (rc $_bp_rc)" >&2
     fail=1
 else
-    echo "run-test: pass: BootProgress warning is on stderr only"
+    echo "run-test: pass: BootProgress refusal is on stderr only"
 fi
 
 # Scanout guards: a readback of the live scanout has no address to peek,
@@ -1478,12 +1499,14 @@ expect_plan fb0 2 "fb must not be zero" CMDLINE=-v FB=0x0000 -- --plan
 expect_plan bigdigit 2 "too large for a 64-bit address" CMDLINE=-v FB=0x11111111111111111 -- --plan
 expect_plan fbalias 2 "too large for a 64-bit address" CMDLINE=-v FB=0x100000000a1500000 -- --screen --plan
 
-# Geometry maxima are inclusive: exactly 16384 wide, exactly 65536
-# pitch and a frame of exactly the 256 MiB cap all plan; a frame under
-# the 32768-byte baseline head refuses by name.
-expect_plan wmaxok 0 "--fb-width 16384" CMDLINE=-v W=16384 H=16 FB_ROW=65536 -- --plan
-expect_plan rowmaxok 0 "--fb-row 65536" CMDLINE=-v W=64 H=16 FB_ROW=65536 -- --plan
-expect_plan frameexact 0 "--fb-width 4096" CMDLINE=-v W=4096 H=16384 FB_ROW=16384 -- --plan
+# Geometry maxima are inclusive at the module bound (exactly 16384
+# wide, exactly 65536 pitch, a frame of exactly the 256 MiB cap all pass
+# those gates), but each is outside the BootProgress limits, so a
+# painted plan refuses rc2 by that name; a frame under the 32768-byte
+# baseline head refuses by name at the earlier baseline gate.
+expect_plan wmaxok 2 "outside the BootProgress limits" CMDLINE=-v W=16384 H=16 FB_ROW=65536 -- --plan
+expect_plan rowmaxok 2 "outside the BootProgress limits" CMDLINE=-v W=64 H=16 FB_ROW=65536 -- --plan
+expect_plan frameexact 2 "outside the BootProgress limits" CMDLINE=-v W=4096 H=16384 FB_ROW=16384 -- --plan
 expect_plan subbase 2 "32768-byte baseline" CMDLINE=-v W=100 H=100 FB_ROW=200 -- --plan
 
 # A PANIC_SIZE exactly the tree pram size is accepted for discovery
@@ -1651,13 +1674,13 @@ if grep -qF "BootProgress limits" "$work/bpmax.log"; then
 else
     echo "run-test: pass: BootProgress edges plan without the warning"
 fi
-# One notch past the pitch edge warns by name (the plan proceeds).
-expect_plan bpwide 0 "--go" CMDLINE=-v FB_ROW=32772 -- --plan
+# One notch past the pitch edge refuses rc2 by name (no plan proceeds).
+expect_plan bpwide 2 "outside the BootProgress limits" CMDLINE=-v FB_ROW=32772 -- --plan
 if ! grep -qF "BootProgress limits" "$work/bpwide.log"; then
-    echo "run-test: FAIL: FB_ROW=32772 did not warn about BootProgress limits" >&2
+    echo "run-test: FAIL: FB_ROW=32772 did not refuse on BootProgress limits" >&2
     fail=1
 else
-    echo "run-test: pass: FB_ROW=32772 warns about BootProgress limits"
+    echo "run-test: pass: FB_ROW=32772 refuses on BootProgress limits"
 fi
 # WAIT allows five digits (10000), the int64 guard's other side.
 expect_plan wait10000 0 "--go" CMDLINE=-v WAIT=10000 -- --plan
@@ -1737,8 +1760,8 @@ else
     echo "run-test: pass: discovery plan insmod and baseline fetch lines printed exactly once"
 fi
 expect_plan watchplan 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --screen --plan
-expect_plan packedplan 0 "magick -size 64x128 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png" CMDLINE=-v W=64 H=128 FB_ROW=256 -- --plan
-expect_plan pitchedplan 0 "# pitched frame (FB_ROW 4096 != width*4 256): packed bgra would skew it; decode row-wise from $work/run/screen.bin" CMDLINE=-v W=64 H=128 FB_ROW=4096 -- --plan
+expect_plan packedplan 0 "magick -size 64x384 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png" CMDLINE=-v W=64 H=384 FB_ROW=256 -- --plan
+expect_plan pitchedplan 0 "# pitched frame (FB_ROW 4096 != width*4 256): packed bgra would skew it; decode row-wise from $work/run/screen.bin" CMDLINE=-v W=64 H=384 FB_ROW=4096 -- --plan
 
 # Build-tool failures refuse by name: CC=false makes adtgen (default ADT)
 # and adt-check (discovery) unbuildable, each with its own message.
@@ -1824,7 +1847,7 @@ for pin in \
     '(VM_IO | VM_PFNMAP)' \
     '#define PA1Q_SCAN_ATTEMPTS 16384' \
     '(entry->flags & IORESOURCE_SYSTEM_RAM) != IORESOURCE_SYSTEM_RAM' \
-    'of_address_to_resource(node, 0, &resource) == 0' \
+    'of_address_to_resource(node, tuple, &resource) == 0' \
     '!pfn_valid(pfn) || is_migrate_cma_page(pfn_to_page(pfn))' \
     '!pfn_valid(pfn) || !is_migrate_cma_page(pfn_to_page(pfn))' \
     '} else if (!go && !range_all_movable(start, end)) {' \
@@ -2360,7 +2383,7 @@ plant_evidence
 stale_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --plan >"$work/plan-evidence.log" 2>&1 || stale_rc=$?
 keep_ok=1
 for f in panic.bin panic.txt panic.err screen.bin screen.png; do
@@ -2416,7 +2439,7 @@ stale_rc=0
 env -u CMDLINE PA1Q_DEVICE="$work/no-board-package" \
     LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" >"$work/stale-board.log" 2>&1 || stale_rc=$?
 if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "no board package" "$work/stale-board.log"; then
     echo "run-test: FAIL: a missing-board refusal left stale evidence (rc=$stale_rc)" >&2
@@ -2430,7 +2453,7 @@ plant_evidence
 stale_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel.bad" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --headless >"$work/stale-kernel.log" 2>&1 || stale_rc=$?
 if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "has no DT panic region" "$work/stale-kernel.log"; then
     echo "run-test: FAIL: a DT-kernel refusal left stale evidence (rc=$stale_rc)" >&2
@@ -2454,7 +2477,7 @@ touch -d 'next hour' "$here/handoff.c"
 stale_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" >"$work/stale-module.log" 2>&1 || stale_rc=$?
 touch -r "$work/ref" "$here/handoff.c"
 [ "$made_dummy" = 0 ] || rm -f "$module_default"
@@ -2476,7 +2499,7 @@ fi
 stale_rc=0
 CC=false CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" >"$work/stale-adtgen.log" 2>&1 || stale_rc=$?
 if [ -n "$cc2_backup" ]; then cp "$cc2_backup" "$cc2_adt_file"; else rm -f "$cc2_adt_file"; fi
 if [ "$stale_rc" -ne 1 ] || ! evidence_gone || ! grep -qF "run: cannot build adtgen" "$work/stale-adtgen.log"; then
@@ -2488,7 +2511,7 @@ else
 fi
 
 # Round-4 pins: a directory named board.toml is not a board package; a
-# width one past the BootProgress limit warns by name; a bare 0x KLN
+# width one past the BootProgress limit refuses by name; a bare 0x KLN
 # address refuses at the host parser; the plan fetches the baseline
 # before it jumps.
 mkdir -p "$work/boarddir/board.toml"
@@ -2496,7 +2519,7 @@ boarddir_rc=0
 env -u CMDLINE PA1Q_DEVICE="$work/boarddir" \
     LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --plan >"$work/boarddir.log" 2>&1 || boarddir_rc=$?
 if [ "$boarddir_rc" -ne 1 ] || ! grep -qF "no board package" "$work/boarddir.log"; then
     echo "run-test: FAIL: a directory board.toml gave rc=$boarddir_rc (want no board package)" >&2
@@ -2506,7 +2529,7 @@ else
     echo "run-test: pass: a directory named board.toml is refused as no board package"
 fi
 
-expect_plan width8193 0 "outside the BootProgress limits" \
+expect_plan width8193 2 "outside the BootProgress limits" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=32772 H=300 W=8193 -- --plan
 
 KLN='--kln-idmap 0x'
@@ -2517,7 +2540,7 @@ unset KLN
 plan_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --plan >"$work/planorder.log" 2>&1 || plan_rc=$?
 _base_line=$(grep -nF "screen.before" "$work/planorder.log" | head -n 1 | cut -d: -f1)
 _jump_line=$(grep -nF -- "--go" "$work/planorder.log" | head -n 1 | cut -d: -f1)
@@ -2533,7 +2556,7 @@ fi
 # Round-6 pins: the default OUT names out/phone; a non-decimal W, a
 # six-digit WAIT, a one-past-maximum dimension and a sub-baseline frame
 # refuse rc2 at their gates; SU classes keep / and .; the BootProgress
-# height boundary warns only past 8192; KLN pairs split on runs of
+# height boundary refuses only past 8192; KLN pairs split on runs of
 # spaces; the jump line keeps token spaces after --kick and KLN; the
 # headless fetch insmods the pushed device module; the painted log
 # carries the exact pitched-stride line and no get-state chatter.
@@ -2554,7 +2577,7 @@ env -u OUT PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" \
     FAKE_FB=0xa1500000 FAKE_PANIC="$panic" FAKE_PANIC_SIZE="$panic_size" \
     LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" PANIC=0xa1b80000 PANIC_SIZE=0x80000 CMDLINE=-v \
-    FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --plan >"$work/defaultout.log" 2>&1 || plan_rc=$?
 if [ "$plan_rc" -ne 0 ] || ! grep -qF "$here/out/phone/screen.before" "$work/defaultout.log"; then
     echo "run-test: FAIL: the default OUT is not out/phone (rc=$plan_rc)" >&2
@@ -2569,19 +2592,19 @@ expect_plan w1x1 2 "W must be a decimal number" \
 expect_plan wait100000 2 "WAIT must be at most five digits" \
     WAIT=100000 CMDLINE=-v -- --plan
 expect_plan suabs 0 "/bin/su -c" \
-    SU=/bin/su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+    SU=/bin/su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
 expect_plan sudot 0 "./su -c" \
-    SU=./su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+    SU=./su CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
 expect_plan w16385 2 "exceed the module maxima" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=16385 WAIT=3 -- --plan
 expect_plan h16385 2 "exceed the module maxima" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16385 W=64 WAIT=3 -- --plan
-expect_plan h8193 0 "outside the BootProgress limits" \
+expect_plan h8193 2 "outside the BootProgress limits" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=8193 W=64 WAIT=3 -- --plan
 expect_plan h8192 0 "screen.before" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=8192 W=64 WAIT=3 -- --plan
 if grep -qF "outside the BootProgress limits" "$work/h8192.log"; then
-    echo "run-test: FAIL: H=8192 still warns about the BootProgress limits" >&2
+    echo "run-test: FAIL: H=8192 was refused on the BootProgress limits" >&2
     fail=1
 else
     echo "run-test: pass: H=8192 stays inside the BootProgress limits"
@@ -2589,18 +2612,18 @@ fi
 expect_plan base32764 2 "32768-byte baseline" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4 H=8191 W=1 WAIT=3 -- --plan
 expect_plan kickplan 0 "--kick --wdt 0" \
-    KICK=1 CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+    KICK=1 CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
 expect_plan panicsize18 0 "0xa1b80000 0x8000000000000000" \
     PANIC_SIZE=0x8000000000000000 CMDLINE=-v -- --headless --plan
 
 KLN='--kln-idmap 0x1000  --kln-clean 0x2000'
 export KLN
 expect_plan klndblspace 0 "screen.before" \
-    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
 KLN='--kln-clean 0x2000'
 export KLN
 expect_plan klnplan 0 "--kln-clean 0x2000 --wdt 0" \
-    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=16 W=64 WAIT=3 -- --plan
+    CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
 unset KLN
 
 # A directory at the default module path is missing, not fresh: the
