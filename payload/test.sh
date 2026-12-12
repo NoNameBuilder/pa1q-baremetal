@@ -1844,3 +1844,25 @@ grep -A2 -F 'cannot write' "$here/macho.c" | grep -qxF -- '        return 1;' &&
 grep -A1 -F '        *bytes = NULL;' "$here/macho.c" | grep -qxF -- '        return -1;' ||
     { echo "payload: FAIL: a round-60 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-60 pins present"
+
+# Round-61: source pins for thirteen currently-equivalent
+# sites (adjacent-literal splits in four CHECK strings,
+# (void)printf in the CHECK macro, redundant macro-paren
+# grouping, the three transitive #includes, free(window)
+# happy-path return context, free(code) in fail context,
+# CHECK macro parameter spacing, macho include order).
+grep -qxF -- '          "the segment span is exactly the page-rounded payload");' "$here/check.c" &&
+grep -qxF -- '          "the segment fields are read from the right offsets");' "$here/check.c" &&
+grep -qxF -- '          "the segment name is __TEXT zero padded");' "$here/check.c" &&
+grep -qxF -- '          "the code is at the entry");' "$here/check.c" &&
+grep -qF '            printf("FAIL: %s\n", what);' "$here/check.c" &&
+grep -qF '        if (!(condition)) {' "$here/check.c" &&
+grep -qxF -- '#include <stdint.h>' "$here/check.c" &&
+grep -qxF -- '#include "../adt/pa1q_adt.h"' "$here/check.c" &&
+grep -qxF -- '#include "../window/pa1q_window.h"' "$here/check.c" &&
+grep -A3 -F '    free(window);' "$here/check.c" | grep -qxF -- '    return 0;' &&
+grep -A3 -Fx 'fail:' "$here/check.c" | grep -qxF -- '    free(code);' &&
+grep -qF '#define CHECK(condition, what)' "$here/check.c" &&
+grep -A1 -F '#include <stdlib.h>' "$here/macho.c" | grep -qxF -- '#include <string.h>' ||
+    { echo "payload: FAIL: a round-61 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-61 pins present"
