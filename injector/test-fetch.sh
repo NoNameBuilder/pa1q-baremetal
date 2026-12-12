@@ -413,6 +413,10 @@ MODULE=/custom/z.ko check_plan 'insmod /custom/z.ko peek=0xa1500000 peek_bytes=4
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000e peek_bytes=4096' 0xA150000E 4096
 MODULE=/custom/m9.ko check_plan 'insmod /custom/m9.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 SU=MySu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+SU=Zsu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+MODULE=/custom/Z.ko check_plan 'insmod /custom/Z.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4096' 0xa1b90000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=9' 0xa1500000 0x9
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -1623,6 +1627,17 @@ grep -qxF -- '[ "$total" -le 4611686018427387903 ] ||' "$fetch" &&
 grep -qxF -- '    bytes=$(printf '"'"'%s'"'"' "$bytes" | sed '"'"'s/^0*//'"'"')' "$fetch" ||
     { echo "fetch: FAIL: a round-27 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-27 pins present"
+
+# Round-28: source pins for six proven-equivalent lines (two sed
+# strip anchors, two integer-length compares, both stream seds).
+grep -qxF -- '    bhex=$(printf '"'"'%s'"'"' "$bhex" | sed '"'"'s/^0*//'"'"')' "$fetch" &&
+grep -qxF -- 'chunk=$(printf '"'"'%s'"'"' "$chunk" | sed '"'"'s/^0*//'"'"')' "$fetch" &&
+grep -qxF -- '    [ "${#bytes}" -le 18 ] || { echo "fetch: BYTES is too large" >&2; exit 2; }' "$fetch" &&
+grep -qxF -- '    if [ "${#_ha}" -gt 16 ]; then' "$fetch" &&
+grep -qxF -- 'if ! sed -n -e '"'"'s/^.*pa1q: peek \([0-9a-f]\+\)+\([0-9]\+\)$/H \1 \2/p'"'"' \' "$fetch" &&
+grep -qxF -- '            -e '"'"'s/^.*pa1q: \([0-9a-f]\+\): \([0-9a-f]*\)$/D \1 \2/p'"'"' \' "$fetch" ||
+    { echo "fetch: FAIL: a round-28 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-28 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
