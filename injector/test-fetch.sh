@@ -1870,6 +1870,21 @@ grep -qxF -- '    done' "$fetch" ||
     { echo "fetch: FAIL: a round-42 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-42 pins present"
 
+# Round-43: source pins for fourteen proven-equivalent sites
+# (brace expansion, blank runs, trailing blanks, indented
+# keywords — shells and awk discard them all), pinned by exact
+# line and whole-file counts.
+grep -qxF -- '    if [ -s "$raw" ]; then' "$fetch" &&
+grep -qxF -- "if ! awk '" "$fetch" &&
+[ "$(grep -cxF '*)' "$fetch")" = 1 ] &&
+[ "$(grep -cxF '    esac' "$fetch")" = 3 ] &&
+grep -qxF -- '        }' "$fetch" &&
+grep -qxF -- '        fi' "$fetch" &&
+[ "$(grep -cxF 'fi' "$fetch")" = 10 ] &&
+[ "$(grep -cxF '}' "$fetch")" = 6 ] ||
+    { echo "fetch: FAIL: a round-43 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-43 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
