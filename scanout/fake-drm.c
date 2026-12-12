@@ -195,6 +195,7 @@ static const char *mode_name(void)
         "blob64x", "blobemptyhead", "blobexact65536", "connvga",
         "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
         "blobdatafail", "manyidsc2", "type3plane", "zerodispv", "planezero",
+        "connhdmi", "ghostlist",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -760,7 +761,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
         return 0;
     }
     if (conn->connector_id == DP_CONNECTOR) {
-        conn->connector_type = 10; /* DRM_MODE_CONNECTOR_DP */
+        conn->connector_type = strcmp(mode, "connhdmi") == 0
+                                   ? 12 /* DRM_MODE_CONNECTOR_HDMIB */
+                                   : 10; /* DRM_MODE_CONNECTOR_DP */
         conn->connector_type_id = 1;
         conn->connection = 2; /* disconnected */
         conn->encoder_id = 0;
@@ -794,7 +797,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
     }
     conn->connector_type = strcmp(mode, "connvga") == 0
                                ? 1 /* DRM_MODE_CONNECTOR_VGA */
-                               : DRM_MODE_CONNECTOR_DSI;
+                               : strcmp(mode, "connhdmi") == 0
+                                     ? 11 /* DRM_MODE_CONNECTOR_HDMIA */
+                                     : DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
     conn->connection = connection;
     conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt &&
@@ -915,7 +920,8 @@ static int card_encoder(struct drm_mode_get_encoder *enc)
     } else if (strcmp(mode_name(), "virtfirst2") == 0) {
         enc->crtc_id = 0;
         enc->possible_crtcs = 1u << 1;
-    } else if (strcmp(mode_name(), "ghostcrtc") == 0) {
+    } else if (strcmp(mode_name(), "ghostcrtc") == 0 ||
+               strcmp(mode_name(), "ghostlist") == 0) {
         /* An encoder bound to a CRTC the resource list does not carry. */
         enc->crtc_id = 999;
     }
@@ -1578,6 +1584,15 @@ static int card_crtc(struct drm_mode_crtc *crtc)
             fill_mode(&crtc->mode);
             crtc->fb_id = 396;
         }
+        return 0;
+    }
+    /* ghostlist: crtc 999 answers GETCRTC like a live panel CRTC even
+     * though the resource list (203, 70) never carries it. */
+    if (strcmp(mode, "ghostlist") == 0 && crtc->crtc_id == 999) {
+        crtc->gamma_size = 0;
+        crtc->mode_valid = 1;
+        fill_mode(&crtc->mode);
+        crtc->fb_id = LIVE_FB;
         return 0;
     }
     if (crtc->crtc_id != DSI_CRTC) {

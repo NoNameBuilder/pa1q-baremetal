@@ -259,6 +259,11 @@ status_of swapfirst FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=swapfirst -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status swapfirst 0
 check swapfirst "pages 2486 of 2487 readable; contiguity not proven" "swapfirst: a swapped first page is not readable"
+status_of padmaxheap FAKE_DRM_MODE=dsi FAKE_DRM_PA=0xfffffffffffff000 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status padmaxheap 0
+check padmaxheap "pages 2486 of 2487 readable; contiguity not proven" "padmaxheap: the last page at the wrap edge is not readable"
+check_absent padmaxheap "jump with --fb" "padmaxheap: no --fb advice on unproven contiguity"
 check_absent swapfirst "jump with --fb" "swapfirst: no jump line without proven contiguity"
 check dumb "not one physical run" "dumb: tells the caller XNU cannot use it"
 check dumb "pa1qscan --list-heaps" "dumb: points at the heap path"
@@ -277,6 +282,11 @@ status_of crtc0paint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --crtc 0 --seconds 0
 check_status crtc0paint 0
 check crtc0paint "painted 0000ff into fb 501" "crtc0paint: a single-digit --crtc 0 still picks the panel"
+status_of crtcXpaint FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --crtc 0Xcb --seconds 0
+check_status crtcXpaint 0
+check crtcXpaint "using crtc 203 as asked" "crtcXpaint: an uppercase-X hex crtc is accepted"
+check crtcXpaint "painted 0000ff into fb 501" "crtcXpaint: the asked crtc paints"
 check heap "jump with --fb 0x90000000 --fb-row 4352 --fb-width 1088 --fb-height 2340" \
     "heap: the exact pa1qgo arguments"
 # The live-mapping line names the same held buffer: its --fb-width is
@@ -396,6 +406,15 @@ echo "scanout: --- a CRTC with no mode"
 status_of nomode FAKE_DRM_MODE=nomode FAKE_DRM_PAGES=contiguous -- --paint 0000ff
 check_status nomode 1
 check nomode "no CRTC with a valid mode" "nomode: a CRTC without a mode is refused"
+check nomode "connector 68 DSI-1 connected" "nomode: connectors are still reported on the refusal"
+check nomode "connector 39 DP-1 disconnected" "nomode: every connector is reported on the refusal"
+check_absent nomode "asked for crtc" "nomode: no asked-for line without --crtc"
+status_of nodsi70 FAKE_DRM_MODE=nodsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --crtc 70 --seconds 0
+check_status nodsi70 1
+check nodsi70 "asked for crtc 70" "nodsi70: the asked crtc is named on the refusal"
+check nodsi70 "no CRTC with a valid mode" "nodsi70: an asked crtc with no mode refuses cleanly"
+check_absent nodsi70 "painted" "nodsi70: nothing painted"
 
 echo "scanout: --- the composer is stopped, so the CRTC is off but the panel is not"
 status_of crtcoffquery FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous --
@@ -482,6 +501,13 @@ status_of hexdigitplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
 check_status hexdigitplan 1
 check hexdigitplan "not a plan file" "hexdigitplan: a colon in the mode hex is junk, not a digit"
 check_absent hexdigitplan "painted" "hexdigitplan: nothing painted"
+sed '/^mode /s/00$/g0/' "$out/plan.txt" > "$out/hijunk.txt"
+status_of hijunkplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/hijunk.txt" --seconds 0
+check_status hijunkplan 1
+check hijunkplan "not a plan file" "hijunkplan: junk in the high nibble is junk, not a digit"
+check_absent hijunkplan "SETCRTC: Invalid argument" "hijunkplan: junk is refused at parse, not at the ioctl"
+check_absent hijunkplan "painted" "hijunkplan: nothing painted"
 grep -v '^detail ' "$out/plan.txt" | sed 's/^format 0$/format 1/' > "$out/nodetail.txt"
 status_of nodetailplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/nodetail.txt" --seconds 0
@@ -873,6 +899,18 @@ status_of bigheidumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status bigheidumb 1
 check bigheidumb "pa1qscan: implausible mode 1080x16385" "bigheidumb: 16385-tall dumb mode refused"
 check_absent bigheidumb "painted" "bigheidumb: nothing painted"
+awk '/^mode /{print substr($0,1,33) "0000" substr($0,38); next} {print}' \
+    "$out/plan.txt" > "$out/zerohei.txt"
+status_of zeroheidumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/zerohei.txt" --seconds 0
+check_status zeroheidumb 1
+check zeroheidumb "pa1qscan: implausible mode 1080x0" "zeroheidumb: zero height is implausible on the dumb surface"
+check_absent zeroheidumb "painted" "zeroheidumb: nothing painted"
+status_of zeroheiheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/zerohei.txt" --seconds 0
+check_status zeroheiheap 1
+check zeroheiheap "pa1qscan: implausible mode 1080x0" "zeroheiheap: zero height is implausible on the heap surface"
+check_absent zeroheiheap "painted" "zeroheiheap: nothing painted"
 status_of bigmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/bigmode.txt" --seconds 0
 check_status bigmodedumb 1
@@ -1136,6 +1174,28 @@ if [ -w /dev/full ]; then
     fi
 else
     echo "scanout: FAIL: /dev/full not writable; the flush case cannot be skipped silently" >&2
+    fail=1
+fi
+# Round-19: --hold flush failure refuses immediately, not after holding.
+if [ -w /dev/full ]; then
+    holdfull_rc=0
+    LD_PRELOAD="$out/fake-drm.so" PA1Q_HEAP_DIR="$heaps" \
+        FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous \
+        timeout 5 "$out/pa1qscan" --paint 0000ff --heap qcom,display --hold \
+        > /dev/full 2>"$out/holdfull.log" || holdfull_rc=$?
+    if [ "$holdfull_rc" != 1 ]; then
+        echo "scanout: FAIL: holdfull exit $holdfull_rc, wanted 1" >&2
+        sed 's/^/    | /' "$out/holdfull.log" >&2
+        fail=1
+    elif grep -qF "cannot flush the jump instructions" "$out/holdfull.log"; then
+        echo "scanout: pass: holdfull: an unflushable hold stdout is refused at once"
+    else
+        echo "scanout: FAIL: holdfull gave no flush refusal" >&2
+        sed 's/^/    | /' "$out/holdfull.log" >&2
+        fail=1
+    fi
+else
+    echo "scanout: FAIL: /dev/full not writable; the hold case cannot be skipped silently" >&2
     fail=1
 fi
 
@@ -1529,6 +1589,10 @@ check_absent enczeroentry "encoder 0:" "enczeroentry: a zero entry is skipped, n
 status_of connvga FAKE_DRM_MODE=connvga FAKE_DRM_PAGES=contiguous --
 check_status connvga 0
 check connvga "connector 68 VGA-1 connected mode 1080x2340@120" "connvga: connector type 1 prints VGA"
+status_of connhdmi FAKE_DRM_MODE=connhdmi FAKE_DRM_PAGES=contiguous --
+check_status connhdmi 0
+check connhdmi "connector 68 HDMI-A-1 connected mode 1080x2340@120" "connhdmi: connector type 11 prints HDMI-A"
+check connhdmi "connector 39 HDMI-B-1 disconnected" "connhdmi: connector type 12 prints HDMI-B"
 
 status_of twodsi FAKE_DRM_MODE=twodsi FAKE_DRM_PAGES=contiguous --
 check_status twodsi 0
@@ -1549,6 +1613,16 @@ check fbzero "panel connector 68 on crtc 203, fb 0" "fbzero: a valid CRTC with n
 status_of ghostcrtc FAKE_DRM_MODE=ghostcrtc FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status ghostcrtc 1
 check ghostcrtc "no CRTC with a valid mode" "ghostcrtc: an encoder crtc_id outside the resource list is refused"
+status_of ghostlistplan FAKE_DRM_MODE=ghostlist FAKE_DRM_PAGES=contiguous -- \
+    --plan "$out/ghostlistplan.txt"
+check_status ghostlistplan 1
+check ghostlistplan "crtc 999 is not in the resource list" "ghostlistplan: a live ghost crtc is refused for a plan"
+check_absent ghostlistplan "plan written to" "ghostlistplan: no plan written for the ghost"
+status_of ghostlistpaint FAKE_DRM_MODE=ghostlist FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status ghostlistpaint 1
+check ghostlistpaint "crtc 999 is not in the resource list; refusing" "ghostlistpaint: a live ghost crtc is refused for paint"
+check_absent ghostlistpaint "painted" "ghostlistpaint: nothing painted"
 
 status_of prop32 FAKE_DRM_MODE=prop32 FAKE_DRM_PAGES=contiguous --
 check_status prop32 0
