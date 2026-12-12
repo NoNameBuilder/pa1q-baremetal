@@ -418,6 +418,8 @@ def main():
                and result.stderr.startswith(f'{no_out}: cannot write kernel image (')
                and 'Traceback' not in result.stderr,
                'prepare must refuse an unwritable output cleanly', result)
+        expect(result.stderr == f"{no_out}: cannot write kernel image ([Errno 2] No such file or directory: '{no_out}')\n",
+               'an unwritable output must name the OS error', result)
 
         # A directory is not a readable image nor a writable output:
         # both refuse by name, never as a traceback.
