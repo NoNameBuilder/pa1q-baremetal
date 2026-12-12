@@ -437,7 +437,7 @@ for bad_addr in nothex 1x2 0x '' 1g 1G 0x1z a150_0000 +100 0x+100; do
         echo "fetch: FAIL: ADDRESS='$bad_addr' gave rc=$_rc, want rc2 not-hexadecimal" >&2; exit 1
     fi
 done
-for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5 0x1:2 0x1G 1_2; do
+for bad_bytes in 0xZZ 12x '' 0x 0X 0x1g 1g 1.5 0x1:2 0x1G 1_2 0x1_2; do
     _rc=0
     _out=$("$fetch" --plan 0xa1b80000 "$bad_bytes" 2>"$work/badbytes.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -492,7 +492,7 @@ for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' 
         echo "fetch: FAIL: SU='$bad_su' gave rc=$_rc, want rc2 bare-command refusal" >&2; exit 1
     fi
 done
-for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id' 'mod?id' 'mod}id'; do
+for bad_mod in 'mod id' 'mod$id' 'mod|id' 'mod&id' "m'id" 'm>id' 'mod:id' 'mod+id' 'mod*id' 'mod`id' 'mod=id' 'mod<id' 'mod@id' 'mod!id' 'mod#id' 'mod%id' 'mod\id' 'm{id' 'mod?id' 'mod}id' 'mod~id'; do
     _rc=0
     _out=$(MODULE="$bad_mod" "$fetch" --plan 0xa1500000 4096 2>"$work/badmod.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -888,6 +888,18 @@ grep -qxF "fetch: device output (tail):" "$work/dying2.err" ||
 grep -q "failed to load" "$work/dying2.err" ||
     { echo "fetch: FAIL: the device tail is not on stderr" >&2; exit 1; }
 no_tmp_leftovers "the split-stream dead read"
+
+# Round-39: a spaced TMPDIR keeps the tail test quoted: the dying
+# read still shows the device tail and leaves no intermediates.
+mkdir -p "$work/with space/tmp"
+_rc=0
+_out=$(TMPDIR="$work/with space/tmp" ADB=$dying "$fetch" 0xa1500000 4096 "$work/spacedtmp.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/spacedtmp.bin" ]; } ||
+    { echo "fetch: FAIL: spaced-TMPDIR dying read gave rc=$_rc or left output" >&2; exit 1; }
+case $_out in *"fetch: device output (tail):"*) ;; *) echo "fetch: FAIL: spaced TMPDIR lost the device tail" >&2; exit 1 ;; esac
+case $_out in *"failed to load"*) ;; *) echo "fetch: FAIL: spaced TMPDIR tail lost the device error" >&2; exit 1 ;; esac
+[ -z "$(ls -A "$work/with space/tmp" 2>/dev/null)" ] ||
+    { echo "fetch: FAIL: spaced-TMPDIR read left intermediates" >&2; exit 1; }
 
 # A nonzero adb exit after a COMPLETE valid stream: deleting the status
 # guard would accept the (perfect) stream, so only the guard's own refusal
@@ -1784,6 +1796,21 @@ grep -qxF -- '        echo "fetch: device output (tail):" >&2' "$fetch" &&
 grep -qxF -- 'generate_plan() {' "$fetch" ||
     { echo "fetch: FAIL: a round-38 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-38 pins present"
+
+# Round-39: source pins for seven proven-equivalent sites (two
+# indented case subjects unquoted, the CHUNK class without an
+# empty alternative, su-precheck redirect order, cleanup_fetch
+# definition spacing, heads_bad=1 in both branches, the decode
+# failure rm operand once, adb assignment unquoted).
+[ "$(grep -cxF '    case $bytes in' "$fetch")" = 2 ] &&
+grep -qxF -- '*[!0-9]*) echo "fetch: CHUNK must be a decimal number" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- '"$adb" shell "$su -c id" >/dev/null 2>&1 || {' "$fetch" &&
+grep -qxF -- 'cleanup_fetch() {' "$fetch" &&
+[ "$(grep -cxF '        heads_bad=1' "$fetch")" = 2 ] &&
+grep -qxF -- '    rm -f "$out"' "$fetch" &&
+grep -qxF -- 'adb=${ADB:-adb}' "$fetch" ||
+    { echo "fetch: FAIL: a round-39 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-39 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
