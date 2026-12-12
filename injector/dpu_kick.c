@@ -183,16 +183,16 @@ static int pick(void)
     }
     /* The layer mixers the tree marks primary, plus the mask bit the driver
      * sets with every mixer flush: a full commit flushes the pipes, the
-     * mixers and the CTL itself. The mask bit rides on a mixer, so a mask of
-     * only BIT(17) is not a flush and must fail the guard. */
-    if (mixer_flush) {
-        live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);
-    }
+     * mixers and the CTL itself. The driver sets the CTL mask bit
+     * unconditionally with the flush, so it rides along even when the tree
+     * marks no primary mixer; the guard below excludes it alone, since a
+     * mask of only BIT(17) is not a flush. */
+    live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);
     /* Mode rides with the CTL pick, not the open: a panel dark at open (no
      * live flush then) can come up later, and a stale video assumption would
      * make pa1q_dpu_kick() report success without ever committing. */
     live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;
-    return live_flush ? 0 : -ENODEV;
+    return (live_flush & ~BIT(CTL_FLUSH_MASK_CTL)) ? 0 : -ENODEV;
 }
 
 int pa1q_dpu_open(void)
@@ -287,7 +287,7 @@ int pa1q_dpu_open(void)
                 // dropped silently, and the frame it feeds would not latch.
                 pr_info("pa1q: dpu kick: primary mixer %d is past the %d-bit table\n",
                         index, PA1Q_MAX_LM);
-                continue;
+                goto fail;
             }
             mixer_flush |= BIT(lm_flush[index]);
         }
@@ -303,7 +303,11 @@ int pa1q_dpu_open(void)
                 goto fail;
             }
             if (!strcmp(type, "vig")) {
-                if (vig < 4 && pipe_count < PA1Q_MAX_SSPP) {
+                if (vig >= 4) {
+                    pr_info("pa1q: dpu kick: fifth VIG pipe is past the flush table\n");
+                    goto fail;
+                }
+                if (pipe_count < PA1Q_MAX_SSPP) {
                     pipes[pipe_count].fetch = BIT(vig_fetch[vig]);
                     pipes[pipe_count].flush = BIT(vig_flush[vig]);
                     all_flush |= BIT(vig_flush[vig]);
@@ -311,7 +315,11 @@ int pa1q_dpu_open(void)
                 }
                 vig++;
             } else if (!strcmp(type, "dma")) {
-                if (dma < 6 && pipe_count < PA1Q_MAX_SSPP) {
+                if (dma >= 6) {
+                    pr_info("pa1q: dpu kick: seventh DMA pipe is past the flush table\n");
+                    goto fail;
+                }
+                if (pipe_count < PA1Q_MAX_SSPP) {
                     pipes[pipe_count].fetch = BIT(dma_fetch[dma]);
                     pipes[pipe_count].flush = BIT(dma_flush[dma]);
                     all_flush |= BIT(dma_flush[dma]);

@@ -334,9 +334,9 @@ for _pat in \
     'if (!live_flush) {' \
     'live_flush = all_flush;' \
     'live_flush |= mixer_flush | BIT(CTL_FLUSH_MASK_CTL);' \
-    'if (mixer_flush) {' \
+    'return (live_flush & ~BIT(CTL_FLUSH_MASK_CTL)) ? 0 : -ENODEV;' \
     'live_cmd = (readl(mdss + live_ctl_off + CTL_TOP) & BIT(17)) != 0;' \
-    'return live_flush ? 0 : -ENODEV;' \
+    'if (vig >= 4) {' \
     'of_find_compatible_node(NULL, NULL, "qcom,sde-kms")' \
     'of_address_to_resource(np, 0, &res)' \
     'mdss = ioremap(res.start, mdss_bytes);' \
@@ -350,11 +350,11 @@ for _pat in \
     'if (strcmp(type, "primary")) {' \
     'if (index >= PA1Q_MAX_LM) {' \
     'mixer_flush |= BIT(lm_flush[index]);' \
-    'if (vig < 4 && pipe_count < PA1Q_MAX_SSPP) {' \
+    'if (dma >= 6) {' \
     'pipes[pipe_count].fetch = BIT(vig_fetch[vig]);' \
     'pipes[pipe_count].flush = BIT(vig_flush[vig]);' \
     'all_flush |= BIT(vig_flush[vig]);' \
-    'if (dma < 6 && pipe_count < PA1Q_MAX_SSPP) {' \
+    'if (pipe_count < PA1Q_MAX_SSPP) {' \
     'pipes[pipe_count].fetch = BIT(dma_fetch[dma]);' \
     'pipes[pipe_count].flush = BIT(dma_flush[dma]);' \
     'all_flush |= BIT(dma_flush[dma]);' \
