@@ -9,14 +9,52 @@
 #   ./test-all-meta.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-work=$here/tmp/test-all-meta
-rm -rf "$work"
-mkdir -p "$work"
+# Unique work dir: a fixed tmp/test-all-meta clobbers parallel runs.
+mkdir -p "$here/tmp"
+work=$(mktemp -d "$here/tmp/test-all-meta.XXXXXX") || exit 1
 trap 'if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi' EXIT
 trap 'if [ "${KEEP_META:-}" != 1 ]; then rm -rf "$work"; fi; exit 130' INT TERM
 fail=0
 bad() { echo "test-all-meta: FAIL: $*" >&2; fail=1; }
 note() { echo "test-all-meta: $*"; }
+
+# Every suite build_root stubs for test-all.sh. The c1/full sequences and
+# the agg loop below pin the same set again by name, on purpose: a stale
+# stub list is caught here, a dropped invocation there.
+stub_suites="window/test.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh board/check-kernel.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh injector/test-build.sh injector/test-go.sh injector/test-load.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh harness/linux/test-build-scripts.sh harness/linux/run.sh"
+
+# Inventory guard, both directions, before any case runs:
+#  forward: every stubbed path exists in the real tree (a renamed or
+#           deleted suite must not stub silently);
+#  reverse: every repo test-*.sh/test.sh outside out/ and tmp/ is
+#           stubbed, else a suite test-all never exercises (or meta
+#           never stubs) passes unnoticed -- the four host suites
+#           test-all used to skip were found exactly this way.
+# Explicit exclusions, with reasons:
+#  test-all.sh       the runner under test; build_root copies it into
+#                    the stub root, it is not itself stubbed.
+#  test-all-meta.sh  this script; standalone by design (invoking it
+#                    from test-all.sh would recurse).
+# QEMU/phone-gated suites are NOT excluded: test.sh, payload/test.sh
+# and harness/qemu/test.sh are stubbed here regardless of their gates
+# in test-all.sh -- gating is the thing under test, so excluding them
+# would blind the guard.
+# Non-test suites (check-*.sh, boot.sh, run.sh, build-*.sh) sit
+# outside the test-*.sh/test.sh pattern and are covered by the
+# forward check only.
+# Skipped in the signal probe: that copy is a two-file tree built only
+# to pin the TERM trap, so the real-tree inventory cannot hold there.
+if [ "${META_SIGNAL_PROBE:-}" != 1 ]; then
+    for s in $stub_suites; do
+        [ -f "$here/$s" ] || bad "inventory: stubbed suite $s missing in real tree"
+    done
+    inventory_excluded="test-all.sh test-all-meta.sh"
+    for f in $(find "$here" -name .git -prune -o -name out -prune -o -name tmp -prune -o -type f \( -name 'test-*.sh' -o -name 'test.sh' \) -print | sort); do
+        rel=${f#$here/}
+        case " $inventory_excluded " in *" $rel "*) continue ;; esac
+        case " $stub_suites " in *" $rel "*) ;; *) bad "inventory: repo suite $rel not in stub list (stub it or exclude it by name above)" ;; esac
+    done
+fi
 
 stub_root=$work/root
 make_stub() {
@@ -47,12 +85,7 @@ build_root() {
     mkdir -p "$stub_root"
     cp "$here/test-all.sh" "$stub_root/test-all.sh"
     chmod +x "$stub_root/test-all.sh"
-    for s in window/test.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh \
-        adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh board/check-kernel.sh \
-        injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh \
-        injector/test-live-dt.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh \
-        kernel/test.sh payload/test.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh \
-        harness/linux/run.sh; do
+    for s in $stub_suites; do
         make_stub "$s"
     done
 }
@@ -68,10 +101,21 @@ make_bin() {
     ln -sf "$(command -v dirname)" "$bin/dirname"
     ln -sf "$(command -v env)" "$bin/env"
     # defaults: everything present
-    for t in cc clang ld.lld llvm-objcopy dtc python3 cpio gzip xxd timeout \
+    for t in cc clang ld.lld llvm-objcopy dtc python3 cpio gzip xxd \
         qemu-system-aarch64 aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-objcopy; do
         link_tool "$t" "${2:-1}"
     done
+    # timeout is a passthrough, not /bin/true: test-all.sh wraps every
+    # suite in `timeout $TEST_ALL_TIMEOUT`, and exec'ing the suite keeps
+    # the stub log, rc and signal semantics the cases below pin. Gate
+    # cases drop it by name (rm below) to model a missing timeout.
+    cat > "$bin/timeout" <<'EOF'
+#!/bin/sh
+case "${1:-}" in -*) shift ;; esac
+shift
+exec "$@"
+EOF
+    chmod +x "$bin/timeout"
     # $1 = space list of tool names to DROP
     for t in $1; do rm -f "$bin/$t"; done
 }
@@ -79,9 +123,18 @@ run_meta() {
     # $1 log suffix; env already set by caller via prefix assignments on this fn
     # (dash exports those into the function). PATH is restricted to the
     # controlled bin dir in a subshell so dropped tools stay dropped.
+    # The suite run itself is bounded by the real timeout resolved here,
+    # before PATH is restricted: gates inside test-all.sh still look
+    # timeout up in the controlled bin (fake passthrough, or absent when
+    # a case drops it), so dropped-tool semantics are unchanged.
     log=$work/$1.log
     : > "$log"
-    ( PATH="$bin" STUB_LOG="$log" "$stub_root/test-all.sh" >"$work/$1.out" 2>"$work/$1.err" )
+    meta_timeout=$(command -v timeout 2>/dev/null || true)
+    if [ -n "$meta_timeout" ]; then
+        ( PATH="$bin" STUB_LOG="$log" "$meta_timeout" "${TEST_ALL_TIMEOUT:-600}" "$stub_root/test-all.sh" >"$work/$1.out" 2>"$work/$1.err" )
+    else
+        ( PATH="$bin" STUB_LOG="$log" "$stub_root/test-all.sh" >"$work/$1.out" 2>"$work/$1.err" )
+    fi
 }
 grep_line() { grep -F -- "$2" "$1" >/dev/null 2>&1; }
 
@@ -108,6 +161,8 @@ fi
 for s in window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh \
     board/test-check.sh injector/test-params.sh injector/test-fetch.sh \
     injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh \
+    injector/test-build.sh injector/test-go.sh injector/test-load.sh \
+    harness/linux/test-build-scripts.sh \
     scanout/test.sh safety/check.sh kernel/test.sh; do
     grep_line "$work/c1.log" "$s CC=cc " || bad "c1 $s CC not host cc"
 done
@@ -117,7 +172,7 @@ grep_line "$work/c1.log" "OBJCOPY=aarch64-linux-gnu-objcopy LD=aarch64-linux-gnu
 # Full suite sequence, in order (also pins every suite's presence: a
 # deleted invocation changes the sequence and fails here by name).
 seq=$(awk '{print $1}' "$work/c1.log" | paste -sd' ' -)
-want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh test.sh"
+want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh injector/test-build.sh injector/test-go.sh injector/test-load.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh test.sh harness/linux/test-build-scripts.sh"
 [ "$seq" = "$want" ] || bad "c1 suite sequence wrong: got [$seq]"
 # no PA1Q_KERNEL -> real checks skipped; no PA1Q_DEVICE -> check-kernel skipped;
 # no PA1Q_LIVE_DTB -> check-live-dt skipped; dtc present -> board/check ran
@@ -353,9 +408,10 @@ ai=0
 for s in window/test.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh \
     adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh board/check-kernel.sh \
     injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh \
-    injector/test-live-dt.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh \
+    injector/test-live-dt.sh injector/test-build.sh injector/test-go.sh injector/test-load.sh \
+    injector/check-live-dt.sh scanout/test.sh safety/check.sh \
     kernel/test.sh payload/test.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh \
-    harness/linux/run.sh; do
+    harness/linux/test-build-scripts.sh harness/linux/run.sh; do
     ai=$((ai + 1))
     rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_DEVICE=$work/dev PA1Q_LIVE_DTB=$work/phone.dtb \
         STUB_FAIL=$s run_meta agg$ai || rc=$?
@@ -495,7 +551,7 @@ printf 'ko\n' > "$stub_root/harness/linux/out/pa1q_handoff.ko"
 rc=0; PA1Q_KERNEL=$work/fake.macho PA1Q_DEVICE=$work/dev PA1Q_LIVE_DTB=$work/phone.dtb run_meta full || rc=$?
 [ "$rc" = 0 ] || { bad "full rc=$rc"; cat "$work/full.err" >&2; }
 seq=$(awk '{print $1}' "$work/full.log" | paste -sd' ' -)
-want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh board/check-kernel.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh harness/linux/run.sh"
+want="window/test.sh adt/test.sh board/check.sh board/test-kernel-args.sh board/test-check.sh injector/test-params.sh injector/test-fetch.sh injector/test-panic-log.sh injector/test-run.sh injector/test-live-dt.sh injector/test-build.sh injector/test-go.sh injector/test-load.sh injector/check-live-dt.sh scanout/test.sh safety/check.sh kernel/test.sh payload/test.sh board/check-kernel.sh window/check-real.sh window/check-bootstrap.sh window/check-args.sh test.sh harness/qemu/test.sh harness/qemu/boot.sh harness/linux/test-build-scripts.sh harness/linux/run.sh"
 [ "$seq" = "$want" ] || bad "full sequence wrong: got [$seq]"
 note "full sequence done"
 
@@ -608,7 +664,7 @@ if [ "${META_SIGNAL_PROBE:-}" != 1 ] && command -v timeout >/dev/null 2>&1; then
     META_SIGNAL_PROBE=1 KEEP_META=1 timeout --preserve-status -s TERM 3 \
         "$probe/test-all-meta.sh" >"$work/sigprobe.out" 2>&1 || rc=$?
     [ "$rc" = 130 ] || bad "term-trap rc=$rc want 130"
-    [ -d "$probe/tmp/test-all-meta" ] || bad "KEEP_META=1: work dir deleted on TERM (EXIT trap)"
+    ls -d "$probe"/tmp/test-all-meta.* >/dev/null 2>&1 || bad "KEEP_META=1: work dir deleted on TERM (EXIT trap)"
     rm -rf "$probe"
     note "signal traps done"
 fi
@@ -707,42 +763,53 @@ stub.elf: file format elf64-littleaarch64
   2c: 92401d29 and x9, x9, #0xfffffffffffffff8
   30: aa0003e9 mov x9, spur
   34: 529b884a mov w10, spurcolour
-  38: 91001469 add x9, x4, x5, lsr #4
-  3c: 91002469 add x9, x2, x3
-  40: ca010109 bic x8, x8, x11
-  44: 8b0a0108 add x8, x8, x10
-  48: eb090109 cmp x8, x9
-  4c: aa0403e8 mov x8, x4
-  50: aa0203e8 mov x8, x2
-  54: 1000009e adr x30, 3c <pa1q_clean>
-  58: 1000015e adr x30, 50 <pa1q_clean>
-  5c: b4000034 cbz x4, 3c <pa1q_clean>
-  60: b4000063 cbz x3, 50 <pa1q_clean>
-  64: b40000c9 cbz x9, 3c <pa1q_clean>
-  68: 14000006 b 10 <pa1q_clean>
-  6c: 1400000a b 20 <pa1q_clean>
+  38: ca010109 bic x8, x8, x11
+  3c: 8b0a0108 add x8, x8, x10
+  40: eb090109 cmp x8, x9
+  44: aa0403e8 mov x8, x4
+  48: 91001469 add x9, x4, x5, lsr #4
+  4c: 1000009e adr x30, 3c <pa1q_clean>
+  50: 14000006 b 10 <pa1q_clean>
+  54: b4000063 cbz x3, 50 <pa1q_clean>
+  58: aa0203e8 mov x8, x2
+  5c: 91002469 add x9, x2, x3
+  60: 1000015e adr x30, 50 <pa1q_clean>
+  64: 1400000a b 20 <pa1q_clean>
+  68: b4000034 cbz x4, 3c <pa1q_clean>
+  6c: b40000c9 cbz x9, 3c <pa1q_clean>
   70: 540006ac b.cc 98 <pa1q_clean>
   74: aa0403eb mov x11, x4
   78: a8c27baa stp w10, w10, [x11], #8
   7c: d280008b mov x11, #0x4
   80: 9ac09c4a lsl x10, x11, x10
+  84: d100054b sub x11, x10, #0x1
 0000000000000090 <pa1q_clean>:
   90: d50b7e28 dc civac, x8
   94: d5033f9f dsb sy
   98: d5033fdf isb
   9c: d5033f9f dsb sy
-  a0: d61f0000 br x30
+  a0: d61f0020 br x1
 INNER
 exit 0
 EOF
 chmod +x "$ft/objdump"
 export FAKE_SERIAL FAKE_QEMU_EXIT FAKE_QEMU_FAIL_KERNEL
 ft_run() { # ft_run <case-name>; FAKE_* preset by caller
+    # Bounded like run_meta: real timeout resolved in this (host-PATH)
+    # process, env prefixes ride on it into test.sh. test.sh's own
+    # per-case `timeout 30` lookup is unaffected (host PATH here).
     rm -rf "$work/ft-out"
     rc=0
-    OUT="$work/ft-out" CC="$ft/cc" LD="$ft/ld" OBJCOPY="$ft/objcopy" \
-        OBJDUMP="$ft/objdump" QEMU="$ft/qemu" "$here/test.sh" \
-        >"$work/$1.out" 2>"$work/$1.err" || rc=$?
+    meta_timeout=$(command -v timeout 2>/dev/null || true)
+    if [ -n "$meta_timeout" ]; then
+        OUT="$work/ft-out" CC="$ft/cc" LD="$ft/ld" OBJCOPY="$ft/objcopy" \
+            OBJDUMP="$ft/objdump" QEMU="$ft/qemu" "$meta_timeout" "${TEST_ALL_TIMEOUT:-600}" "$here/test.sh" \
+            >"$work/$1.out" 2>"$work/$1.err" || rc=$?
+    else
+        OUT="$work/ft-out" CC="$ft/cc" LD="$ft/ld" OBJCOPY="$ft/objcopy" \
+            OBJDUMP="$ft/objdump" QEMU="$ft/qemu" "$here/test.sh" \
+            >"$work/$1.out" 2>"$work/$1.err" || rc=$?
+    fi
 }
 
 FAKE_SERIAL='PA1Q PASS: all good\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftok
@@ -758,12 +825,18 @@ grep_line "$work/ftexit.err" "baremetal: FAIL" || bad "ftexit final FAIL line mi
 
 FAKE_SERIAL='no verdict here\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftnoanchor
 [ "$rc" = 1 ] || bad "ftnoanchor rc=$rc want 1 (PASS anchor dropped?)"
+grep_line "$work/ftnoanchor.err" "baremetal: FAIL (stub, qemu exit 0)" || bad "ftnoanchor FAIL line wrong/missing"
+grep_line "$work/ftnoanchor.err" "baremetal: FAIL" || bad "ftnoanchor final FAIL line missing"
 
 FAKE_SERIAL='PA1Q PASS: x\nPA1Q FAIL: y\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftfail
 [ "$rc" = 1 ] || bad "ftfail rc=$rc want 1 (FAIL-line guard dropped?)"
+grep_line "$work/ftfail.err" "baremetal: FAIL (stub, qemu exit 0)" || bad "ftfail FAIL line wrong/missing"
+grep_line "$work/ftfail.err" "baremetal: FAIL" || bad "ftfail final FAIL line missing"
 
 FAKE_SERIAL='xx PA1Q PASS: x\n' FAKE_QEMU_EXIT=0 FAKE_QEMU_FAIL_KERNEL= ft_run ftunanchored
 [ "$rc" = 1 ] || bad "ftunanchored rc=$rc want 1 (PASS anchor ^ dropped?)"
+grep_line "$work/ftunanchored.err" "baremetal: FAIL (stub, qemu exit 0)" || bad "ftunanchored FAIL line wrong/missing"
+grep_line "$work/ftunanchored.err" "baremetal: FAIL" || bad "ftunanchored final FAIL line missing"
 
 # Only the stub case fails: the other four must still run and pass, and
 # the run must still fail overall (fail accumulation, no early exit).

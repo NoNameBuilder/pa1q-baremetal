@@ -21,6 +21,9 @@
 #          (opt-in: only runs with PA1Q_LIVE_DTB set)
 # injector/test-live-dt.sh a phone-shaped DTB passes the live preflight; a
 #          reversed two-cell stride is refused (dtc)
+# injector/test-build.sh the injector build driver under fake tools (host)
+# injector/test-go.sh    go.c's argument/validation driver, host-built
+# injector/test-load.sh  load.c's load-ladder driver, host-built
 # scanout/ the DRM UAPI sizes and ioctl numbers pa1qscan sends (host C)
 # safety/  no register, block-device or file-write primitive on the phone side
 # kernel/  the image fixes a native-only build needs (kalloc views, POST seal)
@@ -40,6 +43,8 @@
 #          prerequisites are missing -- fails by name, as does a partial
 #          default setup: a built harness/linux/out kernel tree, Image or
 #          module (or a resolved PA1Q_KERNEL) with a conjunct missing)
+# harness/linux/test-build-scripts.sh build-kernel.sh/build-module.sh under
+#          a fake tree (host; no real kernel build runs)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -64,6 +69,17 @@ fail=0
 host_cc=${HOSTCC:-cc}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
+
+# Bound every suite: a hung suite fails the run instead of hanging it.
+# TEST_ALL_TIMEOUT seconds per suite (default 600); timeout's rc 124
+# aggregates through each invocation's || fail=1 like any failure.
+# When timeout is absent suites run unwrapped: the stub and linux
+# gates already name timeout as a conjunct, and the host suites have
+# no timeout conjunct today, so absence keeps their documented runs.
+suite_timeout=""
+if command -v timeout >/dev/null 2>&1; then
+    suite_timeout="timeout ${TEST_ALL_TIMEOUT:-600}"
+fi
 
 # An env var that explicitly names a tool which does not exist is a failed
 # gate, not a skip: DTC=nope used to skip the board compile, QEMU=nope every
@@ -93,48 +109,51 @@ fi
 # OUT= build never creates (or a stale tree satisfies).
 adt_path=${PA1Q_ADT:-${OUT:-$here/adt/out}/pa1q.adt}
 
-CC="$host_cc" "$here/window/test.sh" || fail=1
-CC="$host_cc" "$here/adt/test.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/window/test.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/adt/test.sh" || fail=1
 if command -v "${DTC:-dtc}" >/dev/null 2>&1; then
-    CC="$host_cc" "$here/board/check.sh" || fail=1
+    CC="$host_cc" $suite_timeout "$here/board/check.sh" || fail=1
 else
     echo "board: skipped (no ${DTC:-dtc})"
 fi
-CC="$host_cc" "$here/board/test-kernel-args.sh" || fail=1
-CC="$host_cc" "$here/board/test-check.sh" || fail=1
-CC="$host_cc" "$here/injector/test-params.sh" || fail=1
-CC="$host_cc" "$here/injector/test-fetch.sh" || fail=1
-CC="$host_cc" "$here/injector/test-panic-log.sh" || fail=1
-CC="$host_cc" "$here/injector/test-run.sh" || fail=1
-CC="$host_cc" "$here/injector/test-live-dt.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/board/test-kernel-args.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/board/test-check.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-params.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-fetch.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-panic-log.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-run.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-live-dt.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-build.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-go.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/injector/test-load.sh" || fail=1
 if [ -n "${PA1Q_LIVE_DTB:-}" ]; then
-    CC="$host_cc" "$here/injector/check-live-dt.sh" "$PA1Q_LIVE_DTB" || fail=1
+    CC="$host_cc" $suite_timeout "$here/injector/check-live-dt.sh" "$PA1Q_LIVE_DTB" || fail=1
 else
     echo "live-dt: skipped (set PA1Q_LIVE_DTB to a phone DTB)"
 fi
-CC="$host_cc" "$here/scanout/test.sh" || fail=1
-CC="$host_cc" "$here/safety/check.sh" || fail=1
-CC="$host_cc" "$here/kernel/test.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/scanout/test.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/safety/check.sh" || fail=1
+CC="$host_cc" $suite_timeout "$here/kernel/test.sh" || fail=1
 
 payload_cc=${PAYLOAD_CC:-clang}
 if command -v "$payload_cc" >/dev/null 2>&1 && command -v "${LD:-ld.lld}" >/dev/null 2>&1 &&
    command -v "${OBJCOPY:-llvm-objcopy}" >/dev/null 2>&1 &&
    command -v "$host_cc" >/dev/null 2>&1; then
-    CC="$payload_cc" HOSTCC="$host_cc" "$here/payload/test.sh" || fail=1
+    CC="$payload_cc" HOSTCC="$host_cc" $suite_timeout "$here/payload/test.sh" || fail=1
 else
     echo "payload: skipped (needs $payload_cc, ${LD:-ld.lld}, ${OBJCOPY:-llvm-objcopy} and $host_cc)"
 fi
 
 if [ -n "${PA1Q_DEVICE:-}" ]; then
-    CC="$host_cc" "$here/board/check-kernel.sh" || fail=1
+    CC="$host_cc" $suite_timeout "$here/board/check-kernel.sh" || fail=1
 else
     echo "board: kernel constants skipped (set PA1Q_DEVICE to the kernel device repo)"
 fi
 
 if [ -n "${PA1Q_KERNEL:-}" ]; then
-    CC="$host_cc" "$here/window/check-real.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
-    CC="$host_cc" "$here/window/check-bootstrap.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
-    CC="$host_cc" "$here/window/check-args.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
+    CC="$host_cc" $suite_timeout "$here/window/check-real.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
+    CC="$host_cc" $suite_timeout "$here/window/check-bootstrap.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
+    CC="$host_cc" $suite_timeout "$here/window/check-args.sh" "$PA1Q_KERNEL" "$adt_path" || fail=1
 else
     echo "window: real kernel skipped (set PA1Q_KERNEL to kernel.macho)"
 fi
@@ -144,7 +163,7 @@ if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1 &&
    command -v "$cross_ld" >/dev/null 2>&1 &&
    command -v "${OBJCOPY:-aarch64-linux-gnu-objcopy}" >/dev/null 2>&1 &&
    command -v timeout >/dev/null 2>&1; then
-    CC="$cross_cc" LD="$cross_ld" OBJCOPY="${OBJCOPY:-aarch64-linux-gnu-objcopy}" "$here/test.sh" || fail=1
+    CC="$cross_cc" LD="$cross_ld" OBJCOPY="${OBJCOPY:-aarch64-linux-gnu-objcopy}" $suite_timeout "$here/test.sh" || fail=1
 else
     echo "stub: skipped (needs ${QEMU:-qemu-system-aarch64}, $cross_cc, $cross_ld, ${OBJCOPY:-aarch64-linux-gnu-objcopy} and timeout)"
 fi
@@ -165,7 +184,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
     # and an ambient PA1Q_QEMU_PROBE_DONE=1 would silently skip its
     # whole probe section.
     env -u PA1Q_PANIC_LOG -u PA1Q_ADT -u PA1Q_QEMU_PROBE_DONE -u PA1Q_CMDLINE -u PA1Q_VIDEO -u BOOT_MPIDR PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
-        CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/test.sh" || fail=1
+        CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" $suite_timeout "$here/harness/qemu/test.sh" || fail=1
     if [ -f "$here/injector/stub.bin" ]; then
         # boot.sh's knobs too: an ambient NVRAM_SIZE=0 would switch it to
         # the deliberate-panic channel (no BSD-autoconf lines needed to
@@ -175,7 +194,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] &&
             -u WINDOW_BASE -u WINDOW_SIZE -u QEMU_MEM -u KEEP -u STUB_BIN \
             -u CMDLINE -u PA1Q_VIDEO -u PA1Q_CMDLINE -u BOOT_MPIDR \
             PA1Q_CPUS=1 PA1Q_MEM=1024 PA1Q_DRAM=0x20000000 \
-            CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" "$here/harness/qemu/boot.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" $suite_timeout "$here/harness/qemu/boot.sh" || fail=1
     else
         echo "qemu-boot: skipped (needs injector/stub.bin, built by injector/build.sh)"
     fi
@@ -188,6 +207,8 @@ else
     echo "qemu-load: skipped (needs PA1Q_KERNEL, ${QEMU:-qemu-system-aarch64}, $host_cc, $cross_cc/$cross_ld and python3)"
     echo "qemu-boot: skipped (needs PA1Q_KERNEL, ${QEMU:-qemu-system-aarch64}, $host_cc, $cross_cc/$cross_ld, python3 and injector/stub.bin)"
 fi
+
+CC="$host_cc" $suite_timeout "$here/harness/linux/test-build-scripts.sh" || fail=1
 
 # The phone's Linux kernel (or the one build-kernel.sh built), running the real
 # module's dry run. It needs an image, a module built against that kernel and a
@@ -258,7 +279,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] 
     # re-derives a stale adt/out tree).
     PA1Q_BAR=0 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
         PA1Q_MODULE="$linux_module" \
-        CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+        CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
     # The phone image is paired with the shipped module, which has the
     # no-jump bar path. The built-image module may predate it, so these gates
     # only run against the phone image: paint an address, and refuse to paint
@@ -266,29 +287,29 @@ if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] 
     if [ -n "${PA1Q_LINUX_IMAGE:-}" ]; then
         PA1Q_BAR=1 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         PA1Q_BAR=2 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         # Geometry arrives as module parameters, so it can be any 64-bit value.
         # These two are the shapes that would wrap the frame size or skew the
         # bar; the module must refuse them before it maps anything.
         PA1Q_BAR=3 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         PA1Q_BAR=4 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         # fb_pid/fb_va on a normal anonymous mapping: the module must take the
         # get_user_pages_remote() path, not follow_pfn(), and still dry-run.
         PA1Q_BAR=5 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         # fb_pid/fb_va on a dma-buf PFNMAP mapping: the phone's VMA shape, so
         # the module must take follow_pfn() and still dry-run.
         PA1Q_BAR=6 PA1Q_GO=0 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
         # The armed path itself, in the phone's own kernel: the module maps the
         # panel buffer, parks the CPUs and enters the stub. No guest process
         # survives that, so the harness reads XNU's early log and text console
@@ -296,7 +317,7 @@ if [ -n "${PA1Q_KERNEL:-}" ] && [ -f "$linux_image" ] && [ -f "$linux_module" ] 
         # never touches the phone.
         PA1Q_BAR=0 PA1Q_GO=1 PA1Q_SMP=8 PA1Q_MEM=2048 PA1Q_LINUX_PATCH="$linux_patch" PA1Q_ADT="$adt_path" \
             PA1Q_MODULE="$linux_module" \
-            CC="$host_cc" CROSS_CC="$cross_cc" "$here/harness/linux/run.sh" || fail=1
+            CC="$host_cc" CROSS_CC="$cross_cc" $suite_timeout "$here/harness/linux/run.sh" || fail=1
     fi
 elif [ -n "${PA1Q_LINUX_IMAGE:-}" ] && [ ! -f "$linux_image" ]; then
     echo "linux-boot: FAIL: PA1Q_LINUX_IMAGE=$linux_image is not a file" >&2
