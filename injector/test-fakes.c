@@ -56,6 +56,23 @@
  *                      FAKE_INSMOD_EXIT exits with this code instead,
  *                      writing nothing to the error pipe (load.c's
  *                      nonzero-exit case).
+ *   FAKE_INSMOD_SIGNAL_AFTER_LOAD
+ *                      insmod child sets the loaded marker FIRST, then
+ *                      raises FAKE_INSMOD_SIGNAL (default SIGKILL:
+ *                      uncatchable and unblockable; the handler is
+ *                      also reset to SIG_DFL so even a catchable signo
+ *                      still reads WIFSIGNALED in the parent).
+ *   FAKE_STEP3_FORK_FAIL=1
+ *                      the first fork() fails EAGAIN. Scope: steps 1-2
+ *                      never fork, so the first fork in any run that
+ *                      reaches it is load.c's step-3 fork; the step-4
+ *                      fork (second) is unaffected. Needs --wrap=fork
+ *                      (test-load.sh only; weak symbols keep the
+ *                      unwrapped test-go.sh link working).
+ *   FAKE_STEP3_SIGNAL  <signo> the step-3 vendor-finit child raises
+ *                      this signo at its finit_module attempt (after
+ *                      its setcon write to attr/current, before the
+ *                      marker/error decision), SIG_DFL reset as above.
  *   FAKE_KO_PIN_MODE=reopenfail fails the O_RDONLY KO reopen EIO;
  *                      =afterfstatfail fails the reopened fd's fstat.
  *                      The init_module capture line also carries
@@ -89,6 +106,10 @@ extern long __real_syscall(long n, ...);
 extern uid_t __real_getuid(void);
 extern uid_t __real_geteuid(void);
 extern int __real_execve(const char *path, char *const argv[], char *const envp[]);
+/* Weak: only --wrap=fork builds (test-load.sh) resolve __real_fork to
+ * the real fork; the test-go.sh link has no --wrap=fork and must not
+ * gain an undefined symbol from the unused __wrap_fork. */
+extern pid_t __real_fork(void) __attribute__((weak));
 
 static const char *root(void) { return getenv("FAKE_ROOT"); }
 
@@ -111,6 +132,13 @@ static int closefail_fd = -1;
 static int flip_fd = -1;
 static int flip_done;
 static int pipe_read_budget = -1;
+/* FAKE_STEP3_SIGNAL arming: fd of the step-3 child's attr/current
+ * setcon write (the parent only reads attr/current), and whether the
+ * vendor ctx has been written through it in this process. */
+static int vendor_setcon_fd = -1;
+static int vendor_setcon_done;
+/* FAKE_STEP3_FORK_FAIL ordinal: fork() calls in this process. */
+static int fork_count;
 
 static void fault_arm(const char *env, int fd, const char *p,
                       int *slot_fd, char *mode_buf, int *budget) {
@@ -303,6 +331,10 @@ int __wrap_open(const char *path, int flags, ...) {
                 (flags & O_ACCMODE) != O_RDONLY) {
                 flip_fd = fd;
             }
+            if (strstr(p, "/attr/current") &&
+                (flags & O_ACCMODE) != O_RDONLY) {
+                vendor_setcon_fd = fd;
+            }
         }
         return fd;
     }
@@ -390,6 +422,7 @@ static void close_clear_slots(int fd) {
     if (fd == fault_fd) fault_fd = -1;
     if (fd == rfault_fd) rfault_fd = -1;
     if (fd == flip_fd) flip_fd = -1;
+    if (fd == vendor_setcon_fd) vendor_setcon_fd = -1;
 }
 
 int __wrap_close(int fd) {
@@ -488,6 +521,16 @@ static void cpu_aggregate_regen(void) {
 ssize_t __wrap_write(int fd, const void *buf, size_t n) {
     ssize_t rc;
 
+    if (fd >= 0 && fd == vendor_setcon_fd && buf && n >= 15) {
+        const char *b = buf;
+        size_t i;
+        for (i = 0; i + 15 <= n; i++) {
+            if (!memcmp(b + i, "vendor_modprobe", 15)) {
+                vendor_setcon_done = 1;
+                break;
+            }
+        }
+    }
     if (fd == flip_fd && flip_fd >= 0) {
         const char *b = (const char *)buf;
         int valid = b && (n == 1 || (n == 2 && b[1] == '\n')) &&
@@ -628,6 +671,17 @@ int __wrap_sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {
     return 0;
 }
 
+__attribute__((weak)) pid_t __wrap_fork(void) {
+    fork_count++;
+    /* First fork == step-3 fork: steps 1-2 never fork, and the step-4
+     * fork in the same parent is the second call. */
+    if (getenv("FAKE_STEP3_FORK_FAIL") && fork_count == 1) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return __real_fork();
+}
+
 int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
     char line[1024];
     int n = snprintf(line, sizeof line, "exec path=%s argv=", path);
@@ -650,6 +704,15 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
+    if (getenv("FAKE_INSMOD_SIGNAL_AFTER_LOAD") && insmod_path(path)) {
+        /* Loaded first, then killed: SIGKILL by default (cannot be
+         * caught/blocked); SIG_DFL reset keeps any signo WIFSIGNALED. */
+        int sig = env_int("FAKE_INSMOD_SIGNAL", SIGKILL);
+        marker_set();
+        signal(sig, SIG_DFL);
+        raise(sig);
+        _exit(126); /* a blocked/ignored signal must not look like success */
+    }
     if (getenv("FAKE_INSMOD_SIGNAL") && insmod_path(path)) {
         raise(env_int("FAKE_INSMOD_SIGNAL", SIGKILL));
         _exit(126); /* a blocked/ignored signal must not look like success */
@@ -735,6 +798,13 @@ long __wrap_syscall(long n, ...) {
             return -1;
         }
         /* /finit-validation */
+        if (vendor_setcon_done && getenv("FAKE_STEP3_SIGNAL")) {
+            /* Step-3 child: setcon already ran, marker not yet set. */
+            int sig = env_int("FAKE_STEP3_SIGNAL", SIGKILL);
+            signal(sig, SIG_DFL);
+            raise(sig);
+            _exit(126);
+        }
         if (!getenv("FAKE_LIE") && getenv("FAKE_FINIT_ERR") &&
             finit_should_fail()) {
             errno = env_int("FAKE_FINIT_ERR", EPERM);

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Host driver for load.c (pa1qload): builds it with test-fakes.c (--wrap
-# syscall/open/fopen/stat/sched_setaffinity/execve) and a scratch
+# syscall/open/fopen/stat/sched_setaffinity/execve/fork) and a scratch
 # KO_PATH, so the four-step load ladder (finit, init_module, setcon
 # vendor finit, exec insmod), the errname goldens, the kernel-log dump
 # and the verdict/exit-code mapping all run on the host without ever
@@ -25,7 +25,8 @@ if ! "$cc" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE \
         "$here/test-fakes.c" \
         -Wl,--wrap=syscall,--wrap=open,--wrap=fopen,--wrap=stat,\
 --wrap=sched_setaffinity,--wrap=execve,--wrap=fstat,--wrap=close,\
---wrap=mmap,--wrap=write,--wrap=read,--wrap=getuid,--wrap=geteuid \
+--wrap=mmap,--wrap=write,--wrap=read,--wrap=getuid,--wrap=geteuid,\
+--wrap=fork \
     2> "$work/build.log"; then
     echo "load: FAIL: host build of load.c failed" >&2
     cat "$work/build.log" >&2
@@ -302,6 +303,48 @@ setup_root
 load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_EXIT=3 "$bin"
 expect_rc 1 "a nonzero-exit insmod child exits 1"
 has "    -> failed (EIO (insmod child failed; its own error is above))" "nonzero-exit insmod child reads back as EIO"
+
+# The insmod child dies by signal AFTER the module loaded (marker set
+# first): step 4 keys on module_loaded(), so this still works and is
+# cleaned up -- the contrast with the signal-before-marker case above.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_SIGNAL_AFTER_LOAD=1 "$bin"
+expect_rc 0 "a signal after insmod load still exits 0"
+has "    -> 5 EIO (insmod child failed; its own error is above) (module loaded anyway)" "signalled-after-load insmod line"
+has "MODULE INJECTION WORKS (insmod as vendor_modprobe)" "signalled-after-load verdict"
+has "delete_module -> 0 OK" "signalled-after-load module unloaded afterwards"
+cap_order "finit init finit delete" "signalled-after-load insmod then delete"
+
+# Step-3 fork failure: no vendor finit attempt, no setcon, step 4 still
+# runs, and the verdict is driven by the earlier rungs' errno.
+setup_root
+rm -f "$work/syscalls"
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_STEP3_FORK_FAIL=1 \
+    FAKE_SYSCALL_FILE="$work/syscalls" "$bin"
+expect_rc 1 "step-3 fork failure exits 1"
+has "    fork failed: Resource temporarily unavailable" "step-3 fork failure line"
+has "[4] exec insmod with exec transition" "step-3 fork failure falls through to step 4"
+pipeexecs=$(grep -c '^exec ' "$work/syscalls")
+[ "$pipeexecs" = 2 ]
+check $? "step-3 fork failure leaves the step-4 fork working (execs=$pipeexecs)"
+rm -f "$work/syscalls"
+has "MODULE INJECTION BLOCKED before init: EPERM (permission / DEFEX / SELinux / caps)" "step-3 fork failure verdict keys on the step-1 errno"
+cap_order "finit init" "step-3 fork failure makes no vendor finit attempt"
+[ "$(cat "$root/proc/self/attr/current")" = "testctx" ]
+check $? "step-3 fork failure never runs setcon"
+
+# Step-3 child killed by signal at its finit attempt (after setcon,
+# before the marker): named by signal number, step 4 still runs, and
+# the verdict is driven by the earlier rungs' errno.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_STEP3_SIGNAL=9 "$bin"
+expect_rc 1 "a signalled vendor finit child exits 1"
+has "    vendor finit child killed by signal 9" "signalled vendor finit line"
+has "[4] exec insmod with exec transition" "signalled vendor finit falls through to step 4"
+has "MODULE INJECTION BLOCKED before init: EPERM (permission / DEFEX / SELinux / caps)" "signalled vendor finit verdict keys on the step-1 errno"
+cap_order "finit init finit" "signalled vendor finit attempt is captured, no delete"
+[ "$(cat "$root/proc/self/attr/current")" = "u:r:vendor_modprobe:s0" ]
+check $? "vendor finit child setcon ran before the signal"
 
 # --- write_ko symlink pin ---------------------------------------------------
 
