@@ -1957,6 +1957,25 @@ grep -qxF -- '# No aggregate hex-digit count here: the climb above forces each c
     { echo "fetch: FAIL: a round-47 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-47 pins present"
 
+# Round-48: source pins for fourteen proven-equivalent sites
+# (comment text — '#' discards to newline, POSIX 2.3 rule 9).
+grep -qxF -- '# as a short read after an unintended insmod. Refuse it like the --plan line.' "$fetch" &&
+grep -qxF -- '# BYTES is decimal, or hex with a 0x prefix (the documented calls pass' "$fetch" &&
+grep -qxF -- '# plain decimals like 70000); ADDRESS above is always hex.' "$fetch" &&
+grep -qxF -- '# want below doubles total to count hex digits: past 2^62-1 that product' "$fetch" &&
+grep -qxF -- '# wraps negative, the length check compares against a wrapped want, and a' "$fetch" &&
+grep -qxF -- '# of comparing, and the error status is false in this condition, so the cap' "$fetch" &&
+grep -qxF -- '# was bypassed and the plan printed a wrapped peek_bytes.' "$fetch" &&
+grep -qxF -- '# region than the one named, silently reading the wrong memory as evidence.' "$fetch" &&
+grep -qxF -- '# Shell arithmetic and %x work modulo 2^64, so mid-range values above 2^63 are' "$fetch" &&
+grep -qxF -- '# fine; only the range end crossing 2^64 corrupts. In signed terms that is' "$fetch" &&
+grep -qxF -- '# data line'"'"'s offset, as H/D records. Validating only the aggregate hex' "$fetch" &&
+grep -qxF -- '# count let a duplicated earlier chunk (dmesg -C failed to clear, its' "$fetch" &&
+grep -qxF -- '# insmod failed, the next dmesg reprinted chunk 1) pass as a full read:' "$fetch" &&
+grep -qxF -- '# two equal chunks total the same with chunk 1'"'"'s bytes written twice.' "$fetch" ||
+    { echo "fetch: FAIL: a round-48 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-48 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
