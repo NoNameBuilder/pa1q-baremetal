@@ -2213,6 +2213,20 @@ def main():
                == '__kalloc_var overlaps the hashed text by address',
                'a one-byte var inside the hashed-text address range must '
                'refuse', result)
+        # Round-64: one-byte-inside probes on the remaining kov
+        # clause ends (text-file start, seal-file end, text-addr end).
+        expect(kov_raised(FakeKov((0x6000, 80, 0x4ff)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var starting on the last hashed text byte by file must '
+               'refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 80, 0x7b1)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'a var ending one byte inside the seal-field file range must '
+               'refuse', result)
+        expect(kov_raised(FakeKov((0xfb1, 80, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'a var ending one byte inside the hashed text address range '
+               'must refuse', result)
 
         # Exact adjacency is legal in every interval check: an end
         # equal to the other start does not overlap. A <= on the
@@ -2282,6 +2296,11 @@ def main():
         # address range refuses nothing either.
         expect(ranges_raised((0x5010, 0, 0xa00)) == '',
                'a zero-size var address point inside the type address range must not refuse', result)
+        # Round-64: a var ending one byte inside the type address
+        # range overlaps by address.
+        expect(ranges_raised((0x4fb1, 80, 0xa00))
+               == '__kalloc_var overlaps __kalloc_type by address',
+               'a var ending one byte inside the type address range must overlap-refuse', result)
 
         # Round-58: clearing KT_DATA_ONLY (0x08) preserves the
         # KT_DEFAULT bit (0x01) in the same flag word.
@@ -2345,6 +2364,27 @@ def main():
         expect(kt63_views == 3 and kt63_changed == 3
                and struct.unpack_from('<I', kt63b_data, 0x900 + 40)[0] == 0x70,
                'clearing KT_DATA_ONLY must preserve KT_VM bit4', result)
+
+        # Round-64: KT_PTR_ARRAY (0x80, XNU kalloc.h) is not
+        # KT_DATA_ONLY: a 0xe8 word clears only 0x08, preserving
+        # 0x80; a 0xe0 word counts/clears nothing.
+        kt64_data = bytearray(0x3000)
+        for off64 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt64_data, off64, 0xe8)
+        kt64_views, kt64_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt64_data, False)
+        expect(kt64_views == 3 and kt64_changed == 3
+               and struct.unpack_from('<I', kt64_data, 0x900 + 40)[0] == 0xe0,
+               'clearing KT_DATA_ONLY must preserve KT_PTR_ARRAY bit7', result)
+        kt64b_data = bytearray(0x3000)
+        for off64 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt64b_data, off64, 0xe0)
+        kt64_views, kt64_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt64b_data, False)
+        expect(kt64_views == 3 and kt64_changed == 0
+               and struct.unpack_from('<I', kt64b_data, 0x900 + 40)[0] == 0xe0,
+               'a KT_PTR_ARRAY-only view must not count as KT_DATA_ONLY '
+               'cleared', result)
 
         # Round-62: a load command ending one byte past the file
         # (or past sizeofcmds) refuses by name, not by unpack crash.
