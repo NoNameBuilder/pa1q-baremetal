@@ -2124,6 +2124,16 @@ def main():
                                   hmac_ext=(0x3000, 48, 0x800)))
                == '__fips_hmacs is 48 bytes, expected 32',
                'hmac size check must refuse before kalloc overlaps', result)
+        # Round-56: one-byte overlaps at the far edges of the text
+        # intervals still refuse (strict-inclusion probes).
+        expect(kov_raised(FakeKov((0x10ff, 80, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'a var starting on the last hashed text byte by address '
+               'must refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 0x41, 0x3c0)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var ending one byte inside the hashed text file range '
+               'must refuse', result)
 
         # Exact adjacency is legal in every interval check: an end
         # equal to the other start does not overlap. A <= on the
