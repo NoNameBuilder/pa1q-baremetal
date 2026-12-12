@@ -1868,6 +1868,111 @@ int main(void) {
         CHECK(pa1q_adt_panic_embedded(tb2, n, &emb) == PA1Q_ERR_ADT);
     }
 
+    // First-match lending: XNU reads the first arm-io (and its first
+    // intc) and the first psci, so a valid later sibling must not lend
+    // the flag for an unpatched first node.
+    {
+        static uint8_t saved[4096];
+        uint8_t zeros24[24] = { 0 };
+        uint8_t zeros28[28] = { 0 };
+        uint8_t zeros32[32] = { 0 };
+        uint8_t zeros36[36] = { 0 };
+        static const uint8_t smc4[4] = { 's', 'm', 'c', 0 };
+        static const uint8_t ab3[3] = { 'a', 'b', 0 };
+        uint64_t n = 0;
+
+        // First arm-io ranges is 28 bytes; the second arm-io and its
+        // intc are well formed. Refuse, byte for byte unchanged.
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(2);
+        tnameb("device-tree");
+        tw32b(2);
+        tw32b(1);
+        tnameb("arm-io");
+        tpropb("ranges", zeros28, 28);
+        tw32b(2);
+        tw32b(0);
+        tnameb("intc");
+        tpropb("reg", zeros32, 32);
+        tw32b(2);
+        tw32b(1);
+        tnameb("arm-io");
+        tpropb("ranges", zeros24, 24);
+        tw32b(2);
+        tw32b(0);
+        tnameb("intc");
+        tpropb("reg", zeros32, 32);
+        n = tlen3;
+        memcpy(saved, tb2, n);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(saved, tb2, n) == 0);
+
+        // Two intc under the first arm-io: the first reg is 36 bytes,
+        // the second is well formed. Refuse, unchanged.
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(1);
+        tnameb("device-tree");
+        tw32b(2);
+        tw32b(2);
+        tnameb("arm-io");
+        tpropb("ranges", zeros24, 24);
+        tw32b(2);
+        tw32b(0);
+        tnameb("intc");
+        tpropb("reg", zeros36, 36);
+        tw32b(2);
+        tw32b(0);
+        tnameb("intc");
+        tpropb("reg", zeros32, 32);
+        n = tlen3;
+        memcpy(saved, tb2, n);
+        memset(&live, 0, sizeof(live));
+        live.gic_base = 0x09000000;
+        live.gic_size = 0x00020000;
+        live.gicr_base = 0x090a0000;
+        live.gicr_size = 0x00100000;
+        live.gicr_stride = 0;
+        live.gic_present = 1;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(saved, tb2, n) == 0);
+
+        // First psci method is 3 bytes; the second psci is well formed
+        // and chosen carries psci-method. Refuse, unchanged.
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(3);
+        tnameb("device-tree");
+        tw32b(2);
+        tw32b(0);
+        tnameb("chosen");
+        tpropb("psci-method", smc4, 4);
+        tw32b(2);
+        tw32b(0);
+        tnameb("psci");
+        tpropb("method", ab3, 3);
+        tw32b(2);
+        tw32b(0);
+        tnameb("psci");
+        tpropb("method", smc4, 4);
+        n = tlen3;
+        memcpy(saved, tb2, n);
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = 1;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(saved, tb2, n) == 0);
+    }
+
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures != 0;
 }

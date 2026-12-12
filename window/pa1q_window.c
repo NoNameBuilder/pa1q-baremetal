@@ -523,6 +523,9 @@ struct live_soc_fix {
     uint64_t pram_size;
     int chosen_seen; // a second depth-1 chosen refuses (XNU reads the first)
     int pram_seen;   // a second depth-1 pram refuses (XNU reads the first)
+    int armio_seen;  // only the first depth-1 arm-io may lend the GIC pair
+    int intc_seen;   // only the first intc under it may lend the pair either
+    int psci_seen;   // only the first depth-1 psci may lend the conduit
     int pram_set; // rewrite pram.reg with pram_set_pa/size on the write pass
     uint64_t pram_set_pa;
     uint64_t pram_set_size;
@@ -555,6 +558,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint32_t seed_length = 0;
     uint32_t embedded_length = 0;
     uint32_t model_length = 0;
+    int first_armio = 0;
 
     // Same limit as the generic node walker: this runs on the kernel stack.
     if (depth > 64) { return -1; }
@@ -628,7 +632,13 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     }
     if (name != 0 && name_length != 0 && depth == 1 &&
         name_is(name, name_length, "arm-io") != 0) {
-        if (ranges != 0 && ranges_length == 24 && fix->gic_ok &&
+        // XNU path lookup takes the first arm-io, so a later sibling must
+        // not lend a valid pair for an unpatched first one.
+        if (!fix->armio_seen) {
+            fix->armio_seen = 1;
+            first_armio = 1;
+        }
+        if (first_armio && ranges != 0 && ranges_length == 24 && fix->gic_ok &&
             fix->live != 0) {
             // The span must cover the redistributors on every machine, so it is
             // the live end, not the larger of the live and generated values:
@@ -650,8 +660,15 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         // The reg is relative to the arm-io range, so both must be rewritten
         // for the pair to name anything; the requirement is checked after the
         // pass, not by walk order (a tree may put intc before arm-io).
+        // Only the first intc under that arm-io counts: XNU reads it, so a
+        // second intc must not lend a valid reg for an unpatched first.
+        int first_intc = parent_arm_io && !fix->intc_seen;
+
+        if (first_intc) {
+            fix->intc_seen = 1;
+        }
         if (reg != 0 && reg_length == 32 && fix->gic_ok && fix->live != 0 &&
-            parent_arm_io) {
+            first_intc) {
             // reg is relative to the arm-io range's parent base, and the range
             // above was just moved to gic_base, so the distributor offset is 0.
             if (stride != 0 && stride_length == 8 &&
@@ -707,7 +724,14 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     }
     if (name != 0 && name_length != 0 && depth == 1 &&
         name_is(name, name_length, "psci") != 0) {
-        if (fix->live != 0 && method != 0 && method_length >= 4 &&
+        // XNU reads the first psci's method; a later sibling must not lend
+        // the conduit for an unpatched first one.
+        int first_psci = !fix->psci_seen;
+
+        if (first_psci) {
+            fix->psci_seen = 1;
+        }
+        if (first_psci && fix->live != 0 && method != 0 && method_length >= 4 &&
             fix->live->psci_hvc >= 0) {
             const char *text = fix->live->psci_hvc != 0 ? "hvc" : "smc";
 
@@ -759,8 +783,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     for (uint32_t index = 0; index < children; index++) {
         if (live_soc_walk(data, size, offset, fix, depth + 1, name,
                           name_length,
-                          depth == 1 && name != 0 && name_length != 0 &&
-                          name_is(name, name_length, "arm-io") != 0 &&
+                          first_armio &&
                           ranges != 0 && ranges_length == 24 &&
                           fix->gic_ok && fix->live != 0) != 0) {
             return -1;
@@ -821,6 +844,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     fix.arm_io = fix.intc = fix.psci_chosen = fix.psci_node = 0;
     fix.timebase = fix.model = fix.stride = 0;
     fix.chosen_seen = fix.pram_seen = 0;
+    fix.armio_seen = fix.intc_seen = fix.psci_seen = 0;
     fix.write = 1;
     if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
