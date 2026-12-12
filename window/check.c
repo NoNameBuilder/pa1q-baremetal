@@ -2460,6 +2460,21 @@ int main(void) {
                   "two dram-size properties on one chosen node are rejected");
         }
 
+        // Round-32: two dram-base properties on one chosen node
+        // refuse the same way (the dram-size sibling above).
+        {
+            struct adt_builder b;
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "dram-base", &zero, 8);
+            adt_prop(&b, "dram-base", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "two dram-base properties on one chosen node are rejected");
+        }
+
         // Round-30: a null buffer refuses instead of dereferencing.
         CHECK(pa1q_scan_adt(0, 8, &decl) == PA1Q_ERR_ADT,
               "a null ADT buffer is refused");
