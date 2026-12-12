@@ -1570,3 +1570,11 @@ grep -qxF -- '    printf("payload: pass (%zu bytes, args at +%llu)\n", code_size
 grep -qxF -- '    if (!ok) {' "$here/macho.c" ||
     { echo "payload: FAIL: a round-41 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-41 pins present"
+
+# Round-42: source pins for two currently-equivalent sites
+# (the mutated_layout struct written on the OK path before
+# its gated reads, and read_all's 0/-1 return compared != 0).
+grep -qxF -- '        struct pa1q_window mutated_layout;' "$here/check.c" &&
+grep -qxF -- '    if (read_all(argv[1], &payload, &length) != 0) {' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-42 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-42 pins present"
