@@ -2386,6 +2386,34 @@ def main():
                'a KT_PTR_ARRAY-only view must not count as KT_DATA_ONLY '
                'cleared', result)
 
+        # Round-65: KT_NOEARLY (0x2000, XNU kalloc.h) is not
+        # KT_DATA_ONLY: a 0x2068 word clears only 0x08.
+        kt65_data = bytearray(0x3000)
+        for off65 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt65_data, off65, 0x2068)
+        kt65_views, kt65_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt65_data, False)
+        expect(kt65_views == 3 and kt65_changed == 3
+               and struct.unpack_from('<I', kt65_data, 0x900 + 40)[0] == 0x2060,
+               'clearing KT_DATA_ONLY must preserve KT_NOEARLY bit13', result)
+
+        # Round-65: two still-data-only views with a matched seal
+        # fail --check (the changed count is not a boolean).
+        img65, _ = build()
+        p65 = os.path.join(tmp, 'twochanged65.macho')
+        open(p65, 'wb').write(img65)
+        result = run(p65)
+        expect(result.returncode == 0, 'first run must seal and clear', result)
+        d65 = bytearray(open(p65, 'rb').read())
+        do65 = (0x400 + TEXT_SIZE + 32 + 0xf) & ~0xf
+        for off65 in (do65 + 40, do65 + 64 + 40):
+            struct.pack_into('<I', d65, off65, 0x68)
+        open(p65, 'wb').write(bytes(d65))
+        result = run(p65, '--check')
+        expect(result.returncode == 1 and '2 still KT_DATA_ONLY' in result.stdout
+               and 'POST HMAC matches' in result.stdout,
+               'two still-data-only views with matched seal must fail --check', result)
+
         # Round-62: a load command ending one byte past the file
         # (or past sizeofcmds) refuses by name, not by unpack crash.
         img62a = bytearray(image[:519])
