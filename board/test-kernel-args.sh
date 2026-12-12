@@ -1706,6 +1706,21 @@ ignored=]
 kernel_args=["-v"]
 EOF
 
+# Round-4 fuzz pins (seeded generator vs tomllib model): an inline
+# payload table is outside the named subset ([payload] header and the
+# dotted form are) and refuses loudly with no array, never a guessed
+# list; a tentative root array still stands when only [payload.sub]
+# follows (the subtable's own kernel_args is a different key).
+expect_rc inlineonly 1 'inline payload table alone is not the named form' 'has no kernel_args array' <<'EOF'
+payload = {kernel_args = ["-v"]}
+EOF
+
+expect_ok rootbeforesub '-v' 'root array stands before payload.sub only' <<'EOF'
+kernel_args = ["-v"]
+[payload.sub]
+kernel_args = ["wrong"]
+EOF
+
 # Missing awk refuses by name (rc 1), never a bare 127 from the
 # command substitution or a misleading has-no-array line.
 mkdir -p "$work/noawkbin"

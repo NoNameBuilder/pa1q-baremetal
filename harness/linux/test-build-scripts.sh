@@ -65,6 +65,7 @@ dir=
 for a in "$@"; do case $prev in -C) dir=$a;; esac; prev=$a; done
 case " $* " in *" Image "*) ;;
 *) [ -n "${FAKE_MAKE_FAIL_OLD:-}" ] && exit 3; exit 0;; esac
+if [ -n "${FAKE_MAKE_SLEEP:-}" ]; then touch "${FAKE_SIG_MARKER}"; sleep "$FAKE_MAKE_SLEEP"; fi
 [ -n "${FAKE_MAKE_NOIMAGE:-}" ] && exit 0
 [ -n "${FAKE_MAKE_FAIL:-}" ] && exit 3
 mkdir -p "$dir/arch/arm64/boot"
@@ -927,6 +928,7 @@ printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
 printf 'HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] HOSTLDFLAGS=[%s] USERLDFLAGS=[%s] HOSTLDLIBS=[%s] HOSTRUSTFLAGS=[%s] KCONFIG_CONFIG=[%s] KCONFIG_AUTOCONFIG=[%s] KCONFIG_AUTOHEADER=[%s] KCONFIG_RUSTCCFG=[%s]\n' "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${HOSTLDFLAGS-unset}" "${USERLDFLAGS-unset}" "${HOSTLDLIBS-unset}" "${HOSTRUSTFLAGS-unset}" "${KCONFIG_CONFIG-unset}" "${KCONFIG_AUTOCONFIG-unset}" "${KCONFIG_AUTOHEADER-unset}" "${KCONFIG_RUSTCCFG-unset}"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
+if [ -n "${FAKE_BUILD_SLEEP:-}" ]; then touch "${FAKE_SIG_MARKER}"; sleep "$FAKE_BUILD_SLEEP"; fi
 if [ "${FAKE_BUILD_EMPTY:-}" = handoff ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_TINYELF:-}" ]; then printf '\177ELF' > "$here/pa1q_handoff.ko"; elif [ "${FAKE_BUILD_NONELF:-}" = handoff ]; then head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_MULTIBYTE:-}" ]; then printf '\177ELF' > "$here/pa1q_handoff.ko"; i=0; while [ $i -lt 2498 ]; do printf '\303\251' >> "$here/pa1q_handoff.ko"; i=$((i+1)); done; else printf '\177ELF' > "$here/pa1q_handoff.ko"; head -c 4996 /dev/zero >> "$here/pa1q_handoff.ko"; fi
 if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_NONELF:-}" = full ]; then head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_MULTIBYTE:-}" = full ]; then printf '\177ELF' > "$here/pa1q_handoff.full.ko"; i=0; while [ $i -lt 2498 ]; do printf '\303\251' >> "$here/pa1q_handoff.full.ko"; i=$((i+1)); done; else printf '\177ELF' > "$here/pa1q_handoff.full.ko"; head -c 8996 /dev/zero >> "$here/pa1q_handoff.full.ko"; fi
 [ -z "${FAKE_BUILD_FAIL_AFTER:-}" ] || exit 1
@@ -1781,6 +1783,45 @@ cmp -s "$work/m58want" "$work/m58.err" || { bad "M58 wrong refusal"; cat "$work/
 [ ! -s "$work/m58.out" ] || bad "M58 wrote to stdout"
 [ "$(cat "$out/module/valuable.txt")" = valuable ] || bad "M58 scratch wiped on a refused run"
 note "M58 done rc=$rc"
+
+# K61/K62/M59 round-4 signal matrix: a pid-only SIGINT during the
+# build must stop it (rc 130/143) before publish. Without the traps
+# dash deferred INT until the fake make/injector exited 0, then
+# resumed and published with rc 0 (proven in scratch).
+sig_pin() { # NAME SIGNAL WANT_RC KIND
+    _name=$1; _sig=$2; _want=$3; _kind=$4
+    _out=$work/sig$_name
+    rm -f "$work/sig$_name.marker"
+    # --default-signal=INT: a sh background launch inherits SIGINT
+    # ignored, which no shell script can trap (POSIX); reset it so the
+    # pin launches the way a terminal/supervisor launch does.
+    if [ "$_kind" = kernel ]; then
+        env --default-signal=INT PA1Q_KERNEL_SRC="$src" OUT="$_out" NDK_BIN="$ndk" JOBS=2 \
+            FAKE_MAKE_SLEEP=2 FAKE_SIG_MARKER="$work/sig$_name.marker" \
+            "$root/harness/linux/build-kernel.sh" >"$work/$_name.log" 2>&1 &
+    else
+        env --default-signal=INT OUT="$_out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" \
+            FAKE_BUILD_SLEEP=2 FAKE_SIG_MARKER="$work/sig$_name.marker" \
+            "$mroot/harness/linux/build-module.sh" >"$work/$_name.log" 2>&1 &
+    fi
+    _pid=$!
+    _i=0
+    while [ ! -e "$work/sig$_name.marker" ] && [ "$_i" -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done
+    [ -e "$work/sig$_name.marker" ] || bad "$_name marker never appeared"
+    kill -s "$_sig" "$_pid" 2>/dev/null || true
+    rc=0; wait "$_pid" || rc=$?
+    [ "$rc" = "$_want" ] || { bad "$_name pid-only $_sig rc=$rc want $_want"; cat "$work/$_name.log" >&2; }
+    if [ "$_kind" = kernel ]; then
+        [ ! -e "$_out/Image" ] || bad "$_name Image published after $_sig"
+    else
+        [ ! -e "$_out/pa1q_handoff.ko" ] && [ ! -e "$_out/pa1q_handoff.full.ko" ] ||
+            bad "$_name .ko pair published after $_sig"
+    fi
+    note "$_name done rc=$rc"
+}
+sig_pin K61 INT 130 kernel
+sig_pin K62 TERM 143 kernel
+sig_pin M59 INT 130 module
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi

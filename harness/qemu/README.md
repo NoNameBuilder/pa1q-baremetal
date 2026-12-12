@@ -54,6 +54,16 @@ the kernel reaches its panic/debugger path. The addresses are the signal, not
 the absence of a fault. `harness/qemu/out/` keeps the QEMU logs and the entry
 ELF for inspection; `window.bin` (64 MiB) is removed after a pass.
 
+`load` publishes each output by temp+rename (`window.bin` first, then
+`layout.env`), so the pair is not jointly atomic: a kill or a failed layout
+step between the renames leaves a new `window.bin` beside an old (or, in
+`boot.sh`'s freshly wiped work dir, missing) `layout.env` on disk. No in-repo
+consumer can read that mixed pair: `boot.sh` wipes its work dir, runs `load`
+in the foreground under `set -e`, and sources `layout.env` only after `load`
+exits 0; `test.sh` removes each probe dir before use and reads outputs only
+on the expected rc. A mixed pair therefore exists only as disk state after a
+non-zero `load`, never as a consumed boot.
+
 ## Replay knobs
 
 Environment overrides, used to mirror a phone failure without touching the phone:

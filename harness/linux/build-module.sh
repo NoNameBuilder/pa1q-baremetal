@@ -11,6 +11,14 @@
 # Environment: KERNEL_BUILD (out/kernel), OUT (harness/linux/out), NDK_BIN.
 set -eu
 
+# dash defers SIGINT while a foreground child runs and resumes the
+# script when the child exits 0: a pid-only INT during the injector
+# build still published the .ko pair with rc 0 (signal-matrix demo).
+# The traps run after the child wait, so INT/TERM stop the build
+# before publish.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Same kconfig path knobs as build-kernel.sh: the injector make can
 # run syncconfig, which honors KCONFIG_CONFIG & friends from the
 # environment (confdata.c getenv, no empty check; Makefile ?= cannot

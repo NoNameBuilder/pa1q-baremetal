@@ -12,6 +12,13 @@
 # Environment: JOBS (10), OUT (harness/linux/out), NDK_BIN.
 set -eu
 
+# dash defers SIGINT while a foreground child runs and resumes the
+# script when the child exits 0: a pid-only INT during make still
+# published the Image with rc 0 (signal-matrix demo). The traps run
+# after the child wait, so INT/TERM stop the build before publish.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # kconfig honors these path knobs straight from the environment
 # (scripts/kconfig/confdata.c conf_get_*name: getenv with no empty
 # check), and Makefile's KCONFIG_CONFIG ?= .config cannot override a
