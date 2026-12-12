@@ -20,3 +20,4 @@ SECTIONS
  * pa1q_handoff would start execution in the wrong place on the phone. */
 ASSERT(pa1q_handoff == 0, "pa1q_handoff is not at stub blob offset 0")
 ASSERT(SIZEOF(.stub) > 0, "the stub section is empty")
+ASSERT(SIZEOF(.stub) <= 4096, "stub exceeds the one page it is copied into")

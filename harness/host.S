@@ -107,7 +107,8 @@ _start:
     dsb     sy
 
     ldr     x9, =l2_table
-    ldr     x10, =0x4A000705         // scratch, Normal WB, rw, inner, AF
+    ldr     x10, =SCRATCH_PA
+    orr     x10, x10, #0x705         // Normal WB, rw, inner, AF
     str     x10, [x9]
     ldr     x9, =l1_table
     ldr     x10, =l2_table
