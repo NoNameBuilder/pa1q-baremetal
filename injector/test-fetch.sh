@@ -42,6 +42,7 @@ tryfile=$FAKE_RING.try
 keepfile=$FAKE_RING.keep
 : >"$ring"
 rm -f "$loaded" "$keepfile"
+if [ "${FAKE_PRELOAD:-0}" = 1 ]; then : >"$loaded"; fi
 echo 0 >"$tryfile"
 while IFS= read -r line; do
     case "$line" in
@@ -143,6 +144,10 @@ while IFS= read -r line; do
             junk) printf '[    0.000000] pa1q: peek %s+%s junk\n' "${at#0x}" "$hn" >>"$ring" ;;
             *) printf '[    0.000000] pa1q: peek %s+%s\n' "${at#0x}" "$hn" >>"$ring" ;;
             esac
+            if [ "${FAKE_FAULT0:-0}" = 1 ] && [ "$tries" = 0 ]; then
+                printf '[    0.000002] pa1q: peek %s+%s: read fault at +0\n' "${at#0x}" "$hn" >>"$ring"
+                ln=0
+            fi
             if [ "${FAKE_EMPTY:-0}" = 1 ]; then
                 printf '[    0.000001] pa1q: 0000: \n' >>"$ring"
             fi
@@ -306,6 +311,29 @@ if ADB=$fake CHUNK=65536 "$fetch" --plan 0xa1b80000 70000 >/dev/null 2>&1; then
     exit 1
 fi
 
+# D3: a module left loaded by an interrupted fetch must not make chunk0's
+# insmod fail EEXIST: the plan's leading best-effort rmmod clears it first.
+_rc=0
+_out=$(FAKE_PRELOAD=1 ADB=$fake "$fetch" 0xa1500000 4 "$work/preload.bin" 2>"$work/preload.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ ! -s "$work/preload.err" ] &&
+  [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/preload.bin" ] &&
+  [ "$(od -An -tx1 "$work/preload.bin" | tr -d ' \n')" = "00010203" ] &&
+  [ "$("$fetch" --plan 0xa1500000 4 2>/dev/null | head -n 1)" = "rmmod pa1q_handoff" ]; } ||
+    { echo "fetch: FAIL: a preset-loaded module gave rc=$_rc out='$_out' (want rc0 complete read, leading rmmod)" >&2; exit 1; }
+echo "fetch: pass: preset-loaded module clears via leading rmmod and reads complete"
+no_tmp_leftovers "the preset-loaded read"
+
+# D2: a transient fault in chunk0 must survive in the diagnostics even
+# though chunks1-2 then succeed and push it out of the tail-20 window.
+_rc=0
+_out=$(FAKE_FAULT0=1 ADB=$fake "$fetch" 0xa1500000 98304 "$work/transfault.bin" 2>&1 >/dev/null) || _rc=$?
+{ [ "$_rc" -eq 1 ] && [ ! -e "$work/transfault.bin" ]; } ||
+    { echo "fetch: FAIL: a transient chunk0 fault gave rc=$_rc or left output (want rc1)" >&2; exit 1; }
+exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$_out" "a transient chunk0 fault was not refused by the climb"
+case $_out in *"read fault at +0"*) ;; *) echo "fetch: FAIL: transient chunk0 fault lost from diagnostics" >&2; exit 1 ;; esac
+echo "fetch: pass: transient chunk0 read fault survives outside the tail window"
+no_tmp_leftovers "the transient-fault read"
+
 # The plan names the addresses the host computed, never a device-side sum.
 # Compare the whole plan byte for byte: presence-only line checks passed
 # with the two equal 32 KiB chunk lines swapped, reading the halves from
@@ -315,6 +343,7 @@ plan_got=$("$fetch" --plan 0xa1b80000 70000) || {
     echo "fetch: FAIL: --plan 70000 exited nonzero" >&2; exit 1; }
 printf '%s\n' "$plan_got" >"$work/plan.got"
 cat >"$work/plan.want" <<'EOF'
+rmmod pa1q_handoff
 dmesg -C
 insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=32768
 rmmod pa1q_handoff
@@ -552,7 +581,7 @@ echo "fetch: pass: numeric validators, SU/MODULE metachars and usage arity pin b
 # the first line under a timeout; a 19-digit decimal BYTES refuses at
 # once as too large.
 for big_bytes in 0x1000000000000000 0x3fffffffffffffff 100000000000000000; do
-    _head=$(timeout 5 "$fetch" --plan 0xa1000000 "$big_bytes" 2>/dev/null | head -2 | tail -1) || _head=
+    _head=$(timeout 5 "$fetch" --plan 0xa1000000 "$big_bytes" 2>/dev/null | head -3 | tail -1) || _head=
     [ "$_head" = 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1000000 peek_bytes=32768' ] ||
         { echo "fetch: FAIL: BYTES=$big_bytes was not accepted (first plan line: '$_head')" >&2; exit 1; }
 done
@@ -1487,8 +1516,8 @@ _rc=0
 _out=$(BASH_ENV=$work/bashenv "$fetch" --plan 0xa1500000 4096 2>"$work/bashenv.err") || _rc=$?
 { [ "$_rc" -eq 0 ] && [ ! -s "$work/bashenv.err" ] &&
   printf '%s' "$_out" | grep -qF "peek_bytes=4096" &&
-  [ "$(printf '%s\n' "$_out" | wc -l | tr -d ' ')" = 4 ]; } ||
-    { echo "fetch: FAIL: the BASH_ENV plan gave rc=$_rc err='$(cat "$work/bashenv.err")' (want rc0, silent, 4 lines)" >&2; exit 1; }
+  [ "$(printf '%s\n' "$_out" | wc -l | tr -d ' ')" = 5 ]; } ||
+    { echo "fetch: FAIL: the BASH_ENV plan gave rc=$_rc err='$(cat "$work/bashenv.err")' (want rc0, silent, 5 lines)" >&2; exit 1; }
 no_tmp_leftovers "the BASH_ENV plan"
 echo "fetch: pass: BASH_ENV never runs under the /bin/sh shebang"
 

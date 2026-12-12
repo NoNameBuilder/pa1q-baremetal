@@ -144,6 +144,7 @@ fi
 # order inside it (see the validation below).
 
 generate_plan() {
+    printf 'rmmod pa1q_handoff\n'
     offset=0
     while [ "$offset" -lt "$total" ]; do
         count=$chunk
@@ -202,6 +203,7 @@ show_device_tail() {
     if [ -s "$raw" ]; then
         echo "fetch: device output (tail):" >&2
         tail -20 "$raw" >&2
+        grep -E 'read fault|not RAM|not mappable|insmod:|rmmod:|Permission denied|ERROR' "$raw" | head -20 >&2 || true
     fi
 }
 if [ "$status" -ne 0 ]; then
