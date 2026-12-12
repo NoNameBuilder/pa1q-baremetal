@@ -825,6 +825,30 @@ def main():
         expect_refusal(tmp, 'dupsymlen.macho', dupsym,
                        '(LC_SYMTAB at 520 is shorter than its fields)')
 
+        # Round-39: header fields are full u32s (mach_header_64 in
+        # XNU loader.h): a high bit must not fold back into a valid
+        # small value.
+        imgN = bytearray(image)
+        struct.pack_into('<I', imgN, 16, 0x10003)   # ncmds
+        expect_refusal(tmp, 'ncmdsbig.macho', imgN,
+                       '(load command at 520 has length 0, past sizeofcmds 488)')
+
+        imgS = bytearray(image)
+        struct.pack_into('<I', imgS, 20, 0x10000 + 488)   # sizeofcmds
+        expect_refusal(tmp, 'sizeofbig.macho', imgS,
+                       '(load commands end at 520, sizeofcmds says 66056)')
+
+        imgK = bytearray(image)
+        struct.pack_into('<I', imgK, 12, 0x20002)   # filetype
+        expect_refusal(tmp, 'kindbig.macho', imgK,
+                       ': not a 64-bit MH_EXECUTE Mach-O')
+
+        # Round-39: section size is a full u64 (section_64.size).
+        imgZ = bytearray(image)
+        struct.pack_into('<Q', imgZ, 144, 0x100002000)   # __text size
+        expect_refusal(tmp, 'textbig.macho', imgZ,
+                       '(section __TEXT,__text lies outside its segment)')
+
         seglen = bytearray(image)
         struct.pack_into('<I', seglen, 36, 71)
         expect_refusal(tmp, 'seglen.macho', seglen, 'is shorter than its header')
