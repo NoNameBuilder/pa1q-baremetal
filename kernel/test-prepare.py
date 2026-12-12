@@ -2087,6 +2087,11 @@ def main():
             def text(self):
                 return (0x1000, 0, 0x400)
 
+        # Round-58: a one-byte hashed text still occupies its byte.
+        class FakeKovOneText(FakeKov):
+            def text(self):
+                return (0x1000, 1, 0x400)
+
         expect(kov_raised(FakeKovEmptyText((0x6000, 80, 0x3f0))) == '',
                'an empty text segment overlaps no kalloc section', result)
         # Round-36: the address axis of the empty-text guard.
@@ -2164,6 +2169,24 @@ def main():
                == '__kalloc_var overlaps __fips_hmacs by address',
                'a one-byte var inside the seal-field address range must '
                'refuse', result)
+        # Round-58: one-byte text and one-byte var on the remaining
+        # kov axes (text size guards and k_size guards).
+        expect(kov_raised(FakeKovOneText((0x6000, 80, 0x3f0)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var covering the sole hashed text byte by file must '
+               'refuse', result)
+        expect(kov_raised(FakeKovOneText((0xfc0, 80, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'a var covering the sole hashed text byte by address must '
+               'refuse', result)
+        expect(kov_raised(FakeKov((0x6000, 1, 0x810)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'a one-byte var inside the seal-field file range must '
+               'refuse', result)
+        expect(kov_raised(FakeKov((0x1050, 1, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'a one-byte var inside the hashed-text address range must '
+               'refuse', result)
 
         # Exact adjacency is legal in every interval check: an end
         # equal to the other start does not overlap. A <= on the
@@ -2233,6 +2256,19 @@ def main():
         # address range refuses nothing either.
         expect(ranges_raised((0x5010, 0, 0xa00)) == '',
                'a zero-size var address point inside the type address range must not refuse', result)
+
+        # Round-58: clearing KT_DATA_ONLY (0x08) preserves the
+        # KT_DEFAULT bit (0x01) in the same flag word.
+        kt_data = bytearray(0x3000)
+        kt_word = KT_CHANGED | KT_CHANGED2 | KT_DATA_ONLY | 0x01
+        struct.pack_into('<I', kt_data, 0x900 + 40, kt_word)
+        struct.pack_into('<I', kt_data, 0x900 + 64 + 40, kt_word)
+        struct.pack_into('<I', kt_data, 0xa00 + 72, kt_word)
+        kt_views, kt_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt_data, False)
+        expect(kt_views == 3 and kt_changed == 3
+               and struct.unpack_from('<I', kt_data, 0x900 + 40)[0] == 0x61,
+               'clearing KT_DATA_ONLY must preserve KT_DEFAULT bit0', result)
 
         # Round-35: a zero-size __kalloc_type point inside the var
         # file range is not recorded, so the var overlaps nothing.
@@ -2967,6 +3003,24 @@ def main():
             raised = str(exc)
         expect('(__TEXT,__fips_hmacs overlaps the Mach-O header)' in raised,
                'a section starting one byte before cmds_end must refuse as header overlap',
+               result)
+
+        # Round-58: a one-byte acted-on section overlapping the
+        # header still refuses (the size guard is size == 0).
+        thumb1 = object.__new__(prepare.MachO)
+        thumb1.path = 'thumb1.macho'
+        thumb1.data = bytes(600)
+        thumb1.cmds_end = 520
+        thumb1.sections = {('__TEXT', '__fips_hmacs'):
+                           (0x1000 + 519, 1, 519, 0, 0x1000, 0, 10000)}
+        raised = ''
+        try:
+            thumb1.section('__TEXT', '__fips_hmacs')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == 'thumb1.macho: truncated or malformed Mach-O '
+               '(__TEXT,__fips_hmacs overlaps the Mach-O header)',
+               'a one-byte acted-on section overlapping the header must refuse',
                result)
 
         imgCG = bytearray(image)
