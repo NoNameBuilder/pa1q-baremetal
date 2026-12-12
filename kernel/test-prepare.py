@@ -2437,6 +2437,45 @@ def main():
                'a KT_PROCESSED-only view must not count as KT_DATA_ONLY '
                'cleared', result)
 
+        # Round-67: section type 0x81 keeps its high bit: only
+        # 0x01 is zerofill; 0x81 must not borrow the exemption.
+        img67 = bytearray(image)
+        struct.pack_into('<I', img67, 248, 0x81)
+        struct.pack_into('<I', img67, 232, 0x2500)
+        raised67 = ''
+        try:
+            prepare.MachO(bytes(img67), 'mask81.macho')
+        except SystemExit as exc:
+            raised67 = str(exc)
+        expect(raised67 ==
+               'mask81.macho: truncated or malformed Mach-O '
+               '(section __TEXT,__fips_hmacs lies outside its segment)',
+               'section type 0x81 must not borrow the zerofill exemption', result)
+
+        # Round-67: no XNU kalloc flag at 0x100: a 0x168 word
+        # clears only 0x08, leaving 0x160.
+        class FakeKT100:
+            symbols = {}
+            extents = {
+                ('__DATA_CONST', '__kalloc_type'): (0x5000, 128, 0x900),
+                ('__DATA_CONST', '__kalloc_var'): (0x6000, 80, 0xa00),
+            }
+            def section(self, segment, name):
+                return self.extents[(segment, name)]
+        data67 = bytearray(0x3000)
+        for off67 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', data67, off67, 0x168)
+        raised67 = ''
+        try:
+            views67, changed67 = prepare.fix_kalloc(FakeKT100(), data67, False)
+        except SystemExit as exc:
+            raised67 = str(exc); views67 = changed67 = -1
+        expect(raised67 == '' and views67 == 3 and changed67 == 3
+               and struct.unpack_from('<I', data67, 0x900 + 40)[0] == 0x160
+               and struct.unpack_from('<I', data67, 0x900 + 104)[0] == 0x160
+               and struct.unpack_from('<I', data67, 0xa00 + 72)[0] == 0x160,
+               'only KT_DATA_ONLY bit 0x08 may clear; bit 0x100 must survive', result)
+
         # Round-65: two still-data-only views with a matched seal
         # fail --check (the changed count is not a boolean).
         img65, _ = build()
