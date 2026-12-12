@@ -1767,6 +1767,23 @@ def main():
         expect(raised == '' and parsed.symtab == (0, 0, 0, 0),
                'a padded LC_SYMTAB (length 32) must parse by its fields', result)
 
+        # Round-41: an unaligned LC_SYMTAB length (25) is tolerated,
+        # mirroring the XNU kernel loader's prevalidation (only
+        # <8/overflow/past-sizeofcmds refuse), not dyld strictness.
+        sym25 = segment('__TEXT', 0x1000, 0x2000, 0, 0x2000, []) \
+            + struct.pack('<II4I', 2, 25, 0, 0, 0, 0) + b'\0'
+        sym25img = bytearray(0x200)
+        struct.pack_into('<7I', sym25img, 0, 0xfeedfacf, 0, 0, 2, 2, len(sym25), 0)
+        sym25img[32:32 + len(sym25)] = sym25
+        parsed25 = None
+        raised = ''
+        try:
+            parsed25 = prepare.MachO(bytes(sym25img), 'sym25.macho')
+        except SystemExit as exc:
+            raised = str(exc)
+        expect(raised == '' and parsed25.symtab == (0, 0, 0, 0),
+               'an unaligned LC_SYMTAB (length 25) must parse like the kernel loader', result)
+
         # Round-40: section fileoff is a full unsigned u32
         # (section_64.offset in XNU loader.h).
         minimal_hi = bytearray(minimal)
@@ -1905,6 +1922,14 @@ def main():
         # Round-36: the address axis of the empty-text guard.
         expect(kov_raised(FakeKovEmptyText((0xfc0, 80, 0xa00))) == '',
                'an empty text address range overlaps no kalloc section', result)
+        # Round-41: an empty text segment must not suppress the
+        # seal-field overlap checks on either axis.
+        expect(kov_raised(FakeKovEmptyText((0x6000, 80, 0x7f0)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'an empty text must not suppress the seal-field file overlap', result)
+        expect(kov_raised(FakeKovEmptyText((0x3000, 80, 0xa00)))
+               == '__kalloc_var overlaps __fips_hmacs by address',
+               'an empty text must not suppress the seal-field address overlap', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
