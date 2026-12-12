@@ -1698,3 +1698,17 @@ grep -qxF -- '    FILE *file = fopen(path, "rb");' "$here/macho.c" &&
 grep -qxF -- '    uint8_t *image = NULL;' "$here/check.c" ||
     { echo "payload: FAIL: a round-53 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-53 pins present"
+
+# Round-54: source pins for seven currently-equivalent
+# sites (NULL comparison form, error-code comparison at
+# the past-file site, +8ull, header offset respellings,
+# and two u-suffixed literals).
+grep -qxF -- '    CHECK(window != NULL, "a window");' "$here/check.c" &&
+grep -B1 -F '"commands past the file are refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,' &&
+grep -qxF -- '        put64(copy + 104 + 272, kernel.base + 8);' "$here/check.c" &&
+grep -qxF -- '    put32(header + 0x0c, 2);                // MH_EXECUTE' "$here/macho.c" &&
+grep -qxF -- '    put32(header + 0x10, 2);                // ncmds' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 60, 5);                 // initprot: read, execute' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 12, 68);' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-54 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-54 pins present"
