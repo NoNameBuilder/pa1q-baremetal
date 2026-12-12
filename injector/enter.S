@@ -27,6 +27,12 @@ pa1q_enter:
     // Mask FIQ and SError too: from here until the stub runs, an exception
     // would take the physical SP as a virtual address under the new TTBR0.
     msr     daifset, #0xf
+    // Clear EL1 debug state DAIF does not mask: Linux perf
+    // hw-breakpoints leave MDSCR_EL1.MDE/KDE set with DBGBCRn
+    // enables, and XNU only ORs MDSCR_TDCC into the inherited
+    // value, so armed breakpoints would live through its entry.
+    // With MDE=KDE=0 the breakpoint registers are inert.
+    msr     mdscr_el1, xzr
     msr     ttbr0_el1, x0
     mrs     x9, tcr_el1
     bic     x9, x9, #0x3f
