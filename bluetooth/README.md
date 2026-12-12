@@ -218,7 +218,12 @@ established (btqca reads the id from the controller over EDL).
 - Board-id → NVM-file mapping, the XML applier, and the 44-byte tail
   after the patch `data_length` are all unknown. Do not guess them.
 
-## Linux tree (android15-6.6): presence/gap matrix
+## Linux tree (android15-6.6): presence/gap matrix — SUPERSEDED by M2 below
+
+M1 (2026-12-12) checked the downstream tree; superseded 2026-12-13 by
+the bare-mainline re-check after it. Kept for the downstream-only
+facts (stock `glink_pkt.ko`, CDZIF config); do not use its symbols
+for the mainline build.
 
 Checked over `/home/signalss/pa1q-kernel/android15-6.6` (read-only),
 against the stock evidence above. Line numbers are in that tree.
@@ -257,3 +262,42 @@ brackets, Kconfig citations in-tree):
   or native mailbox glink — and `CONFIG_RPMSG_CHAR` (`:9`, stock `=y`)
   if the userspace-chardev shape is chosen. Writing the glinkpkt HCI
   driver itself is new work; nothing in-tree binds `bt_cp_ctrl`.
+
+## Linux M2 upstream re-check (bare mainline 6.18.66): matrix
+
+Checked over `/home/signalss/a71-mainline` (6.18.66, read-only).
+Supersedes the M1 android15-6.6 matrix above. Line numbers in that
+tree unless noted. Verdict unchanged on transport: no CP HCI driver
+upstream either; the mainline-shaped path remains UART serdev, which
+stock pa1q DT does not instantiate.
+
+| Piece | 6.18 state | Evidence | Delta vs M1 / match to pa1q |
+|---|---|---|---|
+| CP / glinkpkt HCI (`bt_cp_ctrl`) | **Still absent** | Zero `bt_cp_ctrl`/`qcom,glinkpkt`/`glinkpkt` hits in `drivers/` + bindings (only false positive: Intel `ibt_cp_reg_access`, `btintel.c:754`). GLINK transports present: `drivers/rpmsg/qcom_glink_native.c`, `qcom_glink_smem.c`; `RPMSG_QCOM_GLINK` `drivers/rpmsg/Kconfig:43`, `_SMEM` `:57`, `RPMSG_CHAR` `:9`, `RPMSG_QCOM_SMD` `:67` — no glinkpkt char port, no HCI-over-glink driver | Same gap as M1. Stock vendor `glink_pkt.ko` remains the only known CP transport; a mainline CP driver is new work |
+| UART HCI `hci_qca` WCN7850 | **Present, serdev-only** | Compatible `qcom,wcn7850-bt` → `qca_soc_data_wcn7850` (`hci_qca.c:2209-2221,2793`); binding requires 7 supplies `vddrfacmn/vddaon/vddwlcx/vddwlmx/vddrfa0p8/vddrfa1p2/vddrfa1p8` (`qualcomm-bluetooth.yaml:188-198`). Probe: new `firmware-name` string-array read (`hci_qca.c:2414-2415`), `enable` GPIO optional `GPIOD_OUT_LOW` (`:2490`), `swctrl` GPIO — failure fatal for 7850 (`:2502-2510`). Registration still serdev (`hci_uart_register_device`) | **No match as shipped**: needs serdev child + swctrl that pa1q stock DT lacks. Note binding-vs-driver supply-name split is resolved via pwrseq (next row) — boards supply PMU-internal regs, driver legacy list (`vddio/vddaon/vdddig/vddrfa0p8/1p2/1p9`, `hci_qca.c:2211-2217`) only used when no `enable-gpios`/pwrseq path taken (`:2457-2480`) |
+| `sm8750.dtsi` BT node | **Absent in SoC dtsi; board-level only** | `grep -c wcn7850-bt sm8750.dtsi` = 0. `sm8750-mtp.dts:1172`: `&uart14 { bluetooth { compatible="qcom,wcn7850-bt"; <7 PMU supplies>; max-speed=3200000; }; }` — no gpios, no firmware-name. Same shape `sm8650-qrd.dts:1245`, `sm8550-*`, `x1e80100-*`, `hamoa-iot-evk.dts:1251`. SE7 `serial@a9c000` in `sm8750.dtsi:1973-1977` is `qcom,geni-debug-uart`, SPI 579 — identical address/IRQ to pa1q stock HSUART, i.e. debug console, not BT | Upstream reference boards put BT on a different UART (uart14) with PMU supplies. Pa1q SE7@a9c000 reuse as BT UART would be invention, not restoration — still unproven who consumes it on pa1q |
+| Power: `qcom,kiwi`/`btpower` equiv. | **No `qcom,kiwi` upstream; new equivalent is pwrseq PMU** | Zero `qcom,kiwi` hits. Upstream: `drivers/power/sequencing/pwrseq-qcom-wcn.c` compatible `qcom,wcn7850-pmu` (`:456`, data `:324-329`): 7 vregs `vdd/vddio/vddio1p2/vddaon/vdddig/vddrfa1p2/vddrfa1p8` (`:314-322`), `bt-enable`/`wlan-enable` GPIOs, 100 ms pwup delay; matching by `vddaon-supply` → PMU parent (`:331-360`); creates child regulators `vreg_pmu_*` consumed by BT node (see `sm8650-qrd.dts:207-260` `wcn7850-pmu` node: gpios 16/17, 7 supplies + `regulators{ldo0..}`) | Closest upstream analog to stock `bt_kiwi` (7 rails, shared BT/WLAN en GPIOs — stock: gpio16 wl-reset, gpio18 sw-ctrl, pm8550ve_f gpio3 bt-reset/en). **Not drop-in**: stock rail names/voltages (L3F 1.8V, L2F 1.2V, L6K ant, S1D shared aon/rfa0p8, S7I rfa1, pm_v8g_s3 rfa2) and pb8550ve_f/tlmm pin split differ from PMU-internal topology. Author pa1q PMU node from overlay values; do not copy sm8650 rails |
+| EDL download `btqca` | **Present, WCN7850 path unchanged; new DT override** | Patch `qca/hmtbtfw%02x.tlv` (`btqca.c:858`, rom_ver from controller version). **New upstream**: `qca_uart_setup(..., firmware_name, rampatch_name)` (`btqca.c:782-786`); if DT `firmware-name[1]` present, use `qca/<rampatch>` verbatim bypassing soc switch (`:818-820`). `firmware-name` binding now 2-item array: [0]=NVM, [1]=rampatch (`qualcomm-bluetooth.yaml:104-108`); driver reads array `hci_qca.c:2414`, getters `:259-280`. TLV tag walk fixed to `idx+sizeof<=length` (`btqca.c:416`) vs downstream underflow-prone form — blob format unchanged | Matches `btparse.py` inventory; **no parser gap** (override is naming, not format). Pa1q could pin `firmware-name = "hmtnv20.bXX", "hmtbtfw20.tlv"` to skip bid read — but which `.bXX` still unknown (below), so do not pin guessed value |
+| NVM board-id pick | **Present, mechanism unchanged** | `qca_read_fw_board_id` EDL `0xFC00/0x23` (`btqca.c:210-234`), called after patch download for 7850 (`:876,928`); `qca_get_nvm_name_by_board` builds `qca/hmtnv%02x.b%02x` (`:750-780,933-934`), bid 0/0xffff → `hmtnv%02x.bin` fallback | **Pa1q bid value still unknown** — on-disk b20/b39/b3c = bids 0x20/0x39/0x3c; source over CP unproven, over UART would need working serdev. `bt_nvm_loading.xml` applier likewise absent upstream (no hits) |
+
+**Config deltas for BUILD owner (6.18 vs M1 downstream):**
+
+- Core: `CONFIG_BT`, `CONFIG_BT_QCA` (`drivers/bluetooth/Kconfig:18-20`,
+  selects `FW_LOADER`) — unchanged.
+- UART route: `CONFIG_BT_HCIUART` (`Kconfig:104-109`; **new 6.18 dep**
+  `POWER_SEQUENCING || !POWER_SEQUENCING`), `CONFIG_BT_HCIUART_SERDEV`
+  (`:120-123`, default y), `CONFIG_BT_HCIUART_H4` (`:125`, selected by
+  QCA), `CONFIG_BT_HCIUART_QCA` (`Kconfig:240-245`; **now explicitly
+  `depends on BT_HCIUART_SERDEV`** — downstream relied on selection),
+  plus `SERIAL_DEV_BUS`, `CONFIG_SERIAL_QCOM_GENI`.
+- **New for PMU/pwrseq route**: `CONFIG_POWER_SEQUENCING` +
+  `CONFIG_POWER_SEQUENCING_QCOM_WCN` (`drivers/power/sequencing/Kconfig:16-27`,
+  default m if ARCH_QCOM). Board nodes using `qcom,wcn7850-pmu` +
+  PMU-child supplies (sm8650-qrd shape) need this; legacy
+  `enable-gpios` node shape bypasses it (`hci_qca.c:2457-2480`).
+- SMD legacy (not for pa1q): `CONFIG_BT_QCOMSMD` (`Kconfig:455-460`,
+  needs `RPMSG`+`QCOM_WCNSS_CTRL`, selects `BT_QCA`) +
+  `CONFIG_RPMSG_QCOM_SMD` (`drivers/rpmsg/Kconfig:67`).
+- CP future driver: `CONFIG_RPMSG_QCOM_GLINK` (`drivers/rpmsg/Kconfig:43`)
+  + `_SMEM` (`:57`, needs MAILBOX+QCOM_SMEM) and/or native glink,
+  `CONFIG_RPMSG_CHAR` (`:9`) for chardev shape. Driver itself absent.
