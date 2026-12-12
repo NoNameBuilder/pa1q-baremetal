@@ -363,7 +363,7 @@ has "pa1qgo: loading the module (attempt 1)" "attempt 1 line exact"
 for tok in image_len=4000 adt_len=3000 "trust=0x0 " trust_len=0 \
            "ramdisk=0x0 " ramdisk_len=0 "window=0x0 " "ram_end=0x0 " \
            "fb=0x0 " fb_pid=0 "fb_va=0x0 " fb_row=0 fb_width=0 \
-           fb_height=0 fb_depth=0 cmdline=-v go=0 bar=0 kick=0 wdt=1 \
+           fb_height=0 fb_depth=0 cmdline=debug=0x14e go=0 bar=0 kick=0 wdt=1 \
            kln_idmap=0x0 kln_clean=0x0 kln_font=0x0; do
     cap_has "$tok" "default params carry $tok"
 done

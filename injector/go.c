@@ -39,6 +39,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sched.h>
+#include <signal.h>
 
 #include "go_img.h"
 #include "params.h"
@@ -603,6 +604,15 @@ static void online_restore(void)
     }
 }
 
+static void die_restore(int sig)
+{
+    // Signal death after the offline sweep must not strand cores
+    // offline until reboot. online_restore is not strictly
+    // async-signal-safe; the alternative is stranded CPUs.
+    online_restore();
+    _exit(128 + sig);
+}
+
 static int offline_others(void)
 {
     char path[sizeof PA1Q_CPU_DIR + 32];
@@ -673,25 +683,15 @@ static int offline_others(void)
         if (status) {
             fprintf(stderr, "pa1qgo: cannot power off cpu%u: %s\n", cpu,
                     strerror(-status));
-            {
-                // The write may have landed and only close() failed: this
-                // CPU is then already off but not yet in the restore list,
-                // and leaving it off strands a core. Read it back.
-                int again = open(path, O_RDONLY | O_CLOEXEC);
-                char state[4] = {0};
-
-                if (again >= 0) {
-                    ssize_t got;
-
-                    do {
-                        got = read(again, state, sizeof state - 1);
-                    } while (got < 0 && errno == EINTR);
-                    if (got > 0 && state[0] == '0' &&
-                        offlined_count < PA1Q_MAX_CPU) {
-                        offlined_cpus[offlined_count++] = cpu;
-                    }
-                    close(again);
-                }
+            // The write may have landed and only close() failed: this
+            // CPU is then already off but not yet in the restore list,
+            // and leaving it off strands a core. The pre-read proved
+            // the CPU was online, so recording it for restore is safe
+            // whether the write landed or not (device_online is
+            // idempotent for an already-online CPU). A readback gate
+            // missed the readback-open-failed case and stranded it.
+            if (offlined_count < PA1Q_MAX_CPU) {
+                offlined_cpus[offlined_count++] = cpu;
             }
             online_restore();
             return -1;
@@ -731,7 +731,7 @@ int main(int argc, char **argv)
     unsigned long fb_pid = 0, fb_va = 0;
     unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
     unsigned long fb_depth = 0;
-    const char *cmdline = "-v";
+    const char *cmdline = "debug=0x14e";
     int go = 0;
     int bar = 0;
     int kick = 0;
@@ -910,6 +910,15 @@ int main(int argc, char **argv)
            adt.len, go ? ", ARMED" : bar ? ", bar only" : ", dry run");
     fflush(stdout);
 
+    {
+        struct sigaction sa = {0};
+
+        sa.sa_handler = die_restore;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
     if (go && offline_others() != 0) {
         fprintf(stderr, "pa1qgo: CPUs not powered off; refusing the jump\n");
         return 1;
@@ -920,6 +929,14 @@ int main(int argc, char **argv)
             printf("pa1qgo: no window (%s), compacting and retrying\n",
                    strerror(-status));
             sleep(1);
+            // EBUSY also covers a CPU coming back online or the
+            // boot CPU moving (handoff.c rechecks), which reclaim()
+            // cannot fix. Re-run the sweep and aggregate verify
+            // before retrying the load.
+            if (go && offline_others() != 0) {
+                fprintf(stderr, "pa1qgo: CPUs not powered off; refusing the jump\n");
+                return 1;
+            }
         }
         reclaim();
         printf("pa1qgo: loading the module (attempt %d)\n", attempt + 1);

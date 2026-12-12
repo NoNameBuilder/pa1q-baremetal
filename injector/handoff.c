@@ -140,7 +140,7 @@ static unsigned long fb_row;
 static unsigned long fb_width;
 static unsigned long fb_height;
 static unsigned long fb_depth;
-static char *cmdline = (char *)"-v";
+static char *cmdline = (char *)"debug=0x14e";
 static unsigned int go;
 static unsigned int bar;
 // 1: after each painted frame, flush the DPU pipes so the command-mode panel
@@ -1810,11 +1810,13 @@ static int __init pa1q_handoff_init(void)
             pr_err("pa1q: peek %lx+%lu is not RAM\n", peek, n);
             return -EINVAL;
         }
+        pr_info("pa1q: peekstage map %lx+%lu\n", peek, n);
         map = memremap(page, skip + n, MEMREMAP_WB);
         if (!map) {
             pr_err("pa1q: peek %lx: not mappable\n", peek);
             return -ENOMEM;
         }
+        pr_info("pa1q: peekstage mapped %lx\n", (unsigned long)map);
         p = map + skip;
         pr_info("pa1q: peek %lx+%lu\n", peek, n);
         for (i = 0; i < n; i += 32) {
@@ -1834,6 +1836,8 @@ static int __init pa1q_handoff_init(void)
                 memunmap(map);
                 return -EFAULT;
             }
+            if (i == 0)
+                pr_info("pa1q: peekstage chunk0 ok\n");
             for (j = 0; j < chunk; j++) {
                 at += sprintf(line + at, "%02x", raw[j]);
             }
