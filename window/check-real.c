@@ -542,6 +542,11 @@ int main(int argc, char **argv) {
     if (!declarations.has_trust) {
         printf("trust: the tree names none; pass no --trust (the injector has no cache yet)\n");
     }
+    if (declarations.has_ramdisk) {
+        printf("ramdisk %llx+%llu\n",
+               (unsigned long long)layout.ramdisk,
+               (unsigned long long)layout.ramdisk_size);
+    }
     // Read the window back before freeing it: every segment byte, the trust
     // fill, boot_args (Video words included) and the patched tree fields.
     // Printing layout numbers alone let a deleted segment copy or a

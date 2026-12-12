@@ -22,14 +22,16 @@ cc=${CC:-cc}
 command -v "$cc" >/dev/null 2>&1 || { echo "window: missing $cc" >&2; exit 1; }
 mkdir -p "$out"
 
+rm -f "$out/window-check-real"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here" \
     -o "$out/window-check-real" "$here/pa1q_window.c" "$here/check-real.c"
+[ -x "$out/window-check-real" ] || { echo "window: FAIL: building window-check-real produced no executable" >&2; exit 1; }
 "$out/window-check-real" "$@"
 
 # Operator-address refusals: the default argv never reaches parse_ram, so
 # every silent-accept clause (space, minus, octal, trailing junk, overflow)
 # was deletable while the suite passed. Each spelling must refuse rc 2 by
-# name in the RAM_START slot.
+# name in the RAM_START and RAM_END slots.
 for bad in '' '-1' ' 0x1' '010' '0xzz' '0x1g' '0x10000000000000000'; do
     if "$out/window-check-real" "$1" "$2" "$bad" 0xb00000000 \
             >"$out/parse-probe.log" 2>&1; then
@@ -44,13 +46,29 @@ for bad in '' '-1' ' 0x1' '010' '0xzz' '0x1g' '0x10000000000000000'; do
 done
 echo "window: pass: malformed RAM_START spellings are refused"
 
+for bad in '' '-1' ' 0x1' '010' '0xzz' '0x1g' '0x10000000000000000'; do
+    if "$out/window-check-real" "$1" "$2" 0x80000000 "$bad" \
+            >"$out/parse-probe.log" 2>&1; then
+        echo "window: FAIL: RAM_END '$bad' was accepted" >&2
+        exit 1
+    fi
+    grep -Fq "check-real: RAM_END is not a number: $bad" "$out/parse-probe.log" || {
+        echo "window: FAIL: RAM_END '$bad' gave the wrong refusal" >&2
+        cat "$out/parse-probe.log" >&2
+        exit 1
+    }
+done
+echo "window: pass: malformed RAM_END spellings are refused"
+
 # A tree naming a trust cache and a ramdisk: the staged ADT names neither,
 # so the payload branches (alloc, patterned readback) never ran. Build
 # adtgen here rather than trusting adt/out to be fresh, name both payloads,
 # and require the layout to place a 4096-byte trust cache.
+rm -f "$out/adtgen"
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$here/../adt" \
     -o "$out/adtgen" "$here/../adt/adt.c" "$here/../adt/pa1q_adt.c" \
     "$here/../adt/gen.c" || { echo "window: FAIL: cannot build adtgen for the payload fixture" >&2; exit 1; }
+[ -x "$out/adtgen" ] || { echo "window: FAIL: building adtgen produced no executable" >&2; exit 1; }
 "$out/adtgen" --output "$out/payload.adt" --memory 0x10000000 --cpus 8 \
     --trust --ramdisk >"$out/adtgen.log" 2>&1 || {
     echo "window: FAIL: adtgen cannot emit the trust+ramdisk fixture" >&2
@@ -64,6 +82,11 @@ echo "window: pass: malformed RAM_START spellings are refused"
 }
 grep -Eq 'trust [0-9a-f]+\+4096$' "$out/payload.log" || {
     echo "window: FAIL: the trust+ramdisk run placed no 4096-byte trust cache" >&2
+    cat "$out/payload.log" >&2
+    exit 1
+}
+grep -Eq 'ramdisk [0-9a-f]+\+4096$' "$out/payload.log" || {
+    echo "window: FAIL: the trust+ramdisk run placed no 4096-byte ramdisk" >&2
     cat "$out/payload.log" >&2
     exit 1
 }
@@ -94,9 +117,11 @@ rm -f "$out/san-probe-plain"
 if "$cc" -x c "$out/san-probe.c" $san \
         -o "$out/san-probe" 2>"$out/san-probe.err"; then
     rm -f "$out/san-probe"
+    rm -f "$out/window-check-real-san"
     "$cc" -std=c11 $san -Wall -Wextra -Werror -I"$here" \
         -o "$out/window-check-real-san" "$here/pa1q_window.c" \
         "$here/check-real.c"
+    [ -x "$out/window-check-real-san" ] || { echo "window: FAIL: building window-check-real-san produced no executable" >&2; exit 1; }
     "$out/window-check-real-san" "$@"
     "$out/window-check-real-san" --truncate "$1"
 else
