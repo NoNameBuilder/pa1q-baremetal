@@ -1546,3 +1546,11 @@ grep -qxF -- '              "overlapping segments are refused");' "$here/check.c
 grep -qxF -- '    FILE *out;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-38 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-38 pins present"
+
+# Round-39: source pins for two currently-equivalent decls (the
+# layout struct written on every OK path before any read, the
+# params struct memset before every read).
+grep -qxF -- '    struct pa1q_window layout;' "$here/check.c" &&
+grep -qxF -- '    struct pa1q_adt_params params;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-39 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-39 pins present"
