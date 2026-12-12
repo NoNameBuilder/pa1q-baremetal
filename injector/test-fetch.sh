@@ -1995,6 +1995,22 @@ grep -qxF -- '# leave the partial hex and raw device output readable as evidence
     { echo "fetch: FAIL: a round-49 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-49 pins present"
 
+# Round-50: source pins for the last nine proven-equivalent
+# sites (comment text — '#' discards to newline, POSIX 2.3
+# rule 9). With these, every non-blank fetch.sh line is
+# pinned by exact text or whole-file count.
+grep -qxF -- '# a `[ "" -ne N ]` test that errors false. Data stays * so an empty' "$fetch" &&
+grep -qxF -- '# payload line still extracts and the climb'"'"'s length clause refuses it.' "$fetch" &&
+grep -qxF -- '# a swapped, duplicated or dropped line breaks that climb (or the chunk'"'"'s' "$fetch" &&
+grep -qxF -- '# promised count) here, where the old aggregate digit count passed all' "$fetch" &&
+grep -qxF -- '# whose dmesg -C failed reprints the previous chunk'"'"'s header and lines,' "$fetch" &&
+grep -qxF -- '# which the offset climb above accepts (it restarts cleanly) and only the' "$fetch" &&
+grep -qxF -- '# address sequence exposes. Compared in shell arithmetic, so addresses' "$fetch" &&
+grep -qxF -- '# past 2^53 keep their exact 64-bit values (awk doubles would round).' "$fetch" &&
+grep -qxF -- '# accumulated bytes to its promised count and the header walk forces the' "$fetch" ||
+    { echo "fetch: FAIL: a round-50 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-50 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
