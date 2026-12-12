@@ -93,6 +93,8 @@ while IFS= read -r line; do
                 leadzero:0) printf '[    0.000000] pa1q: peek 008000000000000101+4\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 hoff5:0) printf '[    0.000000] pa1q: peek a1500000+0000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
                 coff8:0) printf '[    0.000000] pa1q: peek a1500000+00000004\n[    0.000001] pa1q: 0: aabbccdd\n' >>"$ring" ;;
+                pad8cnt:0) printf '[    0.000000] pa1q: peek a1500000+0008\n[    0.000001] pa1q: 0: 0011223344556677\n' >>"$ring" ;;
+                baredata:0) printf '[    0.000000] pa1q: peek a1500000+4\npa1q: 0: aabbccdd\n' >>"$ring" ;;
                 doff5:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 00000: aabbccdd\n' >>"$ring" ;;
                 doff6:0) printf '[    0.000000] pa1q: peek a1500000+4\n[    0.000001] pa1q: 000000: aabbccdd\n' >>"$ring" ;;
                 dlen66:0) { printf '[    0.000000] pa1q: peek a1500000+33\n[    0.000001] pa1q: 0: '; _i=0; while [ "$_i" -lt 33 ]; do printf aa; _i=$((_i + 1)); done; printf '\n'; } >>"$ring" ;;
@@ -1590,6 +1592,14 @@ grep -qxF -- 'exp_off=0' "$fetch" ||
     { echo "fetch: FAIL: a round-24 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-24 pins present"
 
+# Round-25: source pins for three proven-equivalent lines (plan
+# offset/count init, status init).
+grep -qxF -- '    offset=0' "$fetch" &&
+grep -qxF -- '        count=$chunk' "$fetch" &&
+grep -qxF -- 'status=0' "$fetch" ||
+    { echo "fetch: FAIL: a round-25 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-25 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
@@ -1598,6 +1608,26 @@ _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$w
     { echo "fetch: FAIL: the 8-digit count read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/coff8.err")' (want rc0 read)" >&2; exit 1; }
 no_tmp_leftovers "the 8-digit count read"
 echo "fetch: pass: an 8-digit header count still extracts"
+
+# Round-25: a zero-padded 0008 count extracts (heads advance uses the
+# parsed count, never the raw padded string in shell arithmetic).
+_rc=0
+_out=$(FAKE_STREAM=pad8cnt ADB=$fake "$fetch" 0xa1500000 8 "$work/pad8cnt.bin" 2>"$work/pad8cnt.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 8 bytes from 0xa1500000 -> $work/pad8cnt.bin" ] &&
+  [ "$(od -An -tx1 "$work/pad8cnt.bin" | tr -d ' \n')" = 0011223344556677 ]; } ||
+    { echo "fetch: FAIL: the zero-padded 0008 count read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/pad8cnt.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the pad8cnt read"
+echo "fetch: pass: a zero-padded 0008 header count still extracts"
+
+# Round-25: a data line with no timestamp prefix still extracts
+# (^.* allows an empty prefix).
+_rc=0
+_out=$(FAKE_STREAM=baredata ADB=$fake "$fetch" 0xa1500000 4 "$work/baredata.bin" 2>"$work/baredata.err") || _rc=$?
+{ [ "$_rc" -eq 0 ] && [ "$_out" = "fetch: 4 bytes from 0xa1500000 -> $work/baredata.bin" ] &&
+  [ "$(od -An -tx1 "$work/baredata.bin" | tr -d ' \n')" = aabbccdd ]; } ||
+    { echo "fetch: FAIL: the bare-line data read gave rc=$_rc out='$_out' err='$(head -n 1 "$work/baredata.err")' (want rc0 read)" >&2; exit 1; }
+no_tmp_leftovers "the baredata read"
+echo "fetch: pass: a prefix-less data line still extracts"
 
 rm -rf "$work"
 rm -f "$fake" "$short" "$dying" "$noroot"
