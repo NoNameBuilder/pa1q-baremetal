@@ -267,7 +267,10 @@ def fix_kalloc(macho, data, check):
         # 0 leaving a panicking view. A both-clear word carries no
         # view-shaped evidence -- it is the interior word of a visited
         # larger-stride view, which the kernel never reads as flags --
-        # so it stays accepted, as before. A both-bits word already
+        # so it stays accepted, as before. A skipped word still
+        # carrying KT_DATA_ONLY, with both CHANGED bits or neither,
+        # is a missed view this run would leave on the data heap (or
+        # panicking): refuse it too. Only a both-bits word already
         # cleared of KT_DATA_ONLY is the already-prepared shape:
         # nothing to clear, so accepting it keeps a rerun idempotent.
         for pos in range(base_stride, size, base_stride):
@@ -278,8 +281,7 @@ def fix_kalloc(macho, data, check):
                 raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
                                  f'a view at +{pos:#x} with flags {flags:#x} lacking both '
                                  'KT_CHANGED|KT_CHANGED2; symbol coverage is incomplete')
-            if flags & (KT_CHANGED | KT_CHANGED2) == (KT_CHANGED | KT_CHANGED2) \
-                    and flags & KT_DATA_ONLY:
+            if flags & KT_DATA_ONLY:
                 raise SystemExit(f'{name}: stride {stride:#x} from {count} symbols skips '
                                  f'a view at +{pos:#x}; symbol coverage is incomplete')
         for index in range(views):

@@ -375,17 +375,41 @@ struct pa1q_cpu_slot {
     uint8_t *state;
 };
 
+// XNU's topology comes from one place only: the direct children of the
+// first depth-1 "cpus" node (SecureDTLookupEntry "/cpus" takes the first
+// name match, then ml_parse_cpu_topology iterates its children without
+// looking at device_type). A stray cpu-shaped node elsewhere, a nested
+// cpu under a cluster, or a child of a second "cpus" is invisible to XNU,
+// so patching it must not count as patching the topology. Both shapes are
+// collected here and the caller picks: when the tree names a "cpus" node
+// the XNU list wins; a tree with none (XNU asserts on lookup there, so it
+// can never boot) keeps the generic device_type list the hand-built
+// minimal fixtures exercise.
+struct pa1q_cpu_slots {
+    struct pa1q_cpu_slot generic[PA1Q_ADT_MAX_CPUS];
+    uint32_t generic_count;
+    struct pa1q_cpu_slot cpus[PA1Q_ADT_MAX_CPUS];
+    uint32_t cpus_count;
+    int cpus_seen;
+};
+
 static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
-                    struct pa1q_cpu_slot *slots, uint32_t *count, int depth) {
+                    struct pa1q_cpu_slots *slots, int depth,
+                    int parent_first_cpus) {
     uint32_t properties;
     uint32_t children;
     uint8_t *reg = 0;
+    uint32_t reg_length = 0;
     uint8_t *state = 0;
+    uint32_t state_length = 0;
     uint8_t *type = 0;
     uint32_t type_length = 0;
+    uint8_t *name = 0;
+    uint32_t name_length = 0;
     int reg_seen = 0;
     int state_seen = 0;
     int type_seen = 0;
+    int first_cpus = 0;
 
     // Same limit as the other ADT walkers: this runs on the kernel stack,
     // and a tree nested past the scan's limit must not recurse past it here.
@@ -405,15 +429,18 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         // A repeated handled property is corruption, not last-wins:
         // XNU reads the first name match, so patching a later
         // duplicate would write a property nothing reads.
+        if (field_is(field, "name")) {
+            if (name == 0) { name = field + 36; name_length = length; }
+        }
         if (field_is(field, "reg")) {
             if (reg != 0 || reg_seen) { return -1; }
             reg_seen = 1;
-            if (length == 4) { reg = field + 36; }
+            reg = field + 36; reg_length = length;
         }
         if (field_is(field, "state")) {
             if (state != 0 || state_seen) { return -1; }
             state_seen = 1;
-            if (length == 8) { state = field + 36; }
+            state = field + 36; state_length = length;
         }
         if (field_is(field, "device_type")) {
             if (type != 0 || type_seen) { return -1; }
@@ -425,18 +452,61 @@ static int cpu_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         *offset += 36 + (((uint64_t)length + 3) & ~3ull);
         if (*offset > size) { return -1; }
     }
+    if (depth == 1 && name != 0 && name_is(name, name_length, "cpus") &&
+        !slots->cpus_seen) {
+        slots->cpus_seen = 1;
+        first_cpus = 1;
+    }
+    if (parent_first_cpus) {
+        // A direct child of the first "cpus": XNU treats every one as a
+        // core and panics without its "reg" (ML_READPROP_MANDATORY, sizes
+        // 1/2/4/8) or "state" (ml_is_boot_cpu). The in-place patch needs
+        // a 4-byte reg cell (an 8-byte reg patches its low cell, which is
+        // the value XNU truncates to phys_id) and room for the 8-byte
+        // state string; anything else refuses instead of leaving the
+        // node unpatched under a second running core.
+        if (!reg_seen || (reg_length != 4 && reg_length != 8) ||
+            !state_seen || state_length < 8) { return -1; }
+        if (slots->cpus_count >= PA1Q_ADT_MAX_CPUS) { return -1; }
+        slots->cpus[slots->cpus_count].reg = reg;
+        slots->cpus[slots->cpus_count].state = state;
+        slots->cpus_count++;
+    }
     if (type != 0 && type_length >= 4 && type[0] == 'c' && type[1] == 'p' &&
-        type[2] == 'u' && type[3] == 0 && reg != 0 && state != 0) {
+        type[2] == 'u' && type[3] == 0 && reg_seen && reg_length == 4 &&
+        state_seen && state_length == 8) {
         // Past the slot table the walk must refuse, not silently drop the
         // node: a capped count made set_boot_cpu overwrite slot 0's reg
         // when the boot core was node 65, duplicating its MPIDR.
-        if (*count >= PA1Q_ADT_MAX_CPUS) { return -1; }
-        slots[*count].reg = reg;
-        slots[*count].state = state;
-        (*count)++;
+        if (slots->generic_count >= PA1Q_ADT_MAX_CPUS) { return -1; }
+        slots->generic[slots->generic_count].reg = reg;
+        slots->generic[slots->generic_count].state = state;
+        slots->generic_count++;
     }
     for (uint32_t index = 0; index < children; index++) {
-        if (cpu_walk(data, size, offset, slots, count, depth + 1) != 0) { return -1; }
+        if (cpu_walk(data, size, offset, slots, depth + 1, first_cpus) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int cpu_collect(uint8_t *adt, uint64_t size,
+                       struct pa1q_cpu_slot *slots, uint32_t *count) {
+    struct pa1q_cpu_slots all;
+    const struct pa1q_cpu_slot *chosen;
+    uint64_t offset = 0;
+
+    all.generic_count = 0;
+    all.cpus_count = 0;
+    all.cpus_seen = 0;
+    if (cpu_walk(adt, size, &offset, &all, 0, 0) != 0 || offset != size) {
+        return -1;
+    }
+    chosen = all.cpus_seen ? all.cpus : all.generic;
+    *count = all.cpus_seen ? all.cpus_count : all.generic_count;
+    for (uint32_t index = 0; index < *count; index++) {
+        slots[index] = chosen[index];
     }
     return 0;
 }
@@ -445,14 +515,13 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr) {
     static const uint8_t running[8] = {'r', 'u', 'n', 'n', 'i', 'n', 'g', 0};
     static const uint8_t waiting[8] = {'w', 'a', 'i', 't', 'i', 'n', 'g', 0};
     struct pa1q_cpu_slot slots[PA1Q_ADT_MAX_CPUS];
-    uint64_t offset = 0;
     uint32_t count = 0;
     uint32_t boot = 0;
     int found = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
     mpidr &= 0x00ffffffull; // AFF2 | AFF1 | AFF0
-    if (cpu_walk(adt, size, &offset, slots, &count, 0) != 0 || offset != size) {
+    if (cpu_collect(adt, size, slots, &count) != 0) {
         return PA1Q_ERR_ADT;
     }
     if (count == 0) { return PA1Q_ERR_ADT; }
@@ -472,12 +541,10 @@ int pa1q_adt_set_boot_cpu(uint8_t *adt, uint64_t size, uint64_t mpidr) {
 
 int pa1q_adt_cpu_count(const uint8_t *adt, uint64_t size) {
     struct pa1q_cpu_slot slots[PA1Q_ADT_MAX_CPUS];
-    uint64_t offset = 0;
     uint32_t count = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
-    if (cpu_walk((uint8_t *)adt, size, &offset, slots, &count, 0) != 0 ||
-        offset != size) {
+    if (cpu_collect((uint8_t *)adt, size, slots, &count) != 0) {
         return PA1Q_ERR_ADT;
     }
     return (int)count;
@@ -486,14 +553,11 @@ int pa1q_adt_cpu_count(const uint8_t *adt, uint64_t size) {
 int pa1q_adt_set_cpu_regs(uint8_t *adt, uint64_t size, const uint32_t *regs,
                           uint32_t count) {
     struct pa1q_cpu_slot slots[PA1Q_ADT_MAX_CPUS];
-    uint64_t offset = 0;
     uint32_t nodes = 0;
 
     if (adt == 0 || size == 0) { return PA1Q_ERR_ADT; }
     if (count != 0 && regs == 0) { return PA1Q_ERR_ADT; }
-    if (cpu_walk(adt, size, &offset, slots, &nodes, 0) != 0 || offset != size) {
-        return PA1Q_ERR_ADT;
-    }
+    if (cpu_collect(adt, size, slots, &nodes) != 0) { return PA1Q_ERR_ADT; }
     if (count > nodes) { count = nodes; }
     for (uint32_t index = 0; index < count; index++) {
         wr32(slots[index].reg, regs[index]);
@@ -523,6 +587,7 @@ struct live_soc_fix {
     uint64_t pram_size;
     int chosen_seen; // a second depth-1 chosen refuses (XNU reads the first)
     int pram_seen;   // a second depth-1 pram refuses (XNU reads the first)
+    int cpus_seen;   // only the first depth-1 cpus may lend timebase
     int armio_seen;  // only the first depth-1 arm-io may lend the GIC pair
     int intc_seen;   // only the first intc under it may lend the pair either
     int psci_seen;   // only the first depth-1 psci may lend the conduit
@@ -535,7 +600,7 @@ struct live_soc_fix {
 static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
                          struct live_soc_fix *fix, int depth,
                          const uint8_t *parent, uint32_t parent_length,
-                         int parent_arm_io) {
+                         int parent_arm_io, int parent_first_cpus) {
     uint32_t properties;
     uint32_t children;
     uint8_t *name = 0;
@@ -559,6 +624,7 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
     uint32_t embedded_length = 0;
     uint32_t model_length = 0;
     int first_armio = 0;
+    int first_cpus = 0;
 
     // Same limit as the generic node walker: this runs on the kernel stack.
     if (depth > 64) { return -1; }
@@ -621,10 +687,18 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
         *offset += 36 + (((uint64_t)length + 3) & ~3ull);
         if (*offset > size) { return -1; }
     }
-    // Every cpu node carries the counter frequency; there is no cheaper way to
-    // find them than the property itself.
-    if (timebase != 0 && timebase_length == 4 && fix->live != 0 &&
+    // pe_identify_machine reads timebase-frequency only from a running
+    // direct child of the first /cpus, so a stray copy elsewhere must not
+    // lend the value for cpu children that carry none (or an 8-byte one
+    // XNU would read as u64). Strict like the round-1 GIC latches.
+    if (depth == 1 && name != 0 && name_length != 0 &&
+        name_is(name, name_length, "cpus") != 0 && !fix->cpus_seen) {
+        fix->cpus_seen = 1;
+        first_cpus = 1;
+    }
+    if (parent_first_cpus && timebase != 0 && fix->live != 0 &&
         fix->live->timebase != 0) {
+        if (timebase_length != 4) { return -1; }
         if (fix->write) {
             wr32(timebase, fix->live->timebase);
         }
@@ -785,7 +859,8 @@ static int live_soc_walk(uint8_t *data, uint64_t size, uint64_t *offset,
                           name_length,
                           first_armio &&
                           ranges != 0 && ranges_length == 24 &&
-                          fix->gic_ok && fix->live != 0) != 0) {
+                          fix->gic_ok && fix->live != 0,
+                          first_cpus) != 0) {
             return -1;
         }
     }
@@ -810,7 +885,7 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
                  live->gicr_base >= live->gic_base + live->gic_size;
     // First pass validates the whole tree, second applies the rewrite, so a
     // malformed tree is rejected before any byte of it has changed.
-    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 || offset != size) {
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     // A tree with no /chosen (or no seed in it) would otherwise report success
@@ -843,10 +918,10 @@ int pa1q_adt_set_live_soc(uint8_t *adt, uint64_t size,
     offset = 0;
     fix.arm_io = fix.intc = fix.psci_chosen = fix.psci_node = 0;
     fix.timebase = fix.model = fix.stride = 0;
-    fix.chosen_seen = fix.pram_seen = 0;
+    fix.chosen_seen = fix.pram_seen = fix.cpus_seen = 0;
     fix.armio_seen = fix.intc_seen = fix.psci_seen = 0;
     fix.write = 1;
-    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 || offset != size) {
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 || offset != size) {
         return PA1Q_ERR_ADT;
     }
     return PA1Q_OK;
@@ -859,7 +934,7 @@ int pa1q_adt_pram(const uint8_t *adt, uint64_t size, uint64_t *pa,
 
     if (adt == 0 || size == 0 || pa == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
     zero((uint8_t *)&fix, sizeof(fix));
-    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 ||
         offset != size) {
         return PA1Q_ERR_ADT;
     }
@@ -880,7 +955,7 @@ int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
     fix.pram_set = 1;
     fix.pram_set_pa = pa;
     fix.pram_set_size = bytes;
-    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 ||
         offset != size || !fix.pram) {
         return PA1Q_ERR_ADT;
     }
@@ -890,7 +965,7 @@ int pa1q_adt_set_pram(uint8_t *adt, uint64_t size, uint64_t pa,
     fix.pram_set_pa = pa;
     fix.pram_set_size = bytes;
     fix.write = 1;
-    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+    if (live_soc_walk(adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 ||
         offset != size || !fix.pram ||
         fix.pram_pa != pa || fix.pram_size != bytes) {
         return PA1Q_ERR_ADT;
@@ -905,7 +980,7 @@ int pa1q_adt_panic_embedded(const uint8_t *adt, uint64_t size,
 
     if (adt == 0 || size == 0 || bytes == 0) { return PA1Q_ERR_ADT; }
     zero((uint8_t *)&fix, sizeof(fix));
-    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0, 0) != 0 ||
+    if (live_soc_walk((uint8_t *)adt, size, &offset, &fix, 0, 0, 0, 0, 0) != 0 ||
         offset != size) {
         return PA1Q_ERR_ADT;
     }

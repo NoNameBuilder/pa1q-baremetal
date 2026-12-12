@@ -786,6 +786,22 @@ rc=0; "$mk" "$out/phone.bin" "$fakebin/no-dir/x.macho" >"$fakebin/noout.log" 2>&
 [ "$rc" = 1 ] && grep -qxF "$fakebin/no-dir/x.macho: cannot write" "$fakebin/noout.log" || {
     echo "payload: FAIL: mkpayload to a missing directory gave rc $rc or the wrong message" >&2; exit 1; }
 
+# A directory as the output or as the input refuses at rc1 by name too
+# (fopen of a directory fails for "wb" and reads nothing for "rb"), and
+# check refuses a directory Mach-O or payload the same way.
+mkdir -p "$fakebin/adir"
+rc=0; "$mk" "$out/phone.bin" "$fakebin/adir" >"$fakebin/dirout.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -qxF "$fakebin/adir: cannot write" "$fakebin/dirout.log" || {
+    echo "payload: FAIL: mkpayload to a directory gave rc $rc or the wrong message" >&2; exit 1; }
+rc=0; "$mk" "$fakebin/adir" "$fakebin/adir.macho" >"$fakebin/dirin.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$fakebin/adir.macho" ] &&
+    grep -qxF "$fakebin/adir: not a payload of 1..65536 bytes" "$fakebin/dirin.log" || {
+    echo "payload: FAIL: mkpayload from a directory gave rc $rc or the wrong message" >&2; exit 1; }
+rc=0; "$out/check" "$fakebin/adir" "$out/phone.bin" >"$fakebin/dircheck.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -qxF "FAIL: the Mach-O reads" "$fakebin/dircheck.log" || {
+    echo "payload: FAIL: check on a directory Mach-O gave rc $rc or the wrong message" >&2; exit 1; }
+echo "payload: pass: mkpayload and check refuse directory paths by name"
+
 # Short read: fread returns nothing for a file fseek/ftell sized fine
 # (a sysfs-style short read). The read check must refuse, and no Mach-O
 # may appear: the output is opened only after the payload reads whole.

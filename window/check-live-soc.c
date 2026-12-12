@@ -594,6 +594,18 @@ int main(void) {
         CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
         CHECK(memcmp(before, broken, broken_size) == 0);
 
+        // No /cpus node: the cpu timebase-frequency properties are still
+        // there, but no longer under the first /cpus, so they must not
+        // lend the value (pe_identify_machine reads only /cpus children).
+        CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
+        {
+            uint64_t at = 0;
+            CHECK(mutate(broken, broken_size, &at, "name", "cpus", "cpux"));
+        }
+        memcpy(before, broken, broken_size);
+        CHECK(pa1q_adt_set_live_soc(broken, broken_size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, broken, broken_size) == 0);
+
         // No 32-byte root model to replace.
         CHECK(pa1q_adt_build(broken, sizeof(broken), &params, &broken_size) == 0);
         {
@@ -1286,6 +1298,21 @@ int main(void) {
                 grow_field(tree, &size, ats[index], 4, 8);
             }
         }
+        memcpy(before, tree, size);
+        memset(&live, 0, sizeof(live));
+        live.timebase = 24000000;
+        live.psci_hvc = -1;
+        CHECK(pa1q_adt_set_live_soc(tree, size, &live) == PA1Q_ERR_ADT);
+        CHECK(memcmp(before, tree, size) == 0);
+
+        // Only the first cpu's timebase grown to 8 bytes refuses too:
+        // cpu0 is the running child pe_identify_machine reads, and XNU
+        // would take the stale u64 there even though the other cpus
+        // carry patchable 4-byte values.
+        CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+        f2 = find_field(tree, size, "timebase-frequency", 4);
+        CHECK(f2 != size);
+        grow_field(tree, &size, f2, 4, 8);
         memcpy(before, tree, size);
         memset(&live, 0, sizeof(live));
         live.timebase = 24000000;

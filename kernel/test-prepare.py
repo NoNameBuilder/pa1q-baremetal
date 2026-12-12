@@ -660,6 +660,15 @@ def main():
                == KT_CHANGED | KT_CHANGED2,
                'the already-prepared skipped word must be left untouched', result)
 
+        # A DATA_ONLY-only skipped word (neither CHANGED bit) must
+        # refuse too: accepting it exited 0 leaving the missed view
+        # on the data heap. expect_refusal pins the image unchanged.
+        sparse_data = bytearray(sparse)
+        struct.pack_into('<I', sparse_data, data_off + 64 + 40,
+                         KT_DATA_ONLY)
+        expect_refusal(tmp, 'sparse-data.macho', sparse_data,
+                       'symbol coverage is incomplete')
+
         # Same single-bit skipped refusal in the var section, whose
         # scan uses the 80-byte base stride / flag offset 72. Grow
         # __kalloc_var to two views (size field at 456, segment

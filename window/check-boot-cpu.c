@@ -148,12 +148,13 @@ static void add_prop(uint8_t *tree, uint64_t *off, const char *name,
 // Offset of the first property whose 32-byte name field is `name` and whose
 // length cell is `length`, or size when there is none. Locates fixture byte
 // patches by content, not by a magic offset a builder change would stale.
-static uint64_t find_prop(const uint8_t *tree, uint64_t size, const char *name,
-                          uint32_t length) {
+static uint64_t find_prop_from(const uint8_t *tree, uint64_t size,
+                               const char *name, uint32_t length,
+                               uint64_t from) {
     uint32_t name_length = 0;
 
     while (name[name_length] != 0) { name_length++; }
-    for (uint64_t at = 0; at + 36 <= size; at++) {
+    for (uint64_t at = from; at + 36 <= size; at++) {
         uint32_t index = 0;
 
         while (index < name_length && tree[at + index] == (uint8_t)name[index]) { index++; }
@@ -166,10 +167,16 @@ static uint64_t find_prop(const uint8_t *tree, uint64_t size, const char *name,
     return size;
 }
 
+static uint64_t find_prop(const uint8_t *tree, uint64_t size, const char *name,
+                          uint32_t length) {
+    return find_prop_from(tree, size, name, length, 0);
+}
+
 // Count of `cpu\0` device_type values (the only c-p-u-NUL run in a generated
 // tree: node names are cpu0..cpu7, property names never spell it). Patching
-// them to gpu exercises the production device_type clause, which this file's
-// own walker mirrors too faithfully to pin alone.
+// them to gpu proves the /cpus production path ignores device_type (XNU
+// never reads it there); the generic fallback for cpus-less trees is
+// pinned by the hand-built trees below.
 static uint32_t patch_cpu_types(uint8_t *tree, uint64_t size) {
     uint32_t patched = 0;
 
@@ -213,8 +220,12 @@ int main(void) {
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(regs_of(tree, size, got, 8) == 8);
     // Round-13: find_prop stops at a junk pad byte (a missed prop is
-    // not skipped over), and the cpu walk compares all of
-    // device_type ("cpu\0", not a 3-byte prefix).
+    // not skipped over), and the generic cpu walk compares all of
+    // device_type ("cpu\0", not a 3-byte prefix). In a tree that names
+    // /cpus the production count follows XNU instead, which iterates
+    // the first /cpus children without looking at device_type at all,
+    // so the cpux node still counts here (regs_of keeps the generic
+    // shape and drops it).
     {
         uint64_t at = find_prop(tree, size, "device_type", 4);
 
@@ -222,7 +233,7 @@ int main(void) {
         CHECK(find_prop(tree, size, "device_type", 4) != at);
         tree[at + 12] = 0;
         tree[at + 36 + 3] = 'x';
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 8);
         CHECK(regs_of(tree, size, got, 8) == 7);
         tree[at + 36 + 3] = 0;
     }
@@ -523,25 +534,37 @@ int main(void) {
     params.memory_size = 0x10000000;
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
-    // CPU identification clauses, one patch at a time. The generated tree
-    // always spells device_type "cpu" with reg/state at the exact lengths,
-    // so only a byte patch can refuse: each patch must drop the count by
-    // the node it touches, or the clause it names is dead.
+    // CPU identification under /cpus, one patch at a time. The generated
+    // tree always spells device_type "cpu" with reg/state at the exact
+    // lengths, so only a byte patch can tell the shapes apart: XNU's
+    // ml_parse_cpu_topology iterates every child of the first /cpus and
+    // never reads device_type, reads "reg" at sizes 1/2/4/8 (truncating
+    // to 32 bits), and splits boot state with strncmp(state,"running",
+    // propSize). A patch XNU would still read as a core must still count
+    // (and be patched); a shape the in-place rewrite cannot express
+    // (state shorter than the 8-byte strings) must refuse.
     {
         uint64_t at = find_prop(tree, size, "device_type", 4);
 
         CHECK(at + 36 + 4 <= size && memcmp(tree + at + 36, "cpu", 4) == 0);
         tree[at + 36] = 'g';
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 8);
+        // The gpu-typed cpu0 is still patched: set_boot_cpu(1) marks
+        // it waiting and cpu1 running (builder regs are 0..7).
+        CHECK(pa1q_adt_set_boot_cpu(tree, size, 1) == 1);
+        CHECK(memcmp(tree + find_prop(tree, size, "state", 8) + 36,
+                     "waiting", 8) == 0);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     CHECK(patch_cpu_types(tree, size) == 8);
-    CHECK(pa1q_adt_cpu_count(tree, size) == 0);
-    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_cpu_count(tree, size) == 8);
+    CHECK(pa1q_adt_set_boot_cpu(tree, size, 0) == 0);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_OK);
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     {
-        // reg at length 8 (4 real bytes + 4 inserted): not a cpu reg cell.
+        // reg at length 8 (4 real bytes + 4 inserted): XNU accepts the
+        // size at 8 and truncates to its 32-bit phys_id, so the node
+        // still counts and the patch lands in its low cell.
         uint64_t at = find_prop(tree, size, "reg", 4);
 
         CHECK(at != size);
@@ -549,23 +572,38 @@ int main(void) {
         memset(tree + at + 36 + 4, 0, 4);
         wr32(tree + at + 32, 8);
         size += 4;
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 8);
+        CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 1) == PA1Q_OK);
+        CHECK(rd32(tree + at + 36) == real[0]);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     {
-        // state at length 4 ("runn" of "running"): not the 8-byte state.
+        // state at length 4 ("runn" of "running"): XNU's strncmp over
+        // the property size still calls that running, and the rewrite
+        // cannot fit the 8-byte strings in 4 bytes, so it refuses
+        // instead of leaving a second running core unpatched.
         uint64_t at = find_prop(tree, size, "state", 8);
 
         CHECK(at != size);
         memmove(tree + at + 36 + 4, tree + at + 36 + 8, size - (at + 36 + 8));
         wr32(tree + at + 32, 4);
         size -= 4;
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     {
-        // state at length 12 (8 real bytes + 4 inserted): not the
-        // 8-byte state, so the node is not counted.
+        // state at length 7 ("running" with no NUL): same refusal.
+        uint64_t at = find_prop(tree, size, "state", 8);
+
+        CHECK(at != size);
+        wr32(tree + at + 32, 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
+    }
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // state at length 12 (8 real bytes + 4 inserted): strncmp over
+        // 12 bytes still splits running/waiting on the patched prefix,
+        // so the node counts and patches in place.
         uint64_t at = find_prop(tree, size, "state", 8);
 
         CHECK(at != size);
@@ -573,21 +611,119 @@ int main(void) {
         memset(tree + at + 36 + 8, 0, 4);
         wr32(tree + at + 32, 12);
         size += 4;
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 8);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
     {
-        // device_type at length 3: the value bytes still spell "cpu\0"
-        // and the 4-byte alignment advance is unchanged, so only the
-        // length>=4 clause can drop this node. A weakened >0 clause
-        // reads the same four bytes and keeps the count at 8.
+        // device_type at length 3: under /cpus XNU never reads the
+        // property, so the length cannot drop the node there (the
+        // generic fallback in a cpus-less tree still requires >= 4).
         uint64_t at = find_prop(tree, size, "device_type", 4);
 
         CHECK(at != size);
         wr32(tree + at + 32, 3);
-        CHECK(pa1q_adt_cpu_count(tree, size) == 7);
+        CHECK(pa1q_adt_cpu_count(tree, size) == 8);
     }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
+    {
+        // A cpu-shaped stray before /cpus is invisible to XNU: it must
+        // not count, take a reg patch, or lose its state to set_boot_cpu.
+        static uint8_t t[2048];
+        uint64_t ts = 0;
+        uint32_t zero = 0;
+        uint32_t one = 1;
+        uint32_t patch[2] = {0xAA, 0xBB};
+        uint64_t r0;
+        uint64_t r1;
+        uint64_t r2;
+
+        memset(t, 0, sizeof(t));
+        wr32(t + ts, 1); wr32(t + ts + 4, 2); ts += 8;
+        add_prop(t, &ts, "name", "device-tree", 12);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "stray", 6);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &zero, 4);
+        add_prop(t, &ts, "state", "running", 8);
+        wr32(t + ts, 1); wr32(t + ts + 4, 2); ts += 8;
+        add_prop(t, &ts, "name", "cpus", 5);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "cpu0", 5);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &zero, 4);
+        add_prop(t, &ts, "state", "running", 8);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "cpu1", 5);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &one, 4);
+        add_prop(t, &ts, "state", "waiting", 8);
+        CHECK(pa1q_adt_cpu_count(t, ts) == 2);
+        CHECK(pa1q_adt_set_cpu_regs(t, ts, patch, 2) == PA1Q_OK);
+        r0 = find_prop(t, ts, "reg", 4);
+        r1 = find_prop_from(t, ts, "reg", 4, r0 + 36);
+        r2 = find_prop_from(t, ts, "reg", 4, r1 + 36);
+        CHECK(rd32(t + r0 + 36) == 0 && rd32(t + r1 + 36) == 0xAA &&
+              rd32(t + r2 + 36) == 0xBB);
+        CHECK(pa1q_adt_set_boot_cpu(t, ts, 0xBB) == 1);
+        CHECK(memcmp(t + find_prop(t, ts, "state", 8) + 36,
+                     "running", 8) == 0);
+    }
+    {
+        // A second /cpus sibling is invisible to XNU (first match wins):
+        // its children neither count nor take patches.
+        static uint8_t t[2048];
+        uint64_t ts = 0;
+        uint32_t seven = 7;
+        uint32_t nine = 9;
+        uint32_t patch[1] = {0xAA};
+        uint64_t r0;
+        uint64_t r1;
+
+        memset(t, 0, sizeof(t));
+        wr32(t + ts, 1); wr32(t + ts + 4, 2); ts += 8;
+        add_prop(t, &ts, "name", "device-tree", 12);
+        wr32(t + ts, 1); wr32(t + ts + 4, 1); ts += 8;
+        add_prop(t, &ts, "name", "cpus", 5);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "cpu0", 5);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &seven, 4);
+        add_prop(t, &ts, "state", "running", 8);
+        wr32(t + ts, 1); wr32(t + ts + 4, 1); ts += 8;
+        add_prop(t, &ts, "name", "cpus", 5);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "cpu0", 5);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &nine, 4);
+        add_prop(t, &ts, "state", "waiting", 8);
+        CHECK(pa1q_adt_cpu_count(t, ts) == 1);
+        CHECK(pa1q_adt_set_cpu_regs(t, ts, patch, 1) == PA1Q_OK);
+        r0 = find_prop(t, ts, "reg", 4);
+        r1 = find_prop_from(t, ts, "reg", 4, r0 + 36);
+        CHECK(rd32(t + r0 + 36) == 0xAA && rd32(t + r1 + 36) == 9);
+    }
+    {
+        // A cpu nested under a /cpus cluster child: XNU reads the
+        // cluster itself as a core and panics without its reg/state,
+        // so the collect refuses rather than patching the invisible cpu.
+        static uint8_t t[2048];
+        uint64_t ts = 0;
+        uint32_t zero = 0;
+
+        memset(t, 0, sizeof(t));
+        wr32(t + ts, 1); wr32(t + ts + 4, 1); ts += 8;
+        add_prop(t, &ts, "name", "device-tree", 12);
+        wr32(t + ts, 1); wr32(t + ts + 4, 1); ts += 8;
+        add_prop(t, &ts, "name", "cpus", 5);
+        wr32(t + ts, 1); wr32(t + ts + 4, 1); ts += 8;
+        add_prop(t, &ts, "name", "cluster", 8);
+        wr32(t + ts, 4); wr32(t + ts + 4, 0); ts += 8;
+        add_prop(t, &ts, "name", "cpu0", 5);
+        add_prop(t, &ts, "device_type", "cpu", 4);
+        add_prop(t, &ts, "reg", &zero, 4);
+        add_prop(t, &ts, "state", "running", 8);
+        CHECK(pa1q_adt_cpu_count(t, ts) == PA1Q_ERR_ADT);
+    }
     {
         // Round-16: a second "reg" on a cpu node (its state prop
         // renamed onto the reg name) refuses at every entry point.
