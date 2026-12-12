@@ -355,6 +355,31 @@ case "$panic_size" in
     ;;
 *) panic_size=$(decimal "$panic_size") ;;
 esac
+# fetch.sh bounds BYTES at 2^62-1 (its doubling loop wraps past it) and
+# refuses a base whose range wraps 64 bits; mirror both here so a plan
+# cannot name a fetch.sh refusal. Only the deliberate override is gated:
+# discovery resets the size to the tree's below regardless.
+if [ "$panic_discover" = 0 ]; then
+    if [ "$((panic_size))" -lt 0 ] ||
+       [ "$((panic_size))" -gt 4611686018427387903 ]; then
+        echo "run: PANIC_SIZE is too large: $panic_size" >&2
+        exit 2
+    fi
+    panic_hex=$panic
+    case $panic_hex in
+    0x*) panic_hex=${panic_hex#0x} ;;
+    0X*) panic_hex=${panic_hex#0X} ;;
+    esac
+    while [ "${#panic_hex}" -gt 1 ]; do
+        case $panic_hex in 0*) panic_hex=${panic_hex#0} ;; *) break ;; esac
+    done
+    panic_base=$((0x$panic_hex))
+    if [ "$panic_base" -lt 0 ] &&
+       [ "$panic_base" -gt $((0 - panic_size)) ]; then
+        echo "run: PANIC+PANIC_SIZE wraps past the 64-bit address space: $panic+$panic_size" >&2
+        exit 2
+    fi
+fi
 # 18 digits is fetch.sh's bound and stays inside int64 for the comparisons.
 [ "${#panic_size}" -le 18 ] ||
     { echo "run: PANIC_SIZE is too large: $panic_size" >&2; exit 2; }
@@ -369,6 +394,7 @@ if [ "$panic_discover" = 1 ]; then
     panic_size=$tree_size
 fi
 number WDT "${WDT:-0}"
+number KICK "${KICK:-0}"
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
 [ -n "${FB_VA:-}" ] || FB_VA=
@@ -388,6 +414,17 @@ wait=$(decimal "$wait")
 [ "${#wait}" -gt 5 ] &&
     { echo "run: WAIT must be at most five digits" >&2; exit 2; }
 [ -n "${FB_PID:-}" ] && FB_PID=$(decimal "$FB_PID")
+# The loader casts fb_pid to pid_t (handoff.c), so over INT_MAX it aliases
+# onto another process; 0 names none. Length first: a longer digit string
+# would overflow the numeric test below and slip the bound.
+if [ -n "${FB_PID:-}" ]; then
+    [ "$FB_PID" != 0 ] ||
+        { echo "run: FB_PID must not be zero: $FB_PID" >&2; exit 2; }
+    [ "${#FB_PID}" -le 10 ] ||
+        { echo "run: FB_PID is too large: $FB_PID" >&2; exit 2; }
+    [ "$FB_PID" -le 2147483647 ] ||
+        { echo "run: FB_PID is too large: $FB_PID" >&2; exit 2; }
+fi
 case "$su" in
 ''|*[!A-Za-z0-9/._-]*) echo "run: SU must be a bare command: $su" >&2; exit 2 ;;
 esac
@@ -408,7 +445,11 @@ esac
 # \v, \f and \r are whitespace to the shell and to the kernel's parameter
 # parser but not to XNU, whose isargsep() separates on space/tab only: they
 # would ride through quoting into one boot-args token no consumer matches.
-if printf '%s' "$cmdline" | grep -aq "$(printf '[\v\f\r]')"; then
+# The range adds the other control bytes and DEL. The whitespace bytes are
+# also listed explicitly: under a UTF-8 locale grep's collating range skips
+# them (verified: a bare [\001-\037] pattern misses \v\f\r there), while
+# tab/newline already refused above.
+if printf '%s' "$cmdline" | grep -aq "$(printf '[\t\v\f\r\001-\037\177]')"; then
     echo "run: CMDLINE must not contain tabs or newlines" >&2; exit 2
 fi
 # The loader's parameter string holds at most 1023 bytes (params.h,
@@ -470,9 +511,60 @@ if [ -n "${KLN:-}" ]; then
     *"	"*|*"
 "*) echo "run: KLN must not contain tabs or newlines" >&2; exit 2 ;;
     esac
+    # The decimal alternative refuses a leading zero: go.c's number() feeds
+    # a bare address to strtoul base 0, where 0100 is octal 64, not 100.
     printf '%s' "$KLN" | grep -Eq \
-        '^(--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))( +--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|[0-9]+))*$' ||
+        '^(--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|0|[1-9][0-9]*))( +--kln-(idmap|clean|font|random) (0x[0-9a-fA-F]+|0|[1-9][0-9]*))*$' ||
         { echo "run: KLN must be '--kln-NAME ADDRESS' pairs" >&2; exit 2; }
+    # Bound each address here: go.c's strtoul refuses overflow only on the
+    # phone, after the push. Hex: at most 16 significant digits fit 64 bits.
+    # Decimal: at most 20 digits and at most 2^64-1; for equal-length digit
+    # strings lexicographic order is numeric order, so a string \> test
+    # compares 20-digit values that overflow shell arithmetic (no [[ ]] in
+    # sh, and -gt would error past int64).
+    kln_rest=$KLN
+    kln_flag=
+    seen_kln=
+    while [ -n "$kln_rest" ]; do
+        case $kln_rest in
+        *' '*)
+            kln_tok=${kln_rest%% *}
+            kln_rest=${kln_rest#* }
+            ;;
+        *)
+            kln_tok=$kln_rest
+            kln_rest=
+            ;;
+        esac
+        [ -n "$kln_tok" ] || continue
+        if [ -z "$kln_flag" ]; then
+            case " $seen_kln " in
+            *" $kln_tok "*)
+                echo "run: KLN has a duplicate flag: $kln_tok" >&2; exit 2 ;;
+            esac
+            seen_kln="$seen_kln $kln_tok"
+            kln_flag=$kln_tok
+            continue
+        fi
+        case $kln_tok in
+        0x*)
+            kln_hex=${kln_tok#0x}
+            while [ "${#kln_hex}" -gt 1 ]; do
+                case $kln_hex in 0*) kln_hex=${kln_hex#0} ;; *) break ;; esac
+            done
+            [ "${#kln_hex}" -le 16 ] ||
+                { echo "run: KLN address is too large: $kln_tok" >&2; exit 2; }
+            ;;
+        *)
+            if [ "${#kln_tok}" -gt 20 ] ||
+               { [ "${#kln_tok}" -eq 20 ] &&
+                 [ "$kln_tok" \> "18446744073709551615" ]; }; then
+                echo "run: KLN address is too large: $kln_tok" >&2; exit 2
+            fi
+            ;;
+        esac
+        kln_flag=
+    done
 fi
 
 plan=0
@@ -565,6 +657,47 @@ if [ "$headless" != 1 ]; then
        [ $((height * fb_row)) -gt 67108864 ] || [ "$width" -lt 18 ] || [ "$height" -lt 294 ]; then
         echo "run: fb ${width}x${height} pitch $fb_row is outside the BootProgress limits; BootProgress would paint nothing and switch to the headless log this painted run never reads -- fix the geometry or use --headless" >&2; exit 2
     fi
+    # The loader and module refuse a framebuffer that is not 4096 aligned
+    # only on the phone, after the push (go.c --fb/--fb-va, handoff.c fb_pa
+    # and fb_va). A page-aligned hex address ends in three zeros. The frame
+    # ending past 2^64 wraps the same way fetch.sh bounds its peek range:
+    # in signed terms a negative base greater than -frame.
+    case "$fb" in
+    *000) ;;
+    *) echo "run: fb must be 4096 aligned: $fb" >&2; exit 2 ;;
+    esac
+    fb_hex=$fb
+    case $fb_hex in
+    0x*) fb_hex=${fb_hex#0x} ;;
+    0X*) fb_hex=${fb_hex#0X} ;;
+    esac
+    while [ "${#fb_hex}" -gt 1 ]; do
+        case $fb_hex in 0*) fb_hex=${fb_hex#0} ;; *) break ;; esac
+    done
+    fb_base=$((0x$fb_hex))
+    if [ "$fb_base" -lt 0 ] &&
+       [ "$fb_base" -gt $((0 - height * fb_row)) ]; then
+        echo "run: fb+frame wraps past the 64-bit address space: $fb" >&2; exit 2
+    fi
+    if [ -n "${FB_VA:-}" ]; then
+        case "$FB_VA" in
+        *000) ;;
+        *) echo "run: FB_VA must be 4096 aligned: $FB_VA" >&2; exit 2 ;;
+        esac
+        va_hex=$FB_VA
+        case $va_hex in
+        0x*) va_hex=${va_hex#0x} ;;
+        0X*) va_hex=${va_hex#0X} ;;
+        esac
+        while [ "${#va_hex}" -gt 1 ]; do
+            case $va_hex in 0*) va_hex=${va_hex#0} ;; *) break ;; esac
+        done
+        va_base=$((0x$va_hex))
+        if [ "$va_base" -lt 0 ] &&
+           [ "$va_base" -gt $((0 - height * fb_row)) ]; then
+            echo "run: FB_VA+frame wraps past the 64-bit address space: $FB_VA" >&2; exit 2
+        fi
+    fi
 fi
 
 # WAIT=0 jumps first and then polls zero times: the readback loop below
@@ -633,6 +766,16 @@ fi
 # watchdog still resets the phone about 25 s after the jump; WDT=1 disables it
 # before the branch (the Gunyah SMC) if the screen has to stay longer.
 wdt=$(decimal "${WDT:-0}")
+# The loader refuses --wdt other than 0 or 1 on the phone, after the push.
+case "$wdt" in
+0|1) ;;
+*) echo "run: WDT must be 0 or 1: $wdt" >&2; exit 2 ;;
+esac
+kick=$(decimal "${KICK:-0}")
+case "$kick" in
+0|1) ;;
+*) echo "run: KICK must be 0 or 1: $kick" >&2; exit 2 ;;
+esac
 # A headless readback run is rebooted by the Gunyah watchdog after
 # SavePanicInfo halts the CPUs. WDT=1 disables that watchdog before the
 # jump; without pagani-halt=1/2 (PEHaltRestart -> BootProgress reset)
@@ -651,7 +794,7 @@ fi
 # stays up, so it kicks; a caller who names that scanout with FB sets KICK=1.
 # A readback does not need the flush.
 kick_arg=""
-if [ "$watch" = 1 ] || [ "${KICK:-0}" = 1 ]; then
+if [ "$watch" = 1 ] || [ "$kick" = 1 ]; then
     kick_arg=--kick
 fi
 

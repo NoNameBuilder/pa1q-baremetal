@@ -559,7 +559,7 @@ run_watch() {
         LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
         MODULE="$work/module" OUT="$work/run" \
         PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-        FB_PID=123 FB_VA=0x100 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
+        FB_PID=123 FB_VA=0x10000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
         "$here/run.sh" --screen >"$work/$name.log" 2>&1 || rc=$?
     check "$name" "$expect" "$want" "$rc" "$work/run/screen.before"
 }
@@ -1236,15 +1236,16 @@ else
     echo "run-test: pass: bare FB normalized to 0x for the loader"
 fi
 
-# The same for FB_VA: 0100 must not reach the loader's base-0 parser as
-# octal 64 while the shell reads it as hex 256.
+# The same for FB_VA: a bare spelling must not reach the loader's base-0
+# parser as octal while the shell reads it as hex. The value is page
+# aligned (0x10000): an unaligned dummy now refuses at the alignment gate.
 bareva_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    FB_PID=123 FB_VA=0100 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
+    FB_PID=123 FB_VA=010000 FB_ROW=$fb_row H=$fb_h W=$fb_w WAIT=3 \
     "$here/run.sh" --screen --plan >"$work/bareva.log" 2>&1 || bareva_rc=$?
-if [ "$bareva_rc" -ne 0 ] || ! grep -qF -- "--fb-va 0x0100" "$work/bareva.log"; then
-    echo "run-test: FAIL: bare FB_VA gave rc=$bareva_rc (want --fb-va 0x0100 in the plan)" >&2
+if [ "$bareva_rc" -ne 0 ] || ! grep -qF -- "--fb-va 0x010000" "$work/bareva.log"; then
+    echo "run-test: FAIL: bare FB_VA gave rc=$bareva_rc (want --fb-va 0x010000 in the plan)" >&2
     fail=1
 else
     echo "run-test: pass: bare FB_VA normalized to 0x for the loader"
@@ -1265,19 +1266,23 @@ else
 fi
 
 # WDT is passed on like every other decimal: a leading zero must not reach
-# pa1qgo, where an octal-reading parser would turn 08 into an error or 0.
+# pa1qgo, where an octal-reading parser would turn 01 into 1 only by luck
+# of spelling. Only 0 and 1 are legal (the loader refuses the rest on the
+# phone), so 01 normalizes to --wdt 1 and any other value refuses here.
 wdt_rc=0
 CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
-    WAIT=3 WDT=08 \
+    WAIT=3 WDT=01 \
     "$here/run.sh" --plan >"$work/wdt.log" 2>&1 || wdt_rc=$?
-if [ "$wdt_rc" -ne 0 ] || ! grep -qF -- "--wdt 8" "$work/wdt.log"; then
-    echo "run-test: FAIL: WDT=08 gave rc=$wdt_rc (want --wdt 8 in the plan)" >&2
+if [ "$wdt_rc" -ne 0 ] || ! grep -qF -- "--wdt 1" "$work/wdt.log"; then
+    echo "run-test: FAIL: WDT=01 gave rc=$wdt_rc (want --wdt 1 in the plan)" >&2
     sed -n '1,10p' "$work/wdt.log" >&2
     fail=1
 else
-    echo "run-test: pass: WDT leading zero stripped"
+    echo "run-test: pass: WDT leading zero stripped, 01 plans as --wdt 1"
 fi
+expect_plan wdt2 2 "WDT must be 0 or 1" CMDLINE=-v WDT=2 -- --plan
+expect_plan wdtbig 2 "WDT must be 0 or 1" CMDLINE=-v WDT=222222222222222222222222 -- --plan
 
 # KLN rides inside the su -c string the device shell re-parses, and grep
 # validates one line at a time: a KLN whose first line is a well-formed pair
@@ -1328,7 +1333,7 @@ expect_plan module-meta 2 "MODULE must be a plain path" CMDLINE=-v 'MODULE=x;y' 
 expect_plan moduleus 0 "--go" CMDLINE=-v MODULE=$work/mo_dule -- --plan
 expect_plan moduledot 0 "--go" CMDLINE=-v MODULE=$work/mod.ule -- --plan
 expect_plan wdt-meta 2 "WDT must be a decimal number" CMDLINE=-v 'WDT=8;x' -- --plan
-expect_plan declead 0 "--fb-pid 123 --fb-va 0x0100 --fb-row 4352 --fb-width 64 --fb-height 384 --fb-depth 32 --kick" CMDLINE=-v FB_PID=0123 FB_VA=0100 W=0064 H=0384 FB_ROW=04352 -- --screen --plan
+expect_plan declead 0 "--fb-pid 123 --fb-va 0x010000 --fb-row 4352 --fb-width 64 --fb-height 384 --fb-depth 32 --kick" CMDLINE=-v FB_PID=0123 FB_VA=010000 W=0064 H=0384 FB_ROW=04352 -- --screen --plan
 
 # CMDLINE/KLN separators and the argument parser itself.
 expect_plan cmdmeta 2 "shell metacharacters" 'CMDLINE=-v;id' -- --plan
@@ -1369,6 +1374,12 @@ CMDLINE=$(printf -- '-v\ndebug=0')
 export CMDLINE
 expect_plan cmdnewline 2 "tabs or newlines" -- --plan
 unset CMDLINE
+# A control byte that is not shell whitespace (\x01) refuses too: it would
+# ride the quoted device string into a boot-args token no consumer matches.
+CMDLINE=$(printf -- '-v\001debug=0')
+export CMDLINE
+expect_plan cmdctrl 2 "CMDLINE must not contain" -- --plan
+unset CMDLINE
 # KLN: tab separator, and the pairs regex anchored at both ends.
 KLN=$(printf -- '--kln-idmap\t0x1')
 export KLN
@@ -1397,7 +1408,7 @@ expect_plan screen-wait0 0 "--go" CMDLINE=-v FB=0xa1600000 WAIT=0 -- --screen --
 expect_plan screenbare 2 "does not scan" CMDLINE=-v -- --screen
 # The FB_VA readback refusal fires on VA alone (before the pair check);
 # a PID alone reaches the pair check in the fb_args branch.
-expect_plan vaonlyread 2 "have no readback" CMDLINE=-v FB_VA=0x100 -- --plan
+expect_plan vaonlyread 2 "have no readback" CMDLINE=-v FB_VA=0x10000 -- --plan
 expect_plan pidonlyplan 2 "must be set together" CMDLINE=-v FB_PID=123 -- --plan
 
 # BootProgress refusal: each disjunct isolated (only width>8192 was
@@ -1412,7 +1423,7 @@ expect_plan bp-hsmall 2 "outside the BootProgress limits" CMDLINE=-v H=293 -- --
 # (the loader's base-0 parser reads them), and 0X spare still refuses.
 expect_plan kickplan 0 "--kick" CMDLINE=-v KICK=1 -- --plan
 expect_plan fb0xcap 0 "--fb 0XA1500000" CMDLINE=-v FB=0XA1500000 -- --plan
-expect_plan va0xcap 0 "--fb-va 0X100" CMDLINE=-v FB_PID=123 FB_VA=0X100 -- --screen --plan
+expect_plan va0xcap 0 "--fb-va 0X10000" CMDLINE=-v FB_PID=123 FB_VA=0X10000 -- --screen --plan
 expect_plan fb0xscreen 2 "does not scan" CMDLINE=-v FB=0XA1500000 -- --screen --plan
 expect_plan psz0xcap 0 "0xa1b80000 0x80000" CMDLINE=-v PANIC_SIZE=0X00080000 -- --headless --plan
 
@@ -1463,9 +1474,24 @@ fi
 
 # Scanout guards: a readback of the live scanout has no address to peek,
 # PID/VA are a pair, and the zero-padded spare window is still the spare.
-expect_plan pidvapaainted 2 "have no readback" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --plan
+expect_plan pidvapaainted 2 "have no readback" CMDLINE=-v FB_PID=123 FB_VA=0x10000 -- --plan
 expect_plan pidonly 2 "must be set together" CMDLINE=-v FB_PID=123 -- --screen --plan
-expect_plan vaonly 2 "must be set together" CMDLINE=-v FB_VA=0x100 -- --screen --plan
+expect_plan vaonly 2 "must be set together" CMDLINE=-v FB_VA=0x10000 -- --screen --plan
+# FB/FB_VA must be 4096-aligned (the loader/module refuse on the phone),
+# and a frame ending past 2^64 wraps: both refuse here by name. The
+# unaligned FB_VA case is the deliberate-invalid pin for the new gate;
+# every other fixture above uses a page-aligned dummy so its own refusal
+# (readback, pair) is what fires.
+expect_plan fbunaligned 2 "fb must be 4096 aligned" CMDLINE=-v FB=0xa1500001 -- --plan
+expect_plan vaunaligned 2 "FB_VA must be 4096 aligned" CMDLINE=-v FB_PID=123 FB_VA=0x10001 -- --screen --plan
+expect_plan fbwrap 2 "fb+frame wraps" CMDLINE=-v FB=0xfffffffffffff000 -- --plan
+expect_plan vawrap 2 "FB_VA+frame wraps" CMDLINE=-v FB_PID=123 FB_VA=0xfffffffffffff000 -- --screen --plan
+# FB_PID names a task: 0 names none and over INT_MAX it aliases to another
+# pid_t. Exactly INT_MAX plans.
+expect_plan pid0 2 "FB_PID must not be zero" CMDLINE=-v FB_PID=0 FB_VA=0x10000 -- --screen --plan
+expect_plan pidbig 2 "FB_PID is too large" CMDLINE=-v FB_PID=2147483648 FB_VA=0x10000 -- --screen --plan
+expect_plan pidhuge 2 "FB_PID is too large" CMDLINE=-v FB_PID=99999999999 FB_VA=0x10000 -- --screen --plan
+expect_plan pidmax 0 "--fb-pid 2147483647 --fb-va 0x10000" CMDLINE=-v FB_PID=2147483647 FB_VA=0x10000 -- --screen --plan
 expect_plan fbzeroscreen 2 "does not scan" CMDLINE=-v FB=0x00a1500000 -- --screen --plan
 
 # Panic-size discovery: PANIC alone still reads the tree size, discovery
@@ -1487,6 +1513,15 @@ else
 fi
 expect_plan barepanic 2 "PANIC_SIZE must be decimal or 0x hex" CMDLINE=-v PANIC_SIZE=abcdef -- --plan
 expect_plan bigpanic 2 "too large for a 64-bit address" CMDLINE=-v PANIC_SIZE=1000000000000000000 -- --plan
+# fetch.sh's BYTES bound is 2^62-1 and its range-wrap refusal: mirror both
+# for the deliberate PANIC+PANIC_SIZE override. The boundary value spells
+# 4611686018427387903 in hex (the decimal spelling is already refused by
+# the 16-digit address bound) and plans headless; one past it, a sign-bit
+# value, and a base whose range wraps each refuse by name.
+expect_plan pszbound 0 "0xa1b80000 0x3fffffffffffffff" CMDLINE=-v PANIC_SIZE=0x3fffffffffffffff -- --headless --plan
+expect_plan pszhuge 2 "PANIC_SIZE is too large" CMDLINE=-v PANIC_SIZE=0x4000000000000000 -- --plan
+expect_plan pszneg 2 "PANIC_SIZE is too large" CMDLINE=-v PANIC_SIZE=0x8000000000000000 -- --plan
+expect_plan panicwrap 2 "PANIC+PANIC_SIZE wraps past" CMDLINE=-v PANIC=0xfffffffffffff000 PANIC_SIZE=0x80000 -- --plan
 
 # Zero names no byte: PANIC, PANIC_SIZE and FB refuse it in the
 # validators instead of reaching fetch.sh's ADDRESS 0 refusal after
@@ -1522,6 +1557,15 @@ KLN='--kln-idmap0x1' expect_plan klnnospace 2 "KLN must be" CMDLINE=-v -- --plan
 # Round-11: glued pairs (no space before the next --kln-) refuse too.
 KLN='--kln-idmap 0x1--kln-clean 0x2' expect_plan klnglued 2 "KLN must be '--kln-NAME ADDRESS' pairs" CMDLINE=-v -- --plan
 KLN='--kln-idmap 0xab' expect_plan klnidab 0 "--kln-idmap 0xab" CMDLINE=-v -- --plan
+# A bare decimal with a leading zero is octal trap in the loader's base-0
+# parser (0100 would be 64), so the regex refuses it. Each address is
+# bounded to 64 bits here, a flag may appear once, and the decimal maximum
+# itself still plans.
+KLN='--kln-idmap 0100' expect_plan klnleadzero 2 "KLN must be '--kln-NAME ADDRESS' pairs" CMDLINE=-v -- --plan
+KLN='--kln-idmap 0x1000 --kln-idmap 0x2000' expect_plan klndup 2 "KLN has a duplicate flag" CMDLINE=-v -- --plan
+KLN='--kln-idmap 0x11111111111111111' expect_plan klnhexbig 2 "KLN address is too large" CMDLINE=-v -- --plan
+KLN='--kln-idmap 18446744073709551616' expect_plan klndecbig 2 "KLN address is too large" CMDLINE=-v -- --plan
+KLN='--kln-idmap 18446744073709551615' expect_plan klndecmax 0 "--kln-idmap 18446744073709551615" CMDLINE=-v -- --plan
 unset KLN
 
 # CMDLINE length is the loader's 1023-byte cap: 1023 plans, 1024
@@ -1592,18 +1636,15 @@ else
     echo "run-test: pass: KICK=0 plans without --kick"
 fi
 
-# Round-11: KICK=2 is not "1" either; the gate is equality, not nonzero.
-expect_plan kick2 0 "--go" CMDLINE=-v KICK=2 -- --plan
-if grep -qF -- "--kick" "$work/kick2.log"; then
-    echo "run-test: FAIL: KICK=2 added --kick to the jump" >&2
-    fail=1
-else
-    echo "run-test: pass: KICK=2 plans without --kick"
-fi
+# KICK is admitted only as 0 or 1, decimal-normalized like WDT: 01 plans
+# --kick, 2 refuses by name (it used to plan silently without the kick).
+expect_plan kick2 2 "KICK must be 0 or 1" CMDLINE=-v KICK=2 -- --plan
+expect_plan kick01 0 "--kick" CMDLINE=-v KICK=01 -- --plan
+expect_plan kickalpha 2 "KICK must be a decimal number" CMDLINE=-v KICK=x -- --plan
 
 # Round-11: a --screen --plan prints the jump exactly once and no
 # readback fetches (the block exits after printing the plan).
-expect_plan watchplanexact 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --screen --plan
+expect_plan watchplanexact 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x10000 -- --screen --plan
 if [ "$(grep -cF -- "--go" "$work/watchplanexact.log")" != 1 ] ||
    grep -qF "fetch.sh" "$work/watchplanexact.log" ||
    grep -qF "screen.before" "$work/watchplanexact.log"; then
@@ -1691,7 +1732,7 @@ expect_plan fbrowmax 2 "exceed the module maxima" CMDLINE=-v W=64 H=16 FB_ROW=65
 expect_plan sudash 0 "--go" CMDLINE=-v SU=a-b -- --plan
 expect_plan suunder 0 "--go" CMDLINE=-v SU=a_b -- --plan
 # A caller-named ADB is used verbatim in the printed jump line.
-expect_plan adbcustom 0 "/custom/adb shell su -c" CMDLINE=-v ADB=/custom/adb FB_PID=123 FB_VA=0x100 -- --screen --plan
+expect_plan adbcustom 0 "/custom/adb shell su -c" CMDLINE=-v ADB=/custom/adb FB_PID=123 FB_VA=0x10000 -- --screen --plan
 
 # Board package success branch (hermetic fixture) and its cannot-read
 # refusal for a malformed array.
@@ -1759,7 +1800,7 @@ if [ "$(grep -cF "insmod /data/local/tmp/pa1q_handoff.ko; dmesg" "$work/discover
 else
     echo "run-test: pass: discovery plan insmod and baseline fetch lines printed exactly once"
 fi
-expect_plan watchplan 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x100 -- --screen --plan
+expect_plan watchplan 0 "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)" CMDLINE=-v FB_PID=123 FB_VA=0x10000 -- --screen --plan
 expect_plan packedplan 0 "magick -size 64x384 -depth 8 bgra:$work/run/screen.bin $work/run/screen.png" CMDLINE=-v W=64 H=384 FB_ROW=256 -- --plan
 expect_plan pitchedplan 0 "# pitched frame (FB_ROW 4096 != width*4 256): packed bgra would skew it; decode row-wise from $work/run/screen.bin" CMDLINE=-v W=64 H=384 FB_ROW=4096 -- --plan
 
@@ -2613,8 +2654,11 @@ expect_plan base32764 2 "32768-byte baseline" \
     CMDLINE=-v FB=0xa1500000 FB_ROW=4 H=8191 W=1 WAIT=3 -- --plan
 expect_plan kickplan 0 "--kick --wdt 0" \
     KICK=1 CMDLINE=-v FB=0xa1500000 FB_ROW=4096 H=384 W=64 WAIT=3 -- --plan
-expect_plan panicsize18 0 "0xa1b80000 0x8000000000000000" \
-    PANIC_SIZE=0x8000000000000000 CMDLINE=-v -- --headless --plan
+# The 18-char length pin at the largest legal value: 0x8000000000000000
+# (the old spelling here) is past fetch.sh's 2^62-1 BYTES bound and now
+# refuses rc2 at the PANIC_SIZE gate (pszneg above).
+expect_plan panicsize18 0 "0xa1b80000 0x3fffffffffffffff" \
+    PANIC_SIZE=0x3fffffffffffffff CMDLINE=-v -- --headless --plan
 
 KLN='--kln-idmap 0x1000  --kln-clean 0x2000'
 export KLN
