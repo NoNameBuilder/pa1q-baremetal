@@ -128,9 +128,11 @@ links against anything like it today.
   single-LOAD like `bdwlan.elf`), byte-exact extraction checks, and
   named refusals for every truncation class. Run: `wifi/test.sh`.
 
-## Linux milestone 1 (2026-12-12): android15-6.6 tree audit
+## Linux milestone 1 (2026-12-12): android15-6.6 tree audit — SUPERSEDED by M2 below
 
 Read-only audit of `~/pa1q-kernel/android15-6.6`. No driver code.
+Kept for provenance; the M2 section re-checks every row against
+6.18.66 mainline and wins on conflict.
 
 | Needed piece | In tree? | Evidence |
 |---|---|---|
@@ -211,3 +213,43 @@ in the same shapes. No parser gap was proven this round, so
   (`amss20.bin`, `phy_ucode20.elf`, `bdwlan.elf`): mapping unproven.
 - Bluetooth (`hmtbtfw20.tlv` etc.) is a separate firmware set using the
   same combo chip; out of scope here.
+
+## Linux M2 upstream re-check (2026-12-13): 6.18.66 mainline
+
+Read-only audit of `~/a71-mainline` (6.18.66, `Makefile:2-4`).
+Supersedes the M1 downstream matrix above. Deltas only; unchanged
+rows say so.
+
+| Piece | 6.18 verdict | Delta vs M1 |
+|---|---|---|
+| ath12k WCN7850 PCI | present | unchanged: `WCN7850_DEVICE_ID 0x1107` (`pci.c:42`), table (`pci.c:48-50`), hw_rev case (`pci.c:1637`) |
+| WCN7850 hw params | present | `hw.c:1405-1447`: dir `WCN7850/hw2.0` (`:1409`), `download_calib=false` (`:1447`) unchanged; new `.m3_loader = ath12k_m3_fw_loader_driver` in fw block (`hw.c:1408-1413`); `supports_suspend`/`supports_monitor` now true, P2P modes and `rfkill_pin=48` added — none blocking |
+| PCIe RC binder for Sun | **present (M1 gap fixed)** | `sm8750.dtsi:3313-3315` declares `compatible = "qcom,pcie-sm8750", "qcom,pcie-sm8550"`; `pcie-qcom.c:2086` matches `qcom,pcie-sm8550`, so the driver binds via fallback (grep count for `sm8750` in the driver: 0). Board DT must still flip `status = "disabled"` (`sm8750.dtsi:3406`) to okay |
+| ath12k Kconfig | changed | `ath12k/Kconfig:2-10`: `CRYPTO_MICHAEL_MIC` now `select` (`:5`, was `depends on` in 6.6); new `select PCI_PWRCTRL_PWRSEQ if HAVE_PWRCTRL` (`:10`). New optional `ATH12K_DEBUGFS` (`:36`), `ATH12K_COREDUMP` (`:54`). New `ATH12K_AHB` (`:18-22`, AHB/remoteproc chips) — not for PCI WCN7850 |
+| amss load flow | changed | New API2 path: `firmware-2.bin` (`fw.h:9`), magic `QCOM-ATH12K-FW` (`fw.h:10`), IE types AMSS=2/M3=3 (`fw.h:15-16`), parsed in `fw.c:10,77-122`, mapped by `ath12k_fw_map` (`fw.c:157-167`, falls back to API1). `mhi.c:356-367`: container amss used in-memory (`fw_data/fw_sz`) if present, else old separate `amss.bin` `fw_image`. `fbc_download` still true (`mhi.c:384`) |
+| `m3.bin` requirement | **unchanged in effect** | `qmi.c:3109-3127`: use container `m3_data` if present, else request `m3.bin` and hard-fail boot if missing (`qmi.c:3173-3178`). Loader-type split at `hw.h:136-138`; WCN7850 is driver-loaded. `phy_ucode20.elf` equivalence: still no evidence either way |
+| `board-2.bin` | unchanged | IE magic check same (`core.c:421,429`; `hw.h:75`). Raw `bdwlan.elf` still cannot serve unwrapped |
+| DT reads by ath12k | PCI path still ~zero | Only new read: optional `firmware-name` string (`core.h:1432`) inserting a subdir for non-board files — needs an endpoint `of_node`, which upstream `sm8750.dtsi` does not provide (plain `pcieport0` bridge at `:3448`, no wifi endpoint node). Other hits are AHB-only (`ahb.c:861,1067`) and multi-device WSI grouping (`core.c:1852`), neither on pa1q |
+| CNSS/wlan reserved memory in DT | absent upstream | zero `cnss` hits in `sm8750.dtsi`; `reserved-memory` at `:303` has no wlan region. Matches ath12k ignoring DT memory regions |
+| Firmware files on disk | still absent | `find` over `~/a71-mainline` and `~/root-my-galaxy-s931b`: no `m3.bin`, no `board-2.bin`, no `board.bin`. a71-mainline ships no firmware dir |
+
+**Config deltas for the BUILD owner.** Repo `harness/linux/pa1q.config:50,65-72`
+already sets `PCIE_QCOM=y`, `CFG80211=y`, `MAC80211=y`, `ATH12K=y`,
+`MHI_BUS=y`, `QRTR=y`, `QRTR_MHI=y`. Against 6.18 no new mandatory
+symbols appear: `CRYPTO_MICHAEL_MIC` and `QCOM_QMI_HELPERS` now arrive
+purely via ATH12K selects (`ath12k/Kconfig:5-6`; pinning optional),
+`PCI_PWRCTRL_PWRSEQ` auto-selects under `HAVE_PWRCTRL` (`:10`).
+Deliberately do **not** set `ATH12K_AHB`. Citation line shifts vs M1:
+`QCOM_QMI_HELPERS` at `drivers/soc/qcom/Kconfig:127` (was 113),
+`CRYPTO_MICHAEL_MIC` at `crypto/Kconfig:938` (was 1023), `PCIE_QCOM`
+at `drivers/pci/controller/dwc/Kconfig:294` (was 268; extra selects
+`PCIE_QCOM_COMMON`/`PCI_HOST_COMMON`/`PCI_PWRCTRL_SLOT` at `:300-302`
+are automatic).
+
+**Updated blockers.** PCIe binder: gone. Remaining: (1) m3 payload
+source — no `m3.bin` on disk, `phy_ucode20.elf` equivalence unproven;
+(2) `board-2.bin` packaging and the still-unknown QMI board_id ->
+`bdwlan.elf` suffix mapping; (3) BUILD choice between separate files
+and a wrapped `firmware-2.bin`; (4) board DT enabling `pcie0`.
+`fwparse.py` unchanged: no parser gap proven (IE wrapping is BUILD
+packaging; segment extraction by paddr already works).
