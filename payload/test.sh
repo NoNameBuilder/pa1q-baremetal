@@ -1431,3 +1431,12 @@ grep -qxF -- '    CHECK(memcmp(window + (layout.entry - window_base), code, code
 grep -qxF -- '    CHECK(pa1q_adt_build(adt, sizeof(adt), &params, &adt_size) == 0, "the ADT builds");' "$here/check.c" ||
     { echo "payload: FAIL: a round-23 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-23 pins present"
+
+# Round-24: source pins for three currently-equivalent lines (the
+# mutation-copy NULL check, the args offset gated by phys_base ==
+# window_base, the payload size cast).
+grep -qxF -- '        CHECK(copy != NULL, "a mutation copy");' "$here/check.c" &&
+grep -qxF -- '        const uint8_t *args = window + (layout.args - window_base);' "$here/check.c" &&
+grep -qxF -- '        (unsigned long)size > PA1Q_PAYLOAD_MAX) {' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-24 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-24 pins present"
