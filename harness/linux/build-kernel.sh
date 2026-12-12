@@ -39,7 +39,7 @@ build=$out/kernel
 # -s, not -f: an empty .config passed existence, olddefconfig expanded it to
 # defaults, and the script reported success for a generic kernel.
 [ -s "$src/.config" ] || { echo "build-kernel: $src has no .config" >&2; exit 1; }
-for tool in make git; do
+for tool in make git find cp wc dd od tr rm grep mkdir mv basename; do
     command -v "$tool" >/dev/null 2>&1 || { echo "build-kernel: missing $tool" >&2; exit 1; }
 done
 # LLVM=1 makes kbuild use the whole NDK LLVM suite, not clang alone: a
@@ -149,7 +149,7 @@ fi
 # Invalidate the previous Image only after every refusal above: a failed
 # build must not leave a stale artifact the gate can still pass on, but
 # a refused run must not delete the previous Image either.
-rm -f "$out/Image"
+rm -f "$out/Image" "$out/.Image.tmp"
 git -C "$src" worktree add "$build" HEAD
 cp "$src/.config" "$build/.config"
 config_bytes=$(wc -c < "$src/.config")
@@ -170,10 +170,10 @@ fi
     -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST ""
 
 export PATH=$ndk:$PATH
-make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 # `modules` is not for the modules: it is what writes the complete
 # Module.symvers, including the built-in exports a module links against.
-make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
 [ -s "$build/arch/arm64/boot/Image" ] ||
     { echo "build-kernel: make left no Image at $build/arch/arm64/boot/Image" >&2; exit 1; }
 check_image "$build/arch/arm64/boot/Image" ||
@@ -181,22 +181,28 @@ check_image "$build/arch/arm64/boot/Image" ||
 src_bytes=$(wc -c < "$build/arch/arm64/boot/Image")
 [ "$src_bytes" -ge 1048576 ] ||
     { echo "build-kernel: $build/arch/arm64/boot/Image is only $src_bytes bytes; refusing a truncated Image" >&2; exit 1; }
-cp "$build/arch/arm64/boot/Image" "$out/Image" ||
-    { echo "build-kernel: cannot copy $build/arch/arm64/boot/Image to $out/Image" >&2
-      rm -f "$out/Image"; exit 1; }
-if ! check_image "$out/Image"; then
-    echo "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" >&2
-    rm -f "$out/Image"
+# Publish atomically (same temp+mv idiom as injector/build.sh): copy to
+# a same-directory temp, verify there, then mv into place. A kill
+# mid-copy leaves only the ignored temp; the invalidate-first rm above
+# already removed any previous Image, so no partial-fresh Image can be
+# mistaken for a complete one.
+cp "$build/arch/arm64/boot/Image" "$out/.Image.tmp" ||
+    { echo "build-kernel: cannot copy $build/arch/arm64/boot/Image to $out/.Image.tmp" >&2
+      rm -f "$out/.Image.tmp" "$out/Image"; exit 1; }
+if ! check_image "$out/.Image.tmp"; then
+    echo "build-kernel: copied $out/.Image.tmp is not an arm64 Image (bad magic at offset 56)" >&2
+    rm -f "$out/.Image.tmp" "$out/Image"
     exit 1
 fi
 
-bytes=$(wc -c < "$out/Image")
+bytes=$(wc -c < "$out/.Image.tmp")
 # -s and magic both pass a copy truncated after the magic: the copied
 # size must equal the pre-copy size exactly.
 if [ "$bytes" -ne "$src_bytes" ]; then
-    echo "build-kernel: copied $out/Image is $bytes bytes, expected $src_bytes; refusing a truncated copy" >&2
-    rm -f "$out/Image"
+    echo "build-kernel: copied $out/.Image.tmp is $bytes bytes, expected $src_bytes; refusing a truncated copy" >&2
+    rm -f "$out/.Image.tmp" "$out/Image"
     exit 1
 fi
+mv "$out/.Image.tmp" "$out/Image"
 echo "build-kernel: $out/Image ($bytes bytes)"
 echo "build-kernel: module tree $build"

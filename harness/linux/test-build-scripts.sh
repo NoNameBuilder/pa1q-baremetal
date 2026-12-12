@@ -56,6 +56,10 @@ if [ -n "${FAKE_PATH_LOG:-}" ]; then
     _p0=$(printf '%s' "$PATH" | cut -d: -f1)
     if [ -x "$_p0/clang" ]; then echo yes >> "$FAKE_PATH_LOG"; else echo no >> "$FAKE_PATH_LOG"; fi
 fi
+if [ -n "${FAKE_MAKE_ENV_LOG:-}" ]; then
+    printf 'MAKEFLAGS=[%s] HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] KCFLAGS=[%s]\n' \
+        "${MAKEFLAGS-unset}" "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${KCFLAGS-unset}" >> "$FAKE_MAKE_ENV_LOG"
+fi
 dir=
 for a in "$@"; do case $prev in -C) dir=$a;; esac; prev=$a; done
 case " $* " in *" Image "*) ;;
@@ -82,6 +86,7 @@ run_kernel() { # outdir, extra env assignment string
 out=$work/out1
 if run_kernel "$out" env >"$work/k1.log" 2>&1; then note "K1 happy rc0"; else bad "K1 happy rc=$?"; cat "$work/k1.log" >&2; fi
 [ -s "$out/Image" ] || bad "K1 Image missing"
+[ ! -e "$out/.Image.tmp" ] || bad "K1 temp Image left behind after publish"
 
 # K2 truncating cp
 fcp=$work/fcp; mkdir -p "$fcp"
@@ -99,6 +104,7 @@ PATH="$fcp:$PATH" run_kernel "$out" env >"$work/k2.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K2 truncating cp rc=$rc want 1"
 grep -q "refusing a truncated copy" "$work/k2.log" || { bad "K2 wrong refusal"; cat "$work/k2.log" >&2; }
 [ ! -e "$out/Image" ] || bad "K2 left truncated Image behind"
+[ ! -e "$out/.Image.tmp" ] || bad "K2 left truncated temp Image behind"
 note "K2 done rc=$rc"
 
 # K3 plain non-git dir with valuable file at build path
@@ -300,6 +306,70 @@ rc=0; run_kernel "$out" env FAKE_MAKE_FAIL_OLD=1 FAKE_MAKE_LOG="$work/k56make.lo
 [ ! -e "$out/Image" ] || bad "K56 stale Image survived a failed olddefconfig"
 note "K56 done rc=$rc"
 
+# K57 audit G4: find (and every other later-used tool) is in the guard
+# loop before any destructive step: each missing tool refuses by its
+# exact name, alone on stderr, keeping the previous Image and
+# creating no build tree. make/git-first order is pinned by K15.
+out=$work/out57; mkdir -p "$out"; printf 'old image\n' > "$out/Image"
+for missing_tool in find cp wc dd od tr rm grep mkdir mv basename; do
+    fbin57=$work/fbin57; rm -rf "$fbin57"; mkdir -p "$fbin57"
+    for t in dirname basename make git find cp wc dd od tr rm grep mkdir mv; do
+        [ "$t" = "$missing_tool" ] && continue
+        _tp=$(command -v "$t") || { bad "K57 cannot locate $t to stub the PATH farm"; continue; }
+        ln -s "$_tp" "$fbin57/$t"
+    done
+    rc=0
+    env PA1Q_KERNEL_SRC="$src" OUT="$out" NDK_BIN="$ndk" JOBS=2 PATH="$fbin57" \
+        "$root/harness/linux/build-kernel.sh" >"$work/k57.out" 2>"$work/k57.err" || rc=$?
+    [ "$rc" = 1 ] || bad "K57 missing $missing_tool rc=$rc want 1"
+    printf '%s\n' "build-kernel: missing $missing_tool" > "$work/k57want"
+    cmp -s "$work/k57want" "$work/k57.err" || { bad "K57 missing $missing_tool wrong refusal"; cat "$work/k57.err" >&2; }
+    [ ! -s "$work/k57.out" ] || bad "K57 missing $missing_tool wrote to stdout"
+    [ "$(cat "$out/Image")" = "old image" ] || bad "K57 missing $missing_tool deleted the previous Image"
+done
+[ ! -e "$out/kernel" ] || bad "K57 created a build tree on a refused run"
+note "K57 done"
+
+# K58 audit G5: caller MAKEFLAGS/HOSTCFLAGS/HOSTCXXFLAGS/USERCFLAGS/
+# KCFLAGS reach neither make invocation (both log the empty-clearing
+# prefix), while ARCH/LLVM argv is unaffected (K11 pins the argv).
+rm -f "$work/k58.log" "$work/k58make.log"
+rc=0
+run_kernel "$work/out58" env MAKEFLAGS=-j99 HOSTCFLAGS=caller HOSTCXXFLAGS=caller USERCFLAGS=caller KCFLAGS=caller \
+    FAKE_MAKE_ENV_LOG="$work/k58.log" FAKE_MAKE_LOG="$work/k58make.log" >"$work/k58run.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K58 rc=$rc"; cat "$work/k58run.log" >&2; }
+[ "$(grep -cxF 'MAKEFLAGS=[] HOSTCFLAGS=[] HOSTCXXFLAGS=[] USERCFLAGS=[] KCFLAGS=[]' "$work/k58.log" 2>/dev/null)" = 2 ] || bad "K58 caller make variables leaked into a make invocation"
+grep -qF "ARCH=arm64 LLVM=1 olddefconfig" "$work/k58make.log" || bad "K58 olddefconfig lost ARCH/LLVM"
+note "K58 done"
+
+# K59 audit G1: a kill mid-copy of the Image temp publishes nothing:
+# the final is absent (invalidate-first removed the previous one),
+# only the ignored partial temp remains; a rerun then publishes a
+# complete Image and consumes the temp.
+kcpkill=$work/kcpkill; mkdir -p "$kcpkill"
+cat > "$kcpkill/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*/.Image.tmp) head -c 100 "$1" > "$2"; kill -9 "$PPID"; exit 0 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$kcpkill/cp"
+out=$work/out59; mkdir -p "$out"; printf 'previous complete image\n' > "$out/Image"
+rc=0
+PATH="$kcpkill:$PATH" run_kernel "$out" env >"$work/k59.log" 2>&1 &
+k59pid=$!
+wait "$k59pid" || rc=$?
+[ "$rc" != 0 ] || bad "K59 kill-mid-cp rc=0"
+[ ! -e "$out/Image" ] || bad "K59 partial Image was published as the final"
+[ "$(wc -c <"$out/.Image.tmp" 2>/dev/null | tr -d ' ')" = 100 ] || bad "K59 ignored partial temp is missing or not 100 bytes"
+! grep -qF "module tree" "$work/k59.log" || bad "K59 reported success after the kill"
+rc=0; run_kernel "$out" env >"$work/k59b.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K59 rerun rc=$rc"; cat "$work/k59b.log" >&2; }
+[ "$(wc -c <"$out/Image" | tr -d ' ')" = 1049600 ] || bad "K59 rerun Image is incomplete"
+[ ! -e "$out/.Image.tmp" ] || bad "K59 rerun left the temp behind"
+note "K59 done rc=$rc"
+
 # K16 rerun over the registered K1 worktree removes and recreates it
 rc=0; run_kernel "$work/out1" env >"$work/k16.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { bad "K16 rerun rc=$rc"; cat "$work/k16.log" >&2; }
@@ -418,7 +488,7 @@ kcp2=$work/kcp2; mkdir -p "$kcp2"
 cat > "$kcp2/cp" <<'EOF'
 #!/bin/sh
 case "$2" in
-*/Image)
+*/.Image.tmp)
     /bin/cp "$1" "$2" || exit 1
     if [ -n "${FAKE_CP_APPEND:-}" ]; then printf '\0' >> "$2"; exit 0; fi
     if [ -n "${FAKE_CP_BADMAGIC:-}" ]; then printf 'XXXX' | dd of="$2" bs=1 seek=56 conv=notrunc 2>/dev/null; exit 0; fi
@@ -431,12 +501,14 @@ out=$work/out25
 rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_APPEND=1 >"$work/k25a.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K25a appended-byte copy rc=$rc want 1"
 grep -q "refusing a truncated copy" "$work/k25a.log" || { bad "K25a wrong refusal"; cat "$work/k25a.log" >&2; }
-grep -qxF "build-kernel: copied $out/Image is 1049601 bytes, expected 1049600; refusing a truncated copy" "$work/k25a.log" || { bad "K25a truncated-copy line is not exact"; cat "$work/k25a.log" >&2; }
+grep -qxF "build-kernel: copied $out/.Image.tmp is 1049601 bytes, expected 1049600; refusing a truncated copy" "$work/k25a.log" || { bad "K25a truncated-copy line is not exact"; cat "$work/k25a.log" >&2; }
 [ ! -e "$out/Image" ] || bad "K25a appended copy left behind"
+[ ! -e "$out/.Image.tmp" ] || bad "K25a appended temp left behind"
 rc=0; PATH="$kcp2:$PATH" run_kernel "$out" env FAKE_CP_BADMAGIC=1 >"$work/k25b.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "K25b magic-corrupt copy rc=$rc want 1"
-grep -qxF "build-kernel: copied $out/Image is not an arm64 Image (bad magic at offset 56)" "$work/k25b.log" || { bad "K25b wrong refusal"; cat "$work/k25b.log" >&2; }
+grep -qxF "build-kernel: copied $out/.Image.tmp is not an arm64 Image (bad magic at offset 56)" "$work/k25b.log" || { bad "K25b wrong refusal"; cat "$work/k25b.log" >&2; }
 [ ! -e "$out/Image" ] || bad "K25b corrupt copy left behind"
+[ ! -e "$out/.Image.tmp" ] || bad "K25b corrupt temp left behind"
 note "K25 done"
 
 # K26 build-path types: a regular file refuses with the Image kept; a
@@ -712,8 +784,8 @@ grep -qxF "build-kernel: cannot remove the old worktree at $out/kernel" "$work/k
 note "K46 done rc=$rc"
 
 # K47 round-5: an empty plain build dir in a read-only parent is
-# left in place and built in; only the final copy into the parent
-# refuses
+# left in place and built in; only the publish copy (to the Image
+# temp in the parent) refuses
 out=$work/out47; mkdir -p "$out/kernel"
 chmod 555 "$out"
 rc=0; run_kernel "$out" env >"$work/k47.out" 2>"$work/k47.err" || rc=$?
@@ -721,7 +793,7 @@ chmod 755 "$out"
 [ "$rc" = 1 ] || bad "K47 read-only parent rc=$rc want 1"
 grep -q '^HEAD is now at ' "$work/k47.out" || bad "K47 never built in the empty dir"
 grep -qF "cp: cannot create regular file" "$work/k47.err" || { bad "K47 refusal is not the final copy"; cat "$work/k47.err" >&2; }
-grep -qF "$out/Image" "$work/k47.err" || bad "K47 copy did not name the Image"
+grep -qF "$out/.Image.tmp" "$work/k47.err" || bad "K47 copy did not name the Image temp"
 grep -qF "Permission denied" "$work/k47.err" || bad "K47 copy failure is not EACCES"
 grep -q "module tree" "$work/k47.out" && bad "K47 reported success"
 note "K47 done rc=$rc"
@@ -818,7 +890,7 @@ rc=0; run_kernel "$out" env LC_ALL=C.UTF-8 FAKE_IMAGE_MULTIBYTE=1 >"$work/k54.ou
 [ "$rc" = 0 ] || { bad "K54 multibyte Image rc=$rc"; cat "$work/k54.out" "$work/k54.err" >&2; }
 [ "$(sed -n '2p' "$work/k54.out")" = "build-kernel: $out/Image (1200000 bytes)" ] || bad "K54 Image success line does not count bytes"
 # Round-12: the truncated-copy refusal names both sizes exactly.
-grep -qxF "build-kernel: copied $work/out2/Image is 100 bytes, expected 1049600; refusing a truncated copy" "$work/k2.log" || { bad "K2 truncated-copy line is not exact"; cat "$work/k2.log" >&2; }
+grep -qxF "build-kernel: copied $work/out2/.Image.tmp is 100 bytes, expected 1049600; refusing a truncated copy" "$work/k2.log" || { bad "K2 truncated-copy line is not exact"; cat "$work/k2.log" >&2; }
 note "K54 done"
 
 # --- module script under a fake root ---
@@ -835,8 +907,8 @@ printf 'SYMVERS=%s\n' "${SYMVERS:-}"
 printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
-if [ "${FAKE_BUILD_EMPTY:-}" = handoff ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_MULTIBYTE:-}" ]; then i=0; : > "$here/pa1q_handoff.ko"; while [ $i -lt 2500 ]; do printf '\303\251' >> "$here/pa1q_handoff.ko"; i=$((i+1)); done; else head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; fi
-if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_MULTIBYTE:-}" = full ]; then i=0; : > "$here/pa1q_handoff.full.ko"; while [ $i -lt 2500 ]; do printf '\303\251' >> "$here/pa1q_handoff.full.ko"; i=$((i+1)); done; else head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = handoff ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_TINYELF:-}" ]; then printf '\177ELF' > "$here/pa1q_handoff.ko"; elif [ "${FAKE_BUILD_NONELF:-}" = handoff ]; then head -c 5000 /dev/zero > "$here/pa1q_handoff.ko"; elif [ -n "${FAKE_BUILD_MULTIBYTE:-}" ]; then printf '\177ELF' > "$here/pa1q_handoff.ko"; i=0; while [ $i -lt 2498 ]; do printf '\303\251' >> "$here/pa1q_handoff.ko"; i=$((i+1)); done; else printf '\177ELF' > "$here/pa1q_handoff.ko"; head -c 4996 /dev/zero >> "$here/pa1q_handoff.ko"; fi
+if [ "${FAKE_BUILD_EMPTY:-}" = full ] || [ "${FAKE_BUILD_EMPTY:-}" = both ]; then : > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_NONELF:-}" = full ]; then head -c 9000 /dev/zero > "$here/pa1q_handoff.full.ko"; elif [ "${FAKE_BUILD_MULTIBYTE:-}" = full ]; then printf '\177ELF' > "$here/pa1q_handoff.full.ko"; i=0; while [ $i -lt 2498 ]; do printf '\303\251' >> "$here/pa1q_handoff.full.ko"; i=$((i+1)); done; else printf '\177ELF' > "$here/pa1q_handoff.full.ko"; head -c 8996 /dev/zero >> "$here/pa1q_handoff.full.ko"; fi
 [ -z "${FAKE_BUILD_FAIL_AFTER:-}" ] || exit 1
 EOF
 chmod +x "$mroot/injector/build.sh"
@@ -856,6 +928,7 @@ out=$work/mout1
 rc=0; run_module "$out" >"$work/m1.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { bad "M1 happy rc=$rc"; cat "$work/m1.log" >&2; }
 [ -s "$out/pa1q_handoff.ko" ] && [ -s "$out/pa1q_handoff.full.ko" ] || bad "M1 outputs missing"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M1 temp .ko left behind after publish"
 rc=0; run_module "$out" >"$work/m1b.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { bad "M1 rerun rc=$rc"; cat "$work/m1b.log" >&2; }
 note "M1 done"
@@ -907,7 +980,7 @@ cat > "$fcp2/cp" <<'EOF'
 #!/bin/sh
 if [ $# -eq 2 ]; then
     case "$2" in
-    *.ko) head -c 10 "$1" > "$2"; exit 0 ;;
+    *.ko.tmp) head -c 10 "$1" > "$2"; exit 0 ;;
     esac
 fi
 exec /bin/cp "$@"
@@ -919,6 +992,7 @@ PATH="$fcp2:$PATH" run_module "$out" >"$work/m6.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || { bad "M6 truncating cp rc=$rc want 1"; cat "$work/m6.log" >&2; }
 grep -q "refusing a truncated copy" "$work/m6.log" || { bad "M6 wrong refusal"; cat "$work/m6.log" >&2; }
 [ ! -e "$out/pa1q_handoff.ko" ] || bad "M6 left truncated .ko behind"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M6 left truncated temp .ko behind"
 note "M6 done rc=$rc"
 
 # M7 each missing module NDK tool refuses by name before any wipe
@@ -947,11 +1021,11 @@ cat > "$fcp3/cp" <<'EOF'
 #!/bin/sh
 if [ $# -eq 2 ]; then
     case "$2" in
-    *.full.ko)
+    *.full.ko.tmp)
         [ "${FAKE_TRUNC:-}" = full ] && { head -c 10 "$1" > "$2"; exit 0; }
         [ "${FAKE_TRUNC:-}" = full-empty ] && { : > "$2"; exit 0; }
         [ "${FAKE_APPEND:-}" = full ] && { /bin/cp "$1" "$2" && printf '\0' >> "$2"; exit 0; } ;;
-    *.ko)
+    *.ko.tmp)
         [ "${FAKE_TRUNC:-}" = handoff ] && { head -c 10 "$1" > "$2"; exit 0; }
         [ "${FAKE_TRUNC:-}" = ko-empty ] && { : > "$2"; exit 0; }
         [ "${FAKE_APPEND:-}" = handoff ] && { /bin/cp "$1" "$2" && printf '\0' >> "$2"; exit 0; } ;;
@@ -964,13 +1038,15 @@ out=$work/mout9
 rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_TRUNC=handoff PATH="$fcp3:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m9a.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "M9a handoff-trunc rc=$rc want 1"
-grep -q "copied $out/pa1q_handoff.ko is 10 bytes, expected 5000" "$work/m9a.log" || { bad "M9a wrong branch"; cat "$work/m9a.log" >&2; }
+grep -q "copied $out/.pa1q_handoff.ko.tmp is 10 bytes, expected 5000" "$work/m9a.log" || { bad "M9a wrong branch"; cat "$work/m9a.log" >&2; }
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M9a left a truncated copy behind"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M9a left a truncated temp behind"
 rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_TRUNC=full PATH="$fcp3:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m9b.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "M9b full-trunc rc=$rc want 1"
-grep -q "copied $out/pa1q_handoff.full.ko is 10 bytes, expected 9000" "$work/m9b.log" || { bad "M9b wrong branch"; cat "$work/m9b.log" >&2; }
+grep -q "copied $out/.pa1q_handoff.full.ko.tmp is 10 bytes, expected 9000" "$work/m9b.log" || { bad "M9b wrong branch"; cat "$work/m9b.log" >&2; }
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M9b left a truncated copy behind"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M9b left a truncated temp behind"
 note "M9 done"
 
 # M10 a regular file at the scratch path refuses and survives
@@ -1127,7 +1203,8 @@ rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_APPEND=handoff PATH="$fcp3:$PATH" \
     "$mroot/harness/linux/build-module.sh" >"$work/m23c.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || bad "M23c appended-byte copy rc=$rc want 1"
-grep -qxF "build-module: copied $out/pa1q_handoff.ko is 5001 bytes, expected 5000; refusing a truncated copy" "$work/m23c.log" || { bad "M23c wrong refusal"; cat "$work/m23c.log" >&2; }
+grep -qxF "build-module: copied $out/.pa1q_handoff.ko.tmp is 5001 bytes, expected 5000; refusing a truncated copy" "$work/m23c.log" || { bad "M23c wrong refusal"; cat "$work/m23c.log" >&2; }
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M23c left a temp behind"
 note "M23 done"
 
 # M24 a tool that exists but is not executable refuses by name (-x)
@@ -1312,13 +1389,13 @@ rc=0; run_module "$out" >"$work/m30f2.log" 2>&1 || rc=$?
 printf 'symvers\n' > "$kbuild/Module.symvers"
 note "M30f done"
 
-# M30g round-4: the handoff .ko copies first: a cp failure on it
-# leaves neither output in OUT (no half a pair)
+# M30g round-4: the handoff .ko copies to its temp first: a cp
+# failure on it leaves neither output (nor a temp) in OUT
 fcp4=$work/fcp4; mkdir -p "$fcp4"
 cat > "$fcp4/cp" <<'EOF'
 #!/bin/sh
 case "$2" in
-*/pa1q_handoff.ko) exit 1 ;;
+*/.pa1q_handoff.ko.tmp) exit 1 ;;
 esac
 exec /bin/cp "$@"
 EOF
@@ -1328,15 +1405,17 @@ rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp4:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m30g.log" 2>&1 || rc=$?
 [ "$rc" != 0 ] || bad "M30g failing handoff cp rc=0"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M30g a half pair landed in OUT"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M30g a temp was left in OUT"
 note "M30g done rc=$rc"
 
-# M49 round-12: a cp failure on the FULL .ko (after the handoff copy
-# succeeded) also leaves neither output in OUT, not a lone handoff.
+# M49 round-12: a cp failure on the FULL .ko temp (after the handoff
+# temp copy succeeded) also leaves neither output in OUT, not a lone
+# handoff temp.
 fcp5=$work/fcp5; mkdir -p "$fcp5"
 cat > "$fcp5/cp" <<'EOF'
 #!/bin/sh
 case "$2" in
-*/pa1q_handoff.full.ko) exit 1 ;;
+*/.pa1q_handoff.full.ko.tmp) exit 1 ;;
 esac
 exec /bin/cp "$@"
 EOF
@@ -1346,6 +1425,7 @@ rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp5:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m49.log" 2>&1 || rc=$?
 [ "$rc" != 0 ] || bad "M49 failing full cp rc=0"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M49 a lone handoff was left in OUT"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M49 a temp was left in OUT"
 note "M49 done rc=$rc"
 
 # M50 round-12: the dotfile sweep removes a depth-1 symlink
@@ -1396,7 +1476,7 @@ note "M52 done"
 cp -a "$mroot" "$work/logroot"
 rm -rf "$work/logroot/harness/linux"
 ln -s "$mroot/harness/linux" "$work/logroot/harness/linux"
-sed -i 's/head -c 5000/head -c 6000/' "$work/logroot/injector/build.sh"
+sed -i 's/head -c 4996/head -c 5996/' "$work/logroot/injector/build.sh"
 out=$work/mout53
 rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" "$work/logroot/harness/linux/build-module.sh" >"$work/m53.log" 2>&1 || rc=$?
@@ -1544,7 +1624,7 @@ rc=0
 env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_APPEND=full PATH="$fcp3:$PATH" \
     "$mroot/harness/linux/build-module.sh" >"$work/m42.out" 2>"$work/m42.err" || rc=$?
 [ "$rc" = 1 ] || bad "M42 appended-full rc=$rc want 1"
-printf '%s\n' "build-module: copied $out/pa1q_handoff.full.ko is 9001 bytes, expected 9000; refusing a truncated copy" > "$work/m42want"
+printf '%s\n' "build-module: copied $out/.pa1q_handoff.full.ko.tmp is 9001 bytes, expected 9000; refusing a truncated copy" > "$work/m42want"
 cmp -s "$work/m42want" "$work/m42.err" || { bad "M42 stderr is not exactly the full-size line"; cat "$work/m42.err" >&2; }
 [ ! -s "$work/m42.out" ] || bad "M42 wrote to stdout"
 [ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M42 left a copy behind"
@@ -1601,6 +1681,85 @@ rc=0; run_module "$out" >"$work/m46.out" 2>"$work/m46.err" || rc=$?
 [ "$rc" = 0 ] || { bad "M46 dotcmd-directory rc=$rc"; cat "$work/m46.out" "$work/m46.err" >&2; }
 [ -s "$out/pa1q_handoff.ko" ] && [ -s "$out/pa1q_handoff.full.ko" ] || bad "M46 outputs missing"
 note "M46 done"
+
+# M54 audit G3: a truncated staged Module.symvers copy leaves the
+# staged file absent (not partial-fresh) and no temp behind.
+fcp7=$work/fcp7; mkdir -p "$fcp7"
+cat > "$fcp7/cp" <<'EOF'
+#!/bin/sh
+case "$2" in
+*/.Module.symvers.tmp)
+    if [ -n "${FAKE_SYMVERS_CPFAIL:-}" ]; then exit 1; fi
+    head -c 3 "$1" > "$2"; exit 0 ;;
+esac
+exec /bin/cp "$@"
+EOF
+chmod +x "$fcp7/cp"
+printf 'symvers\n' > "$kbuild/Module.symvers"
+out=$work/mout54; mkdir -p "$out"
+printf 'previous staged symvers\n' > "$out/Module.symvers"
+printf 'stale\n' > "$out/pa1q_handoff.ko"; printf 'stale\n' > "$out/pa1q_handoff.full.ko"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fcp7:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m54.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M54 symvers-trunc rc=$rc want 1"
+grep -qxF "build-module: staged $out/.Module.symvers.tmp is 3 bytes, expected 8; refusing a truncated copy" "$work/m54.log" || { bad "M54 wrong refusal"; cat "$work/m54.log" >&2; }
+[ ! -e "$out/Module.symvers" ] || bad "M54 partial-fresh staged symvers left behind"
+[ ! -e "$out/.Module.symvers.tmp" ] || bad "M54 symvers temp left behind"
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M54 stale pair survived"
+note "M54 done rc=$rc"
+
+# M55 audit G3: a cp failure staging Module.symvers also leaves the
+# staged file absent and no temp behind.
+printf 'previous staged symvers\n' > "$out/Module.symvers"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_SYMVERS_CPFAIL=1 PATH="$fcp7:$PATH" "$mroot/harness/linux/build-module.sh" >"$work/m55.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M55 symvers-cpfail rc=$rc want 1"
+grep -qxF "build-module: cannot copy $kbuild/Module.symvers to $out/.Module.symvers.tmp" "$work/m55.log" || { bad "M55 wrong refusal"; cat "$work/m55.log" >&2; }
+[ ! -e "$out/Module.symvers" ] || bad "M55 staged symvers left behind after cp failure"
+[ ! -e "$out/.Module.symvers.tmp" ] || bad "M55 symvers temp left behind after cp failure"
+note "M55 done rc=$rc"
+
+# M56 audit G6: a magic-only 4-byte ELF .ko is not a module and is
+# refused before any copy (finals and temps absent).
+out=$work/mout56
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_TINYELF=1 "$mroot/harness/linux/build-module.sh" >"$work/m56.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M56 tiny-ELF rc=$rc want 1"
+grep -qxF "build-module: $out/module/injector/pa1q_handoff.ko is not an ELF binary" "$work/m56.log" || { bad "M56 wrong refusal"; cat "$work/m56.log" >&2; }
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M56 tiny ELF pair landed in OUT"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M56 temp landed in OUT"
+note "M56 done rc=$rc"
+
+# M57 audit G6: a non-ELF .ko is refused by its own name, for each
+# pair member, before any copy.
+out=$work/mout57
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_NONELF=handoff "$mroot/harness/linux/build-module.sh" >"$work/m57a.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M57a non-ELF handoff rc=$rc want 1"
+grep -qxF "build-module: $out/module/injector/pa1q_handoff.ko is not an ELF binary" "$work/m57a.log" || { bad "M57a wrong refusal"; cat "$work/m57a.log" >&2; }
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" FAKE_BUILD_NONELF=full "$mroot/harness/linux/build-module.sh" >"$work/m57b.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] || bad "M57b non-ELF full rc=$rc want 1"
+grep -qxF "build-module: $out/module/injector/pa1q_handoff.full.ko is not an ELF binary" "$work/m57b.log" || { bad "M57b wrong refusal"; cat "$work/m57b.log" >&2; }
+[ ! -e "$out/pa1q_handoff.ko" ] && [ ! -e "$out/pa1q_handoff.full.ko" ] || bad "M57 non-ELF pair landed in OUT"
+[ ! -e "$out/.pa1q_handoff.ko.tmp" ] && [ ! -e "$out/.pa1q_handoff.full.ko.tmp" ] || bad "M57 temp landed in OUT"
+note "M57 done"
+
+# M58 audit G4 (module guard loop): a missing find refuses by name
+# before the scratch wipe, keeping the unmarked scratch intact.
+fbin58=$work/fbin58; mkdir -p "$fbin58"
+for t in dirname basename mkdir cp wc dd od tr rm mv; do
+    ln -s "$(command -v "$t")" "$fbin58/$t"
+done
+out=$work/mout58; mkdir -p "$out/module"; printf 'valuable\n' > "$out/module/valuable.txt"
+rc=0
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" PATH="$fbin58" "$mroot/harness/linux/build-module.sh" >"$work/m58.out" 2>"$work/m58.err" || rc=$?
+[ "$rc" = 1 ] || bad "M58 missing find rc=$rc want 1"
+printf '%s\n' "build-module: missing find" > "$work/m58want"
+cmp -s "$work/m58want" "$work/m58.err" || { bad "M58 wrong refusal"; cat "$work/m58.err" >&2; }
+[ ! -s "$work/m58.out" ] || bad "M58 wrote to stdout"
+[ "$(cat "$out/module/valuable.txt")" = valuable ] || bad "M58 scratch wiped on a refused run"
+note "M58 done rc=$rc"
 
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi

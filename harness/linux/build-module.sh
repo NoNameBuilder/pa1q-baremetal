@@ -55,8 +55,9 @@ case $build_abs/ in
     ;;
 esac
 
-command -v find >/dev/null 2>&1 ||
-    { echo "build-module: missing find" >&2; exit 1; }
+for tool in find cp wc dd od tr rm mkdir mv; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "build-module: missing $tool" >&2; exit 1; }
+done
 
 # The scratch wipe is allowed only over a tree this script made (marker
 # written at creation below) or an empty directory: an unrelated tree at
@@ -74,7 +75,9 @@ mkdir -p "$scratch"
 printf 'pa1q build-module scratch tree\n' > "$scratch/.pa1q-scratch-marker"
 # Invalidate the previous modules up front: a failed build must not leave
 # a stale pair the gate can still pass on.
-rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko" \
+      "$out/.pa1q_handoff.ko.tmp" "$out/.pa1q_handoff.full.ko.tmp" \
+      "$out/.Module.symvers.tmp"
 cp -a "$root/injector" "$root/window" "$root/stub" "$scratch/"
 rm -f "$scratch/injector/"*.o "$scratch/injector/"*.ko "$scratch/injector/"*.mod \
       "$scratch/injector/"*.mod.c "$scratch/injector/"*.cmd \
@@ -91,15 +94,28 @@ find "$scratch/injector" -maxdepth 1 \( -type f -o -type l \) -name '.*.cmd' -ex
 # build.sh copies SYMVERS over $KERNEL_DIR/Module.symvers; passing the tree's
 # own file would be a same-file copy, so stage a copy under out/ first.
 symvers=$out/Module.symvers
+symvers_tmp=$out/.Module.symvers.tmp
 # KERNEL_BUILD may be OUT itself; a same-file copy fails outright.
+# Stage to a same-directory temp and mv into place only after the size
+# check passes (injector/build.sh idiom): a truncated copy then leaves
+# no partial-fresh staged file, instead of replacing the previous one.
 if [ ! "$build/Module.symvers" -ef "$symvers" ]; then
-    cp "$build/Module.symvers" "$symvers"
+    cp "$build/Module.symvers" "$symvers_tmp" ||
+        { echo "build-module: cannot copy $build/Module.symvers to $symvers_tmp" >&2
+          rm -f "$symvers_tmp" "$symvers"; exit 1; }
+    staged=$symvers_tmp
+else
+    staged=$symvers
 fi
 symvers_bytes=$(wc -c < "$build/Module.symvers")
-staged_bytes=$(wc -c < "$symvers")
+staged_bytes=$(wc -c < "$staged")
 if [ "$staged_bytes" -ne "$symvers_bytes" ]; then
-    echo "build-module: staged $symvers is $staged_bytes bytes, expected $symvers_bytes; refusing a truncated copy" >&2
+    echo "build-module: staged $staged is $staged_bytes bytes, expected $symvers_bytes; refusing a truncated copy" >&2
+    rm -f "$symvers_tmp" "$symvers"
     exit 1
+fi
+if [ "$staged" != "$symvers" ]; then
+    mv "$symvers_tmp" "$symvers"
 fi
 
 # Caller CC/LD/OBJCOPY/XXD/STRIP would bypass the NDK guard above:
@@ -114,36 +130,59 @@ PATH=$ndk:$PATH CC= LD= OBJCOPY= XXD= STRIP= KERNEL_DIR="$build" SYMVERS="$symve
     { echo "build-module: build left no pa1q_handoff.full.ko" >&2; exit 1; }
 handoff_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.ko")
 full_bytes=$(wc -c < "$scratch/injector/pa1q_handoff.full.ko")
-cp "$scratch/injector/pa1q_handoff.ko" "$out/pa1q_handoff.ko" ||
-    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.ko to $out/pa1q_handoff.ko" >&2
-      rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
-cp "$scratch/injector/pa1q_handoff.full.ko" "$out/pa1q_handoff.full.ko" ||
-    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.full.ko to $out/pa1q_handoff.full.ko" >&2
-      rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
-if ! [ -s "$out/pa1q_handoff.ko" ] || ! [ -s "$out/pa1q_handoff.full.ko" ]; then
-    echo "build-module: a copied .ko is missing or empty in $out" >&2
-    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
-    exit 1
-fi
-bytes=$(wc -c < "$out/pa1q_handoff.ko")
-if [ "$bytes" -ne "$handoff_bytes" ]; then
-    echo "build-module: copied $out/pa1q_handoff.ko is $bytes bytes, expected $handoff_bytes; refusing a truncated copy" >&2
-    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
-    exit 1
-fi
-full_out_bytes=$(wc -c < "$out/pa1q_handoff.full.ko")
-if [ "$full_out_bytes" -ne "$full_bytes" ]; then
-    echo "build-module: copied $out/pa1q_handoff.full.ko is $full_out_bytes bytes, expected $full_bytes; refusing a truncated copy" >&2
-    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
-    exit 1
-fi
 head4() {
     dd if="$1" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n'
 }
-if [ "$(head4 "$out/pa1q_handoff.ko")" != "$(head4 "$scratch/injector/pa1q_handoff.ko")" ] ||
-   [ "$(head4 "$out/pa1q_handoff.full.ko")" != "$(head4 "$scratch/injector/pa1q_handoff.full.ko")" ]; then
-    echo "build-module: a copied .ko in $out differs from the built module in its first bytes" >&2
-    rm -f "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+# ELF gate before any copy (mirror injector/run.sh): a .ko whose first
+# bytes are not the ELF magic is not a module, however long it is. A
+# valid ELF64 module is also at least a 64-byte Elf64_Ehdr, so a
+# magic-only 4-byte file is refused here too.
+check_elf() {
+    [ "$(wc -c < "$1")" -ge 64 ] && [ "$(head4 "$1")" = "7f454c46" ]
+}
+if ! check_elf "$scratch/injector/pa1q_handoff.ko"; then
+    echo "build-module: $scratch/injector/pa1q_handoff.ko is not an ELF binary" >&2
     exit 1
 fi
+if ! check_elf "$scratch/injector/pa1q_handoff.full.ko"; then
+    echo "build-module: $scratch/injector/pa1q_handoff.full.ko is not an ELF binary" >&2
+    exit 1
+fi
+# Publish atomically (same temp+mv idiom as injector/build.sh): copy
+# both to same-directory temps, verify size and head4 there, then mv
+# the full module first and the handoff module last (the commit point).
+# Any failure removes both temps and both finals.
+handoff_tmp=$out/.pa1q_handoff.ko.tmp
+full_tmp=$out/.pa1q_handoff.full.ko.tmp
+cp "$scratch/injector/pa1q_handoff.ko" "$handoff_tmp" ||
+    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.ko to $handoff_tmp" >&2
+      rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
+cp "$scratch/injector/pa1q_handoff.full.ko" "$full_tmp" ||
+    { echo "build-module: cannot copy $scratch/injector/pa1q_handoff.full.ko to $full_tmp" >&2
+      rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"; exit 1; }
+if ! [ -s "$handoff_tmp" ] || ! [ -s "$full_tmp" ]; then
+    echo "build-module: a copied .ko is missing or empty in $out" >&2
+    rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+bytes=$(wc -c < "$handoff_tmp")
+if [ "$bytes" -ne "$handoff_bytes" ]; then
+    echo "build-module: copied $handoff_tmp is $bytes bytes, expected $handoff_bytes; refusing a truncated copy" >&2
+    rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+full_out_bytes=$(wc -c < "$full_tmp")
+if [ "$full_out_bytes" -ne "$full_bytes" ]; then
+    echo "build-module: copied $full_tmp is $full_out_bytes bytes, expected $full_bytes; refusing a truncated copy" >&2
+    rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+if [ "$(head4 "$handoff_tmp")" != "$(head4 "$scratch/injector/pa1q_handoff.ko")" ] ||
+   [ "$(head4 "$full_tmp")" != "$(head4 "$scratch/injector/pa1q_handoff.full.ko")" ]; then
+    echo "build-module: a copied .ko in $out differs from the built module in its first bytes" >&2
+    rm -f "$handoff_tmp" "$full_tmp" "$out/pa1q_handoff.ko" "$out/pa1q_handoff.full.ko"
+    exit 1
+fi
+mv "$full_tmp" "$out/pa1q_handoff.full.ko"
+mv "$handoff_tmp" "$out/pa1q_handoff.ko"
 echo "build-module: $out/pa1q_handoff.ko ($bytes bytes)"
