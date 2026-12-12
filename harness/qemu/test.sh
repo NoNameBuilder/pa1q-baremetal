@@ -1123,6 +1123,33 @@ cmp -s "$out/v7usage.want" "$out/v7usage.err" || {
 }
 echo "qemu-load: pass: no-args usage stderr is byte-exact"
 
+# A flag-like --output value is a missing value, not a filename:
+# "--output --memory" must refuse rc2 with the usage line and write
+# nothing, instead of publishing a tree to a file named --memory.
+rc=0
+"$out/virt-dt" --output --memory >"$out/v7flagout.out" 2>"$out/v7flagout.err" || rc=$?
+if [ "$rc" != 2 ] || [ -s "$out/v7flagout.out" ]; then
+    echo "qemu-load: FAIL: --output --memory gave rc $rc or printed to stdout" >&2
+    exit 1
+fi
+printf '%s\n' "$usage_line" >"$out/v7flagout.want"
+cmp -s "$out/v7flagout.want" "$out/v7flagout.err" || {
+    echo "qemu-load: FAIL: --output --memory stderr is not the usage line" >&2
+    exit 1
+}
+[ ! -e "$out/--memory" ] && [ ! -e "./--memory" ] || {
+    echo "qemu-load: FAIL: --output --memory wrote a file named --memory" >&2
+    exit 1
+}
+echo "qemu-load: pass: --output --memory refuses rc2 and writes nothing"
+rc=0
+"$out/virt-dt" --output -- >"$out/v7flagout2.out" 2>"$out/v7flagout2.err" || rc=$?
+if [ "$rc" != 2 ] || ! cmp -s "$out/v7flagout.want" "$out/v7flagout2.err"; then
+    echo "qemu-load: FAIL: --output -- gave rc $rc without the usage line" >&2
+    exit 1
+fi
+echo "qemu-load: pass: --output -- refuses rc2 with the usage line"
+
 # An unwritable output path fails at fopen: perror names the path, rc 1.
 rc=0
 "$out/virt-dt" --output "$out/no-such-dir/x.adt" 2>"$out/fopen.log" || rc=$?
@@ -1386,6 +1413,18 @@ _video_set=1; _video_val="0x50000000"; _width_set=1; _width_val=""
 expect_load "empty PA1Q_VIDEO_WIDTH means panel default" 0 "" 0x60000000 0x4000000
 _video_set=1; _video_val="0x50000000"; _width_set=1; _width_val="1080"
 expect_load "PA1Q_VIDEO_WIDTH at the panel width accepted" 0 "" 0x60000000 0x4000000
+# WIDTH/HEIGHT parse unconditionally, like BOOT_MPIDR: a bad spelling
+# with PA1Q_VIDEO unset (or set empty) refuses rc2 by name instead of
+# being silently ignored on a headless load. Valid or empty values
+# without PA1Q_VIDEO are parsed and still load (unused, not unchecked).
+_width_set=1; _width_val="junk"
+expect_load "bad PA1Q_VIDEO_WIDTH without PA1Q_VIDEO refused" 2 "load: bad PA1Q_VIDEO_WIDTH" 0x60000000 0x4000000
+_height_set=1; _height_val="010"
+expect_load "bad PA1Q_VIDEO_HEIGHT without PA1Q_VIDEO refused" 2 "load: bad PA1Q_VIDEO_HEIGHT" 0x60000000 0x4000000
+_video_set=1; _video_val=""; _width_set=1; _width_val="-1080"
+expect_load "bad PA1Q_VIDEO_WIDTH with empty PA1Q_VIDEO refused" 2 "load: bad PA1Q_VIDEO_WIDTH" 0x60000000 0x4000000
+_width_set=1; _width_val="1080"; _height_set=1; _height_val=""
+expect_load "valid/empty WIDTH/HEIGHT without PA1Q_VIDEO accepted" 0 "" 0x60000000 0x4000000
 
 # Ordering failures: a rejected layout writes nothing, a bad Mach-O is
 # refused by the layout check, and an unwritable output directory fails
@@ -3043,6 +3082,64 @@ if [ "$_rc" = 0 ] || grep -qF "QEMU_MEM=" "$out/bootprobe.err"; then
 fi
 echo "qemu-load: pass: QEMU_MEM=512 passes the mem gate"
 unset QEMU_MEM
+# The other numeric knobs refuse rc2 by name before preparation, like
+# QEMU_MEM: BOOT_SECONDS reached float()/time.sleep() only after QEMU
+# launched (garbage/negative/nan/huge), SMP/ADT_CPUS reached -smp,
+# virt-dt and the tree checker's int(x, 0) late, and PANIC_PA (with
+# ADT_FILE) was never re-checked by virt-dt at all. A refusal rc2 here
+# with the fake kernel proves the gate sits before prepare.py.
+BOOT_SECONDS=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage BOOT_SECONDS refused early" 2 "qemu-boot: FAIL: BOOT_SECONDS=garbage is not a non-negative number of seconds"
+BOOT_SECONDS=-5 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "negative BOOT_SECONDS refused early" 2 "qemu-boot: FAIL: BOOT_SECONDS=-5 is not a non-negative number of seconds"
+BOOT_SECONDS=nan STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "nan BOOT_SECONDS refused early" 2 "qemu-boot: FAIL: BOOT_SECONDS=nan is not a non-negative number of seconds"
+BOOT_SECONDS=999999999999999999999999 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "huge BOOT_SECONDS refused early" 2 "qemu-boot: FAIL: BOOT_SECONDS=999999999999999999999999 is not a non-negative number of seconds"
+SMP=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage SMP refused early" 2 "qemu-boot: FAIL: SMP=garbage is not a CPU count in 1..64"
+SMP=0 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "zero SMP refused early" 2 "qemu-boot: FAIL: SMP=0 is not a CPU count in 1..64"
+ADT_CPUS=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage ADT_CPUS refused early" 2 "qemu-boot: FAIL: ADT_CPUS=garbage is not a CPU count in 1..64"
+PANIC_PA=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage PANIC_PA refused early" 2 "qemu-boot: FAIL: PANIC_PA=garbage is not a page-aligned panic region inside guest RAM"
+PANIC_PA=0 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "zero PANIC_PA refused early" 2 "qemu-boot: FAIL: PANIC_PA=0 is not a page-aligned panic region inside guest RAM"
+PANIC_PA=0x51000100 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "unaligned PANIC_PA refused early" 2 "qemu-boot: FAIL: PANIC_PA=0x51000100 is not a page-aligned panic region inside guest RAM"
+PANIC_PA=0x80000000 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "PANIC_PA at the RAM top refused early" 2 "qemu-boot: FAIL: PANIC_PA=0x80000000 is not a page-aligned panic region inside guest RAM"
+WINDOW_BASE=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage WINDOW_BASE refused early" 2 "qemu-boot: FAIL: WINDOW_BASE=garbage is not a valid window base"
+WINDOW_SIZE=" 8" STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "spaced WINDOW_SIZE refused early" 2 "qemu-boot: FAIL: WINDOW_SIZE= 8 is not a valid window size"
+NVRAM_SIZE=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage NVRAM_SIZE refused early" 2 "qemu-boot: FAIL: NVRAM_SIZE=garbage is not a bank size in 0..4294967295"
+VIDEO_PA=garbage STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "garbage VIDEO_PA refused early" 2 "qemu-boot: FAIL: VIDEO_PA=garbage is not a valid framebuffer address (0 disables)"
+# Arguments are ignored nowhere: --help and positionals refuse rc2.
+# expect_boot_refusal runs boot.sh with no arguments, so pin these two
+# inline for the exact rc and stderr line.
+_rc=0
+OUT="$out/bootprobe" STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    "$here/boot.sh" --help >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" != 2 ] || ! grep -qxF "qemu-boot: usage: boot.sh (no arguments; set BOOT_SECONDS/SMP/ADT_CPUS/CMDLINE/ADT_FILE/VIDEO_PA/PANIC_PA/WINDOW_BASE/WINDOW_SIZE/QEMU_MEM/NVRAM_SIZE/KEEP in the environment)" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: boot.sh --help gave rc=$_rc without the usage refusal" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: boot.sh --help refused rc2 by name"
+_rc=0
+OUT="$out/bootprobe" STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    "$here/boot.sh" some-positional >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" != 2 ] || ! grep -qxF "qemu-boot: usage: boot.sh (no arguments; set BOOT_SECONDS/SMP/ADT_CPUS/CMDLINE/ADT_FILE/VIDEO_PA/PANIC_PA/WINDOW_BASE/WINDOW_SIZE/QEMU_MEM/NVRAM_SIZE/KEEP in the environment)" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: boot.sh with a positional gave rc=$_rc without the usage refusal" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: boot.sh with a positional refused rc2 by name"
+unset BOOT_SECONDS SMP ADT_CPUS PANIC_PA WINDOW_BASE WINDOW_SIZE NVRAM_SIZE VIDEO_PA
 # Guard precedence and emptiness: the stub gate runs before the ADT_FILE
 # guards, and an empty PANIC_PA is not an explicit PANIC_PA.
 STUB_BIN="$out/stubbig.bin" ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \

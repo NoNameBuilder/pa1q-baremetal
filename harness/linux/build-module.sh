@@ -28,8 +28,24 @@ unset KCONFIG_CONFIG KCONFIG_AUTOCONFIG KCONFIG_AUTOHEADER KCONFIG_RUSTCCFG
 command -v dirname >/dev/null 2>&1 || { echo "build-module: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+# No arguments: a positional KERNEL_BUILD or --help used to be ignored
+# while the env/default tree built instead.
+[ $# -eq 0 ] || { echo "build-module: usage: build-module.sh (no arguments; set KERNEL_BUILD/OUT/NDK_BIN in the environment)" >&2; exit 2; }
 out=${OUT:-"$here/out"}
+# Absolutize OUT and KERNEL_BUILD under the caller's cwd, like
+# build-kernel.sh's OUT and the NDK_BIN block below: both are handed
+# onward (KERNEL_DIR/SYMVERS to injector/build.sh), and a relative
+# spelling resolves under whatever cwd that build runs in, not the
+# caller's -- the guards here proved the caller's-cwd path only.
+case $out in
+/*) ;;
+*) out=$PWD/$out ;;
+esac
 build=${KERNEL_BUILD:-"$out/kernel"}
+case $build in
+/*) ;;
+*) build=$PWD/$build ;;
+esac
 ndk=${NDK_BIN:-/home/signalss/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin}
 # Absolutize NDK_BIN: the -x guard evaluates in the caller's cwd, but the
 # PATH entry handed to injector/build.sh resolves under that script's cwd,

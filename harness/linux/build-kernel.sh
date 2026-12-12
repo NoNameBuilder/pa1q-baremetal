@@ -37,6 +37,9 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OB
 
 command -v dirname >/dev/null 2>&1 || { echo "build-kernel: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+# No arguments: a positional SRC/OUT or --help used to be ignored while
+# the env tree built instead (or the env refusal named the wrong knob).
+[ $# -eq 0 ] || { echo "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/OUT/JOBS/NDK_BIN in the environment)" >&2; exit 2; }
 src=${PA1Q_KERNEL_SRC:-}
 out=${OUT:-"$here/out"}
 # Absolutize OUT: git -C "$src" resolves a relative worktree path under $src,

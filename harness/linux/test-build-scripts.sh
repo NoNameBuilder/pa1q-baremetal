@@ -1826,5 +1826,69 @@ sig_pin K61 INT 130 kernel
 sig_pin K62 TERM 143 kernel
 sig_pin M59 INT 130 module
 
+# K63 round-6: arguments refuse rc2 by name before anything builds --
+# --help and a positional SRC used to be ignored while the env tree
+# built instead. Exact stderr, and no Image in a fresh OUT.
+for _arg in --help /nonexistent-src; do
+    out=$work/k63out
+    rm -rf "$out"
+    rc=0
+    env PA1Q_KERNEL_SRC="$src" OUT="$out" NDK_BIN="$ndk" JOBS=2 \
+        "$root/harness/linux/build-kernel.sh" "$_arg" >"$work/k63.out" 2>"$work/k63.err" || rc=$?
+    [ "$rc" = 2 ] || { bad "K63 arg [$_arg] rc=$rc want 2"; cat "$work/k63.err" >&2; }
+    printf '%s\n' "build-kernel: usage: build-kernel.sh (no arguments; set PA1Q_KERNEL_SRC/OUT/JOBS/NDK_BIN in the environment)" > "$work/k63want"
+    cmp -s "$work/k63want" "$work/k63.err" || { bad "K63 arg [$_arg] stderr is not exactly the usage line"; cat "$work/k63.err" >&2; }
+    [ ! -s "$work/k63.out" ] || bad "K63 arg [$_arg] wrote to stdout"
+    [ ! -e "$out/Image" ] || bad "K63 arg [$_arg] published an Image"
+done
+note "K63 done"
+
+# K64 round-6: a spaced source path with a trailing slash builds
+cp -a "$src" "$work/src space"
+out=$work/out64
+rc=0
+env PA1Q_KERNEL_SRC="$work/src space/" OUT="$out" NDK_BIN="$ndk" JOBS=2 \
+    "$root/harness/linux/build-kernel.sh" >"$work/k64.log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { bad "K64 spaced/trailing-slash SRC rc=$rc"; cat "$work/k64.log" >&2; }
+[ -s "$out/Image" ] || bad "K64 Image missing"
+note "K64 done"
+
+# M60 round-6: arguments refuse rc2 by name before anything builds --
+# --help and a positional KERNEL_BUILD used to be ignored while the
+# env/default tree built instead.
+for _arg in --help /nonexistent-kbuild; do
+    out=$work/mout60
+    rm -rf "$out"
+    rc=0
+    env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" \
+        "$mroot/harness/linux/build-module.sh" "$_arg" >"$work/m60.out" 2>"$work/m60.err" || rc=$?
+    [ "$rc" = 2 ] || { bad "M60 arg [$_arg] rc=$rc want 2"; cat "$work/m60.err" >&2; }
+    printf '%s\n' "build-module: usage: build-module.sh (no arguments; set KERNEL_BUILD/OUT/NDK_BIN in the environment)" > "$work/m60want"
+    cmp -s "$work/m60want" "$work/m60.err" || { bad "M60 arg [$_arg] stderr is not exactly the usage line"; cat "$work/m60.err" >&2; }
+    [ ! -s "$work/m60.out" ] || bad "M60 arg [$_arg] wrote to stdout"
+    [ ! -e "$out/pa1q_handoff.ko" ] || bad "M60 arg [$_arg] published a .ko"
+done
+note "M60 done"
+
+# M61 round-6: a relative OUT and KERNEL_BUILD resolve under the
+# caller's cwd and are handed to the injector build absolutized:
+# KERNEL_DIR/SYMVERS resolve under that build's cwd, not the caller's.
+mkdir -p "$work/relcwd61"
+cp -a "$kbuild" "$work/relcwd61/relkbuild61"
+rm -f "$work/m61.log"
+rc=0
+( cd "$work/relcwd61" && env OUT=relout61 KERNEL_BUILD=relkbuild61 NDK_BIN="$ndk" \
+    FAKE_BUILD_ENV_LOG="$work/m61.log" \
+    "$mroot/harness/linux/build-module.sh" >"$work/m61.out" 2>"$work/m61.err" ) || rc=$?
+[ "$rc" = 0 ] || { bad "M61 relative OUT/KERNEL_BUILD rc=$rc"; cat "$work/m61.out" "$work/m61.err" >&2; }
+grep -qxF "KERNEL_DIR=$work/relcwd61/relkbuild61" "$work/m61.log" ||
+    { bad "M61 KERNEL_DIR is not the absolutized relative path"; cat "$work/m61.log" >&2; }
+grep -qxF "SYMVERS=$work/relcwd61/relout61/Module.symvers" "$work/m61.log" ||
+    { bad "M61 SYMVERS is not under the absolutized OUT"; cat "$work/m61.log" >&2; }
+[ -s "$work/relcwd61/relout61/pa1q_handoff.ko" ] || bad "M61 outputs missing under the relative OUT"
+printf '%s\n' "build-module: $work/relcwd61/relout61/pa1q_handoff.ko (5000 bytes)" > "$work/m61want"
+cmp -s "$work/m61want" "$work/m61.out" || { bad "M61 stdout is not the absolutized success line"; cat "$work/m61.out" >&2; }
+note "M61 done"
+
 rm -rf "$work"
 if [ "$fail" = 0 ]; then echo "verify: ALL PASS"; else echo "verify: FAILURES" >&2; exit 1; fi

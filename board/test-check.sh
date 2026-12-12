@@ -463,6 +463,54 @@ if [ "$rc" != 0 ] || ! grep -q "carries the same panel" "$work/bothwidth.log"; t
     fail=1
 fi
 
+# Geometry anchored to the panel-name node: the right width carried
+# only under a wrong parent (a root-level extra node, the panel node
+# itself widthless) must refuse on width, even though the anchored
+# width line exists somewhere in the tree. Presence anywhere used to
+# accept this.
+sed -e '/qcom,mdss-dsi-panel-width = <0x438>;/d' \
+    -e 's|    panel0 {|    extra { qcom,mdss-dsi-panel-width = <0x438>; };\n    panel0 {|' \
+    "$work/panel.dts" >"$work/panel-wrongparent.dts"
+grep -qF 'extra { qcom,mdss-dsi-panel-width = <0x438>; }' "$work/panel-wrongparent.dts" ||
+    { echo "board-check-test: FAIL: wrong-parent fixture not built" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-wrongparent.dtb" "$work/panel-wrongparent.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the wrong-parent DTB fixture" >&2
+    exit 1
+}
+refuse_case wrongparent panel-wrongparent.dtb "FAIL: firmware panel is not 1080 wide"
+
+# The compiled overlay itself is not firmware evidence: feeding the
+# check its own pa1q-overlay.dtb as --firmware must refuse (no FDT
+# carries the panel node), not pass tautologically on the overlay's
+# own panel facts.
+OUT="$work/selfout" "$here/check.sh" >"$work/self.log" 2>&1 || {
+    echo "board-check-test: FAIL: the overlay-only run behind the self candidate failed" >&2
+    exit 1
+}
+rc=0
+OUT="$work/selfout2" "$here/check.sh" --firmware "$work/selfout/pa1q-overlay.dtb" \
+    >"$work/self2.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/self2.log"; then
+    echo "board-check-test: FAIL: the overlay itself as firmware gave rc $rc without the no-FDT refusal" >&2
+    fail=1
+fi
+
+# An empty firmware file and a .dts text input carry no FDT: both
+# refuse with the no-FDT line, never a pass.
+: > "$work/empty.bin"
+rc=0
+OUT="$work/empty-out" "$here/check.sh" --firmware "$work/empty.bin" >"$work/empty.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/empty.log"; then
+    echo "board-check-test: FAIL: an empty firmware file gave rc $rc without the no-FDT refusal" >&2
+    fail=1
+fi
+rc=0
+OUT="$work/dtsin-out" "$here/check.sh" --firmware "$work/panel.dts" >"$work/dtsin.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "FAIL: no FDT carries the PA1 panel node" "$work/dtsin.log"; then
+    echo "board-check-test: FAIL: a .dts text firmware input gave rc $rc without the no-FDT refusal" >&2
+    fail=1
+fi
+
 # Root-proof cannot-count: a wrapper dtc exiting 0 without writing the
 # decompiled overlay, into a fresh OUT (no stale file to count), must
 # refuse by name even for uid 0.
@@ -1202,7 +1250,7 @@ fi
 
 # dtc lookup needs no which binary: the builtin command -v suffices.
 mkdir -p "$work/farm"
-for t in dirname mkdir rm cat grep awk cut wc tr od dd; do
+for t in dirname mkdir rm cat grep awk cut wc tr od dd cmp; do
     ln -sf "$(command -v "$t")" "$work/farm/$t" ||
         { echo "board-check-test: FAIL: cannot farm $t" >&2; exit 1; }
 done
@@ -1218,11 +1266,11 @@ fi
 # Each later external missing refuses by name up front (rc 1, exact
 # line), never a bare 127 at first use: dd in the firmware walk, awk
 # and cut in the overlay counts, grep/od/wc/tr in the FDT scan.
-for t in mkdir rm cat grep awk cut wc tr od dd; do
+for t in mkdir rm cat grep awk cut wc tr od dd cmp; do
     farmx=$work/farm-no-$t
     rm -rf "$farmx"
     mkdir -p "$farmx"
-    for u in dirname mkdir rm cat grep awk cut wc tr od dd; do
+    for u in dirname mkdir rm cat grep awk cut wc tr od dd cmp; do
         [ "$u" = "$t" ] && continue
         ln -sf "$(command -v "$u")" "$farmx/$u" ||
             { echo "board-check-test: FAIL: cannot farm $u" >&2; exit 1; }
@@ -1243,7 +1291,7 @@ done
 farmnd=$work/farm-no-dirname
 rm -rf "$farmnd"
 mkdir -p "$farmnd"
-for t in mkdir rm cat grep awk cut wc tr od dd; do
+for t in mkdir rm cat grep awk cut wc tr od dd cmp; do
     ln -sf "$(command -v "$t")" "$farmnd/$t" ||
         { echo "board-check-test: FAIL: cannot farm $t" >&2; exit 1; }
 done

@@ -171,6 +171,30 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    // WIDTH/HEIGHT are parsed unconditionally, like BOOT_MPIDR below:
+    // parsed only inside the video block, a bad spelling with PA1Q_VIDEO
+    // unset/empty was silently ignored (rc 0, headless) instead of
+    // refusing by name. Empty/unset keeps the panel defaults (0 here;
+    // pa1q_video_setup substitutes them). Valid values without a video
+    // base are still unused, just not unchecked.
+    uint64_t video_width = 0;
+    uint64_t video_height = 0;
+    {
+        const char *width_env = getenv("PA1Q_VIDEO_WIDTH");
+        const char *height_env = getenv("PA1Q_VIDEO_HEIGHT");
+
+        if (width_env && *width_env &&
+            parse_size(width_env, &video_width) != 0) {
+            fprintf(stderr, "load: bad PA1Q_VIDEO_WIDTH\n");
+            return 2;
+        }
+        if (height_env && *height_env &&
+            parse_size(height_env, &video_height) != 0) {
+            fprintf(stderr, "load: bad PA1Q_VIDEO_HEIGHT\n");
+            return 2;
+        }
+    }
+
     // An optional linear framebuffer, handed to the kernel exactly as the
     // module does: the Video block the module builds, not a test-only variant.
     if (video_env && *video_env) {
@@ -193,21 +217,8 @@ int main(int argc, char **argv) {
         // (width > 8192, height < 294) make pa1q_video_boot_args zero
         // the block. Unset/empty keeps the panel defaults, like a
         // request with width/height 0 in the module.
-        {
-            const char *width_env = getenv("PA1Q_VIDEO_WIDTH");
-            const char *height_env = getenv("PA1Q_VIDEO_HEIGHT");
-
-            if (width_env && *width_env &&
-                parse_size(width_env, &request.width) != 0) {
-                fprintf(stderr, "load: bad PA1Q_VIDEO_WIDTH\n");
-                return 2;
-            }
-            if (height_env && *height_env &&
-                parse_size(height_env, &request.height) != 0) {
-                fprintf(stderr, "load: bad PA1Q_VIDEO_HEIGHT\n");
-                return 2;
-            }
-        }
+        request.width = video_width;
+        request.height = video_height;
         if (pa1q_video_setup(&request, &frame) != PA1Q_VIDEO_OK) {
             fprintf(stderr, "load: the video request is invalid\n");
             return 1;

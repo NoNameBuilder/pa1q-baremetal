@@ -22,7 +22,7 @@ dtc=${DTC:-dtc}
 # Every later external guarded by name up front: a missing dd/awk/cut
 # otherwise surfaced as a bare 127 (or a misleading count FAIL) halfway
 # through, after dtc had already compiled the overlay.
-for tool in "$dtc" dirname mkdir rm cat awk cut wc tr grep od dd; do
+for tool in "$dtc" dirname mkdir rm cat awk cut wc tr grep od dd cmp; do
     command -v "$tool" >/dev/null 2>&1 || { echo "board: missing $tool" >&2; exit 1; }
 done
 # Only the documented forms run: a typoed first argument used to fall through
@@ -279,13 +279,46 @@ if [ "${1:-}" = "--firmware" ]; then
     # Anchored trimmed-line presence, the same rule need() uses: a
     # pattern carried inside a string value (width 0x439 real, the
     # 0x438 pattern only in an x-note string) must not accept the
-    # candidate. Presence (>= 1 anchored line anywhere) is kept from
-    # the grep -F walk below, per its contract comment.
+    # candidate. Presence (>= 1 anchored line) is kept from the
+    # grep -F walk below, per its contract comment -- for the panel
+    # name and the refresh rates. Geometry is anchored tighter below:
+    # presence anywhere accepted the right width under a wrong parent
+    # (a root-level extra node, a sibling timing block) while the
+    # panel-name node carried no width at all, which the overlay's
+    # own anchored walk (above) would refuse.
     cand_has() {
         awk -v pat="$1" '
             { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t); if (t == pat) found = 1 }
             END { exit(found ? 0 : 1) }
         ' "$out/pa1q-candidate.dts"
+    }
+    # cand_panel_has PATTERN: PATTERN present as a trimmed line inside
+    # the panel-name node's subtree (the node itself or a descendant,
+    # e.g. a timings container under it). Two passes over the same
+    # decompile: the first finds that node's open/close lines (the
+    # name may sit after a height line in the same node, so a single
+    # forward pass watching for the name would miss earlier lines);
+    # the second counts only lines inside that span.
+    cand_panel_has() {
+        awk -v pat="$1" '
+            FNR == NR {
+                t = $0; sub(/\r$/, "", t)
+                if (t ~ /\{[ \t]*$/) { d++; id[d] = ++n; openln[id[d]] = FNR; next }
+                if (t ~ /\};[ \t]*$/) { if (d > 0) { closeln[id[d]] = FNR; d-- } next }
+                sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
+                if (t == "qcom,mdss-dsi-panel-name = \"PA1_S6E3FAE_AMB616FL03\";")
+                    panel = id[d]
+                next
+            }
+            {
+                if (!panel) next
+                if (FNR <= openln[panel] || FNR > closeln[panel]) next
+                t = $0; sub(/\r$/, "", t)
+                sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
+                if (t == pat) found = 1
+            }
+            END { exit(found ? 0 : 1) }
+        ' "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dts"
     }
     best=""
     mismatch=""
@@ -298,6 +331,16 @@ if [ "${1:-}" = "--firmware" ]; then
         dd if="$src" of="$out/pa1q-candidate.dtb" bs=1 skip="$off" count="$size" status=none
         rm -f "$out/pa1q-candidate.dts"
         "$dtc" -I dtb -O dts -o "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dtb" 2>/dev/null || continue
+        # The compiled overlay itself is not firmware evidence: a
+        # candidate byte-identical to it (as DTB, or as decompiled
+        # DTS under different padding) carries the panel facts
+        # tautologically. Skip it so a partition holding only the
+        # overlay refuses instead of passing on its own homework --
+        # and so it cannot mask a genuine tree behind it.
+        if cmp -s "$out/pa1q-candidate.dtb" "$out/pa1q-overlay.dtb" ||
+           cmp -s "$out/pa1q-candidate.dts" "$out/pa1q-overlay.check.dts"; then
+            continue
+        fi
         cand_has 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' || continue
         # Panel name alone does not accept the candidate: an earlier FDT
         # carrying the name with wrong geometry must not mask a later
@@ -307,10 +350,10 @@ if [ "${1:-}" = "--firmware" ]; then
         # the first mismatch so the refusal when no candidate matches
         # still names the geometry fact.
         cand_bad=""
-        cand_has 'qcom,mdss-dsi-panel-width = <0x438>;' ||
+        cand_panel_has 'qcom,mdss-dsi-panel-width = <0x438>;' ||
             cand_bad="FAIL: firmware panel is not 1080 wide"
         if [ -z "$cand_bad" ]; then
-            cand_has 'qcom,mdss-dsi-panel-height = <0x924>;' ||
+            cand_panel_has 'qcom,mdss-dsi-panel-height = <0x924>;' ||
                 cand_bad="FAIL: firmware panel is not 2340 high"
         fi
         if [ -z "$cand_bad" ]; then

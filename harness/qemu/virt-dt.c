@@ -103,6 +103,10 @@ int main(int argc, char **argv) {
     for (int index = 1; index < argc; index++) {
         if (strcmp(argv[index], "--output") == 0 && index + 1 < argc) {
             output = argv[++index];
+            // A flag-like next token is a missing value, not a filename:
+            // "--output --memory" wrote a tree to a file named --memory
+            // and silently dropped the flag the caller meant to pass.
+            if (strncmp(output, "--", 2) == 0) { usage(); return 2; }
         } else if (strcmp(argv[index], "--memory") == 0 && index + 1 < argc) {
             if (parse_size(argv[++index], &memory_size) != 0) {
                 fprintf(stderr, "virt-dt: bad --memory\n");

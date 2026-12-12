@@ -39,9 +39,14 @@ through `_early_boot_progress_vectors` instead. This harness rejects that.
 PA1Q_KERNEL=out/kernel/pa1q-kernel.macho ./harness/qemu/test.sh
 ```
 
-It needs `cc`, `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-ld`, `python3` and
-`qemu-system-aarch64`. `./test-all.sh` runs it when `PA1Q_KERNEL` is set and
-those tools exist, and skips it cleanly otherwise.
+It needs `cc`, `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-ld`,
+`aarch64-linux-gnu-objdump`, `readelf`, `python3` and
+`qemu-system-aarch64`. `./test-all.sh` runs it when a kernel is present
+(`PA1Q_KERNEL`, or the default `out/kernel/pa1q-kernel.macho`) and the
+QEMU/host/cross gate tools are; an explicitly named `PA1Q_KERNEL` with a
+gate tool missing fails by name instead of skipping, and with no kernel
+at all it skips cleanly (`objdump`/`readelf` are checked by test.sh
+itself).
 
 A pass looks like:
 
@@ -73,7 +78,7 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | `PA1Q_CMDLINE` | boot-args handed to `load` (default `-v serial=0 debug=0x14e`) |
 | `PA1Q_CPUS` | CPU count in the generated ADT and `-smp` (default 1) |
 | `PA1Q_MEM` | guest RAM for `test.sh`'s QEMU `-m`, in MiB (default 1024) |
-| `PA1Q_DRAM` | DRAM span handed to `virt-dt --dram-size` (test.sh, default 0x20000000) |
+| `PA1Q_DRAM` | DRAM span handed to `virt-dt --dram-size` (test.sh; derived from `PA1Q_MEM` when unset, 0x40000000 at the 1024 MiB default) |
 | `PA1Q_WAIT` | seconds `test.sh` waits before dumping guest RAM (default 12) |
 | `PA1Q_ADT` | use an existing ADT instead of the generated virt one |
 | `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |

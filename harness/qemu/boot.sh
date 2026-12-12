@@ -36,6 +36,10 @@ command -v dirname >/dev/null 2>&1 || { echo "qemu-boot: missing dirname" >&2; e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${OUT:-"$here/out"}
+# Every knob is environment; an argument used to be ignored entirely and
+# the script booted anyway ("boot.sh --help" launched QEMU). Refuse by
+# name up front, like the build scripts.
+[ $# -eq 0 ] || { echo "qemu-boot: usage: boot.sh (no arguments; set BOOT_SECONDS/SMP/ADT_CPUS/CMDLINE/ADT_FILE/VIDEO_PA/PANIC_PA/WINDOW_BASE/WINDOW_SIZE/QEMU_MEM/NVRAM_SIZE/KEEP in the environment)" >&2; exit 2; }
 cc=${CC:-cc}
 cross_cc=${CROSS_CC:-aarch64-linux-gnu-gcc}
 cross_ld=${CROSS_LD:-aarch64-linux-gnu-ld}
@@ -88,6 +92,94 @@ nvram_size=${NVRAM_SIZE:-}
 # STUB_BIN overrides the stub blob (default: the injector's built stub);
 # test.sh points it at oversized fixtures to pin the size gate below.
 stub_file=${STUB_BIN:-"$root/injector/stub.bin"}
+
+# Early rc2-by-name validation for the numeric knobs, mirroring the
+# QEMU_MEM block above: BOOT_SECONDS reached the monitor's float()/
+# time.sleep() only after QEMU launched (garbage/negative/nan tracebacks,
+# a huge value sleeps effectively forever), SMP reached QEMU -smp and
+# ADT_CPUS virt-dt/the checker's int(x, 0) late, and PANIC_PA reached
+# virt-dt, the FUNK loader addr and the monitor's int(..., 0) late -- with
+# ADT_FILE a garbage PANIC_PA was never re-checked by virt-dt at all and
+# dumped/checksummed the wrong region. WINDOW_*/NVRAM_SIZE/VIDEO_PA
+# spellings are the shared parse_size form every consumer accepts
+# (decimal, or 0x/0X hex; no sign, space, octal trap or trailing junk);
+# length caps keep the shell arithmetic below from wrapping.
+pa_form_ok() {
+    case $1 in
+        0[xX]*)
+            _hd=${1#0[xX]}
+            case $_hd in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+            [ "${#_hd}" -le 10 ]
+            ;;
+        ''|*[!0-9]*|0[0-9]*)
+            return 1
+            ;;
+        *)
+            [ "${#1}" -le 13 ]
+            ;;
+    esac
+}
+count_ok() {
+    case $1 in
+        0[xX]*)
+            _hd=${1#0[xX]}
+            case $_hd in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+            [ "${#_hd}" -le 2 ] || return 1
+            ;;
+        ''|*[!0-9]*|0[0-9]*)
+            return 1
+            ;;
+        *)
+            [ "${#1}" -le 3 ] || return 1
+            ;;
+    esac
+    # $1 is digits-only here (or 0x-hex), so the arithmetic cannot see
+    # an operator; octal forms were refused above.
+    _n=$((1 * $1))
+    [ "$_n" -ge 1 ] && [ "$_n" -le 64 ]
+}
+_be_int=$boot_seconds
+case $boot_seconds in *.*) _be_int=${boot_seconds%%.*} ;; esac
+case $boot_seconds in
+    ''|.|*[!0-9.]*|*.*.*)
+        echo "qemu-boot: FAIL: BOOT_SECONDS=$boot_seconds is not a non-negative number of seconds" >&2
+        exit 2
+        ;;
+esac
+if [ "${#_be_int}" -gt 4 ]; then
+    echo "qemu-boot: FAIL: BOOT_SECONDS=$boot_seconds is not a non-negative number of seconds" >&2
+    exit 2
+fi
+count_ok "$smp" || { echo "qemu-boot: FAIL: SMP=$smp is not a CPU count in 1..64" >&2; exit 2; }
+count_ok "$adt_cpus" || { echo "qemu-boot: FAIL: ADT_CPUS=$adt_cpus is not a CPU count in 1..64" >&2; exit 2; }
+dram_top=$((0x40000000 + dram_size))
+pa_form_ok "$panic_pa" || { echo "qemu-boot: FAIL: PANIC_PA=$panic_pa is not a page-aligned panic region inside guest RAM" >&2; exit 2; }
+_panic_n=$((panic_pa + 0))
+if [ "$_panic_n" -eq 0 ] || [ $((_panic_n & 4095)) -ne 0 ] ||
+   [ "$_panic_n" -lt 1073741824 ] || [ $((_panic_n + panic_size)) -gt "$dram_top" ]; then
+    echo "qemu-boot: FAIL: PANIC_PA=$panic_pa is not a page-aligned panic region inside guest RAM" >&2
+    exit 2
+fi
+pa_form_ok "$window_base" || { echo "qemu-boot: FAIL: WINDOW_BASE=$window_base is not a valid window base" >&2; exit 2; }
+pa_form_ok "$window_size" || { echo "qemu-boot: FAIL: WINDOW_SIZE=$window_size is not a valid window size" >&2; exit 2; }
+if [ -n "$nvram_size" ]; then
+    pa_form_ok "$nvram_size" || { echo "qemu-boot: FAIL: NVRAM_SIZE=$nvram_size is not a bank size in 0..4294967295" >&2; exit 2; }
+    [ $((nvram_size + 0)) -le 4294967295 ] || { echo "qemu-boot: FAIL: NVRAM_SIZE=$nvram_size is not a bank size in 0..4294967295" >&2; exit 2; }
+fi
+# VIDEO_PA zero spellings (including the pinned bare 0x) disable and pass;
+# anything else must be a parse_size-form address, refused here instead
+# of by load after the kernel is prepared.
+_vd=$video_pa
+case $_vd in 0[xX]*) _vd=${_vd#0[xX]} ;; esac
+while [ "${#_vd}" -gt 1 ]; do
+    case $_vd in 0*) _vd=${_vd#0} ;; *) break ;; esac
+done
+case $_vd in
+    0|'') ;;
+    *)
+        pa_form_ok "$video_pa" || { echo "qemu-boot: FAIL: VIDEO_PA=$video_pa is not a valid framebuffer address (0 disables)" >&2; exit 2; }
+        ;;
+esac
 
 for tool in python3 "$cc" "$cross_cc" "$cross_ld" "$qemu" wc tr cp mkdir rm head; do
     command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }
