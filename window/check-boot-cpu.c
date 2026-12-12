@@ -323,15 +323,52 @@ int main(void) {
 
     // More cpu nodes than the slot table holds must refuse, not silently
     // cap: a capped walk let set_boot_cpu overwrite slot 0's reg when the
-    // boot core was node 65. The QEMU SoC's stride admits 65 frames.
+    // boot core was node 65. Since 7f10b3d the builder refuses
+    // cpu_count > 64 for every SoC shape (qemu stride-0 included), so a
+    // 65-node tree can no longer come from pa1q_adt_build: pin 64 builds
+    // and counts, 65 refuses at build, and a hand-built 65-node tree
+    // still refuses in the window walker and caps in this file's walker.
     params.soc = pa1q_adt_qemu_soc();
-    params.cpu_count = 65;
+    params.cpu_count = 64;
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
-    // Round-13: the walk caps at 64 cpus (a <= cap writes slot 64).
     { uint32_t many[64]; CHECK(regs_of(tree, size, many, 64) == 64); }
-    CHECK(pa1q_adt_cpu_count(tree, size) == PA1Q_ERR_ADT);
-    CHECK(pa1q_adt_set_boot_cpu(tree, size, 64) == PA1Q_ERR_ADT);
-    CHECK(pa1q_adt_set_cpu_regs(tree, size, real, 8) == PA1Q_ERR_ADT);
+    CHECK(pa1q_adt_cpu_count(tree, size) == 64);
+    params.cpu_count = 65;
+    CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) != 0);
+    CHECK(size == 0);
+    {
+        static uint8_t many_tree[16384];
+        uint64_t many_size = 0;
+        uint32_t zero = 0;
+        uint32_t many[64];
+
+        memset(many_tree, 0, sizeof(many_tree));
+        wr32(many_tree + many_size, 1);
+        wr32(many_tree + many_size + 4, 1);
+        many_size += 8;
+        add_prop(many_tree, &many_size, "name", "device-tree", 12);
+        wr32(many_tree + many_size, 1);
+        wr32(many_tree + many_size + 4, 65);
+        many_size += 8;
+        add_prop(many_tree, &many_size, "name", "cpus", 5);
+        for (uint32_t index = 0; index < 65; index++) {
+            char name[16];
+
+            snprintf(name, sizeof(name), "cpu%u", index);
+            wr32(many_tree + many_size, 4);
+            many_size += 8;
+            add_prop(many_tree, &many_size, "name", name,
+                     (uint32_t)strlen(name) + 1);
+            add_prop(many_tree, &many_size, "device_type", "cpu", 4);
+            add_prop(many_tree, &many_size, "reg", &zero, 4);
+            add_prop(many_tree, &many_size, "state", "waiting", 8);
+        }
+        // Round-13: the walk caps at 64 cpus (a <= cap writes slot 64).
+        CHECK(regs_of(many_tree, many_size, many, 64) == 64);
+        CHECK(pa1q_adt_cpu_count(many_tree, many_size) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_boot_cpu(many_tree, many_size, 64) == PA1Q_ERR_ADT);
+        CHECK(pa1q_adt_set_cpu_regs(many_tree, many_size, real, 8) == PA1Q_ERR_ADT);
+    }
     params.soc = NULL;
     params.cpu_count = 8;
 
