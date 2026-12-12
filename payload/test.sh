@@ -1753,3 +1753,25 @@ grep -qxF -- 'static void put64(uint8_t *at, uint64_t value)' "$here/macho.c" &&
 grep -qxF -- '    put32(command + 4, 72);' "$here/macho.c" ||
     { echo "payload: FAIL: a round-56 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-56 pins present"
+
+# Round-57: source pins for fourteen currently-equivalent
+# sites (operand swaps, LP64 parameter-type respellings,
+# flag initializer/truthiness forms, NULL-for-0 layout
+# argument, parenthesized returns, argv array form,
+# (void)free form).
+grep -qxF -- '    CHECK(status == PA1Q_OK, "the Mach-O parses");' "$here/check.c" &&
+grep -qxF -- 'static void put64(uint8_t *at, uint64_t value)' "$here/check.c" &&
+grep -qxF -- 'static uint16_t rd16(const uint8_t *at)' "$here/check.c" &&
+grep -qxF -- '        int regs_zero = 1;' "$here/check.c" &&
+grep -qxF -- '        CHECK(regs_zero, "the thread registers and CPSR are zero except pc");' "$here/check.c" &&
+grep -qxF -- '    status = pa1q_layout(image, image_size, adt, adt_size, NULL, 0, NULL, 0,' "$here/check.c" &&
+grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_OK,' "$here/check.c" &&
+grep -qxF -- 'static uint64_t align_up64(uint64_t value, uint64_t alignment)' "$here/check.c" &&
+grep -qxF -- '        return 2;' "$here/check.c" &&
+grep -qxF -- '        int padding_zero = 1;' "$here/check.c" &&
+grep -qxF -- 'int main(int argc, char **argv)' "$here/macho.c" &&
+grep -A1 -F '    if (file == NULL) {' "$here/macho.c" | grep -qxF -- '        return -1;' &&
+grep -A1 -F 'cannot write' "$here/macho.c" | grep -qxF -- '        free(payload);' &&
+grep -qxF -- '        return 2;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-57 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-57 pins present"
