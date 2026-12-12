@@ -38,6 +38,49 @@ head -c 1000 /dev/zero | tr '\0' 'R' > "$work/in/ramdisk.bin"
 image=$work/in/image.bin
 adt=$work/in/adt.bin
 
+# Linux Milestone-1 fixtures: a raw arm64 Image (magic at 56), an XNU
+# macho, FDTs (good header, bad magic, totalsize past EOF) and a
+# PA1QLIN1 packed blob (linux/pack.py layout: image at 4096 len 4096,
+# dtb at 2048 len 40, no initrd, total 8192) plus a range-busted copy.
+linuximg=$work/in/linux-image.bin
+head -c 4096 /dev/zero | tr '\0' 'L' > "$linuximg"
+printf 'ARM\144' | dd of="$linuximg" bs=1 seek=56 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000' | dd of="$linuximg" bs=1 seek=8 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000' | dd of="$linuximg" bs=1 seek=24 conv=notrunc 2>/dev/null
+machoimg=$work/in/xnu-macho.bin
+printf '\317\372\355\376' > "$machoimg"
+head -c 4092 /dev/zero | tr '\0' 'X' >> "$machoimg"
+gooddtb=$work/in/good.dtb
+head -c 40 /dev/zero > "$gooddtb"
+printf '\320\015\376\355' | dd of="$gooddtb" bs=1 seek=0 conv=notrunc 2>/dev/null
+printf '\000\000\000\050' | dd of="$gooddtb" bs=1 seek=4 conv=notrunc 2>/dev/null
+printf '\000\000\000\021' | dd of="$gooddtb" bs=1 seek=20 conv=notrunc 2>/dev/null
+baddtb=$work/in/bad.dtb
+head -c 40 /dev/zero > "$baddtb"
+truncdtb=$work/in/trunc.dtb
+cp "$gooddtb" "$truncdtb"
+printf '\000\000\020\000' | dd of="$truncdtb" bs=1 seek=4 conv=notrunc 2>/dev/null
+packed=$work/in/packed.bin
+head -c 8192 /dev/zero | tr '\0' 'P' > "$packed"
+printf 'PA1QLIN1' | dd of="$packed" bs=1 seek=0 conv=notrunc 2>/dev/null
+printf '\200\000\000\000' | dd of="$packed" bs=1 seek=8 conv=notrunc 2>/dev/null
+printf '\001\000\000\000' | dd of="$packed" bs=1 seek=12 conv=notrunc 2>/dev/null
+printf '\000\020\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=16 conv=notrunc 2>/dev/null
+printf '\000\020\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=24 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=32 conv=notrunc 2>/dev/null
+printf '\000\010\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=48 conv=notrunc 2>/dev/null
+printf '\050\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=56 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=64 conv=notrunc 2>/dev/null
+printf '\000\040\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=80 conv=notrunc 2>/dev/null
+printf '\010\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=88 conv=notrunc 2>/dev/null
+printf 'ARM\144' | dd of="$packed" bs=1 seek=4152 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=4104 conv=notrunc 2>/dev/null
+printf '\000\000\000\000\000\000\000\000' | dd of="$packed" bs=1 seek=4120 conv=notrunc 2>/dev/null
+dd if="$gooddtb" of="$packed" bs=1 seek=2048 conv=notrunc 2>/dev/null
+packedbad=$work/in/packed-bad.bin
+cp "$packed" "$packedbad"
+printf '\377\377\377\377\000\000\000\000' | dd of="$packedbad" bs=1 seek=24 conv=notrunc 2>/dev/null
+
 root=$work/root
 log=$work/log
 capture=$root/capture
@@ -1354,6 +1397,95 @@ go_run FAKE_FINIT_ERR=1 FAKE_FINIT_FAILS=1 FAKE_INIT_ERR=1 \
 expect_rc 0 "a vendor finit retry success loads"
 cap_lines 3 "init, vendor finit, vendor success all captured"
 has "pa1qgo: module loaded" "vendor success is reported loaded"
+
+# --- Linux Milestone-1 pins: loader-side validation, load refused ---
+# handoff.c has no linux/dtb parameters yet, so a validated payload
+# refuses before the banner, the sweep and any load; malformed shapes
+# refuse rc2 by name. XNU mode is untouched (pins above and below).
+
+setup_root
+go_run "$bin" --image "$machoimg" --linux
+expect_rc 2 "linux mode refuses an XNU macho image"
+has "is an XNU macho" "macho refusal names the shape"
+cap_lines 0 "macho refusal loads nothing"
+
+setup_root
+go_run "$bin" --image "$linuximg" --linux
+expect_rc 2 "a raw linux Image without --dtb refuses"
+has "--linux needs --dtb FILE" "raw-image dtb refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$gooddtb" --linux --adt "$adt"
+expect_rc 2 "linux mode refuses --adt"
+has "--adt names an XNU tree" "adt refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$gooddtb" --linux --bar --fb 0xa1500000
+expect_rc 2 "linux mode refuses --bar"
+has "--linux and --bar are exclusive" "bar refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$gooddtb" --linux --fb 0xa1500000
+expect_rc 2 "linux mode refuses framebuffer arguments"
+has "takes no framebuffer arguments" "fb refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$gooddtb" --linux --cmdline "linux"
+expect_rc 2 "linux mode refuses --cmdline"
+has "--cmdline is XNU boot-args" "cmdline refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$baddtb" --linux
+expect_rc 2 "a bad-magic DTB refuses"
+has "is not an FDT (bad magic)" "dtb magic refusal"
+
+setup_root
+go_run "$bin" --image "$linuximg" --dtb "$truncdtb" --linux
+expect_rc 2 "an FDT totalsize past its file refuses"
+has "FDT totalsize" "dtb totalsize refusal"
+
+setup_root
+for cpu in 1 2; do
+    mkdir -p "$root/sys/devices/system/cpu/cpu$cpu"
+    printf '1\n' > "$root/sys/devices/system/cpu/cpu$cpu/online"
+done
+aff=$work/affinity
+rm -f "$aff"
+go_run FAKE_AFFINITY_FILE="$aff" "$bin" --image "$linuximg" --dtb "$gooddtb" --linux --go
+expect_rc 1 "a validated linux payload still refuses to load"
+has "linux payload ok: raw arm64 Image" "raw linux summary line"
+has "no linux/dtb parameters yet" "linux unsupported refusal"
+cap_lines 0 "linux refusal loads nothing"
+[ ! -e "$aff" ]
+check $? "linux refusal pins no affinity (no sweep)"
+for cpu in 1 2; do
+    [ "$(head -c 1 "$root/sys/devices/system/cpu/cpu$cpu/online")" = "1" ]
+    check $? "cpu$cpu untouched after the linux refusal"
+done
+
+setup_root
+go_run "$bin" --image "$packed" --dtb "$gooddtb" --linux
+expect_rc 2 "a packed blob refuses a separate --dtb"
+has "DTB is inside the PA1QLIN1 blob" "packed dtb refusal"
+
+setup_root
+go_run "$bin" --image "$packed" --linux --go
+expect_rc 1 "a packed linux payload still refuses to load"
+has "linux packed payload ok" "packed summary line"
+has "no linux/dtb parameters yet" "packed unsupported refusal"
+cap_lines 0 "packed linux refusal loads nothing"
+
+setup_root
+go_run "$bin" --image "$packedbad" --linux
+expect_rc 2 "a packed blob claiming past its file refuses"
+has "outside the" "packed range refusal"
+cap_lines 0 "packed range refusal loads nothing"
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --dtb "$gooddtb"
+expect_rc 2 "--dtb without --linux refuses"
+has "--dtb needs --linux" "dtb-without-linux refusal"
+cap_lines 0 "dtb-without-linux loads nothing"
 
 # --- round-7 pins: bar rerun census, aggregate shapes, hotplug races ---
 

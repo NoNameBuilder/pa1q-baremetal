@@ -375,6 +375,7 @@ run_case() {
     getstate_daemon) : >"$work/state/getstate_daemon" ;;
     magick_fail) : >"$work/state/magick_fail" ;;
     magick_empty) : >"$work/state/magick_empty" ;;
+    linux_packed) printf 'PA1QLIN1' >"$work/state/linux.bin"; head -c 4088 /dev/zero >>"$work/state/linux.bin" ;;
     fail_chmod) : >"$work/state/fail_chmod" ;;
     su_pre_fail) : >"$work/state/su_pre_fail" ;;
     empty_boot) : >"$work/state/empty_boot_before" ;;
@@ -914,6 +915,61 @@ if grep -qF "daemon" "$work/getstate-daemon.log"; then
     fail=1
 else
     echo "run-test: pass: daemon-start lines stay out of the run log"
+fi
+# Linux Milestone 1: LINUX=1 stages nothing. The blob (and a raw
+# Image's DTB) are freshness-checked by name, then the run refuses
+# before any push: the handoff module has no linux/dtb parameters yet.
+run_case linuxpacked painted yes fail "linux mode is blocked on the handoff module" no no linux_packed "LINUX=1 LINUX_BLOB=$work/state/linux.bin" || fail=1
+if [ -e "$work/state/pushed" ]; then
+    echo "run-test: FAIL: the linux gate pushed files before refusing" >&2
+    fail=1
+else
+    echo "run-test: pass: the linux gate pushes nothing"
+fi
+# The rc2 gates cannot ride run_case (its fail is rc1 by contract):
+# direct runs against the state the packed case left behind.
+lin_rc=0
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" LINUX=1 \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" WAIT=3 \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    "$here/run.sh" >"$work/linuxnoenv.log" 2>&1 || lin_rc=$?
+if [ "$lin_rc" -eq 2 ] && grep -qF "LINUX=1 needs LINUX_BLOB" "$work/linuxnoenv.log"; then
+    echo "run-test: pass: LINUX=1 without LINUX_BLOB refuses rc2 by name"
+else
+    echo "run-test: FAIL: LINUX=1 without LINUX_BLOB gave rc=$lin_rc (want 2 by name)" >&2
+    sed -n '1,10p' "$work/linuxnoenv.log" >&2
+    fail=1
+fi
+head -c 4096 /dev/zero >"$work/state/linux.bin"
+lin_rc=0
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" LINUX=1 \
+    LINUX_BLOB="$work/state/linux.bin" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" WAIT=3 \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    "$here/run.sh" >"$work/linuxraw.log" 2>&1 || lin_rc=$?
+if [ "$lin_rc" -eq 2 ] && grep -qF "needs LINUX_DTB" "$work/linuxraw.log"; then
+    echo "run-test: pass: a raw linux Image without LINUX_DTB refuses rc2 by name"
+else
+    echo "run-test: FAIL: a raw linux Image without LINUX_DTB gave rc=$lin_rc (want 2 by name)" >&2
+    sed -n '1,10p' "$work/linuxraw.log" >&2
+    fail=1
+fi
+: >"$work/state/linux.bin"
+lin_rc=0
+env PATH="$work/fakebin:$PATH" FAKE_STATE="$work/state" LINUX=1 \
+    LINUX_BLOB="$work/state/linux.bin" \
+    LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" WAIT=3 \
+    PANIC=0xa1b80000 PANIC_SIZE=0x80000 \
+    "$here/run.sh" >"$work/linuxempty.log" 2>&1 || lin_rc=$?
+if [ "$lin_rc" -eq 2 ] && grep -qF "is empty; rebuild it first" "$work/linuxempty.log"; then
+    echo "run-test: pass: an empty LINUX_BLOB refuses rc2 by name"
+else
+    echo "run-test: FAIL: an empty LINUX_BLOB gave rc=$lin_rc (want 2 by name)" >&2
+    sed -n '1,10p' "$work/linuxempty.log" >&2
+    fail=1
 fi
 run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empty_boot || fail=1
 # Garbage is not a boot id either: a banner/multi-line answer must not

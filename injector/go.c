@@ -119,6 +119,14 @@ static void usage(const char *program)
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
             "  --cmdline STR       boot-args (default debug=0x14e)\n"
             "  --go                power the other CPUs off and enter the stub\n"
+            "  --linux             Linux payload mode: --image is an arm64\n"
+            "                      Image or a PA1QLIN1 packed blob (the\n"
+            "                      linux/pack.py format)\n"
+            "  --dtb FILE          device tree for a raw --linux Image;\n"
+            "                      forbidden with a packed blob and in XNU\n"
+            "                      mode. Milestone 1: the payload is\n"
+            "                      validated, then refused -- the handoff\n"
+            "                      module has no linux entry yet\n"
             "  --bar               paint the --fb region and return; no window,\n"
             "                      no CPU parked, no jump (no reboot)\n"
             "  --kick              after each painted frame, flush the DPU pipes\n"
@@ -742,6 +750,241 @@ static int offline_others(void)
     return 0;
 }
 
+/* --- Linux payload shapes (Milestone 1, loader side) -------------------
+ *
+ * Two accepted shapes for --image under --linux:
+ *   raw: an arm64 Image (magic "ARM\x64" at offset 0x38) plus a separate
+ *        --dtb file (FDT). Entry is the Image base; x0 is the DTB.
+ *   packed blob: linux/pack.py's PA1QLIN1 format (128-byte little-endian
+ *        header): header_size@8, version@12, image_offset@16,
+ *        image_size@24, image_text_offset@32, image_span@40,
+ *        dtb_offset@48, dtb_size@56, initrd_offset@64, initrd_size@72,
+ *        total_size@80, align@88. Ranges are 8-aligned, inside the
+ *        file, clear of the header and pairwise disjoint; the stored
+ *        Image and DTB are re-checked (magic, text_offset, FDT limits)
+ *        the way pack.py --verify checks them. The DTB lives inside
+ *        the blob; --dtb refused.
+ * An XNU macho (either byte order) is refused by name in both shapes.
+ * Returns 0 when the shape is sound (and prints one summary line). */
+static uint32_t get_be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint32_t get_le32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_le64(const unsigned char *p)
+{
+    return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4) << 32);
+}
+
+static int fdt_check(const unsigned char *base, size_t len, const char *path)
+{
+    uint32_t total;
+    uint32_t version;
+
+    if (len < 40) {
+        fprintf(stderr, "pa1qgo: %s is %zu bytes; an FDT header needs 40\n",
+                path, len);
+        return -1;
+    }
+    if (get_be32(base) != 0xd00dfeed) {
+        fprintf(stderr, "pa1qgo: %s is not an FDT (bad magic)\n", path);
+        return -1;
+    }
+    total = get_be32(base + 4);
+    if (total > 2 * 1024 * 1024) {
+        fprintf(stderr,
+                "pa1qgo: %s FDT totalsize %u exceeds the 2 MiB boot limit\n",
+                path, total);
+        return -1;
+    }
+    if (total < 40 || total > len) {
+        fprintf(stderr,
+                "pa1qgo: %s FDT totalsize %u is outside its %zu bytes\n",
+                path, total, len);
+        return -1;
+    }
+    version = get_be32(base + 20);
+    if (version < 16) {
+        fprintf(stderr, "pa1qgo: %s FDT version %u predates v16\n",
+                path, version);
+        return -1;
+    }
+    return 0;
+}
+
+static int blob_range(const char *what, uint64_t off, uint64_t len,
+                      uint64_t total, uint64_t min_off)
+{
+    if (len == 0 || off < min_off || (off & 7) || off > total ||
+        len > total - off) {
+        fprintf(stderr,
+                "pa1qgo: packed blob %s range +%llu+%llu is outside the %llu-byte file or unaligned\n",
+                what, (unsigned long long)off, (unsigned long long)len,
+                (unsigned long long)total);
+        return -1;
+    }
+    return 0;
+}
+
+static int ranges_disjoint(uint64_t a_off, uint64_t a_len,
+                           uint64_t b_off, uint64_t b_len)
+{
+    return a_off + a_len <= b_off || b_off + b_len <= a_off;
+}
+
+/* The stored Image's own header, as pack.py check_image reads it:
+ * magic at 56, little-endian flag clear, text_offset page-aligned and
+ * inside the 2 MiB placement base. Caller guarantees >= 64 bytes. */
+static int image_check(const unsigned char *b, const char *path)
+{
+    uint64_t text_offset = get_le64(b + 8);
+    uint64_t flags = get_le64(b + 24);
+
+    if (memcmp(b + 0x38, "ARM\x64", 4) != 0) {
+        fprintf(stderr,
+                "pa1qgo: %s has no arm64 Image magic at offset 56\n",
+                path);
+        return -1;
+    }
+    if (flags & 1) {
+        fprintf(stderr,
+                "pa1qgo: %s is a big-endian kernel; only little-endian is supported\n",
+                path);
+        return -1;
+    }
+    if ((text_offset & 0xfff) || text_offset >= 2 * 1024 * 1024) {
+        fprintf(stderr,
+                "pa1qgo: %s text_offset %llu is not a page-aligned offset inside 2 MiB\n",
+                path, (unsigned long long)text_offset);
+        return -1;
+    }
+    return 0;
+}
+
+static int linux_payload_check(const struct input *image,
+                               const struct input *dtb)
+{
+    const unsigned char *b = image->base;
+    int packed = image->len >= 8 && memcmp(b, "PA1QLIN1", 8) == 0;
+
+    if (!packed && image->len >= 4) {
+        uint32_t m = get_be32(b);
+
+        if (m == 0xfeedface || m == 0xfeedfacf || m == 0xcefaedfe ||
+            m == 0xcffaedfe) {
+            fprintf(stderr,
+                    "pa1qgo: %s is an XNU macho; --linux takes an arm64 Image or a PA1QLIN1 blob\n",
+                    image->path);
+            return -1;
+        }
+    }
+    if (packed) {
+        uint64_t image_off, image_len, dtb_off, dtb_len;
+        uint64_t initrd_off, initrd_len, total_size;
+
+        if (dtb->base) {
+            fprintf(stderr,
+                    "pa1qgo: the DTB is inside the PA1QLIN1 blob; --dtb is for a raw Image only\n");
+            return -1;
+        }
+        if (image->len < 128) {
+            fprintf(stderr,
+                    "pa1qgo: %s is %zu bytes; a PA1QLIN1 header needs 128\n",
+                    image->path, image->len);
+            return -1;
+        }
+        if (get_le32(b + 8) != 128 || get_le32(b + 12) != 1) {
+            fprintf(stderr,
+                    "pa1qgo: %s is not a PA1QLIN1 v1 header (header_size/version)\n",
+                    image->path);
+            return -1;
+        }
+        if (get_le64(b + 88) != 8) {
+            fprintf(stderr,
+                    "pa1qgo: %s blob align is not 8\n", image->path);
+            return -1;
+        }
+        total_size = get_le64(b + 80);
+        if (total_size != image->len) {
+            fprintf(stderr,
+                    "pa1qgo: %s blob total_size %llu disagrees with its %zu bytes\n",
+                    image->path, (unsigned long long)total_size,
+                    image->len);
+            return -1;
+        }
+        image_off = get_le64(b + 16);
+        image_len = get_le64(b + 24);
+        dtb_off = get_le64(b + 48);
+        dtb_len = get_le64(b + 56);
+        initrd_off = get_le64(b + 64);
+        initrd_len = get_le64(b + 72);
+        if (blob_range("image", image_off, image_len, image->len,
+                       128) != 0 ||
+            image_len < 64 ||
+            blob_range("dtb", dtb_off, dtb_len, image->len, 128) != 0) {
+            return -1;
+        }
+        if ((initrd_off == 0) != (initrd_len == 0) ||
+            (initrd_len &&
+             blob_range("initrd", initrd_off, initrd_len, image->len,
+                        128) != 0)) {
+            fprintf(stderr,
+                    "pa1qgo: packed blob initrd offset/length must both be 0 or name an in-file range\n");
+            return -1;
+        }
+        if (!ranges_disjoint(image_off, image_len, dtb_off, dtb_len) ||
+            (initrd_len &&
+             (!ranges_disjoint(image_off, image_len, initrd_off,
+                               initrd_len) ||
+              !ranges_disjoint(dtb_off, dtb_len, initrd_off,
+                               initrd_len)))) {
+            fprintf(stderr,
+                    "pa1qgo: packed blob image/dtb/initrd ranges overlap\n");
+            return -1;
+        }
+        if (fdt_check(b + dtb_off, (size_t)dtb_len, image->path) != 0) {
+            return -1;
+        }
+        if (image_check(b + image_off, image->path) != 0) {
+            return -1;
+        }
+        printf("pa1qgo: linux packed payload ok: image %llu bytes at +%llu, dtb %llu bytes at +%llu, initrd %llu bytes\n",
+               (unsigned long long)image_len,
+               (unsigned long long)image_off,
+               (unsigned long long)dtb_len,
+               (unsigned long long)dtb_off,
+               (unsigned long long)initrd_len);
+        return 0;
+    }
+    if (!dtb->base) {
+        fprintf(stderr,
+                "pa1qgo: --linux needs --dtb FILE for a raw Image (or a PA1QLIN1 packed blob as --image)\n");
+        return -1;
+    }
+    if (image->len < 64) {
+        fprintf(stderr,
+                "pa1qgo: %s is %zu bytes; an arm64 Image header needs 64\n",
+                image->path, image->len);
+        return -1;
+    }
+    if (image_check(b, image->path) != 0) {
+        return -1;
+    }
+    if (fdt_check(dtb->base, dtb->len, dtb->path) != 0) {
+        return -1;
+    }
+    printf("pa1qgo: linux payload ok: raw arm64 Image %zu bytes, dtb %zu bytes\n",
+           image->len, dtb->len);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     // The device can go away mid-load (a kernel oops, a watchdog, a reboot),
@@ -750,7 +993,7 @@ int main(int argc, char **argv)
     // says where it died.
     setvbuf(stdout, NULL, _IONBF, 0);
 
-    struct input image = {0}, adt = {0}, trust = {0}, ramdisk = {0};
+    struct input image = {0}, adt = {0}, trust = {0}, ramdisk = {0}, dtb = {0};
     unsigned long window = 0, ram_end = 0, fb = 0;
     unsigned long fb_pid = 0, fb_va = 0;
     unsigned long fb_row = 0, fb_width = 0, fb_height = 0;
@@ -759,6 +1002,8 @@ int main(int argc, char **argv)
     int go = 0;
     int bar = 0;
     int kick = 0;
+    int linux_mode = 0; /* not "linux": the toolchain predefines it */
+    int cmdline_named = 0;
     unsigned long wdt = 1;
     unsigned long kln_idmap = 0, kln_clean = 0, kln_font = 0;
     unsigned long kln_random = 0;
@@ -783,6 +1028,10 @@ int main(int argc, char **argv)
             kick = 1;
             continue;
         }
+        if (!strcmp(arg, "--linux")) {
+            linux_mode = 1;
+            continue;
+        }
         if (!value) {
             usage(argv[0]);
             return 2;
@@ -795,6 +1044,8 @@ int main(int argc, char **argv)
             if (read_input(value, &trust) != 0) return 1;
         } else if (!strcmp(arg, "--ramdisk")) {
             if (read_input(value, &ramdisk) != 0) return 1;
+        } else if (!strcmp(arg, "--dtb")) {
+            if (read_input(value, &dtb) != 0) return 1;
         } else if (!strcmp(arg, "--window")) {
             window = number(value);
         } else if (!strcmp(arg, "--ram-end")) {
@@ -815,6 +1066,7 @@ int main(int argc, char **argv)
             fb_depth = number_dec(value);
         } else if (!strcmp(arg, "--cmdline")) {
             cmdline = value;
+            cmdline_named = 1;
         } else if (!strcmp(arg, "--wdt")) {
             wdt = number_dec(value);
             if (wdt > 1) {
@@ -835,8 +1087,51 @@ int main(int argc, char **argv)
         }
         index++;
     }
-    if (!image.base || !adt.base) {
+    if (!image.base || (!linux_mode && !adt.base)) {
         usage(argv[0]);
+        return 2;
+    }
+    // Linux mode (Milestone 1): validate the payload shape here, then
+    // refuse. handoff.c declares no linux/dtb module parameters yet, so
+    // emitting them would load-fail (or worse, be ignored while the
+    // module boots the blob as an XNU macho). The validation lattice
+    // below is the contract the module side must grow into; see the
+    // round report addendum. Nothing is swept, loaded or printed as a
+    // banner on this path.
+    if (linux_mode) {
+        if (bar) {
+            fprintf(stderr, "pa1qgo: --linux and --bar are exclusive\n");
+            return 2;
+        }
+        if (adt.base) {
+            fprintf(stderr, "pa1qgo: --adt names an XNU tree; --linux takes --dtb\n");
+            return 2;
+        }
+        if (trust.base || ramdisk.base) {
+            fprintf(stderr, "pa1qgo: --trust/--ramdisk are XNU inputs; a linux initrd rides in the packed blob\n");
+            return 2;
+        }
+        if (fb || fb_pid || fb_va || fb_row || fb_width || fb_height ||
+            fb_depth || kick) {
+            fprintf(stderr, "pa1qgo: --linux takes no framebuffer arguments; the payload owns the display\n");
+            return 2;
+        }
+        if (cmdline_named) {
+            fprintf(stderr, "pa1qgo: --cmdline is XNU boot-args; linux bootargs come from the DTB\n");
+            return 2;
+        }
+        if (window || ram_end) {
+            fprintf(stderr, "pa1qgo: --window/--ram-end size the XNU window; linux placement belongs to the module\n");
+            return 2;
+        }
+        if (linux_payload_check(&image, &dtb) != 0) {
+            return 2;
+        }
+        fprintf(stderr, "pa1qgo: --linux payload validated, but this handoff module has no linux/dtb parameters yet; refusing to load\n");
+        return 1;
+    }
+    if (dtb.base) {
+        fprintf(stderr, "pa1qgo: --dtb needs --linux\n");
         return 2;
     }
     // The kernel's parameter parser splits the string on spaces only, so the

@@ -51,6 +51,11 @@
 #   KICK=1                                  flush the DPU after each painted
 #                       frame. --screen sets it; set it yourself when FB names
 #                       the live scanout and the paint has to be visible.
+#   LINUX=1                                 Linux payload mode (Milestone 1):
+#                       LINUX_BLOB names a PA1QLIN1 packed blob or a raw
+#                       arm64 Image, LINUX_DTB the device tree for a raw
+#                       Image. Both are freshness-checked, then the run
+#                       refuses: the handoff module has no linux entry yet.
 #   WAIT 150                                seconds to wait for the reboot after
 #                       the jump, and again for the root shell after it
 #   WDT (0)                                 0 leaves the Gunyah watchdog armed;
@@ -407,6 +412,28 @@ if [ "$panic_discover" = 1 ]; then
 fi
 number WDT "${WDT:-0}"
 number KICK "${KICK:-0}"
+number LINUX "${LINUX:-0}"
+# Linux Milestone 1: this gate is the whole host-side mode for now. The
+# payload and tree are staged inputs like KERNEL=, so a caller-named
+# LINUX_BLOB is theirs to keep fresh -- but the plain freshness kind
+# still refuses a missing or empty file by name here, where the refusal
+# is cheap, instead of on the phone. A PA1QLIN1 magic needs no LINUX_DTB
+# (the tree rides inside the blob); a raw Image does. Then refuse before
+# anything is pushed: handoff.c declares no linux/dtb parameters, so the
+# jump string below cannot express this mode without booting the blob
+# down the XNU path.
+if [ "$(decimal "${LINUX:-0}")" = 1 ]; then
+    [ -n "${LINUX_BLOB:-}" ] ||
+        { echo "run: LINUX=1 needs LINUX_BLOB naming the packed blob or arm64 Image" >&2; exit 2; }
+    check_fresh "$LINUX_BLOB" "the linux packer (linux/)" plain
+    if [ "$(od -An -tx1 -N8 "$LINUX_BLOB" | tr -d ' \n')" != 504131514c494e31 ]; then
+        [ -n "${LINUX_DTB:-}" ] ||
+            { echo "run: LINUX=1 with a raw Image needs LINUX_DTB naming the device tree" >&2; exit 2; }
+        check_fresh "$LINUX_DTB" "the linux packer (linux/)" plain
+    fi
+    echo "run: linux mode is blocked on the handoff module (no linux/dtb parameters yet); refusing before any push" >&2
+    exit 1
+fi
 [ -n "${FB_PID:-}" ] && number FB_PID "$FB_PID"
 [ -n "${FB_VA:-}" ] && address FB_VA "$FB_VA"
 [ -n "${FB_VA:-}" ] || FB_VA=
