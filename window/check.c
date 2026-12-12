@@ -2382,6 +2382,24 @@ int main(void) {
                   "a duplicate name property is rejected");
         }
 
+        // Round-25: a zero-length first name still counts as the
+        // duplicate guard fires on the name pointer, so a second
+        // name cannot rename the node chosen either.
+        {
+            struct adt_builder b;
+            uint64_t win = PA1Q_DEFAULT_WINDOW;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_u32(&b, 3);
+            adt_u32(&b, 0);
+            adt_prop(&b, "name", "", 0);
+            adt_prop(&b, "name", "chosen", 7);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a duplicate name after a zero-length name is rejected");
+        }
+
         // B01: a cpu node at depth 64 is counted; the walk limit is
         // depth > 64, so depth 64 itself must pass.
         {
