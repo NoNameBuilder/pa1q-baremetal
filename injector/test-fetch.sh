@@ -130,6 +130,7 @@ while IFS= read -r line; do
             emptycount) printf '[    0.000000] pa1q: peek a1500000+\n' >>"$ring" ;;
             hexcount) printf '[    0.000000] pa1q: peek a1500000+4a\n' >>"$ring" ;;
             nopeek) printf '[    0.000000] pa1q: deadbeef+4\n' >>"$ring" ;;
+            xsep) printf '[    0.000000] pa1q: peek deadbeefX4\n' >>"$ring" ;;
             data) printf '[    0.000001] pa1q: 0: aabb\n' >>"$ring" ;;
             esac
             case "${FAKE_HDR:-}" in
@@ -401,6 +402,7 @@ if "$fetch" --plan 0xa1b80000 0x0X1000 >/dev/null 2>&1; then
     exit 1
 fi
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b80000 peek_bytes=4096' 0XA1B80000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000f peek_bytes=4' 0xA150000F 4
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -1245,6 +1247,7 @@ echo "fetch: pass: empty/uppercase headers and trailing-junk lines refuse at the
 # BYTES, non-decimal CHUNK, multi-zero CHUNK strip) and the summary
 # line naming the parsed byte count, not the raw argument.
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=171' 0xa1500000 0xAB
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=255' 0xa1500000 0xFF
 _rc=0
 _out=$("$fetch" --plan 0xa1500000 1a 2>"$work/bytesjunk.err" >/dev/null) || _rc=$?
 { [ "$_rc" -eq 2 ] && [ -z "$_out" ] && [ "$(cat "$work/bytesjunk.err")" = "fetch: BYTES is not a number" ]; } ||
@@ -1267,7 +1270,7 @@ echo "fetch: pass: the summary names the parsed byte count for hex BYTES"
 # chunk extract nothing (the \+ captures), uppercase payload extracts
 # no data lines, and a junk-suffixed header extracts no header: the
 # first two still read the valid chunk, the rest refuse at the climb.
-for pmode in emptyaddr emptycount hexcount nopeek; do
+for pmode in emptyaddr emptycount hexcount nopeek xsep; do
     _rc=0
     _out=$(FAKE_PREHDR=$pmode ADB=$fake "$fetch" 0xa1500000 4 "$work/prehdr.bin" 2>&1 >/dev/null) || _rc=$?
     { [ "$_rc" -eq 0 ] && [ -s "$work/prehdr.bin" ]; } ||
@@ -1548,6 +1551,14 @@ grep -qxF -- '    [ -n "$_ha" ] || _ha=0' "$fetch" &&
 grep -qxF -- 'if [ "$heads_bad" -ne 0 ] || [ "$exp_off" -ne "$total" ]; then' "$fetch" ||
     { echo "fetch: FAIL: a round-21 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-21 pins present"
+
+# Round-22: source pins for three proven-equivalent lines (bhex and
+# chunk zero fallbacks, success line $out).
+grep -qxF -- '    [ -n "$bhex" ] || bhex=0' "$fetch" &&
+grep -qxF -- '[ -n "$chunk" ] || chunk=0' "$fetch" &&
+grep -qxF -- 'printf '"'"'fetch: %s bytes from %s -> %s\n'"'"' "$total" "$address" "$out"' "$fetch" ||
+    { echo "fetch: FAIL: a round-22 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-22 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
