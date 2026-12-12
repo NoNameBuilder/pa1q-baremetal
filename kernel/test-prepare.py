@@ -250,6 +250,13 @@ def main():
                in open(path + '.prepare.json').read(),
                'sidecar seal key order must be code_file_offset then code_bytes',
                result)
+        # Round-49: the rest of the seal dict keeps its key order.
+        expect('    "hmac_file_offset": "%s",\n    "hmac_sha256": "%s",\n'
+               '    "stored_sha256": "%s",\n    "matched": true\n'
+               % (hex(hmac_off), want.hex(), '00' * 32)
+               in open(path + '.prepare.json').read(),
+               'sidecar seal key order must be hmac_file_offset, '
+               'hmac_sha256, stored_sha256, matched', result)
         # Round-46: sidecar key order is views then cleared.
         expect('  "kalloc_views": 3,\n  "kalloc_data_only_cleared": 3,\n'
                in open(path + '.prepare.json').read(),
@@ -2084,6 +2091,12 @@ def main():
                == '__kalloc_var overlaps __fips_hmacs',
                'a both-axis seal-field overlap must name the file axis first',
                result)
+        # Round-49: a var overlapping text and seal by file names
+        # the text first.
+        expect(kov_raised(FakeKov((0x6000, 0x440, 0x3f0)))
+               == '__kalloc_var overlaps the hashed text',
+               'a var overlapping text and seal field by file must name '
+               'the text first', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
