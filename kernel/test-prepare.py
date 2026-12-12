@@ -2313,6 +2313,29 @@ def main():
                'clearing KT_DATA_ONLY must preserve KT_SHARED_ACCT bit2 '
                'and not count a word lacking KT_DATA_ONLY', result)
 
+        # Round-62: a KT_DEFAULT-only flag word (0x61) is a parsed
+        # view but carries no KT_DATA_ONLY to clear or count.
+        kt62_data = bytearray(0x3000)
+        for off62 in (0x900 + 40, 0x900 + 64 + 40, 0xa00 + 72):
+            struct.pack_into('<I', kt62_data, off62, 0x61)
+        kt62_views, kt62_changed = prepare.fix_kalloc(
+            FakeRanges((0x6000, 80, 0xa00)), kt62_data, False)
+        expect(kt62_views == 3 and kt62_changed == 0
+               and struct.unpack_from('<I', kt62_data, 0x900 + 40)[0] == 0x61,
+               'a KT_DEFAULT-only view must not count as KT_DATA_ONLY '
+               'cleared', result)
+
+        # Round-62: a load command ending one byte past the file
+        # (or past sizeofcmds) refuses by name, not by unpack crash.
+        img62a = bytearray(image[:519])
+        struct.pack_into('<I', img62a, 20, 0x1000)
+        expect_refusal(tmp, 'cmdlen519.macho', bytes(img62a),
+                       '(load command at 496 has length 24, past sizeofcmds 4096)')
+        img62b = bytearray(image)
+        struct.pack_into('<I', img62b, 20, 487)
+        expect_refusal(tmp, 'cmdsend519.macho', bytes(img62b),
+                       '(load command at 496 has length 24, past sizeofcmds 487)')
+
         # Round-35: a zero-size __kalloc_type point inside the var
         # file range is not recorded, so the var overlaps nothing.
         class FakeRanges0:
