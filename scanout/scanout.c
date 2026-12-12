@@ -1632,8 +1632,10 @@ static int surface_heap(int fd, const char *heap, const struct drm_mode_modeinfo
 static int take_master(int fd, uint32_t color, int hold)
 {
     if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
-        fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(errno));
-        if (errno == EBUSY) {
+        int error = errno;
+
+        fprintf(stderr, "pa1qscan: SET_MASTER: %s\n", strerror(error));
+        if (error == EBUSY) {
             /*
              * On this phone SurfaceFlinger is not the master: the composer
              * HAL is, and it keeps it while SurfaceFlinger is stopped. The
