@@ -1687,3 +1687,14 @@ grep -qxF -- '    at[3] = (uint8_t)(value >> 24);' "$here/macho.c" &&
 grep -qxF -- '    put32(at + 4, (uint32_t)(value >> 32));' "$here/check.c" ||
     { echo "payload: FAIL: a round-52 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-52 pins present"
+
+# Round-53: source pins for the macho.c put32 byte casts,
+# its fopen mode, and the check.c image initializer the
+# fail label frees.
+grep -qxF -- '    at[0] = (uint8_t)value;' "$here/macho.c" &&
+grep -qxF -- '    at[1] = (uint8_t)(value >> 8);' "$here/macho.c" &&
+grep -qxF -- '    at[2] = (uint8_t)(value >> 16);' "$here/macho.c" &&
+grep -qxF -- '    FILE *file = fopen(path, "rb");' "$here/macho.c" &&
+grep -qxF -- '    uint8_t *image = NULL;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-53 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-53 pins present"
