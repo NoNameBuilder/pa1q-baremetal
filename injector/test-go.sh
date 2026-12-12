@@ -275,15 +275,40 @@ for geom in "--fb-width 1080" "--fb-height 2340" "--fb-depth 32"; do
     has "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid" "geometry [$geom] message"
 done
 
-# Effective geometry mirrors the module's BootProgress subset: an explicit
-# tiny height refuses here instead of in the module after the sweep.
+# Effective geometry mirrors the module's split: pa1q_video_setup bounds
+# refuse in every mode, but the BootProgress subset (h<294 here) refuses
+# only a jump (handoff.c BP gate is go-only). FLIP from round 1: a dry
+# tiny height used to refuse rc2 here; it now warns and loads, exactly
+# as the module paints anyway. The --go form below keeps the refusal.
+setup_root
 go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-height 16
-expect_rc 2 "a framebuffer height of 16 exits 2"
-has "pa1qgo: framebuffer geometry 1080x16 is outside the module limits" "tiny-height geometry message"
+expect_rc 0 "a dry framebuffer height of 16 loads with a BootProgress warning"
+has "pa1qgo: warning: framebuffer geometry 1080x16x4320 (69120 bytes) is outside the BootProgress limits; a jump would refuse, this dry run paints anyway" "dry tiny-height warning message"
+cap_has "fb_height=16 " "dry tiny-height wires fb_height"
+
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --bar --kick --fb 0xa1500000 --fb-height 16
+expect_rc 0 "a --bar framebuffer height of 16 loads with a BootProgress warning"
+has "this bar run paints anyway" "bar tiny-height warning wording"
+
+go_run "$bin" --image "$image" --adt "$adt" --go --fb 0xa1500000 --fb-height 16
+expect_rc 2 "a --go framebuffer height of 16 exits 2"
+has "pa1qgo: framebuffer geometry 1080x16x4320 is outside the BootProgress limits" "go tiny-height geometry message"
 
 go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-width 1080 --fb-height 2340 --fb-row 100
 expect_rc 2 "a pitch below width*4 exits 2"
 has "pa1qgo: framebuffer geometry 1080x2340x100 is outside the module limits" "short-pitch geometry message"
+
+# Overflow order: the dimension bound precedes width*4 and the row bound
+# precedes row*height (by division), so huge values refuse by name
+# instead of wrapping into a small passing frame.
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-width 4611686018427387904
+expect_rc 2 "a huge --fb-width exits 2"
+has "pa1qgo: framebuffer geometry 4611686018427387904x2340 is outside the module limits" "huge-width geometry message"
+
+go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500000 --fb-row 18446744073709551615
+expect_rc 2 "a huge --fb-row exits 2"
+has "pa1qgo: framebuffer geometry 1080x2340x18446744073709551615 is outside the module limits" "huge-row geometry message"
 
 go_run "$bin" --image "$image" --adt "$adt" --fb 0xa1500800
 expect_rc 2 "an unaligned --fb exits 2"
@@ -343,14 +368,44 @@ expect_rc 0 "a --window below --ram-end loads"
 cap_has "window=0x200000 " "window below ram-end wired"
 cap_has "ram_end=0x400000 " "ram-end below-window case wired"
 
+# --bar without a framebuffer paints nothing and the module returns 0:
+# refuse here (rc2, no load). FLIP: the bar window/ram-end case below
+# named no --fb and pinned rc0; it now carries --fb so it still pins the
+# D2 exemption it was written for.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --bar
+expect_rc 2 "--bar without --fb exits 2"
+has "pa1qgo: --bar needs --fb or --fb-pid; nothing would be painted" "bar-without-fb message"
+cap_lines 0 "bar-without-fb loads nothing"
+
+# --bar with a framebuffer but no --kick writes memory only; the panel
+# is never asked to re-fetch. Warn and load (kick is not forced: the
+# harness bar path has no DPU).
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --bar --fb 0xa1500000
+expect_rc 0 "--bar with --fb and no --kick loads with a warning"
+has "pa1qgo: warning: --bar without --kick; the panel will not show the memory-only paint" "bar-without-kick warning"
+cap_has "bar=1 " "bar-without-kick wires bar=1"
+
 # --bar returns before any window work in the module, so D2 exempts it.
 setup_root
-go_run "$bin" --image "$image" --adt "$adt" --bar --window 0x400000 --ram-end 0x200000
+go_run "$bin" --image "$image" --adt "$adt" --bar --fb 0xa1500000 --window 0x400000 --ram-end 0x200000
 expect_rc 0 "--bar with --window at or above --ram-end loads"
 has ", bar only" "bar window/ram-end banner"
 cap_has "bar=1 " "bar window/ram-end wires bar=1"
 cap_has "window=0x400000 " "bar window/ram-end wires window"
 cap_has "ram_end=0x200000 " "bar window/ram-end wires ram_end"
+
+# Window alignment is likewise ignored under --bar (the module returns
+# before window work); a --go jump still refuses it here, before the sweep.
+setup_root
+go_run "$bin" --image "$image" --adt "$adt" --bar --fb 0xa1500000 --window 0x1000
+expect_rc 0 "--bar with an unaligned --window loads"
+has ", bar only" "bar unaligned-window banner"
+
+go_run "$bin" --image "$image" --adt "$adt" --go --window 0x1000
+expect_rc 2 "a --go unaligned --window exits 2"
+has "pa1qgo: --window 1000 is not 2 MiB aligned" "go unaligned-window message"
 
 # --kick is satisfied by the --fb-pid/--fb-va pair too, not only --fb.
 setup_root

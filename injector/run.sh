@@ -670,10 +670,12 @@ if [ "$headless" != 1 ]; then
         exit 2
     fi
     # BootProgress (XNU's early console) refuses geometry outside its own
-    # limits and paints nothing there, while the module only warns and
-    # jumps: a painted readback would then report "XNU never painted" for
-    # a console that was never allowed to. Warn before the jump, by name;
-    # a deliberate experiment can still proceed.
+    # limits and paints nothing there. The module refuses a go jump there
+    # too (its BP gate is go-only; bar/dry runs only warn), and run.sh
+    # always jumps with --go, so the behaviour matches at the module; a
+    # painted readback would then report "XNU never painted" for a
+    # console that was never allowed to. Refuse here instead, before the
+    # push, by name.
     if [ "$width" -gt 8192 ] || [ "$height" -gt 8192 ] || [ "$fb_row" -gt 32768 ] ||
        [ $((height * fb_row)) -gt 67108864 ] || [ "$width" -lt 18 ] || [ "$height" -lt 294 ]; then
         echo "run: fb ${width}x${height} pitch $fb_row is outside the BootProgress limits; BootProgress would paint nothing and switch to the headless log this painted run never reads -- fix the geometry or use --headless" >&2; exit 2

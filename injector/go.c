@@ -832,8 +832,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: --cmdline must not contain quotes or whitespace other than space\n");
         return 2;
     }
-    // The module refuses go+bar too (handoff.c:1934), but only after the
-    // offline sweep below; refuse here, before any CPU is powered off.
+    // The module refuses go+bar too (handoff.c:2081-2084), but only after
+    // the offline sweep below; refuse here, before any CPU is powered off.
     if (go && bar) {
         fprintf(stderr, "pa1qgo: --go and --bar are exclusive\n");
         return 2;
@@ -859,19 +859,37 @@ int main(int argc, char **argv)
         fprintf(stderr, "pa1qgo: framebuffer geometry and --kick need --fb or --fb-pid\n");
         return 2;
     }
+    // The module's bar path paints nothing without a framebuffer and
+    // returns 0 (handoff.c:2629-2632): refuse here instead of exiting
+    // the run "successfully" having painted nothing. With a framebuffer
+    // but no --kick the bar is written to memory only and the panel is
+    // never asked to re-fetch it (handoff.c:2676-2678): warn, do not
+    // force kick=1 (the harness bar path has no DPU to kick).
+    if (bar && !fb && !fb_pid) {
+        fprintf(stderr, "pa1qgo: --bar needs --fb or --fb-pid; nothing would be painted\n");
+        return 2;
+    }
+    if (bar && (fb || fb_pid) && !kick) {
+        fprintf(stderr, "pa1qgo: warning: --bar without --kick; the panel will not show the memory-only paint\n");
+    }
     // Mirror the module's late refusals here, for values this loader knows:
-    // width/height/pitch/frame limits from pa1q_video_setup (pa1q_video.c:
-    // 42-71) tightened to the BootProgress subset pa1q_video_boot_args and
-    // handoff.c:2431-2432 enforce (w 18..8192, h 294..8192, pitch <=32768,
-    // frame <=64 MiB); pitch %4 and pitch >= width*4 from both. Page
-    // alignment: handoff.c:2444 (fb), :705 (fb_va); window 2 MiB: :2525.
-    // fb_pid: handoff.c:717 casts to pid_t, so over INT_MAX it aliases.
-    // No DRAM/window-fit check: the loader cannot know either.
+    // pa1q_video_setup's setup bounds (window/pa1q_video.c:42-64: dim
+    // <=16384, row <=65536, row %4 == 0, row >= width*4, frame <=256 MiB)
+    // refuse in every mode; the BootProgress subset (w 18..8192,
+    // h 294..8192, pitch <=32768, frame <=64 MiB) refuses only a jump
+    // (handoff.c:2586-2603, go-only; bar/dry warn) and zeroes boot_args
+    // regardless (window/pa1q_video.c:123-131). Page alignment:
+    // handoff.c:2606-2610 (fb), :716-719 (fb_va); window 2 MiB:
+    // handoff.c:2685-2692. fb_pid: handoff.c:728 casts to pid_t, so over
+    // INT_MAX it aliases. No DRAM/window-fit check: the loader cannot
+    // know either.
     if (fb_pid > INT_MAX) {
         fprintf(stderr, "pa1qgo: --fb-pid %lu exceeds INT_MAX\n", fb_pid);
         return 2;
     }
-    if (window && (window & ((2UL << 20) - 1))) {
+    // --bar returns before any window work in the module (handoff.c:2628),
+    // so alignment is ignored there, exactly like the ram-end check below.
+    if (!bar && window && (window & ((2UL << 20) - 1))) {
         fprintf(stderr, "pa1qgo: --window %lx is not 2 MiB aligned\n", window);
         return 2;
     }
@@ -900,28 +918,48 @@ int main(int argc, char **argv)
         unsigned long eff_row;
         unsigned long frame;
 
-        if (eff_width < 18 || eff_width > 8192 ||
-            eff_height < 294 || eff_height > 8192) {
+        // Setup bounds first, in the module's order (pa1q_video.c:42-64):
+        // dimension bound before any multiply (the parsers accept up to
+        // ULONG_MAX), then the row default/bounds, then the frame cap by
+        // division so eff_row*eff_height can never overflow into a small
+        // "frame" that passes. eff_row is nonzero past the row check
+        // (row >= width*4 >= 4), so the division is safe.
+        if (eff_width > 16384 || eff_height > 16384) {
             fprintf(stderr,
                     "pa1qgo: framebuffer geometry %lux%lu is outside the module limits\n",
                     eff_width, eff_height);
             return 2;
         }
-        // Width/height are bounded above, so width*4 cannot wrap here.
         eff_row = fb_row ? fb_row : eff_width * 4;
-        if (eff_row > 32768 || (eff_row & 3) || eff_row < eff_width * 4 ||
-            eff_row * eff_height > (64UL << 20)) {
+        if (eff_row > 65536 || (eff_row & 3) || eff_row < eff_width * 4 ||
+            eff_height > (256UL << 20) / eff_row) {
             fprintf(stderr,
                     "pa1qgo: framebuffer geometry %lux%lux%lu is outside the module limits\n",
                     eff_width, eff_height, eff_row);
             return 2;
         }
+        frame = eff_row * eff_height;
+        // BootProgress subset (handoff.c:2586-2603): refuse only a jump;
+        // a bar/dry run writes no boot_args and never jumps, so warn and
+        // paint anyway. Dry is neither --go nor --bar.
+        if (eff_width < 18 || eff_width > 8192 ||
+            eff_height < 294 || eff_height > 8192 ||
+            eff_row > 32768 || frame > (64UL << 20)) {
+            if (go) {
+                fprintf(stderr,
+                        "pa1qgo: framebuffer geometry %lux%lux%lu is outside the BootProgress limits\n",
+                        eff_width, eff_height, eff_row);
+                return 2;
+            }
+            fprintf(stderr,
+                    "pa1qgo: warning: framebuffer geometry %lux%lux%lu (%lu bytes) is outside the BootProgress limits; a jump would refuse, this %s run paints anyway\n",
+                    eff_width, eff_height, eff_row, frame, bar ? "bar" : "dry");
+        }
         // The module refuses a frame whose end wraps the address space
         // (pa1q_video.c, handoff.c's fb_va span check), but only after
-        // the --go offline sweep; refuse here instead. The checks above
-        // bound eff_row <= 32768 and eff_height <= 8192, so this product
-        // cannot overflow (and passed <= 64 MiB just above).
-        frame = eff_row * eff_height;
+        // the --go offline sweep; refuse here instead. The setup checks
+        // above bound the frame to <= 256 MiB, so this product cannot
+        // overflow.
         if (fb && frame > ULONG_MAX - fb) {
             fprintf(stderr, "pa1qgo: --fb %lx + %lu bytes wraps\n", fb, frame);
             return 2;
