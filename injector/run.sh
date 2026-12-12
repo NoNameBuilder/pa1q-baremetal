@@ -83,7 +83,6 @@ out=${OUT:-$here/out/phone}
 # below can refuse (stale build, missing board package, bad geometry,
 # unknown argument): a refusal must not leave the old evidence — or a
 # leftover baseline — readable as this run's. --plan touches neither.
-mkdir -p "$out"
 cleanup() {
     # A plan touches neither baseline (see the comment above): the EXIT
     # trap must not delete what the plan run never consumed.
@@ -94,7 +93,10 @@ is_plan=0
 for _arg in "$@"; do
     [ "$_arg" = --plan ] && is_plan=1
 done
+# A plan prints commands only: it must not even create the OUT directory.
+# The execution path creates it below (and again after the plan block).
 if [ "$is_plan" != 1 ]; then
+    mkdir -p "$out"
     rm -f "$out/panic.bin" "$out/panic.txt" "$out/panic.err" \
           "$out/screen.bin" "$out/screen.png" \
           "$out/panic.before" "$out/screen.before"
@@ -167,10 +169,14 @@ check_fresh() {
         echo "run: $artifact is empty; rebuild it first: $hint" >&2
         exit 2
     fi
-    if [ "$kind" = elf ] &&
-       [ "$(od -An -tx1 -N4 "$artifact" | tr -d ' \n')" != 7f454c46 ]; then
-        echo "run: $artifact is not an ELF binary; rebuild it first: $hint" >&2
-        exit 2
+    if [ "$kind" = elf ]; then
+        # A valid ELF64 binary is at least a 64-byte Elf64_Ehdr: the magic
+        # alone would pass a 4-byte stub of a truncated build.
+        if [ "$(wc -c < "$artifact")" -lt 64 ] ||
+           [ "$(od -An -tx1 -N4 "$artifact" | tr -d ' \n')" != 7f454c46 ]; then
+            echo "run: $artifact is not an ELF binary; rebuild it first: $hint" >&2
+            exit 2
+        fi
     fi
     for src in "$@"; do
         if [ ! -e "$src" ]; then
@@ -181,7 +187,7 @@ check_fresh() {
 }
 if [ -z "${MODULE:-}" ]; then
     check_fresh "$module" \
-        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" plain \
+        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" elf \
         "$here"/handoff.c "$here"/pa1q_el1.c "$here"/dpu_kick.c "$here"/dpu_kick.h "$here"/enter.S \
         "$here"/params.h "$here"/compat.h "$here"/stub_img.h \
         "$here"/window_kernel.c "$here"/video_kernel.c "$here"/screen_kernel.c \
@@ -463,8 +469,11 @@ cmdline_bytes=$(printf '%s' "$cmdline" | wc -c | tr -d ' ')
     { echo "run: CMDLINE is longer than 1023 bytes: $cmdline_bytes" >&2; exit 2; }
 # XNU-hostile token shapes (the same alphabet kernel-args.sh refuses at
 # the source): an empty value "key=", a second '=' in a value, a
-# leading-zero number "=0<digit>", a duplicate key, and a
-# space-adjacent '=' ("serial =0" / "serial= 0"), which XNU ignores.
+# leading-zero/octal-or-uppercase-base number ("=0<digit>", "=-0<digit>",
+# "=0X.."/"=0B..", "=-0X.."), a '+'-signed value (XNU's getval reads it
+# as a string, not a number), a duplicate key, and a space-adjacent '='
+# ("serial =0" / "serial= 0"), which XNU ignores. Lowercase 0x/0b and a
+# bare 0 / -0 are the forms XNU parses as intended, so they pass.
 # Split on spaces by hand so a token's glob characters are never
 # expanded against the caller's directory.
 cmd_rest=$cmdline
@@ -482,11 +491,23 @@ while [ -n "$cmd_rest" ]; do
     esac
     [ -n "$cmd_tok" ] || continue
     case $cmd_tok in
-    =*|*=|*=*=?*|*=0[0-9]*)
+    =*|*=|*=*=?*|*=0[0-9]*|*=-0[0-9]*|*=0[XB]*|*=-0[XB]*|*=+*)
         echo "run: CMDLINE has a malformed boot-arg token: $cmd_tok" >&2
         exit 2 ;;
     *=*)
         cmd_key=${cmd_tok%%=*}
+        if printf '%s\n' "$seen_keys" | grep -Fxq -- "$cmd_key"; then
+            echo "run: CMDLINE has a malformed boot-arg token: $cmd_tok" >&2
+            exit 2
+        fi
+        seen_keys="$seen_keys
+$cmd_key"
+        ;;
+    *)
+        # A bare token is its own key in XNU (last-wins: "cpus=8 cpus"
+        # reads cpus as 1), so register/check it exactly like a keyed
+        # token's name: bare+keyed and bare+bare duplicates refuse.
+        cmd_key=$cmd_tok
         if printf '%s\n' "$seen_keys" | grep -Fxq -- "$cmd_key"; then
             echo "run: CMDLINE has a malformed boot-arg token: $cmd_tok" >&2
             exit 2
@@ -804,7 +825,19 @@ ${fb_args:+$fb_args }${kick_arg:+$kick_arg }${KLN:+$KLN }--wdt $wdt --cmdline \"
 # fetch.sh insmods $MODULE on the phone, so it must name the pushed
 # device copy — never the caller's ambient MODULE, which here is the
 # host path this script stages from.
-fetch_panic() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin"; }
+# Bounded retry: a transient insmod denial (su still settling, ring not
+# yet clear) must not lose a completed jump to a single-shot fetch.
+# fetch.sh removes its stale output on every attempt, so a retry can
+# never resurrect the previous run's bytes. Three attempts, 3 s apart.
+fetch_panic() {
+    _fetch_try=0
+    while :; do
+        MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$panic" "$panic_size" "$out/panic.bin" && return 0
+        _fetch_try=$((_fetch_try + 1))
+        [ "$_fetch_try" -ge 3 ] && return 1
+        sleep 3
+    done
+}
 # Belt and suspenders for a painted run that never painted (below): a
 # framebuffer normally makes BootProgress halt before SavePanicInfo
 # fills the mailbox, so this fetches stale bytes -- but a geometry edge
@@ -829,7 +862,15 @@ fetch_panic_mailbox() {
     fi
     fetch_panic
 }
-fetch_screen() { MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin"; }
+fetch_screen() {
+    _fetch_try=0
+    while :; do
+        MODULE="$device/pa1q_handoff.ko" "$here/fetch.sh" "$fb" "$((height * fb_row))" "$out/screen.bin" && return 0
+        _fetch_try=$((_fetch_try + 1))
+        [ "$_fetch_try" -ge 3 ] && return 1
+        sleep 3
+    done
+}
 # A painted run has no log, so its proof is the frame: one chunk before the
 # jump must differ afterwards. The stub writes its bar over the first 1/16, so
 # a frame that still starts with it means the stub ran and XNU never painted.
@@ -857,41 +898,58 @@ if [ "$headless" = 1 ]; then
     grep -a -q 'embedded-panic-log-size' "$kernel" ||
         { echo "run: $kernel has no DT panic region (embedded-panic-log-size); rebuild it with CONFIG_XNU_DT_PANIC_REGION=y" >&2; exit 1; }
 fi
-mkdir -p "$out"
+# Plan lines are printed to be copy-pasted into the host shell, so every
+# caller-named value interpolated below is single-quoted when it holds a
+# shell-special character (space, $, ', ...): raw, a LOADER named
+# 'x $(touch pwned)' would execute when the plan is replayed. Safe values
+# stay bare, so a normal plan reads exactly as before. Execution paths
+# above need no quoting (every expansion there is already quoted) and
+# are deliberately untouched.
+sq() {
+    case $1 in
+    ''|*[!A-Za-z0-9_@%+=:,./-]*)
+        _sq=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+        printf "'%s'" "$_sq" ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
 
-if [ "$plan" = 1 ]; then    echo "$adb push $loader $device/pa1qgo"
-    echo "$adb push $module $device/pa1q_handoff.ko"
-    echo "$adb push $kernel $device/pa1q-kernel.macho"
-    echo "$adb push $adt $device/pa1q.adt"
+if [ "$plan" = 1 ]; then    echo "$(sq "$adb") push $(sq "$loader") $device/pa1qgo"
+    echo "$(sq "$adb") push $(sq "$module") $device/pa1q_handoff.ko"
+    echo "$(sq "$adb") push $(sq "$kernel") $device/pa1q-kernel.macho"
+    echo "$(sq "$adb") push $(sq "$adt") $device/pa1q.adt"
     if [ "$watch" = 1 ]; then
-        echo "$adb shell $su -c '$jump'"
+        echo "$(sq "$adb") shell $(sq "$su") -c '$jump'"
         echo "# no readback: read the panel before the watchdog resets it (WDT=1 keeps it)"
         exit 0
     fi
     if [ "$headless" = 1 ]; then
         if [ "$panic_discover" = 1 ]; then
-            echo "$adb shell $su -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'  # read the 'pa1q: ramoops <pa>+<bytes>' line"
-            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh <ramoops-pa> $panic_size $out/panic.before"
+            echo "$(sq "$adb") shell $(sq "$su") -c 'dmesg -C; insmod $device/pa1q_handoff.ko; dmesg'  # read the 'pa1q: ramoops <pa>+<bytes>' line"
+            echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") <ramoops-pa> $panic_size $(sq "$out/panic.before")"
         else
-            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $panic $panic_size $out/panic.before"
+            echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") $panic $panic_size $(sq "$out/panic.before")"
         fi
     else
-        echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $fb 32768 $out/screen.before"
+        echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") $fb 32768 $(sq "$out/screen.before")"
     fi
-    echo "$adb shell $su -c '$jump'"
+    echo "$(sq "$adb") shell $(sq "$su") -c '$jump'"
+    echo "# waits: poll the boot id for up to WAIT=${wait}s in 3s sleeps (last sleep capped at the remainder), then poll su the same way"
     if [ "$headless" = 1 ]; then
         if [ "$panic_discover" = 1 ]; then
-            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh <ramoops-pa> $panic_size $out/panic.bin"
+            echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") <ramoops-pa> $panic_size $(sq "$out/panic.bin")"
         else
-            echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $panic $panic_size $out/panic.bin"
+            echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") $panic $panic_size $(sq "$out/panic.bin")"
         fi
-        echo "$here/panic-log.sh $out/panic.bin"
+        echo "# cmp $out/panic.before $out/panic.bin: an unchanged region refuses as no new panic"
+        echo "$(sq "$here/panic-log.sh") $(sq "$out/panic.bin")"
     else
-        echo "MODULE=$device/pa1q_handoff.ko $here/fetch.sh $fb $((height * fb_row)) $out/screen.bin"
-        echo "dd if=$out/screen.bin bs=32768 count=1 | cmp - $out/screen.before"
+        echo "MODULE=$device/pa1q_handoff.ko $(sq "$here/fetch.sh") $fb $((height * fb_row)) $(sq "$out/screen.bin")"
+        echo "dd if=$(sq "$out/screen.bin") bs=32768 count=1 | cmp - $(sq "$out/screen.before")"
         echo "# the frame must also differ from the stub's bar (56 34 12 ff)"
+        echo "# if the frame is unchanged or still the stub bar: fetch the panic mailbox to $out/panic.bin before exiting 1"
         if [ "$fb_row" -eq $((width * 4)) ]; then
-            echo "magick -size ${width}x$height -depth 8 bgra:$out/screen.bin $out/screen.png"
+            echo "magick -size ${width}x$height -depth 8 bgra:$(sq "$out/screen.bin") $(sq "$out/screen.png")"
         else
             echo "# pitched frame (FB_ROW $fb_row != width*4 $((width * 4))): packed bgra would skew it; decode row-wise from $out/screen.bin"
         fi
@@ -982,18 +1040,25 @@ fi
 # adb comes back roughly 27-42 s after the jump. Wait for the boot id to change,
 # not merely for a shell to answer: a jump that never happened leaves the old
 # boot id, and the old shell answers on the first poll.
+# Sleeps are capped at the remaining WAIT so the polls never overshoot
+# by a whole step; per-poll adb latency is untimed on top of the sleeps.
 waited=0
 boot_after=""
 while [ "$waited" -lt "$wait" ]; do
-    sleep 3
-    waited=$((waited + 3))
+    seg=3
+    if [ $((wait - waited)) -lt 3 ]; then seg=$((wait - waited)); fi
+    sleep "$seg"
+    waited=$((waited + seg))
     boot_after=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
     if [ -n "$boot_after" ] && [ "$boot_after" != "$boot_before" ]; then
         break
     fi
 done
-if [ "$boot_after" = "$boot_before" ]; then
-    echo "run: the phone did not reboot within ${wait}s; no readback" >&2
+# An empty boot_after (adb answered nothing all WAIT: the phone is still
+# halted or gone) is no reboot proof either: "" != boot_before must not
+# pass through as a false "phone back" into the root wait below.
+if [ -z "$boot_after" ] || [ "$boot_after" = "$boot_before" ]; then
+    echo "run: the phone did not reboot within ${wait}s (boot id ${boot_after:-unreadable}); no readback" >&2
     exit 1
 fi
 echo "run: phone back after ${waited}s"
@@ -1008,15 +1073,17 @@ while ! "$adb" shell "$su -c id" >/dev/null 2>&1; do
         echo "run: no root shell within ${wait}s of the reboot; no readback" >&2
         exit 1
     fi
-    sleep 3
-    root_wait=$((root_wait + 3))
+    seg=3
+    if [ $((wait - root_wait)) -lt 3 ]; then seg=$((wait - root_wait)); fi
+    sleep "$seg"
+    root_wait=$((root_wait + seg))
 done
 
 # The two channels are exclusive: a framebuffer makes BootProgress paint the
 # panic and halt before SavePanicInfo runs, so only a headless jump fills the
 # embedded log. Requiring a log from a painted run would fail every real panic.
 if [ "$headless" = 1 ]; then
-    fetch_panic
+    fetch_panic || exit 1
 
     if cmp -s "$out/panic.before" "$out/panic.bin"; then
         echo "run: the panic region is unchanged from before the jump; no new panic" >&2
@@ -1026,12 +1093,21 @@ if [ "$headless" = 1 ]; then
     # The panic log sits at the offset its header names, and the header is also
     # the only thing that says whether XNU panicked at all. A region with no
     # panic is a failed takeover, so its decode failure is fatal.
-    if "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err"; then
+    # panic-log rc1 is "no panic in this region"; rc2 is usage/read-fail
+    # (reachable via a deliberate PANIC_SIZE below the header size). Both
+    # refuse rc1 here, but only rc1 may be labelled "holds no panic".
+    _pl_rc=0
+    "$here/panic-log.sh" "$out/panic.bin" >"$out/panic.txt" 2>"$out/panic.err" || _pl_rc=$?
+    if [ "$_pl_rc" = 0 ]; then
         echo "--- panic text ($out/panic.txt)"
         head -40 "$out/panic.txt"
     else
         cat "$out/panic.err"
-        echo "run: the region holds no panic; kept $out/panic.bin" >&2
+        if [ "$_pl_rc" = 1 ]; then
+            echo "run: the region holds no panic; kept $out/panic.bin" >&2
+        else
+            echo "run: cannot decode the panic region (panic-log exit $_pl_rc); kept $out/panic.bin" >&2
+        fi
         exit 1
     fi
 else
@@ -1039,7 +1115,7 @@ else
 fi
 
 if [ "$headless" = 0 ]; then
-    fetch_screen
+    fetch_screen || exit 1
     # The frame is the only proof a painted run produced: the loader did not
     # return and the boot id changed, but a refused jump or an unrelated reset
     # also satisfies that. A frame still equal to its baseline, or still

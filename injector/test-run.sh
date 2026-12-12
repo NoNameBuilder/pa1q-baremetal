@@ -138,6 +138,17 @@ case $2 in
     fi
     exit 0 ;;
 su\ -c\ \'sh\ -s\')
+    # Transient fetch failure injection: fetch_fail_calls lists the
+    # 1-based sh -s call numbers that exit 1 (adb failure, no data), so
+    # run.sh's retry wrapper can be pinned attempt by attempt.
+    if [ -f "$state/fetch_fail_calls" ]; then
+        _fc=$(cat "$state/fetch_calls" 2>/dev/null || echo 0)
+        _fc=$((_fc + 1))
+        printf '%s' "$_fc" >"$state/fetch_calls"
+        for _n in $(cat "$state/fetch_fail_calls"); do
+            [ "$_n" = "$_fc" ] && exit 1
+        done
+    fi
     require_staged
     while IFS= read -r line; do
         case $line in
@@ -322,6 +333,8 @@ run_case() {
     boot_on3) printf '3' >"$work/state/boot_on" ;;
     boot_on2) printf '2' >"$work/state/boot_on" ;;
     boot_on5) printf '5' >"$work/state/boot_on" ;;
+    fetchfail2) printf '2' >"$work/state/fetch_fail_calls" ;;
+    fetchfail234) printf '2 3 4' >"$work/state/fetch_fail_calls" ;;
     su_lag2) : >"$work/state/su_lag2" ;;
     noramoops) : >"$work/state/no_ramoops" ;;
     bothbar) printf '\126\064\022\377' | dd of="$work/state/frame_before" conv=notrunc 2>/dev/null ;;
@@ -383,6 +396,8 @@ L$(printf %02d "$i")"
     exit42) : >"$work/state/jump_exit42" ;;
     trunc_before) : >"$work/state/trunc_before" ;;
     trunc_after) : >"$work/state/trunc_after" ;;
+    fetchfail2) printf '2' >"$work/state/fetch_fail_calls" ;;
+    fetchfail234) printf '2 3 4' >"$work/state/fetch_fail_calls" ;;
     boot_on3) printf '3' >"$work/state/boot_on" ;;
     # Both regions are valid panics agreeing for the first 512+ bytes and
     # differing only later: the unchanged proof compares the whole region.
@@ -853,6 +868,16 @@ if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 2 ]; then
     echo "run-test: FAIL: the rootlag2 case made $(cat "$work/state/su_after" 2>/dev/null) post-jump su polls (want 2)" >&2
     fail=1
 fi
+# Non-multiple WAIT in the root wait: polls at 0, 3, 6, 8 s (final sleep
+# capped at the 2 s remainder), then refuses at exactly WAIT.
+run_case rootcap8 painted yes fail "no root shell within 8s" no no su_never "WAIT=8" || fail=1
+if [ "$(cat "$work/state/su_after" 2>/dev/null)" != 4 ] ||
+   [ "$(tail -3 "$work/state/sleeps" 2>/dev/null | tr '\n' ' ')" != "3 3 2 " ]; then
+    echo "run-test: FAIL: the rootcap8 case made $(cat "$work/state/su_after" 2>/dev/null) su polls with sleeps $(tr '\n' ' ' <"$work/state/sleeps" 2>/dev/null) (want 4 polls, root sleeps 3,3,2)" >&2
+    fail=1
+else
+    echo "run-test: pass: WAIT=8 root sleeps cap the final step at the remainder"
+fi
 # A painted run never insmods for discovery: with no ramoops line on
 # offer it still jumps (the discovery gate is headless-only).
 run_case paintednoram painted yes ok "run: done" no no noramoops || fail=1
@@ -881,6 +906,14 @@ run_case waitlead painted yes ok "run: done" no no "" "WAIT=03" || fail=1
 # WAIT=08 is decimal 8, not an octal error: without the strip the loop
 # test errors on 08, no poll runs, and the refusal names 08s.
 run_case waitdec painted no fail "did not reboot within 8s" no no "" "WAIT=08" || fail=1
+# Non-multiple WAIT: the final boot sleep is capped at the remainder
+# (3, 3, 2 at WAIT=8), never overshooting to a full 3 s step past it.
+if [ "$(cat "$work/state/sleeps" 2>/dev/null | tr '\n' ' ')" != "3 3 2 " ]; then
+    echo "run-test: FAIL: WAIT=8 boot sleeps were not capped 3,3,2 (got: $(tr '\n' ' ' <"$work/state/sleeps" 2>/dev/null))" >&2
+    fail=1
+else
+    echo "run-test: pass: WAIT=8 boot sleeps cap the final step at the remainder"
+fi
 # Headless ignores geometry depth (no frame), FB_VA (no readback guard),
 # and an unnamed FB (ramoops is the channel): each exemption by name.
 run_headless hdepth valid ok "panic: xnu verifier" "" "DEPTH=16" || fail=1
@@ -921,6 +954,47 @@ if grep -qF "run: done" "$work/truncscreen.log"; then
 else
     echo "run-test: pass: truncated post-jump frame fetch never reports done"
 fi
+# Fetch retry: a transient failure of the post-jump fetch (call 2, after
+# the pre-jump baseline on call 1) is retried and the run still passes;
+# three failures exhaust the bounded retry and refuse rc1. Painted
+# fetch_screen and headless fetch_panic alike.
+run_headless hfetchretry valid ok "panic: xnu verifier" fetchfail2 || fail=1
+if [ "$(cat "$work/state/fetch_calls" 2>/dev/null)" != 3 ]; then
+    echo "run-test: FAIL: the headless fetch-retry case made $(cat "$work/state/fetch_calls" 2>/dev/null) fetch calls (want 3: baseline, failed attempt, retry)" >&2
+    fail=1
+else
+    echo "run-test: pass: a transient headless fetch failure retries to success"
+fi
+run_case fetchretry painted yes ok "run: done" no no fetchfail2 || fail=1
+if [ "$(cat "$work/state/fetch_calls" 2>/dev/null)" != 3 ]; then
+    echo "run-test: FAIL: the painted fetch-retry case made $(cat "$work/state/fetch_calls" 2>/dev/null) fetch calls (want 3: baseline, failed attempt, retry)" >&2
+    fail=1
+else
+    echo "run-test: pass: a transient painted fetch failure retries to success"
+fi
+run_headless hfetchfail valid fail "fetch: the device read failed (adb exit 1)" fetchfail234 || fail=1
+if [ "$(cat "$work/state/fetch_calls" 2>/dev/null)" != 4 ]; then
+    echo "run-test: FAIL: the headless fetch-exhausted case made $(cat "$work/state/fetch_calls" 2>/dev/null) fetch calls (want 4: baseline + 3 attempts)" >&2
+    fail=1
+else
+    echo "run-test: pass: an exhausted headless fetch retry refuses rc1 after 3 attempts"
+fi
+run_case fetchfail painted yes fail "fetch: the device read failed (adb exit 1)" no no fetchfail234 || fail=1
+if [ "$(cat "$work/state/fetch_calls" 2>/dev/null)" != 4 ]; then
+    echo "run-test: FAIL: the painted fetch-exhausted case made $(cat "$work/state/fetch_calls" 2>/dev/null) fetch calls (want 4: baseline + 3 attempts)" >&2
+    fail=1
+else
+    echo "run-test: pass: an exhausted painted fetch retry refuses rc1 after 3 attempts"
+fi
+# panic-log rc2 (read-fail: a deliberate PANIC_SIZE below the 169-byte
+# header) is cannot-decode rc1, never labelled "holds no panic".
+run_headless pszsmall valid fail "cannot decode the panic region (panic-log exit 2)" "" "PANIC_SIZE=100" || fail=1
+if grep -qF "holds no panic" "$work/pszsmall.log"; then
+    echo "run-test: FAIL: a panic-log rc2 was labelled as holding no panic" >&2
+    fail=1
+else
+    echo "run-test: pass: panic-log rc2 refuses as cannot-decode, not holds-no-panic"
+fi
 # A repeated chunk (dmesg -C failed) is internally in order; only the
 # chunk-header walk exposes it.
 run_case dupchunk painted yes fail "wrong chunk addresses" no no dup_after || fail=1
@@ -932,13 +1006,15 @@ run_case bootcrnoreb painted no fail "did not reboot" no no bootcr || fail=1
 # CR still reads unchanged (no false reboot proof).
 run_case bootcrafter painted no fail "did not reboot" no no bootcr_after || fail=1
 # An empty post-jump answer is not a new boot id: the loop keeps polling
-# for the full WAIT (3 polls at WAIT=9) instead of breaking at once.
-run_case emptyafter painted yes ok "phone back after 9s" no no empty_boot_after "WAIT=9" || fail=1
+# for the full WAIT (3 polls at WAIT=9), and an all-empty result refuses
+# as did-not-reboot (boot id unreadable) instead of passing through as a
+# false "phone back" into the root wait.
+run_case emptyafter painted yes fail "did not reboot within 9s (boot id unreadable)" no no empty_boot_after "WAIT=9" || fail=1
 if [ "$(cat "$work/state/boot_polls" 2>/dev/null)" != 3 ]; then
     echo "run-test: FAIL: an empty boot_after broke the wait early (polls=$(cat "$work/state/boot_polls" 2>/dev/null), want 3)" >&2
     fail=1
 else
-    echo "run-test: pass: an empty boot_after polls for the full WAIT"
+    echo "run-test: pass: an empty boot_after polls for the full WAIT then refuses did-not-reboot"
 fi
 
 # chmod is a staged-input gate of its own: without +x the loader cannot run.
@@ -1339,6 +1415,19 @@ expect_plan declead 0 "--fb-pid 123 --fb-va 0x010000 --fb-row 4352 --fb-width 64
 expect_plan cmdmeta 2 "shell metacharacters" 'CMDLINE=-v;id' -- --plan
 CMDLINE=$(printf -- '-v\tdebug=0') expect_plan cmdtab 2 "tabs or newlines" -- --plan
 unset CMDLINE
+# XNU-misparsed number forms refuse (uppercase 0X base, leading-zero
+# octal after '-', '+' sign); lowercase 0x/-0x parse as intended.
+expect_plan cmd0xcap 2 "malformed boot-arg token" 'CMDLINE=debug=0X14e' -- --plan
+expect_plan cmdnegoct 2 "malformed boot-arg token" 'CMDLINE=x=-010' -- --plan
+expect_plan cmdplus 2 "malformed boot-arg token" 'CMDLINE=x=+5' -- --plan
+expect_plan cmdneghex 0 "x=-0x10" 'CMDLINE=x=-0x10' -- --plan
+# Bare tokens are their own XNU keys (last-wins): a bare+keyed or
+# bare+bare duplicate of one name refuses; distinct bare flags pass.
+CMDLINE='cpus=8 cpus' expect_plan cmdbarekeydup 2 "malformed boot-arg token" -- --plan
+CMDLINE='cpus cpus=8' expect_plan cmdkeybaredup 2 "malformed boot-arg token" -- --plan
+CMDLINE='-v -v' expect_plan cmdbarebaredup 2 "malformed boot-arg token" -- --plan
+CMDLINE='-v quiet' expect_plan cmdbaredistinct 0 "-v quiet" -- --plan
+unset CMDLINE
 KLN='--kln-bogus 0x1' expect_plan klnbogus 2 "KLN must be" CMDLINE=-v -- --plan
 unset KLN
 KLN='--kln-idmap 0x1000 --kln-clean 0x2000' expect_plan klnok 0 "--kln-idmap 0x1000 --kln-clean 0x2000" CMDLINE=-v -- --plan
@@ -1430,6 +1519,11 @@ expect_plan psz0xcap 0 "0xa1b80000 0x80000" CMDLINE=-v PANIC_SIZE=0X00080000 -- 
 # A painted plan with PANIC unset discovers nothing: the discovery insmod
 # is headless-only, and the painted plan prints its screen fetch instead.
 expect_plan painteddiscover 0 "screen.before" CMDLINE=-v PANIC= PANIC_SIZE= ADT=$work/adt.fixture -- --plan
+# The plan comments name the readback waits and the conditional mailbox
+# fetch a replay must perform (or consciously skip).
+expect_plan planwaits 0 "poll the boot id for up to WAIT=" CMDLINE=-v -- --plan
+expect_plan planmailbox 0 "fetch the panic mailbox" CMDLINE=-v -- --plan
+expect_plan plancmp 0 "an unchanged region refuses as no new panic" CMDLINE=-v -- --headless --plan
 if grep -qF "insmod" "$work/painteddiscover.log"; then
     echo "run-test: FAIL: a painted plan printed the headless discovery insmod" >&2
     fail=1
@@ -2134,7 +2228,7 @@ else
     echo "run-test: pass: empty default kernel refused by name rc2"
 fi
 fresh_save "$loader_default"
-printf 'not an ELF binary' >"$loader_default"; touch "$loader_default"
+printf 'not an ELF binary xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' >"$loader_default"; touch "$loader_default"
 fresh_rc=0
 CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
@@ -2148,7 +2242,7 @@ else
     echo "run-test: pass: non-ELF default loader refused by name rc2"
 fi
 fresh_save "$loader_default"
-printf '\177ELFxxxxxxxxxxxx' >"$loader_default"; touch "$loader_default"
+{ printf '\177ELF'; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; } >"$loader_default"; touch "$loader_default"
 fresh_rc=0
 CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
@@ -2160,6 +2254,22 @@ if [ "$fresh_rc" -ne 0 ] || ! grep -qF -- "--go" "$work/fresh-valid-loader.log";
     fail=1
 else
     echo "run-test: pass: valid ELF default loader passes the gate"
+fi
+# ELF magic alone is not enough: a loader below the 64-byte Elf64_Ehdr
+# floor is a truncated build and refuses rc2 by the same name.
+fresh_save "$loader_default"
+printf '\177ELFtiny\n' >"$loader_default"; touch "$loader_default"
+fresh_rc=0
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-shortelf-loader.log" 2>&1 || fresh_rc=$?
+fresh_restore
+if [ "$fresh_rc" -ne 2 ] || ! grep -qF "pa1qgo-static is not an ELF" "$work/fresh-shortelf-loader.log"; then
+    echo "run-test: FAIL: a short ELF default loader gave rc=$fresh_rc (want 2 with the ELF refusal)" >&2
+    sed -n '1,10p' "$work/fresh-shortelf-loader.log" >&2
+    fail=1
+else
+    echo "run-test: pass: short ELF default loader refused by name rc2"
 fi
 
 # Default ADT: moved aside, a --plan run must rebuild it (and rebuild
@@ -2325,6 +2435,9 @@ echo "run-test: pass: stale default kernel refused for build.sh and prepare.py"
 
 # Every remaining module source, one touch each: dropping any entry from
 # check_fresh's list must refuse here instead of pushing a stale .ko.
+# Plant a fresh >=64-byte ELF module first: the real pa1q_handoff.ko may
+# be older than handoff.c (its first listed source) after a sources-only
+# edit by another owner, which would mask every later source's refusal.
 for src in "$here/pa1q_el1.c" "$here/dpu_kick.c" "$here/enter.S" "$here/params.h" \
            "$here/compat.h" "$here/stub_img.h" "$here/window_kernel.c" \
            "$here/video_kernel.c" "$here/screen_kernel.c" "$here/Makefile" \
@@ -2333,10 +2446,8 @@ for src in "$here/pa1q_el1.c" "$here/dpu_kick.c" "$here/enter.S" "$here/params.h
            "$here/../window/pa1q_video.h" "$here/../window/pa1q_screen.c" \
            "$here/../window/pa1q_screen.h" "$here/../stub/entry.S" \
            "$here/../stub/handoff.inc" "$here/../stub/blob.ld"; do
-    made_dummy=0
-    if [ ! -f "$module_default" ]; then
-        : >"$module_default"; made_dummy=1
-    fi
+    fresh_save "$module_default"
+    { printf '\177ELF'; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; } >"$module_default"; touch "$module_default"
     touch -r "$src" "$work/ref"
     touch -d 'next hour' "$src"
     fresh_rc=0
@@ -2344,7 +2455,7 @@ for src in "$here/pa1q_el1.c" "$here/dpu_kick.c" "$here/enter.S" "$here/params.h
         MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
         "$here/run.sh" --plan >"$work/fresh-module2.log" 2>&1 || fresh_rc=$?
     touch -r "$work/ref" "$src"
-    [ "$made_dummy" = 0 ] || rm -f "$module_default"
+    fresh_restore
     if [ "$fresh_rc" -eq 0 ] || ! grep -qF "pa1q_handoff.ko is older than" "$work/fresh-module2.log" ||
        ! grep -qF "/$(basename "$src")" "$work/fresh-module2.log"; then
         echo "run-test: FAIL: a stale default module vs $src gave rc=$fresh_rc (want refusal)" >&2
@@ -2355,11 +2466,12 @@ done
 echo "run-test: pass: stale default module refused for every listed source"
 
 # The loader's remaining sources, plus the module itself as a loader input.
+# Plant a fresh >=64-byte ELF loader first: the real pa1qgo-static may be
+# older than go.c (its first listed source) after a go.c-only edit, which
+# would mask the params.h/go_img.h refusal this loop pins by name.
 for src in "$here/params.h" "$here/go_img.h"; do
-    made_dummy=0
-    if [ ! -f "$loader_default" ]; then
-        : >"$loader_default"; made_dummy=1
-    fi
+    fresh_save "$loader_default"
+    { printf '\177ELF'; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; } >"$loader_default"; touch "$loader_default"
     touch -r "$src" "$work/ref"
     touch -d 'next hour' "$src"
     fresh_rc=0
@@ -2367,7 +2479,7 @@ for src in "$here/params.h" "$here/go_img.h"; do
         MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
         "$here/run.sh" --plan >"$work/fresh-loader2.log" 2>&1 || fresh_rc=$?
     touch -r "$work/ref" "$src"
-    [ "$made_dummy" = 0 ] || rm -f "$loader_default"
+    fresh_restore
     if [ "$fresh_rc" -eq 0 ] || ! grep -qF "pa1qgo-static is older than" "$work/fresh-loader2.log" ||
        ! grep -qF "/$(basename "$src")" "$work/fresh-loader2.log"; then
         echo "run-test: FAIL: a stale default loader vs $src gave rc=$fresh_rc (want refusal)" >&2
@@ -2376,10 +2488,10 @@ for src in "$here/params.h" "$here/go_img.h"; do
     fi
 done
 echo "run-test: pass: stale default loader refused for params.h and go_img.h"
-made_dummy=0
-if [ ! -f "$loader_default" ]; then
-    printf '\177ELFxxxxxxxxxxxx' >"$loader_default"; made_dummy=1
-fi
+# Same fresh-plant as above: a real loader older than go.c would mask
+# the module refusal with a go.c stale refusal.
+fresh_save "$loader_default"
+{ printf '\177ELF'; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'; } >"$loader_default"; touch "$loader_default"
 touch -r "$work/module" "$work/ref"
 touch -d 'next hour' "$work/module"
 fresh_rc=0
@@ -2387,7 +2499,7 @@ CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
     MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
     "$here/run.sh" --plan >"$work/fresh-loader3.log" 2>&1 || fresh_rc=$?
 touch -r "$work/ref" "$work/module"
-[ "$made_dummy" = 0 ] || rm -f "$loader_default"
+fresh_restore
 if [ "$fresh_rc" -eq 0 ] || ! grep -qF "pa1qgo-static is older than" "$work/fresh-loader3.log" ||
    ! grep -qF "run-test/module" "$work/fresh-loader3.log"; then
     echo "run-test: FAIL: a stale default loader vs the module gave rc=$fresh_rc (want refusal)" >&2
@@ -2405,6 +2517,39 @@ for _gen in "$here/go_img.h" "$here/stub_img.h"; do
         *) rm -f "$_gen" ;;
     esac
 done
+
+# A --plan run creates nothing: OUT is not even mkdir'd for a plan.
+planmkdir_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/plan-no-dir" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w \
+    "$here/run.sh" --plan >"$work/planmkdir.log" 2>&1 || planmkdir_rc=$?
+if [ "$planmkdir_rc" -ne 0 ] || [ -e "$work/plan-no-dir" ]; then
+    echo "run-test: FAIL: a --plan run gave rc=$planmkdir_rc and/or created OUT" >&2
+    sed -n '1,10p' "$work/planmkdir.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a --plan run does not create OUT"
+fi
+
+# A caller-named LOADER holding shell metacharacters is single-quoted in
+# the plan, so replaying the plan cannot execute it.
+mkdir -p "$work/weird dir"
+printf 'x' >"$work/weird dir/\$(touch pwned)"
+planquote_rc=0
+CMDLINE=-v LOADER="$work/weird dir/\$(touch pwned)" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    FB=0xa1500000 FB_ROW=$fb_row H=$fb_h W=$fb_w \
+    "$here/run.sh" --plan >"$work/planquote.log" 2>&1 || planquote_rc=$?
+if [ "$planquote_rc" -ne 0 ] ||
+   ! grep -qF "push '$work/weird dir/\$(touch pwned)'" "$work/planquote.log" ||
+   [ -e "$work/weird dir/pwned" ] || [ -e "$work/pwned" ] || [ -e ./pwned ]; then
+    echo "run-test: FAIL: a metachar LOADER plan gave rc=$planquote_rc (want the single-quoted push line, nothing executed)" >&2
+    sed -n '1,10p' "$work/planquote.log" >&2
+    fail=1
+else
+    echo "run-test: pass: a metachar LOADER is single-quoted in the plan"
+fi
 
 [ "$fail" = 0 ] || { echo "run-test: FAIL" >&2; exit 1; }
 rm -rf "$work"
