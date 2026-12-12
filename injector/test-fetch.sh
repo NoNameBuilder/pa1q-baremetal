@@ -1976,6 +1976,25 @@ grep -qxF -- '# two equal chunks total the same with chunk 1'"'"'s bytes written
     { echo "fetch: FAIL: a round-48 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-48 pins present"
 
+# Round-49: source pins for fourteen proven-equivalent sites
+# (comment text — '#' discards to newline, POSIX 2.3 rule 9).
+grep -qxF -- '# The header records pin which chunk answered; the D offsets pin the' "$fetch" &&
+grep -qxF -- '# order inside it (see the validation below).' "$fetch" &&
+grep -qxF -- '# Run the chunk loop from a file so the adb exit status is visible: in a' "$fetch" &&
+grep -qxF -- '# pipeline the shell reports sed'"'"'s status, and a failed chunk would look clean.' "$fetch" &&
+grep -qxF -- '# path between concurrent runs with the same $out (each truncating the' "$fetch" &&
+grep -qxF -- '# other'"'"'s script/raw, so one extracted the other'"'"'s bytes) and followed a' "$fetch" &&
+grep -qxF -- '# preplanted symlink at the name. The EXIT trap also covers the set -e exits' "$fetch" &&
+grep -qxF -- '# and a SIGTERM during the adb read, which used to bypass the rm calls below' "$fetch" &&
+grep -qxF -- '# and leave partial intermediates readable as evidence.' "$fetch" &&
+grep -qxF -- '# adb merges the phone'"'"'s stdout and stderr into $raw, so show its tail' "$fetch" &&
+grep -qxF -- '# before deleting it. An exit 255 with the evidence thrown away is how the' "$fetch" &&
+grep -qxF -- '# first phone run failed blind.' "$fetch" &&
+grep -qxF -- '# A failed extraction must not exit past the cleanup under set -e and' "$fetch" &&
+grep -qxF -- '# leave the partial hex and raw device output readable as evidence.' "$fetch" ||
+    { echo "fetch: FAIL: a round-49 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-49 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
