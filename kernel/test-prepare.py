@@ -245,6 +245,10 @@ def main():
                'sidecar must name the prepared image sha256', result)
         expect(sidecar['kalloc_views'] == 3 and sidecar['kalloc_data_only_cleared'] == 3,
                'sidecar must report 3 views, 3 cleared', result)
+        # Round-46: sidecar key order is views then cleared.
+        expect('  "kalloc_views": 3,\n  "kalloc_data_only_cleared": 3,\n'
+               in open(path + '.prepare.json').read(),
+               'sidecar key order must be views then cleared', result)
         seal_report = sidecar['fips_seal']
         expect(seal_report['code_file_offset'] == '0x400'
                and seal_report['code_bytes'] == TEXT_SIZE
@@ -848,6 +852,43 @@ def main():
         struct.pack_into('<Q', imgZ, 144, 0x100002000)   # __text size
         expect_refusal(tmp, 'textbig.macho', imgZ,
                        '(section __TEXT,__text lies outside its segment)')
+
+        # Round-46: symtab fields are full u32s (XNU symtab_command).
+        imgSH = bytearray(image)
+        struct.pack_into('<I', imgSH, 504, 0x80000000)
+        expect_refusal(tmp, 'symhi46.macho', bytes(imgSH),
+                       '(symbol table runs past the file)')
+
+        # Round-46: cmdsize is a full u32 (load_command.cmdsize).
+        imgCL = bytearray(0x200)
+        struct.pack_into('<7I', imgCL, 0, 0xfeedfacf, 0, 0, 2, 1, 8, 0)
+        struct.pack_into('<II', imgCL, 32, 0x99, 0x80000008)
+        expect_refusal(tmp, 'cmdlenhi46.macho', bytes(imgCL),
+                       '(load command at 32 has length 2147483656, past sizeofcmds 8)')
+
+        # Round-46: symbol name offsets are full u32s (nlist_64.n_strx).
+        strsize46 = struct.unpack_from('<I', image, 516)[0]
+        imgSX = bytearray(image)
+        struct.pack_into('<I', imgSX, struct.unpack_from('<I', image, 504)[0],
+                         0x80000005)
+        expect_refusal(tmp, 'strxhi46.macho', bytes(imgSX),
+                       f'(symbol 0 name offset 2147483653 is past the {strsize46}-byte string table)')
+
+        # Round-46: containment refuses before duplicate-section.
+        imgDC = bytearray(image)
+        imgDC[184:200] = b'__text' + b'\0' * 10
+        struct.pack_into('<Q', imgDC, 216, TEXT_VA - 0x400 - 0x100)
+        expect_refusal(tmp, 'dupcont46.macho', bytes(imgDC),
+                       '(section __TEXT,__text lies outside its segment)')
+
+        # Round-46: S_THREAD_LOCAL_VARIABLES (0x13) is not zerofill:
+        # it occupies file bytes, so an out-of-segment address refuses.
+        img13 = bytearray(image)
+        struct.pack_into('<I', img13, 248, 0x13)
+        struct.pack_into('<Q', img13, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', img13, 232, 0x2500)
+        expect_refusal(tmp, 'tlv46.macho', bytes(img13),
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
 
         # Round-40: nsects and cmdsize are full u32s (XNU loader.h
         # segment_command_64.nsects, load_command.cmdsize).
@@ -1818,6 +1859,27 @@ def main():
         expect(b"    digest = hmac.digest(b'\\0', data[fileoff:fileoff + size], 'sha256')"
                in srclines43,
                'the seal HMAC key must be one zero byte', result)
+
+        # Round-46: secttype reads the flags low byte exactly, and
+        # the stored symbol kind keeps the whole u8 (N_PEXT too).
+        minimal_st = bytearray(minimal)
+        struct.pack_into('<I', minimal_st, 168, 0x12345602)
+        parsed_st = prepare.MachO(bytes(minimal_st), 'secttype46.macho')
+        expect(parsed_st.sections[('__TEXT', '__text')][3] == 2,
+               'secttype must read the flags low byte', result)
+
+        symoff46, nsyms46 = struct.unpack_from('<II', bootimg42, 504)
+        stroff46 = struct.unpack_from('<I', bootimg42, 512)[0]
+        imgkind46 = bytearray(bootimg42)
+        for idx46 in range(nsyms46):
+            strx46 = struct.unpack_from('<I', bootimg42, symoff46 + idx46 * 16)[0]
+            if prepare.cstr(bootimg42, stroff46 + strx46, 1024) == \
+                    '_source_corecrypto14_bootstrap':
+                imgkind46[symoff46 + idx46 * 16 + 4] = 0x1e
+        kindparsed46 = prepare.MachO(bytes(imgkind46), 'kind1e46.macho')
+        expect(any(kind == 0x1e for _, kind in
+                   kindparsed46.symbols['_source_corecrypto14_bootstrap']),
+               'a patched N_PEXT bootstrap kind must store whole', result)
 
         # Round-40: section fileoff is a full unsigned u32
         # (section_64.offset in XNU loader.h).
