@@ -2109,6 +2109,21 @@ def main():
         expect(kov_raised(FakeKov((0x3000, 80, 0xa00)))
                == '__kalloc_var overlaps __fips_hmacs by address',
                'a var address-overlap with the seal field must refuse', result)
+        # Round-52: check order inside check_kalloc_overlaps is
+        # text-file, seal-file, text-address, seal-address, and the
+        # hmac size check precedes the loop entirely.
+        expect(kov_raised(FakeKov((0x1080, 0x40, 0x810)))
+               == '__kalloc_var overlaps __fips_hmacs',
+               'seal-file overlap must name before text-address overlap',
+               result)
+        expect(kov_raised(FakeKov((0x1080, 0x1fc0, 0xa00)))
+               == '__kalloc_var overlaps the hashed text by address',
+               'text-address overlap must name before seal-address overlap',
+               result)
+        expect(kov_raised(FakeKov((0x6000, 80, 0x480),
+                                  hmac_ext=(0x3000, 48, 0x800)))
+               == '__fips_hmacs is 48 bytes, expected 32',
+               'hmac size check must refuse before kalloc overlaps', result)
 
         # Exact adjacency is legal in every interval check: an end
         # equal to the other start does not overlap. A <= on the
