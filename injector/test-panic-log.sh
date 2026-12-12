@@ -60,11 +60,26 @@ make_region() {
         dd if=/dev/zero bs=1 count=$((offset - header)) 2>/dev/null >>"$file"
     fi
     printf '%s' "$text" >>"$file"
+    # Store the real eph_crc over bytes [8:] so a clean fixture stays
+    # warning-free; store_crc is defined below with patch32.
+    store_crc "$file"
 }
 
 # patch32 FILE BYTE_OFFSET VALUE (little-endian, in place)
 patch32() {
     le32 "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+
+# crc32_from8 FILE: zlib crc32 of bytes [8:], the range PE_update_panic_crc
+# covers. store_crc writes it at offset 4 (outside the range, so storing
+# never invalidates it); post-make_region patch32 edits to bytes [8:] must
+# be followed by store_crc, or the fixture rightly earns a crc warning.
+crc32_from8() {
+    python3 -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], "rb").read()[8:]))' "$1"
+}
+
+store_crc() {
+    patch32 "$1" 4 "$(crc32_from8 "$1")"
 }
 
 text='panic(cpu 0 caller 0xfffffff007a94a78): Assertion failed: foo.c:12'
@@ -100,12 +115,39 @@ echo "panic-log: pass: double spaces in the text are byte-exact"
 
 # Bytes after the log slice are not part of the log: a dd without count
 # would print the sentinel (and every substring check would still pass).
+# The appended bytes are inside the crc range [8:], so the stored crc now
+# mismatches: expect the warning on stdout (rc stays 0) ahead of the exact
+# plain output, with no sentinel text in it.
+stored_crc=$(crc32_from8 "$work/plain.bin")
 printf 'SENTINELTAIL' >>"$work/plain.bin"
-"$here"/panic-log.sh "$work/plain.bin" >"$work/plain2.out" ||
-    { echo "panic-log: FAIL: a dump with trailing bytes was refused" >&2; exit 1; }
-cmp -s "$work/plain.expected" "$work/plain2.out" ||
-    { echo "panic-log: FAIL: trailing bytes leaked into the printed log:" >&2; cat "$work/plain2.out" >&2; exit 1; }
+computed_crc=$(crc32_from8 "$work/plain.bin")
+printf 'panic-log: warning: crc mismatch (stored 0x%08x, computed 0x%08x over bytes 8..%s); printing the log anyway\n' \
+    "$stored_crc" "$computed_crc" "$((header + ${#text} + 12))" >"$work/plain2.expected"
+cat "$work/plain.expected" >>"$work/plain2.expected"
+"$here"/panic-log.sh "$work/plain.bin" >"$work/plain2.out" 2>"$work/plain2.err" ||
+    { echo "panic-log: FAIL: a dump with trailing bytes was refused (want rc0 with a crc warning)" >&2; exit 1; }
+cmp -s "$work/plain2.expected" "$work/plain2.out" ||
+    { echo "panic-log: FAIL: trailing bytes leaked into the printed log or the crc mismatch warning was missing/wrong:" >&2; cat "$work/plain2.out" >&2; exit 1; }
+[ ! -s "$work/plain2.err" ] ||
+    { echo "panic-log: FAIL: the crc warning went to stderr, not stdout" >&2; cat "$work/plain2.err" >&2; exit 1; }
+echo "panic-log: pass: trailing bytes earn a crc warning on stdout and never print"
 make_region "$work/plain.bin" "$header" "$text"
+
+# A stored crc that disagrees with the bytes warns on stdout, rc stays 0,
+# stderr stays empty, and the log still prints byte-exact.
+make_region "$work/crcbad.bin" "$header" "$text"
+patch32 "$work/crcbad.bin" 4 0
+computed_crc=$(crc32_from8 "$work/crcbad.bin")
+printf 'panic-log: warning: crc mismatch (stored 0x00000000, computed 0x%08x over bytes 8..%s); printing the log anyway\n' \
+    "$computed_crc" "$((header + ${#text}))" >"$work/crcbad.expected"
+cat "$work/plain.expected" >>"$work/crcbad.expected"
+"$here"/panic-log.sh "$work/crcbad.bin" >"$work/crcbad.out" 2>"$work/crcbad.err" ||
+    { echo "panic-log: FAIL: a crc-mismatch dump was refused (want rc0 with a warning)" >&2; exit 1; }
+cmp -s "$work/crcbad.expected" "$work/crcbad.out" ||
+    { echo "panic-log: FAIL: crc mismatch warning is missing or wrong:" >&2; cat "$work/crcbad.out" >&2; exit 1; }
+[ ! -s "$work/crcbad.err" ] ||
+    { echo "panic-log: FAIL: a crc mismatch printed to stderr:" >&2; cat "$work/crcbad.err" >&2; exit 1; }
+echo "panic-log: pass: a crc mismatch warns on stdout, rc0, log prints anyway"
 
 # The log after the header, where a real one sits: debug_log_init() starts it at
 # gPanicBase + sizeof(header), which is the same 169. The stdout is exact:
@@ -146,6 +188,11 @@ printf 'panic-log: version field overwritten by the pstore zap (DBGC; offset 8 h
     { echo "panic-log: FAIL: a pstore-zapped dump was refused on re-read" >&2; exit 1; }
 cmp -s "$work/zapped.expected" "$work/zapped.out" ||
     { echo "panic-log: FAIL: DBGC stdout is not exact:" >&2; cat "$work/zapped.out" >&2; exit 1; }
+if grep -qF 'panic-log: warning: crc' "$work/zapped.out"; then
+    echo "panic-log: FAIL: a DBGC dump was crc-checked (the zap overwrote the crc field; it must be skipped):" >&2
+    cat "$work/zapped.out" >&2
+    exit 1
+fi
 echo "panic-log: pass: DBGC stdout is exact"
 
 # Nonzero flags and stackshot/other ranges print at their own offsets:
@@ -158,6 +205,7 @@ patch32 "$work/fields.bin" 28 1111
 patch32 "$work/fields.bin" 32 2222
 patch32 "$work/fields.bin" 36 3333
 patch32 "$work/fields.bin" 40 4444
+store_crc "$work/fields.bin"
 printf 'panic-log: version 5, flags 0x00012345\npanic-log: log %s+%s, stackshot 1111+2222, other 3333+4444\n%s\n' \
     "$header" "${#text}" "$text" >"$work/fields.expected"
 "$here"/panic-log.sh "$work/fields.bin" >"$work/fields.out" ||
@@ -168,6 +216,7 @@ cmp -s "$work/fields.expected" "$work/fields.out" ||
 # Version prints decimal: 10 must not render as hex "a".
 make_region "$work/ver10.bin" "$header" "$text"
 patch32 "$work/ver10.bin" 8 10
+store_crc "$work/ver10.bin"
 printf 'panic-log: version 10, flags 0x00000000\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
     "$header" "${#text}" "$text" >"$work/ver10.expected"
 "$here"/panic-log.sh "$work/ver10.bin" >"$work/ver10.out" ||
@@ -181,6 +230,7 @@ echo "panic-log: pass: the version field prints decimal"
 # literal carried over from the 0xabc zapped fixture above).
 make_region "$work/flagsabc.bin" "$header" "$text"
 patch32 "$work/flagsabc.bin" 12 $((0xabc))
+store_crc "$work/flagsabc.bin"
 printf 'panic-log: version 5, flags 0x00000abc\npanic-log: log %s+%s, stackshot 0+0, other 0+0\n%s\n' \
     "$header" "${#text}" "$text" >"$work/flagsabc.expected"
 "$here"/panic-log.sh "$work/flagsabc.bin" >"$work/flagsabc.out" ||
@@ -271,14 +321,14 @@ expect_refusal() {
 # A zeroed region is what a jump that never panicked leaves behind.
 head -c 4096 /dev/zero >"$work/empty.bin"
 expect_refusal "$work/empty.bin" 1 "a zeroed region" \
-    "panic-log: no embedded panic (magic 0x00000000, want 0x46554e4b)"
+    "panic-log: no embedded panic (magic 0x00000000, want 0x46554e4b FUNK or 0x43474244 DBGC)"
 
 # Valid header and fitting panic text but a wrong magic: only the magic
 # gate can refuse this (a zeroed region also fails the length gate).
 make_region "$work/badmagic.bin" "$header" "$text"
 patch32 "$work/badmagic.bin" 0 $((0xdeadbeef))
 expect_refusal "$work/badmagic.bin" 1 "a wrong-magic region" \
-    "panic-log: no embedded panic (magic 0xdeadbeef, want 0x46554e4b)"
+    "panic-log: no embedded panic (magic 0xdeadbeef, want 0x46554e4b FUNK or 0x43474244 DBGC)"
 
 # A header whose log runs past the dump is a short read, not text.
 make_region "$work/cut.bin" "$header" "$text"
@@ -351,6 +401,16 @@ expect_refusal "$work/panicase3.bin" 1 "paniC-case panic text" \
 make_region "$work/fragments.bin" "$header" 'panini anic company picnic'
 expect_refusal "$work/fragments.bin" 1 "panic-word fragments" \
     "panic-log: the header's text does not look like a panic"
+
+# A NUL inside the slice is not ASCII panic text: refused rc1 by name
+# before the text gate. The slice holds "panic: a<NUL>b" -- the panic word
+# is present, so without the NUL gate the text gate would pass it and only
+# the NUL gate can refuse.
+make_region "$work/nul.bin" "$header" 'panic: a'
+printf '\000b' >>"$work/nul.bin"
+patch32 "$work/nul.bin" 24 10
+expect_refusal "$work/nul.bin" 1 "text containing a NUL byte" \
+    "panic-log: the header's text contains NUL bytes"
 
 # Too small to hold a header at all, and one byte under the boundary.
 head -c 40 /dev/zero >"$work/tiny.bin"
@@ -429,7 +489,7 @@ rm -f "$work/od.count"
 _rc=0
 PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/badmagic.bin" >"$work/od.out" 2>"$work/od.err" || _rc=$?
 if [ "$_rc" != 1 ] || [ -s "$work/od.out" ] ||
-   ! grep -qxF "panic-log: no embedded panic (magic 0xdeadbeef, want 0x46554e4b)" "$work/od.err"; then
+   ! grep -qxF "panic-log: no embedded panic (magic 0xdeadbeef, want 0x46554e4b FUNK or 0x43474244 DBGC)" "$work/od.err"; then
     echo "panic-log: FAIL: wrong-magic with a failing field od gave rc=$_rc (want 1 magic refusal first)" >&2
     sed -n '1,5p' "$work/od.err" >&2
     exit 1
@@ -505,8 +565,10 @@ if [ "$_rc" != 2 ] || [ -s "$work/od.out" ] ||
 fi
 echo "panic-log: pass: garbage after the magic read is refused by name rc=2"
 # Every header field is a member of the guard loop: failing exactly one
-# od call (call 1 is the magic, calls 2..9 the eight fields) refuses.
-for failcall in 2 3 4 5 6 7 8 9; do
+# od call (call 1 is the magic, calls 2..10 the nine fields: crc, version,
+# flags, log offset/length, stackshot offset/length, other offset/length)
+# refuses.
+for failcall in 2 3 4 5 6 7 8 9 10; do
     cat >"$work/fakebin/od" <<EOF
 #!/bin/sh
 cfile=$work/od.count
@@ -550,11 +612,21 @@ if [ "$_rc" != 2 ] || [ -s "$work/wc.out" ] ||
 fi
 echo "panic-log: pass: trailing-digit garbage from wc is refused by name rc=2"
 plain_size=$("$real_wc" -c <"$work/plain.bin" | tr -d ' ')
+# Only the first wc call (the dump size) is padded: later calls (the
+# NUL-gate stripped-slice count) must delegate to the real wc, or the
+# padded total would be miscounted as the slice length.
 cat >"$work/fakebin/wc" <<EOF
 #!/bin/sh
-printf '  $plain_size\n'
+cfile=$work/wc.count
+n=0
+[ -f "\$cfile" ] && n=\$(cat "\$cfile")
+n=\$((n + 1))
+printf '%s' "\$n" >"\$cfile"
+if [ "\$n" -eq 1 ]; then printf '  $plain_size\n'; exit 0; fi
+exec "$real_wc" "\$@"
 EOF
 chmod +x "$work/fakebin/wc"
+rm -f "$work/wc.count"
 _rc=0
 PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/wc.out" 2>"$work/wc.err" || _rc=$?
 if [ "$_rc" != 0 ] || ! cmp -s "$work/plain.expected" "$work/wc.out"; then
@@ -563,7 +635,7 @@ if [ "$_rc" != 0 ] || ! cmp -s "$work/plain.expected" "$work/wc.out"; then
     exit 1
 fi
 echo "panic-log: pass: a space-padded genuine wc size still reads"
-rm -f "$work/fakebin/wc"
+rm -f "$work/fakebin/wc" "$work/wc.count"
 cat >"$work/fakebin/od" <<'EOF'
 #!/bin/sh
 printf '12x3\n'
@@ -585,7 +657,7 @@ n=0
 [ -f "\$cfile" ] && n=\$(cat "\$cfile")
 n=\$((n + 1))
 printf '%s' "\$n" >"\$cfile"
-if [ "\$n" -eq 7 ]; then printf '12x3\n'; exit 0; fi
+if [ "\$n" -eq 8 ]; then printf '12x3\n'; exit 0; fi
 exec "$real_od" "\$@"
 EOF
 chmod +x "$work/fakebin/od"
@@ -606,7 +678,7 @@ n=0
 [ -f "\$cfile" ] && n=\$(cat "\$cfile")
 n=\$((n + 1))
 printf '%s' "\$n" >"\$cfile"
-if [ "\$n" -eq 5 ]; then printf '00\n'; exit 0; fi
+if [ "\$n" -eq 6 ]; then printf '00\n'; exit 0; fi
 exec "$real_od" "\$@"
 EOF
 chmod +x "$work/fakebin/od"
@@ -621,6 +693,22 @@ if [ "$_rc" != 1 ] || [ -s "$work/od.out" ] ||
 fi
 echo "panic-log: pass: a zero-padded zero log length takes the no-text refusal"
 rm -f "$work/fakebin/od"
+# python3 unavailable to compute the crc: warn on stdout that the check
+# was skipped, rc stays 0, and the log still prints byte-exact.
+printf '#!/bin/sh\nexit 1\n' >"$work/fakebin/python3"
+chmod +x "$work/fakebin/python3"
+_rc=0
+PATH="$work/fakebin:$PATH" "$here"/panic-log.sh "$work/plain.bin" >"$work/crcunavail.out" 2>"$work/crcunavail.err" || _rc=$?
+rm -f "$work/fakebin/python3"
+echo "panic-log: warning: crc check unavailable; printing the log anyway" >"$work/crcunavail.expected"
+cat "$work/plain.expected" >>"$work/crcunavail.expected"
+if [ "$_rc" != 0 ] || ! cmp -s "$work/crcunavail.expected" "$work/crcunavail.out" || [ -s "$work/crcunavail.err" ]; then
+    echo "panic-log: FAIL: a dump with python3 unavailable gave rc=$_rc (want 0, crc-unavailable warning on stdout, log printed, stderr empty)" >&2
+    cat "$work/crcunavail.out" >&2
+    sed -n '1,5p' "$work/crcunavail.err" >&2
+    exit 1
+fi
+echo "panic-log: pass: unavailable python3 warns crc-check-unavailable on stdout, rc0, log prints"
 # A dump named like an od option refuses at the magic read by name:
 # the file argument reaches od bare, so consumers pass a real path.
 cp "$work/plain.bin" "$work/-panic.bin"
@@ -708,6 +796,7 @@ fi
 make_region "$work/trail.bin" "$header" 'panic: trail'
 printf '\n\n\n' >>"$work/trail.bin"
 le32 $((12 + 3)) | dd of="$work/trail.bin" bs=1 seek=24 conv=notrunc 2>/dev/null
+store_crc "$work/trail.bin"
 printf 'panic-log: version 5, flags 0x00000000\npanic-log: log %s+15, stackshot 0+0, other 0+0\npanic: trail\n' \
     "$header" >"$work/trail.expected"
 "$here"/panic-log.sh "$work/trail.bin" >"$work/trail.out" ||
@@ -792,7 +881,8 @@ cmp -s "$work/long.expected" "$work/long.out" ||
 echo "panic-log: pass: a long log prints whole"
 
 # The DBGC branch does not exempt the version field from the read
-# guard: an od failure on that field (call 2) refuses rc=2 even
+# guard: an od failure on that field (call 2 here, because DBGC skips
+# the crc read that takes call 2 on a FUNK header) refuses rc=2 even
 # though the DBGC line never prints the version value.
 make_region "$work/zapped2.bin" "$header" "$text"
 printf '\104\102\107\103\0\0\0\0\0\0\0\0' |
