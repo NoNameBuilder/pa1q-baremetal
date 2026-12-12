@@ -143,10 +143,11 @@ fi
 # handoff while saying so nowhere. A caller-named MODULE=/LOADER= is theirs
 # to keep fresh; this never touches it.
 check_fresh() {
-    # check_fresh ARTIFACT BUILD-HINT -- SOURCE...
+    # check_fresh ARTIFACT BUILD-HINT KIND SOURCE...
     artifact=$1
     hint=$2
-    shift 2
+    kind=$3
+    shift 3
     if [ ! -f "$artifact" ]; then
         echo "run: missing $artifact; build it first: $hint" >&2
         exit 1
@@ -157,10 +158,21 @@ check_fresh() {
             exit 1
         fi
     done
+    # A 0-byte product of a failed build is newer than its sources and
+    # passes the -nt check above; refuse it (and a non-ELF loader) here.
+    if [ ! -s "$artifact" ]; then
+        echo "run: $artifact is empty; rebuild it first: $hint" >&2
+        exit 2
+    fi
+    if [ "$kind" = elf ] &&
+       [ "$(od -An -tx1 -N4 "$artifact" | tr -d ' \n')" != 7f454c46 ]; then
+        echo "run: $artifact is not an ELF binary; rebuild it first: $hint" >&2
+        exit 2
+    fi
 }
 if [ -z "${MODULE:-}" ]; then
     check_fresh "$module" \
-        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
+        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" plain \
         "$here"/handoff.c "$here"/pa1q_el1.c "$here"/dpu_kick.c "$here"/dpu_kick.h "$here"/enter.S \
         "$here"/params.h "$here"/compat.h "$here"/stub_img.h \
         "$here"/window_kernel.c "$here"/video_kernel.c "$here"/screen_kernel.c \
@@ -172,7 +184,7 @@ if [ -z "${MODULE:-}" ]; then
 fi
 if [ -z "${LOADER:-}" ]; then
     check_fresh "$loader" \
-        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" \
+        "KERNEL_DIR=/path/android15-6.6 SYMVERS=/path/Module.symvers $here/build.sh" elf \
         "$here"/go.c "$here"/params.h "$here"/go_img.h "$here"/build.sh "$module"
 fi
 # The default kernel is the same kind of build product (kernel/build.sh ->
@@ -181,7 +193,7 @@ fi
 # KERNEL= is theirs to keep fresh.
 if [ -z "${KERNEL:-}" ]; then
     check_fresh "$kernel" \
-        "$root/kernel/build.sh" \
+        "$root/kernel/build.sh" plain \
         "$root/kernel/build.sh" "$root/kernel/prepare.py"
 fi
 

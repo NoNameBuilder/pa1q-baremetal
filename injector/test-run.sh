@@ -1900,6 +1900,104 @@ else
     echo "run-test: pass: stale default loader vs build.sh refused"
 fi
 
+# Empty/non-ELF gate: a 0-byte product of a failed build is newer than its
+# sources, so the -nt check alone lets it through to die on-device.
+# check_fresh refuses it rc2 by name after the staleness check; a valid
+# ELF loader newer than its sources still plans.
+fresh_save() {
+    _fs_path=$1; _fs_had=0
+    _fs_bak=$work/freshgate.bak; _fs_ref=$work/freshgate.ref
+    if [ -f "$_fs_path" ]; then
+        _fs_had=1
+        cp "$_fs_path" "$_fs_bak"
+        touch -r "$_fs_path" "$_fs_ref"
+    fi
+}
+fresh_restore() {
+    if [ "$_fs_had" = 1 ]; then
+        cp "$_fs_bak" "$_fs_path"
+        touch -r "$_fs_ref" "$_fs_path"
+    else
+        rm -f "$_fs_path"
+    fi
+}
+fresh_save "$loader_default"
+: >"$loader_default"; touch "$loader_default"
+fresh_rc=0
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-empty-loader.log" 2>&1 || fresh_rc=$?
+fresh_restore
+if [ "$fresh_rc" -ne 2 ] || ! grep -qF "pa1qgo-static is empty" "$work/fresh-empty-loader.log"; then
+    echo "run-test: FAIL: an empty default loader gave rc=$fresh_rc (want 2 with the empty refusal)" >&2
+    sed -n '1,10p' "$work/fresh-empty-loader.log" >&2
+    fail=1
+else
+    echo "run-test: pass: empty default loader refused by name rc2"
+fi
+fresh_save "$module_default"
+: >"$module_default"; touch "$module_default"
+fresh_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE= OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-empty-module.log" 2>&1 || fresh_rc=$?
+fresh_restore
+if [ "$fresh_rc" -ne 2 ] || ! grep -qF "pa1q_handoff.ko is empty" "$work/fresh-empty-module.log"; then
+    echo "run-test: FAIL: an empty default module gave rc=$fresh_rc (want 2 with the empty refusal)" >&2
+    sed -n '1,10p' "$work/fresh-empty-module.log" >&2
+    fail=1
+else
+    echo "run-test: pass: empty default module refused by name rc2"
+fi
+kernel_default="$here/../out/kernel/pa1q-kernel.macho"
+_fg_kdir=0
+if [ ! -d "$(dirname "$kernel_default")" ]; then
+    mkdir -p "$(dirname "$kernel_default")"; _fg_kdir=1
+fi
+fresh_save "$kernel_default"
+: >"$kernel_default"; touch "$kernel_default"
+fresh_rc=0
+CMDLINE=-v LOADER="$work/loader" KERNEL= ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-empty-kernel.log" 2>&1 || fresh_rc=$?
+fresh_restore
+[ "$_fg_kdir" = 0 ] || rmdir "$(dirname "$kernel_default")" 2>/dev/null || true
+if [ "$fresh_rc" -ne 2 ] || ! grep -qF "pa1q-kernel.macho is empty" "$work/fresh-empty-kernel.log"; then
+    echo "run-test: FAIL: an empty default kernel gave rc=$fresh_rc (want 2 with the empty refusal)" >&2
+    sed -n '1,10p' "$work/fresh-empty-kernel.log" >&2
+    fail=1
+else
+    echo "run-test: pass: empty default kernel refused by name rc2"
+fi
+fresh_save "$loader_default"
+printf 'not an ELF binary' >"$loader_default"; touch "$loader_default"
+fresh_rc=0
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-nonelf-loader.log" 2>&1 || fresh_rc=$?
+fresh_restore
+if [ "$fresh_rc" -ne 2 ] || ! grep -qF "pa1qgo-static is not an ELF" "$work/fresh-nonelf-loader.log"; then
+    echo "run-test: FAIL: a non-ELF default loader gave rc=$fresh_rc (want 2 with the ELF refusal)" >&2
+    sed -n '1,10p' "$work/fresh-nonelf-loader.log" >&2
+    fail=1
+else
+    echo "run-test: pass: non-ELF default loader refused by name rc2"
+fi
+fresh_save "$loader_default"
+printf '\177ELFxxxxxxxxxxxx' >"$loader_default"; touch "$loader_default"
+fresh_rc=0
+CMDLINE=-v LOADER= KERNEL="$work/kernel" ADT="$work/adt" \
+    MODULE="$work/module" OUT="$work/run" PANIC=0xa1b80000 PANIC_SIZE=0x80000 WAIT=3 \
+    "$here/run.sh" --plan >"$work/fresh-valid-loader.log" 2>&1 || fresh_rc=$?
+fresh_restore
+if [ "$fresh_rc" -ne 0 ] || ! grep -qF -- "--go" "$work/fresh-valid-loader.log"; then
+    echo "run-test: FAIL: a valid ELF default loader gave rc=$fresh_rc (want a plan)" >&2
+    sed -n '1,10p' "$work/fresh-valid-loader.log" >&2
+    fail=1
+else
+    echo "run-test: pass: valid ELF default loader passes the gate"
+fi
+
 # Default ADT: moved aside, a --plan run must rebuild it (and rebuild
 # again when any generator source goes newer than it). Caller-named ADT=
 # cases above never touch this path.
