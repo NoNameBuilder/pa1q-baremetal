@@ -190,7 +190,8 @@ static const char *mode_name(void)
         "plane64", "encmaskoff", "fbswap", "atname", "dotname", "firstbig",
         "badpropfirst", "nine", "blobmodoff", "zerodisp", "firstbigc",
         "firstbigconn", "blobmodcount", "firstplanes", "setcrtc-eacces",
-        "noconn", "blobwrap",
+        "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
+        "blob64x",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -764,7 +765,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
     conn->connector_type = DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
     conn->connection = connection;
-    conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt)
+    conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt &&
+                        strcmp(mode, "encfailfirst") != 0 &&
+                        strcmp(mode, "encfailoff") != 0)
                            ? DSI_ENCODER
                            : 0;
     conn->mm_width = 71;
@@ -790,6 +793,20 @@ static int card_connector(struct drm_mode_get_connector *conn)
                    n * sizeof(uint32_t));
         }
         conn->count_encoders = 12;
+    } else if (strcmp(mode, "encfailfirst") == 0 ||
+               strcmp(mode, "encfailoff") == 0 ||
+               strcmp(mode, "enczeroentry") == 0) {
+        /* First possible encoder is unusable (999: ENOENT, or 0: no
+         * entry); the panel's encoder is second. */
+        if (conn->encoders_ptr && conn->count_encoders >= 1) {
+            uint32_t ids[2] = {(strcmp(mode, "enczeroentry") == 0 ? 0u : 999u),
+                               DSI_ENCODER};
+            uint32_t n = conn->count_encoders < 2 ? conn->count_encoders : 2;
+
+            memcpy((void *)(uintptr_t)conn->encoders_ptr, ids,
+                   n * sizeof(uint32_t));
+        }
+        conn->count_encoders = 2;
     } else {
         if (!no_encoder && conn->encoders_ptr && conn->count_encoders >= 1) {
             uint32_t ids[1] = {DSI_ENCODER};
@@ -1262,6 +1279,40 @@ static int card_blob(struct drm_mode_get_blob *blob)
         blob->length = length;
         return 0;
     }
+    if (strcmp(mode_name(), "blob64x") == 0) {
+        /* XRGB8888 at format index 64, outside the u64 mask window. */
+        static struct {
+            struct drm_format_modifier_blob head;
+            uint32_t formats[65];
+            struct drm_format_modifier mod;
+        } wide64x;
+        uint32_t index;
+        uint32_t total;
+
+        memset(&wide64x, 0, sizeof wide64x);
+        wide64x.head.version = FORMAT_BLOB_CURRENT;
+        wide64x.head.count_formats = 65;
+        wide64x.head.formats_offset = FORMATS_OFFSET;
+        wide64x.head.count_modifiers = 1;
+        wide64x.head.modifiers_offset =
+            FORMATS_OFFSET + 65 * sizeof(uint32_t);
+        for (index = 0; index < 65; index++) {
+            wide64x.formats[index] = DRM_FORMAT_ARGB8888;
+        }
+        wide64x.formats[64] = DRM_FORMAT_XRGB8888;
+        wide64x.mod.formats = ~0ull;
+        wide64x.mod.offset = 0;
+        wide64x.mod.modifier = DRM_FORMAT_MOD_LINEAR;
+        total = wide64x.head.modifiers_offset +
+                (uint32_t)sizeof wide64x.mod;
+        if (blob->data) {
+            uint32_t n = blob->length < total ? blob->length : total;
+
+            memcpy((void *)(uintptr_t)blob->data, &wide64x, n);
+        }
+        blob->length = total;
+        return 0;
+    }
     if (strcmp(mode_name(), "blob63") == 0) {
         /* XRGB8888 at format index 63, linear bit 63 set. */
         static struct {
@@ -1335,6 +1386,14 @@ static int card_blob(struct drm_mode_get_blob *blob)
         data.mod.modifier = strcmp(m, "blobnonlinear") == 0
                                 ? 0x0500000000000001ull
                                 : DRM_FORMAT_MOD_LINEAR;
+        if (strcmp(m, "bloboff1") == 0) {
+            /* XRGB at format index 1, modifier window offset 1 with
+             * only bit 0 set: bit = index - offset must be used. */
+            data.formats[0] = DRM_FORMAT_ARGB8888;
+            data.formats[1] = DRM_FORMAT_XRGB8888;
+            data.mod.offset = 1;
+            data.mod.formats = 1;
+        }
         length = MODIFIERS_OFFSET +
                  (count_modifiers ? (uint32_t)sizeof data.mod : 0u);
         if (strcmp(m, "blobshort") == 0) {
@@ -1421,7 +1480,7 @@ static int card_crtc(struct drm_mode_crtc *crtc)
      */
     if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
         strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0 ||
-        strcmp(mode, "encmaskoff") == 0 ||
+        strcmp(mode, "encmaskoff") == 0 || strcmp(mode, "encfailoff") == 0 ||
         strcmp(mode, "crtcoffnodsi") == 0 ||
         strcmp(mode, "virtfirst") == 0 || strcmp(mode, "virtfirst2") == 0) {
         /* Off CRTC: the kernel still writes the reply fields, so a reused
@@ -1815,6 +1874,14 @@ static void *fake_mmap(void *addr, size_t len, int prot, int flags, int fd,
     void *result;
 
     resolve();
+    /* Card and heap buffers are shared memories (dumb buffers and
+     * dma-buf heaps alike): a private mapping would not be scanned
+     * out, and the real kernel interfaces expect MAP_SHARED. */
+    if (fd >= 0 && fd < MAX_FDS && !(flags & MAP_SHARED) &&
+        (kinds[fd] == K_CARD || kinds[fd] == K_HEAPBUF)) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
     /* The card/heapbuf surfaces are single mappings at offset 0 (the dumb
      * offset MAP_DUMB handed out, the dma-buf at 0): any other offset is
      * a caller bug the real mmap would still serve from /dev/zero, hiding

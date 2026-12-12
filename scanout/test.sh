@@ -772,6 +772,12 @@ status_of format1plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --plan-file "$out/format1.txt"
 check_status format1plan 1
 check format1plan "the plan says this modeset cannot work" "format1plan: a FORMAT_NOT_LISTED plan is not replayed"
+sed 's/^format 0$/format 4/' "$out/plan.txt" > "$out/format4.txt"
+status_of format4plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/format4.txt" --seconds 0
+check_status format4plan 0
+check format4plan "painted 0000ff into fb 501" "format4plan: an out-of-range format clamps to unknown and still paints"
+check_absent format4plan "the plan says this modeset cannot work" "format4plan: unknown is not a refusal"
 status_of nofmtplan FAKE_DRM_MODE=nofmt FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/nofmt.txt"
 check_status nofmtplan 0
@@ -793,6 +799,11 @@ status_of bigheiheap FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status bigheiheap 1
 check bigheiheap "pa1qscan: implausible mode 1080x16385" "bigheiheap: 16385-tall heap mode refused"
 check_absent bigheiheap "painted" "bigheiheap: nothing painted"
+status_of bigheidumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/bighei.txt" --seconds 0
+check_status bigheidumb 1
+check bigheidumb "pa1qscan: implausible mode 1080x16385" "bigheidumb: 16385-tall dumb mode refused"
+check_absent bigheidumb "painted" "bigheidumb: nothing painted"
 status_of bigmodedumb FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --plan-file "$out/bigmode.txt" --seconds 0
 check_status bigmodedumb 1
@@ -833,6 +844,15 @@ check_status numname 1
 check numname "crtc 203, connector 68, mode 1080x2340@120" "numname: the plan line prints the mode"
 check_absent numname "(1080x2340)" "numname: a numeric-only name gets no parenthetical"
 check numname "SETCRTC: Invalid argument" "numname: the altered mode still reaches SETCRTC"
+# A 32-byte mode name with no NUL: the last byte (index 31) still adds
+# info, so the parenthetical appears in full.
+awk '/^mode /{z=""; for (i=0;i<31;i++) z=z "30"; print substr($0,1,77) z "5a"; next} {print}' \
+    "$out/plan.txt" > "$out/name32.txt"
+status_of name32 FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --plan-file "$out/name32.txt" --seconds 0
+check_status name32 1
+check name32 "mode 1080x2340@120 (0000000000000000000000000000000Z)" "name32: a letter at name[31] still adds info"
+check_absent name32 "painted" "name32: nothing painted"
 
 echo "scanout: --- the filling GETRESOURCES call outgrows the id arrays"
 # manyids mirrors the kernel: the counting call says 2/2, the filling call
@@ -855,6 +875,12 @@ status_of manyplanes FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- --pla
 check_status manyplanes 1
 check manyplanes "GETPLANERESOURCES: Argument list too long" \
     "manyplanes: the plane list refuses the oversized second response"
+status_of manyplanespaint FAKE_DRM_MODE=manyplanes FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status manyplanespaint 0
+check manyplanespaint "primary plane 0: unknown (GETPLANERESOURCES: Argument list too long)" \
+    "manyplanespaint: a plane-list failure under paint is unknown, not a guessed plane"
+check manyplanespaint "painted 0000ff into fb 501" "manyplanespaint: the modeset goes through"
 status_of firstplanes FAKE_DRM_MODE=firstplanes FAKE_DRM_PAGES=contiguous -- --planes
 check_status firstplanes 1
 check firstplanes "GETPLANERESOURCES: Argument list too long" \
@@ -1027,7 +1053,7 @@ echo "scanout: --- IN_FORMATS blob guards"
 # A blob that lists only ARGB8888, or XRGB8888 under a nonlinear modifier,
 # refuses the modeset; an unreadable blob (bad version, wild offset, short)
 # is unknown and still tried; an oversized or shrinking blob is named.
-for blobmode in blobargb blobnonlinear blobwrap; do
+for blobmode in blobargb blobnonlinear blobwrap blob64x; do
     status_of "$blobmode" FAKE_DRM_MODE=$blobmode FAKE_DRM_PAGES=contiguous -- \
         --paint 0000ff --heap qcom,display --seconds 0
     check_status "$blobmode" 1
@@ -1068,6 +1094,16 @@ status_of manyfmts FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- \
 check_status manyfmts 0
 check manyfmts "plane 138 lists over 64 formats; cannot check" "manyfmts: XRGB past the buffer is unknown, not absent"
 check manyfmts "painted 0000ff into fb 501" "manyfmts: the modeset goes through"
+status_of manyfmtsplanes FAKE_DRM_MODE=manyfmts FAKE_DRM_PAGES=contiguous -- --planes
+check_status manyfmtsplanes 0
+check manyfmtsplanes "plane 138: possible_crtcs 0x1, crtc 203, fb 394, 65 formats" "manyfmtsplanes: 65 formats reported"
+if [ "$(awk '/plane 138: formats/{print NF}' "$out/manyfmtsplanes.log")" = 69 ]; then
+    echo "scanout: pass: manyfmtsplanes: all 64 formats listed"
+else
+    echo "scanout: FAIL: manyfmtsplanes: all 64 formats listed" >&2
+    sed 's/^/    | /' "$out/manyfmtsplanes.log" >&2
+    fail=1
+fi
 status_of fmt64 FAKE_DRM_MODE=fmt64 FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status fmt64 1
@@ -1349,6 +1385,19 @@ status_of enczero FAKE_DRM_MODE=enczero FAKE_DRM_PAGES=contiguous -- --paint 000
 check_status enczero 0
 check enczero "painted 0000ff into fb 501" "enczero: encoder_id 0 still paints via the live CRTC"
 
+status_of encfailfirst FAKE_DRM_MODE=encfailfirst FAKE_DRM_PAGES=contiguous --
+check_status encfailfirst 0
+check encfailfirst "panel connector 68 on crtc 203, fb 394" "encfailfirst: CRTC found past the invalid first encoder"
+
+status_of encfailoff FAKE_DRM_MODE=encfailoff FAKE_DRM_PAGES=contiguous --
+check_status encfailoff 0
+check encfailoff "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" "encfailoff: CRTC found past the invalid first encoder with every CRTC off"
+
+status_of enczeroentry FAKE_DRM_MODE=enczeroentry FAKE_DRM_PAGES=contiguous -- --planes
+check_status enczeroentry 0
+check enczeroentry "encoder 66: crtc 203" "enczeroentry: the real encoder is listed"
+check_absent enczeroentry "encoder 0:" "enczeroentry: a zero entry is skipped, not probed"
+
 status_of twodsi FAKE_DRM_MODE=twodsi FAKE_DRM_PAGES=contiguous --
 check_status twodsi 0
 check twodsi "panel connector 68 on crtc 203" "twodsi: the first panel connector wins"
@@ -1466,6 +1515,19 @@ check firstbigc "GETRESOURCES: Argument list too long" "firstbigc: the counting 
 status_of firstbigconn FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous -- --planes
 check_status firstbigconn 1
 check firstbigconn "GETRESOURCES: Argument list too long" "firstbigconn: the counting call's connector total is refused"
+status_of paintbigconn FAKE_DRM_MODE=firstbigconn FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status paintbigconn 1
+check paintbigconn "pa1qscan: too many connectors or crtcs" "paintbigconn: counting-call connector total refused at paint"
+check_absent paintbigconn "painted" "paintbigconn: nothing painted"
+status_of paintbigc FAKE_DRM_MODE=firstbigc FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status paintbigc 1
+check paintbigc "pa1qscan: too many connectors or crtcs" "paintbigc: counting-call crtc total refused at paint"
+check_absent paintbigc "painted" "paintbigc: nothing painted"
+status_of querybigc FAKE_DRM_MODE=firstbigc FAKE_DRM_PAGES=contiguous --
+check_status querybigc 1
+check querybigc "pa1qscan: too many resources" "querybigc: counting-call crtc total refused at query"
 status_of badpropfirst FAKE_DRM_MODE=badpropfirst FAKE_DRM_PAGES=contiguous -- \
     --paint 0000ff --heap qcom,display --seconds 0
 check_status badpropfirst 0
@@ -1499,6 +1561,10 @@ status_of blobmodoff FAKE_DRM_MODE=blobmodoff FAKE_DRM_PAGES=contiguous -- --pai
 check_status blobmodoff 0
 check blobmodoff "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodoff: wild modifiers offset is unreadable, not walked"
 check blobmodoff "painted 0000ff into fb 501" "blobmodoff: the modeset goes through"
+status_of bloboff1 FAKE_DRM_MODE=bloboff1 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status bloboff1 0
+check bloboff1 "primary plane 138: ok (plane 138: XRGB8888 linear)" "bloboff1: a nonzero modifier offset window is honoured"
+check bloboff1 "painted 0000ff into fb 501" "bloboff1: the modeset goes through"
 status_of blobmodcount FAKE_DRM_MODE=blobmodcount FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status blobmodcount 0
 check blobmodcount "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodcount: a modifier count past the blob is unreadable, not walked"
