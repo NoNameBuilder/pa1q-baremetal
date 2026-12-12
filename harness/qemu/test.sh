@@ -1114,9 +1114,12 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/fopen.log")" != "$out/no-such-dir/x.adt: No 
 fi
 echo "qemu-load: pass: an unwritable --output is refused by name"
 
-# A full device refuses the write: virt-dt must say so by name, not leave a
-# partial tree behind a success exit.
-if [ -w /dev/full ]; then
+# A full device refuses publication: with temp+rename the temp beside
+# /dev/full cannot be created, so the tmp open fails rc 1 by name (the
+# perror line names the output) and nothing partial is published. The
+# ! -w /dev guard keeps a root run, which could create the temp and
+# rename over the device node, out of this case.
+if [ -w /dev/full ] && [ ! -w /dev ]; then
     rc=0
     "$out/virt-dt" --output /dev/full --memory 0x10000000 --dram-size 0x20000000 \
             2>"$out/full.log" || rc=$?
@@ -1124,16 +1127,18 @@ if [ -w /dev/full ]; then
         echo "qemu-load: FAIL: a write to /dev/full gave rc $rc, not 1" >&2
         exit 1
     fi
-    [ "$(cat "$out/full.log")" = "virt-dt: cannot write /dev/full" ] || {
+    [ "$(cat "$out/full.log")" = "/dev/full: Permission denied" ] || {
         echo "qemu-load: FAIL: a write to /dev/full was not refused by name" >&2
+        cat "$out/full.log" >&2
         exit 1
     }
     echo "qemu-load: pass: a write to /dev/full is refused by name"
 else
-    # /dev/full is part of a working Linux /dev; unwritable means the
-    # environment cannot prove the short-write refusal, so fail by name
-    # rather than pass a short-write mutant in silence.
-    echo "qemu-load: FAIL: /dev/full is not writable; the short-write case cannot run in this environment" >&2
+    # /dev/full is part of a working Linux /dev; unwritable (or a writable
+    # /dev, where the temp case cannot run safely) means the environment
+    # cannot prove the refusal, so fail by name rather than pass a
+    # short-write mutant in silence.
+    echo "qemu-load: FAIL: the /dev/full temp-publish case cannot run in this environment" >&2
     exit 1
 fi
 
@@ -1176,6 +1181,7 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/mallocfail.log")" != "virt-dt: malloc: Canno
     exit 1
 fi
 echo "qemu-load: pass: a failed buffer malloc is refused by name"
+printf 'GOOD-SENTINEL' > "$out/closefail.adt"
 rc=0
 env PA1Q_VIRT_FAIL_FCLOSE=1 LD_PRELOAD="$out/fault.so" "$out/virt-dt" \
         --output "$out/closefail.adt" 2>"$out/closefail.log" || rc=$?
@@ -1185,6 +1191,16 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/closefail.log")" != "virt-dt: cannot write $
     exit 1
 fi
 echo "qemu-load: pass: a failed fclose after a full write is refused by name"
+printf 'GOOD-SENTINEL' > "$out/closefail.want"
+cmp -s "$out/closefail.want" "$out/closefail.adt" || {
+    echo "qemu-load: FAIL: a failed fclose clobbered the prior good output" >&2
+    exit 1
+}
+[ ! -e "$out/closefail.adt.tmp" ] || {
+    echo "qemu-load: FAIL: a failed fclose left the temp tree behind" >&2
+    exit 1
+}
+echo "qemu-load: pass: a failed fclose keeps the prior good output and leaves no temp"
 
 # Round-8 pins: the panic-size default when only --panic-log is given
 # (size 0 refuses; an assumed 1 MiB default would pass), dram one page
@@ -2904,6 +2920,23 @@ for _stub in stub4096 stub1; do
     fi
     echo "qemu-load: pass: a $_stub-byte stub passes the size gate"
 done
+# QEMU_MEM must be a numeric MiB count >= 512: below and junk refuse by
+# name rc 2 before anything is prepared; exactly 512 passes validation
+# (then dies at prepare.py on the fake kernel, never at this gate).
+QEMU_MEM=256 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "QEMU_MEM below 512 refused" 2 "qemu-boot: FAIL: QEMU_MEM=256 is not a numeric MiB count >= 512"
+QEMU_MEM=junk STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    expect_boot_refusal "junk QEMU_MEM refused" 2 "qemu-boot: FAIL: QEMU_MEM=junk is not a numeric MiB count >= 512"
+_rc=0
+QEMU_MEM=512 STUB_BIN="$out/stub1.bin" PA1Q_KERNEL="$out/fake.macho" \
+    OUT="$out/bootprobe" "$here/boot.sh" >"$out/bootprobe.out" 2>"$out/bootprobe.err" || _rc=$?
+if [ "$_rc" = 0 ] || grep -qF "QEMU_MEM=" "$out/bootprobe.err"; then
+    echo "qemu-load: FAIL: QEMU_MEM=512 was refused at the mem gate (rc=$_rc)" >&2
+    cat "$out/bootprobe.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: QEMU_MEM=512 passes the mem gate"
+unset QEMU_MEM
 # Guard precedence and emptiness: the stub gate runs before the ADT_FILE
 # guards, and an empty PANIC_PA is not an explicit PANIC_PA.
 STUB_BIN="$out/stubbig.bin" ADT_FILE="$out/virt.adt" NVRAM_SIZE=0 PA1Q_KERNEL="$out/fake.macho" \
@@ -3361,7 +3394,7 @@ FAKEEOF
     head -c $((0x$need_val - 4096)) "$out/fakeboot/boot/window.bin" > "$out/prefix-want.bin"
     cmp -s "$out/prefix-want.bin" "$out/fakeboot/boot/window-prefix.bin" || {
         echo "qemu-load: FAIL: window-prefix.bin is not the first NEED-4096 window bytes" >&2; exit 1; }
-    for _want in "dram-size 0x20000000" "darwinboot-memory-size 0x10000000" \
+    for _want in "dram-size 0x40000000" "darwinboot-memory-size 0x10000000" \
                  "embedded-panic-log-size 0x80000"; do
         _prop=${_want%% *}; _wantv=${_want##* }
         v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen "$_prop") || {
@@ -3522,6 +3555,11 @@ FAKEEOF
     [ "$_mem_argv" = "777" ] || {
         echo "qemu-load: FAIL: QEMU_MEM=777 gave -m argv '$_mem_argv', want 777" >&2; exit 1; }
     echo "qemu-load: pass: QEMU_MEM steers -m"
+    v=$("$out/adt-check" --prop "$out/fakeboot/boot/virt.adt" /device-tree/chosen dram-size) || {
+        echo "qemu-load: FAIL: adt-check --prop dram-size failed on the QEMU_MEM=777 tree" >&2; exit 1; }
+    [ "$v" = "0x30900000" ] || {
+        echo "qemu-load: FAIL: QEMU_MEM=777 tree dram-size is '$v', want 0x30900000 (777 MiB derived)" >&2; exit 1; }
+    echo "qemu-load: pass: QEMU_MEM derives the tree dram-size"
     WINDOW_BASE=0x62000000 WINDOW_SIZE=0x2000000 \
         expect_fake_boot "custom window boot" 0 "pass: text console painted"
     unset WINDOW_BASE WINDOW_SIZE
@@ -3873,6 +3911,19 @@ FAKEEOF
         exit 1
     fi
     echo "qemu-load: pass: load stderr stays on boot.sh stderr, stdout in load.log"
+
+    # PA1Q_MEM below 512 with no explicit PA1Q_DRAM refuses by name
+    # rc 2 (the derivation floor is 512 MiB); the nested run exits at
+    # the derivation, before any heavy section.
+    _rc=0
+    PA1Q_QEMU_PROBE_DONE=1 PA1Q_KERNEL="$kernel" PA1Q_MEM=256 PA1Q_DRAM= \
+        "$here/test.sh" >"$out/probe-mem.out" 2>"$out/probe-mem.err" || _rc=$?
+    if [ "$_rc" != 2 ] || ! grep -qxF "qemu-load: FAIL: PA1Q_MEM=256 is not a numeric MiB count >= 512" "$out/probe-mem.err"; then
+        echo "qemu-load: FAIL: PA1Q_MEM=256 (derived dram) gave rc=$_rc without the refusal line" >&2
+        cat "$out/probe-mem.err" >&2
+        exit 1
+    fi
+    echo "qemu-load: pass: PA1Q_MEM below 512 refused by name when dram derives from it"
 
     # The PA1Q_ADT/PA1Q_PANIC_LOG combination is refused by name (rc 2)
     # before anything boots, and a PA1Q_PANIC_LOG run boots with the

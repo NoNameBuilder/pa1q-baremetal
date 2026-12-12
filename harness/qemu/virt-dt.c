@@ -244,19 +244,45 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    file = fopen(output, "wb");
-    if (file == NULL) { perror(output); free(buffer); return 1; }
-    // Always close, even after a short write: || would skip fclose and
-    // perror would then report whatever errno the short write left.
+    // Publish via temp+rename: fopen(output, "wb") truncates first, so a
+    // short write left a partial tree (and destroyed a prior good one).
+    // The temp path is allocated from the output length, never truncated.
     {
-        int written = fwrite(buffer, 1, (size_t)size, file) == (size_t)size;
-        int closed = fclose(file) == 0;
+        size_t output_len = strlen(output);
+        char *tmp_path = malloc(output_len + 5);
 
-        if (!written || !closed) {
-            fprintf(stderr, "virt-dt: cannot write %s\n", output);
+        if (tmp_path == NULL) { perror("virt-dt: malloc"); free(buffer); return 1; }
+        memcpy(tmp_path, output, output_len);
+        memcpy(tmp_path + output_len, ".tmp", 5);
+        file = fopen(tmp_path, "wb");
+        if (file == NULL) {
+            perror(output);
+            free(tmp_path);
             free(buffer);
             return 1;
         }
+        // Always close, even after a short write: || would skip fclose and
+        // perror would then report whatever errno the short write left.
+        {
+            int written = fwrite(buffer, 1, (size_t)size, file) == (size_t)size;
+            int closed = fclose(file) == 0;
+
+            if (!written || !closed) {
+                fprintf(stderr, "virt-dt: cannot write %s\n", output);
+                remove(tmp_path);
+                free(tmp_path);
+                free(buffer);
+                return 1;
+            }
+        }
+        if (rename(tmp_path, output) != 0) {
+            fprintf(stderr, "virt-dt: cannot rename %s to %s\n", tmp_path, output);
+            remove(tmp_path);
+            free(tmp_path);
+            free(buffer);
+            return 1;
+        }
+        free(tmp_path);
     }
     printf("virt-dt: %llu bytes, %llu MiB ceiling, %u cpu%s, GIC %llx, timebase %u\n",
            (unsigned long long)size, (unsigned long long)(memory_size >> 20),
