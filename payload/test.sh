@@ -1561,3 +1561,12 @@ echo "payload: pass: round-39 pins present"
 grep -qxF -- '        struct pa1q_kernel mutated;' "$here/check.c" ||
     { echo "payload: FAIL: a round-40 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-40 pins present"
+
+# Round-41: source pins for three currently-equivalent sites
+# (file_offset compared against the fixed 0x4000 contract,
+# pass-line %zu, and !ok over a 0/1-only flag).
+grep -qxF -- '          kernel.segments[0].file_offset == 0x4000 &&' "$here/check.c" &&
+grep -qxF -- '    printf("payload: pass (%zu bytes, args at +%llu)\n", code_size,' "$here/check.c" &&
+grep -qxF -- '    if (!ok) {' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-41 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-41 pins present"
