@@ -1240,5 +1240,72 @@ printf 'kernel-args: cannot read %s\n' "$work/unreadable.toml" >"$work/r6unread.
 cmp -s "$work/r6unread.want" "$work/r6unread.err" ||
     { echo "FAIL: unreadable file (round-6 rerun) stderr not exact" >&2; fail=1; }
 
+# Round-9 pins: prefix junk before '[' is not dropped (quoted and
+# no-quote paths alike), XNU-hostile token shapes refuse at the
+# source, and a ']' inside a quoted table name is content.
+expect_rc r9prefixjunkq 1 'junk before opening bracket (quoted path)' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=junk["-no_corpses"]
+EOF
+
+expect_rc r9prefixcommaq 1 'comma before opening bracket (quoted path)' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=,["-no_corpses"]
+EOF
+
+expect_rc r9prefixjunknq 1 'junk before opening bracket (no-quote path)' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=junk[
+"-no_corpses"]
+EOF
+
+expect_rc r9prefixcommanq 1 'comma before opening bracket (no-quote path)' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=,[
+"-no_corpses"]
+EOF
+
+expect_rc r9emptyval 1 'empty-value token' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["serial=", "-no_corpses"]
+EOF
+
+expect_rc r9secondeq 1 'second equals in a value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["debug=0x1=2", "-no_corpses"]
+EOF
+
+expect_rc r9leadzero 1 'leading-zero numeric value' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["cpus=08", "-no_corpses"]
+EOF
+
+expect_rc r9dupkey 1 'duplicate key' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["serial=0", "serial=1", "-no_corpses"]
+EOF
+
+expect_rc r9spaceadj 1 'space-adjacent equals (leading-equals token)' 'malformed kernel_args array' <<'EOF'
+[payload]
+kernel_args=["serial", "=0", "-no_corpses"]
+EOF
+
+expect_ok r9tokok 'debug=0x14e serial=0 -no_corpses' 'zero and hex values are not leading-zero numerics' <<'EOF'
+[payload]
+kernel_args=["debug=0x14e", "serial=0", "-no_corpses"]
+EOF
+
+expect_ok r9hdrclose '-no_corpses' 'closing bracket inside a quoted header name' <<'EOF'
+["x]y"]
+[payload]
+kernel_args=["-no_corpses"]
+EOF
+
+expect_ok r9hdrsqclose '-no_corpses' 'closing bracket inside a single-quoted header name' <<'EOF'
+['x]y']
+[payload]
+kernel_args=["-no_corpses"]
+EOF
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

@@ -1423,6 +1423,38 @@ export CMDLINE=' '
 expect_plan cmdblank 2 "CMDLINE must not be blank" -- --plan
 unset CMDLINE
 
+# Round-9: the length cap counts bytes, not characters (512 two-byte
+# chars are 1024 bytes), and XNU-hostile token shapes refuse here
+# rather than reaching the phone: empty value, second '=', leading-
+# zero numeric, duplicate key, space-adjacent '=' either side.
+cmbyte=$(printf '\303\251')
+cm511=""; cm_i=0
+while [ "$cm_i" -lt 511 ]; do cm511="$cm511$cmbyte"; cm_i=$((cm_i + 1)); done
+export CMDLINE=$cm511
+expect_plan cmdmbok 0 "--go" -- --plan
+export CMDLINE="$cm511$cmbyte"
+expect_plan cmdmb512 2 "run: CMDLINE is longer than 1023 bytes: 1024" -- --plan
+unset CMDLINE
+for cmspec in 'serial= -no_corpses' 'debug=0x1=2 -no_corpses' \
+              'cpus=08 -no_corpses' 'serial=0 serial=1 -no_corpses' \
+              'serial =0 -no_corpses' 'serial= 0 -no_corpses'; do
+    CMDLINE=$cmspec
+    export CMDLINE
+    case $cmspec in
+    'serial= -no_corpses')    _cmname=cmdemptyval ;;
+    'debug=0x1=2 -no_corpses') _cmname=cmdsecondeq ;;
+    'cpus=08 -no_corpses')    _cmname=cmdleadzero ;;
+    'serial=0 serial=1 -no_corpses') _cmname=cmddupkey ;;
+    'serial =0 -no_corpses')  _cmname=cmdspacebefore ;;
+    *)                        _cmname=cmdspaceafter ;;
+    esac
+    expect_plan "$_cmname" 2 "CMDLINE has a malformed boot-arg token" -- --plan
+done
+unset CMDLINE
+export CMDLINE='debug=0x14e serial=0 -no_corpses'
+expect_plan cmdtokok 0 "--go" -- --plan
+unset CMDLINE
+
 # Each named-missing staged input refuses in plan mode by name.
 expect_plan modmissing 1 "run: missing $work/nope-module" CMDLINE=-v MODULE=$work/nope-module -- --plan
 expect_plan kernmissing 1 "run: missing $work/nope-kernel" CMDLINE=-v KERNEL=$work/nope-kernel -- --plan

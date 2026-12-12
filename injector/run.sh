@@ -393,9 +393,47 @@ fi
 # The loader's parameter string holds at most 1023 bytes (params.h,
 # PA1Q_CMDLINE_BYTES): a longer CMDLINE plans fine here and refuses only
 # on the phone, after the push. The board path is already capped by
-# kernel-args.sh; a caller CMDLINE is not.
-[ "${#cmdline}" -le 1023 ] ||
-    { echo "run: CMDLINE is longer than 1023 bytes: ${#cmdline}" >&2; exit 2; }
+# kernel-args.sh; a caller CMDLINE is not. Count bytes, not characters:
+# ${#cmdline} is a character count under a UTF-8 locale, so 512
+# multibyte characters (1024 bytes) passed the old gate.
+cmdline_bytes=$(printf '%s' "$cmdline" | wc -c | tr -d ' ')
+[ "$cmdline_bytes" -le 1023 ] ||
+    { echo "run: CMDLINE is longer than 1023 bytes: $cmdline_bytes" >&2; exit 2; }
+# XNU-hostile token shapes (the same alphabet kernel-args.sh refuses at
+# the source): an empty value "key=", a second '=' in a value, a
+# leading-zero number "=0<digit>", a duplicate key, and a
+# space-adjacent '=' ("serial =0" / "serial= 0"), which XNU ignores.
+# Split on spaces by hand so a token's glob characters are never
+# expanded against the caller's directory.
+cmd_rest=$cmdline
+seen_keys=
+while [ -n "$cmd_rest" ]; do
+    case $cmd_rest in
+    *' '*)
+        cmd_tok=${cmd_rest%% *}
+        cmd_rest=${cmd_rest#* }
+        ;;
+    *)
+        cmd_tok=$cmd_rest
+        cmd_rest=
+        ;;
+    esac
+    [ -n "$cmd_tok" ] || continue
+    case $cmd_tok in
+    =*|*=|*=*=?*|*=0[0-9]*)
+        echo "run: CMDLINE has a malformed boot-arg token: $cmd_tok" >&2
+        exit 2 ;;
+    *=*)
+        cmd_key=${cmd_tok%%=*}
+        if printf '%s\n' "$seen_keys" | grep -Fxq -- "$cmd_key"; then
+            echo "run: CMDLINE has a malformed boot-arg token: $cmd_tok" >&2
+            exit 2
+        fi
+        seen_keys="$seen_keys
+$cmd_key"
+        ;;
+    esac
+done
 # A blank CMDLINE reaches the jump as an empty quoted token: no boot
 # args at all, which neither the board package nor a deliberate -v asks
 # for by spelling it with spaces.

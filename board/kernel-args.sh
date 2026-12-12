@@ -117,10 +117,28 @@ line=$(LC_ALL=C awk '
     NR == 1 { sub(/^\xef\xbb\xbf/, "") }
     /^[[:space:]]*\[/ {
         if (!(opening && !opened)) {
-            if ($0 !~ /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/) bad_hdr = 1
-            t = $0
-            sub(/^[[:space:]]*\[/, "", t)
-            sub(/\].*/, "", t)
+            # Scan to the closing bracket outside quotes: a ']' inside a
+            # quoted name (["x]y"]) is content, not the close. If no
+            # outside-quote close exists (an unterminated quote), fall
+            # back to the first ']' so a mixed-quote header still names
+            # a (non-payload) table rather than a bad header.
+            hdr_open = index($0, "[")
+            hdr_q = ""; hdr_close = 0; hdr_first = 0
+            for (hdr_i = hdr_open + 1; hdr_i <= length($0); hdr_i++) {
+                hdr_c = substr($0, hdr_i, 1)
+                if (hdr_c == "]" && !hdr_first) hdr_first = hdr_i
+                if (hdr_q != "") {
+                    if (hdr_q == "\"" && hdr_c == "\\") { hdr_i++; continue }
+                    if (hdr_c == hdr_q) hdr_q = ""
+                    continue
+                }
+                if (hdr_c == "\"" || hdr_c == sprintf("%c", 39)) { hdr_q = hdr_c; continue }
+                if (hdr_c == "]") { hdr_close = hdr_i; break }
+            }
+            if (!hdr_close) hdr_close = hdr_first
+            if (!hdr_close || hdr_close == hdr_open + 1) bad_hdr = 1
+            else if (substr($0, hdr_close + 1) !~ /^[[:space:]]*(#.*)?$/) bad_hdr = 1
+            t = hdr_close ? substr($0, hdr_open + 1, hdr_close - hdr_open - 1) : ""
             sub(/^[[:space:]]+/, "", t)
             sub(/[[:space:]]+$/, "", t)
             # A quoted header name is one segment: spaces just inside
@@ -179,6 +197,7 @@ line=$(LC_ALL=C awk '
                 if (bi == 0) bad = 1
                 else {
                     opened = 1; opening = 0
+                    if (substr(pre, 1, bi - 1) ~ /[^[:space:]]/) bad = 1
                     seg = substr(pre, bi + 1)
                     if (junk(seg) || commas(seg) > 0) bad = 1
                 }
@@ -193,6 +212,21 @@ line=$(LC_ALL=C awk '
             if (v ~ /[[:space:]]/ || v ~ /[[:cntrl:]]/) bad = 1
             if (v ~ /["$\\;|&<>()`]/) bad = 1
             if (index(v, sprintf("%c", 39)) > 0) bad = 1
+            # XNU-hostile token shapes: XNU ignores a space-adjacent '='
+            # (a token starting '=' joins the previous token as
+            # "prev =value", and a token ending '=' joins the next as
+            # "key= next"), reads a second '=' as part of the value,
+            # reads a leading-zero number as octal, and takes the last
+            # of duplicate keys. Refuse each here, at the source.
+            eq = index(v, "=")
+            if (eq == 1 || (eq > 0 && eq == length(v))) bad = 1
+            if (eq > 0 && split(v, eqparts, "=") > 2) bad = 1
+            if (v ~ /=0[0-9]/) bad = 1
+            if (eq > 1) {
+                dupk = mode SUBSEP substr(v, 1, eq - 1)
+                if (dupk in seenkey) bad = 1
+                seenkey[dupk] = 1
+            }
             if (mode == "payload") {
                 payload_out = payload_out (payload_out == "" ? "" : " ") v
             } else {
@@ -202,7 +236,9 @@ line=$(LC_ALL=C awk '
             s = substr(s, RSTART + RLENGTH)
         }
         if (!opened && index(s, "[") > 0) {
-            opened = 1; opening = 0; s = substr(s, index(s, "["))
+            bi = index(s, "[")
+            if (substr(s, 1, bi - 1) ~ /[^[:space:]]/) bad = 1
+            opened = 1; opening = 0; s = substr(s, bi)
         }
         if (opened) {
             if (substr(s, 1, 1) == "[") s = substr(s, 2)
