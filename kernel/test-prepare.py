@@ -670,6 +670,23 @@ def main():
         expect_refusal(tmp, 'filelo.macho', filelo,
                        'section __DATA_CONST,__kalloc_var lies outside its segment)')
 
+        # Round-26: the parse tolerances are exact, not off by one.
+        # A seal field one byte past the segment file end, a __text
+        # one byte below the segment VM base, and a kalloc_var one
+        # byte below its segment file base all refuse at parse.
+        filehi1 = bytearray(image)
+        struct.pack_into('<Q', filehi1, 224, 33)
+        expect_refusal(tmp, 'filehi1.macho', filehi1,
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
+        vmlo1 = bytearray(image)
+        struct.pack_into('<Q', vmlo1, 136, TEXT_VA - 0x401)
+        expect_refusal(tmp, 'vmlo1.macho', vmlo1,
+                       '(section __TEXT,__text lies outside its segment)')
+        filelo1 = bytearray(image)
+        struct.pack_into('<I', filelo1, 464, data_off - 1)
+        expect_refusal(tmp, 'filelo1.macho', filelo1,
+                       '(section __DATA_CONST,__kalloc_var lies outside its segment)')
+
         # A 10-byte file never reaches the header unpack: struct.error must
         # surface as a clean malformed-Mach-O refusal, not a traceback.
         expect_refusal(tmp, 'tiny.macho', b'x' * 10, 'truncated or malformed Mach-O')
@@ -899,6 +916,14 @@ def main():
         struct.pack_into('<Q', incongruent, 80, 0x3000)
         struct.pack_into('<I', incongruent, 232, 0x2410)
         expect_refusal(tmp, 'incongruent.macho', incongruent,
+                       '(__TEXT,__fips_hmacs is incongruent with its segment: '
+                       'addr/file offsets disagree)')
+
+        # Round-26: off by exactly one byte is still incongruent.
+        congr1 = bytearray(image)
+        struct.pack_into('<Q', congr1, 80, 0x3000)
+        struct.pack_into('<I', congr1, 232, hmac_off + 1)
+        expect_refusal(tmp, 'congr1.macho', congr1,
                        '(__TEXT,__fips_hmacs is incongruent with its segment: '
                        'addr/file offsets disagree)')
 
@@ -1428,6 +1453,14 @@ def main():
         expect(prepare.MachO.has_symbol(
             boot0b, '_source_corecrypto14_bootstrap') is False,
             'a kind-0x0b (N_INDR|N_EXT) symbol must not count', result)
+
+        # Round-26: kind 0x06 (the low two type bits without N_SECT's
+        # 0x08) is not N_SECT under the 0x0e mask either.
+        boot06 = object.__new__(prepare.MachO)
+        boot06.symbols = {'_source_corecrypto14_bootstrap': {(0x2000, 0x06)}}
+        expect(prepare.MachO.has_symbol(
+            boot06, '_source_corecrypto14_bootstrap') is False,
+            'a kind-0x06 symbol must not count', result)
 
         # text() returns the first-listed __text across __TEXT and
         # __TEXT_EXEC (dict insertion order is parse order): reversing
