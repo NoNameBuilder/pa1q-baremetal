@@ -217,3 +217,43 @@ established (btqca reads the id from the controller over EDL).
 - The pa1q HSUART at `0xa9c000` (2-wire) has no established consumer.
 - Board-id → NVM-file mapping, the XML applier, and the 44-byte tail
   after the patch `data_length` are all unknown. Do not guess them.
+
+## Linux tree (android15-6.6): presence/gap matrix
+
+Checked over `/home/signalss/pa1q-kernel/android15-6.6` (read-only),
+against the stock evidence above. Line numbers are in that tree.
+
+| Piece | In-tree? | Evidence | Match to pa1q stock |
+|---|---|---|---|
+| UART HCI (`hci_qca` serdev) | **Yes**, complete WCN7850 support | compatible `qcom,wcn7850-bt` (`hci_qca.c:2619`), soc data (`:2095-2107`), binding lists it (`qualcomm-bluetooth.yaml:28-29`). Only registration path is `hci_uart_register_device` (`hci_qca.c:2340`) — a serdev UART child is mandatory | **No.** No such DT child on pa1q; SE7 HSUART is 2-wire with no binding |
+| BT over PCIe | **No driver** | `QCA_WCN7850` exists only in `btqca.c/h` + `hci_qca.c`. The 0x1107 PCIe device is WLAN-only (`ath12k/pci.c:40,44`). Sole PCIe BT HCI in-tree is Broadcom BCM4377 (`drivers/bluetooth/Kconfig:290`) | No — stock BT is internal to the combo, reached via CP |
+| SMD HCI (`btqcomsmd`) | Yes, but legacy WCNSS-era | Compatible `qcom,wcnss-bt` only (`btqcomsmd.c` of_match), parent must be a `wcnss_ctrl` device, channels `APPS_RIVA_BT_ACL/CMD` over SMD rpmsg. Setup is HCI Reset only — firmware loading is `wcnss_ctrl`'s job, BD address from DT | No — wrong chip generation, wrong transport (SMD, not glinkpkt) |
+| Connectivity Proxy / glinkpkt HCI | **Absent** | Zero `bt_cp` hits under `drivers/`. GLINK *transports* exist (`drivers/rpmsg/qcom_glink_native.c`, `qcom_glink_smem.c`; `RPMSG_QCOM_GLINK` at `drivers/rpmsg/Kconfig:43`) and `rpmsg_char` (`:9`), but there is no glinkpkt char port and no HCI driver over glink. Stock runs vendor `glink_pkt.ko` (`compatible = "qcom,glinkpkt"`, creates `/dev/<dev-name>`) — not in this tree; CDZIF `stock.config` sets no `RPMSG_QCOM_GLINK*`/`RPMSG_QCOM_SMD` either (only `RPMSG=y`, `RPMSG_CHAR=y` at `:5872-5873`) | **This is the gap**: the stock path has no in-tree counterpart |
+| EDL firmware download (`btqca`) | **Yes**, complete for WCN7850 | Patch name `qca/hmtbtfw%02x.tlv` (`btqca.c:870-872`); `request_firmware` + whole-file send in ≤243 B segments (`:604,658-676`); TLV check incl. tag 17/27/2 rules (`:397-484`). No serdev references in `btqca.c` — it works on `struct hci_dev` only, so the logic is portable to a future CP-backed `hci_dev`; the UART wrapper (`qca_uart_setup`, called at `hci_qca.c:1937`) interleaves baud-rate/IBS steps CP does not need | Matches the blobs in `btparse.py`'s inventory (parser is stricter: btqca tolerates trailing <12 B and declared-length < file size; shipped blobs fill exactly, so no parser gap was found) |
+| NVM board-id selection | **Yes**, in `btqca` | Board id read over EDL (`0xFC00`/`0x23`) at `btqca.c:227-268`, after patch download (`:888-889`); name built as `hmtnv%02x.b%02x` (`:771-803,935-937`) → on-disk `b20`/`b39`/`b3c` are bid `0x20`/`0x39`/`0x3c`; fallback `hmtnv%02x.bin` (`:304-323,626-635`). `rom_ver` comes from the controller's version response (`:828-833`), not the file | Mechanism present; **which bid a pa1q unit reports is still unknown**, and bid-read over CP is unproven |
+| Power (`btpower`/`qcom,kiwi`) | **Absent** | Zero hits for `qcom,kiwi` in `drivers/` and bindings. In-tree shape is `hci_qca` serdev power: six supplies `vddio/vddaon/vdddig/vddrfa0p8/vddrfa1p2/vddrfa1p9` with loads 5/26/126/102/257/302 mA (`hci_qca.c:2097-2104`), `enable` GPIO optional, `swctrl` GPIO **required** for 7850 (`:2312-2332`); supply/GPIO names per `qualcomm-bluetooth.yaml:31-93` | Stock `bt_kiwi` has **seven** differently-named rails (incl. `bt-ant-ldo`, no `vdddig`-style split) — mapping must be authored from the overlay, not copied |
+| pa1q DT node | **Absent** | No sun/pa1q DTS in-tree; the only `*-bt` example is WCN6855 on x13s (`sc8280xp-lenovo-thinkpad-x13s.dts:1110-1129`) | Stock DT carries the `bt_kiwi` power node only; an in-tree-style serdev node would be new invention, not restoration |
+
+**Config symbols for the BUILD owner** (stock CDZIF values in
+brackets, Kconfig citations in-tree):
+
+- Core + QCA library: `CONFIG_BT` [`=m`], `CONFIG_BT_QCA` [`=m`;
+  tristate, selects `FW_LOADER` — `drivers/bluetooth/Kconfig:18`].
+  Firmware root is `qca/` → `/lib/firmware/qca/hmtbtfw20.tlv`,
+  `hmtnv20.bXX`.
+- UART path (only if a serdev node is ever authored):
+  `CONFIG_BT_HCIUART` [`=m`; `Kconfig:104`], `CONFIG_BT_HCIUART_SERDEV`
+  [`=y`, default y; `:119`], `CONFIG_BT_HCIUART_H4` [`=y`; `:124`],
+  `CONFIG_BT_HCIUART_QCA` [`=y`, selects `BT_QCA`+H4; `:239-244`],
+  `CONFIG_BT_HCIUART_LL`/`_BCM` [`=y`], plus `SERIAL_DEV_BUS` and
+  `CONFIG_SERIAL_QCOM_GENI` (`drivers/tty/serial/Kconfig:898`).
+- SMD path (legacy, not recommended for pa1q): `CONFIG_BT_QCOMSMD`
+  (`Kconfig:436`, needs `RPMSG` + `QCOM_WCNSS_CTRL`
+  `drivers/soc/qcom/Kconfig:255`), `CONFIG_RPMSG_QCOM_SMD`
+  (`drivers/rpmsg/Kconfig:67`).
+- CP path (future driver): `CONFIG_RPMSG_QCOM_GLINK`
+  (`drivers/rpmsg/Kconfig:43`) with a transport —
+  `CONFIG_RPMSG_QCOM_GLINK_SMEM` (`:57`, needs `MAILBOX`+`QCOM_SMEM`)
+  or native mailbox glink — and `CONFIG_RPMSG_CHAR` (`:9`, stock `=y`)
+  if the userspace-chardev shape is chosen. Writing the glinkpkt HCI
+  driver itself is new work; nothing in-tree binds `bt_cp_ctrl`.
