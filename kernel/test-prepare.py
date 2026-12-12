@@ -1368,8 +1368,16 @@ def main():
                and struct.unpack_from('<I', fake_guard, 1152)[0] == viewflags,
                'var scan guard must skip a flag word straddling the var end', result)
         struct.pack_into('<I', fake_data, 1000 + 72, viewflags)
-        views, changed = prepare.fix_kalloc(FakeMachO(), fake_data, False)
-        expect(views == 3, 'stride scan must stay inside the section', result)
+        # Round-44: wrapped like FakeMachO4 below — this fixture
+        # also adopts a stride (160 bytes, 2 symbols), so a
+        # base-stride mutant must die by named FAIL here first.
+        raised = ''
+        try:
+            views, changed = prepare.fix_kalloc(FakeMachO(), fake_data, False)
+        except SystemExit as exc:
+            raised = str(exc)
+            views, changed = -1, -1
+        expect(raised == '' and views == 3, 'stride scan must stay inside the section', result)
         expect(changed == 3, 'exactly the three DATA_ONLY words are cleared', result)
         for off in (40, 120, 1000 + 72):
             got_flags = struct.unpack_from('<I', fake_data, off)[0]
@@ -1420,8 +1428,15 @@ def main():
         struct.pack_into('<I', fake4, 40, viewflags)
         struct.pack_into('<I', fake4, 128 + 40, viewflags)
         struct.pack_into('<I', fake4, 1000 + 72, viewflags)
-        views, changed = prepare.fix_kalloc(FakeMachO4(), fake4, False)
-        expect(views == 3 and changed == 3,
+        # Round-44: wrapped so a stride mutant dies by this named
+        # FAIL, not a bare SystemExit traceback.
+        raised44 = ''
+        try:
+            views44, changed44 = prepare.fix_kalloc(FakeMachO4(), fake4, False)
+        except SystemExit as exc:
+            raised44 = str(exc)
+            views44, changed44 = -1, -1
+        expect(raised44 == '' and views44 == 3 and changed44 == 3,
                'aliased view symbols must not halve the inferred stride', result)
         for off in (40, 128 + 40, 1000 + 72):
             got_flags = struct.unpack_from('<I', fake4, off)[0]
