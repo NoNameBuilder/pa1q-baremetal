@@ -131,6 +131,7 @@ static int line_matches(const char *s, size_t len) {
  * keep the last 25. */
 static void dump_klog(void) {
     static char buf[1 << 18];
+    errno = 0;
     long n = syscall(SYS_syslog, 3 /* READ_ALL */, buf, sizeof(buf) - 1);
     char *cursor;
     size_t offsets[25];
@@ -192,6 +193,33 @@ static int wait_child(pid_t pid, int *status) {
 }
 
 /* Child execs the system insmod with an exec transition, like DirtyFrag does. */
+/* Step 4 loads KO_PATH by path in the insmod child, outside the
+ * dev+ino+size pin write_ko took. Re-read and byte-compare the
+ * embedded image before exec so a swapped file is refused here
+ * instead of loaded. ponytail: a swap after this check still
+ * races insmod's own open; the same-inode rewrite residual in
+ * write_ko is the same class. */
+static int ko_path_matches(void) {
+    char chunk[4096];
+    size_t done = 0;
+    int fd = open(KO_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+    if (fd < 0) return 0;
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        if (done + (size_t)r > ko_img_len ||
+            memcmp(chunk, ko_img + done, (size_t)r) != 0) {
+            close(fd);
+            return 0;
+        }
+        done += (size_t)r;
+    }
+    close(fd);
+    return done == ko_img_len;
+}
+
 static int try_exec_insmod(void) {
     int pipefd[2];
     int child_error = 0;
@@ -201,7 +229,7 @@ static int try_exec_insmod(void) {
        go.c's vendor fallback: exit codes would collapse ENOENT (no insmod
        shipped) and an attr failure into the same EIO as insmod running
        and failing, which the kernel's own refusal text already covers. */
-    if (pipe(pipefd) < 0) return errno;
+    if (pipe2(pipefd, O_CLOEXEC) < 0) return errno;
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -221,6 +249,10 @@ static int try_exec_insmod(void) {
 
             say("    attr/exec setcon failed: %s\n", strerror(failed));
             INSFAIL(failed);
+        }
+        if (!ko_path_matches()) {
+            say("    %s contents differ from the embedded image\n", KO_PATH);
+            INSFAIL(EIO);
         }
         char *argv[] = { "/vendor/bin/insmod", KO_PATH, NULL };
         char *envp[] = { "PATH=/system/bin:/vendor/bin", NULL };
@@ -283,6 +315,16 @@ static int write_ko(void) {
 
     if (fd < 0) {
         say("cannot create %s: %s\n", KO_PATH, strerror(errno));
+        return -1;
+    }
+    if (fstat(fd, &before) != 0) {
+        say("cannot prepare %s: %s\n", KO_PATH, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(before.st_mode)) {
+        say("cannot prepare %s: not a regular file\n", KO_PATH);
+        close(fd);
         return -1;
     }
     while (done < ko_img_len) {

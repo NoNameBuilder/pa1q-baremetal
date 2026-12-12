@@ -251,6 +251,15 @@ int __wrap_open(const char *path, int flags, ...) {
         snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
         p = swap;
     }
+    if (getenv("FAKE_KO_SWAP_LATE") && (flags & O_ACCMODE) == O_RDONLY &&
+        strstr(p, ".ko")) {
+        static int ko_opens;
+        static char swap[1024];
+        if (++ko_opens > 1) {
+            snprintf(swap, sizeof swap, "%s/swap.ko", root() ? root() : ".");
+            p = swap;
+        }
+    }
     if (getenv("FAKE_KO_PIN_MODE") &&
         !strcmp(getenv("FAKE_KO_PIN_MODE"), "reopenfail") &&
         (flags & O_ACCMODE) == O_RDONLY && strstr(p, ".ko")) {

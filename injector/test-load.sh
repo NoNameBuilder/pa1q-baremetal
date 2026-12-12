@@ -317,11 +317,30 @@ cap_lines 0 "write_ko refusal makes no syscall attempt"
 rm -f "$kop"
 
 setup_root
+mkfifo "$kop"
+load_run "$bin"
+expect_rc 1 "a FIFO KO_PATH refuses in write_ko"
+has "cannot prepare $kop: not a regular file" "FIFO refusal named"
+cap_lines 0 "FIFO refusal makes no syscall attempt"
+rm -f "$kop"
+
+setup_root
 printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
 load_run FAKE_KO_SWAP=1 "$bin"
 expect_rc 1 "a swapped reopen refuses in write_ko"
 has "cannot reopen $kop read-only as written: Input/output error" "reopen mismatch reports EIO, not stale errno"
 cap_lines 0 "reopen mismatch makes no syscall attempt"
+rm -f "$kop"
+
+setup_root
+printf 'swapcontent-of-a-different-size' > "$root/swap.ko"
+load_run FAKE_KO_SWAP_LATE=1 FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 "$bin"
+expect_rc 1 "a KO swapped after the pin refuses at the insmod step"
+has "$kop contents differ from the embedded image" "insmod content mismatch named"
+has "    -> failed (EIO (insmod child failed; its own error is above))" "content mismatch surfaces as step-4 EIO"
+cap_order "finit init finit" "content mismatch attempts no delete"
+! grep -qF "exec path=/vendor/bin/insmod" "$work/syscalls"
+check $? "content mismatch never execs insmod"
 rm -f "$kop"
 
 # --- write-loop faults ----------------------------------------------------------
