@@ -115,7 +115,7 @@ static void usage(const char *program)
             "                      of process N (one physically contiguous\n"
             "                      run required; exclusive with --fb)\n"
             "  --fb-row N --fb-width N --fb-height N [--fb-depth N]\n"
-            "  --cmdline STR       boot-args (default -v)\n"
+            "  --cmdline STR       boot-args (default debug=0x14e)\n"
             "  --go                power the other CPUs off and enter the stub\n"
             "  --bar               paint the --fb region and return; no window,\n"
             "                      no CPU parked, no jump (no reboot)\n"
