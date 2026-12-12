@@ -2229,6 +2229,37 @@ int main(void) {
                   pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK,
                   "a dense zero-property tree scans clean");
         }
+
+        // Round-24: the property precheck divides by the 36-byte
+        // property header: a zero-length property ending exactly
+        // at the buffer end scans clean.
+        {
+            uint8_t b[44];
+
+            memset(b, 0, sizeof(b));
+            put32(b, 1);
+            CHECK(pa1q_scan_adt(b, sizeof(b), &decl) == PA1Q_OK,
+                  "a zero-length property at the buffer end scans clean");
+        }
+
+        // Round-24: a node name with junk past the NUL never
+        // matches: name_is demands the exact length.
+        {
+            struct adt_builder b;
+            static const char chosen_junk[11] = {
+                'c', 'h', 'o', 's', 'e', 'n', 0, 'j', 'u', 'n', 'k'
+            };
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_u32(&b, 2);
+            adt_u32(&b, 0);
+            adt_prop(&b, "name", chosen_junk, 11);
+            adt_prop(&b, "darwinboot-memory-size", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a chosen name with junk past the NUL is rejected");
+        }
         {
             struct adt_builder b;
             uint64_t win = PA1Q_DEFAULT_WINDOW;
