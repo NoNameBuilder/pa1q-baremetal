@@ -1635,6 +1635,9 @@ check_absent enczeroentry "encoder 0:" "enczeroentry: a zero entry is skipped, n
 status_of connvga FAKE_DRM_MODE=connvga FAKE_DRM_PAGES=contiguous --
 check_status connvga 0
 check connvga "connector 68 VGA-1 connected mode 1080x2340@120" "connvga: connector type 1 prints VGA"
+status_of connlvds FAKE_DRM_MODE=connlvds FAKE_DRM_PAGES=contiguous --
+check_status connlvds 0
+check connlvds "connector 68 LVDS-1 connected mode 1080x2340@120" "connlvds: connector type 7 prints LVDS"
 status_of connhdmi FAKE_DRM_MODE=connhdmi FAKE_DRM_PAGES=contiguous --
 check_status connhdmi 0
 check connhdmi "connector 68 HDMI-A-1 connected mode 1080x2340@120" "connhdmi: connector type 11 prints HDMI-A"
@@ -1654,6 +1657,13 @@ check twofb "fb 394" "twofb: the first mode's fb id is taken"
 status_of twovalid0 FAKE_DRM_MODE=twovalid0 FAKE_DRM_PAGES=contiguous --
 check_status twovalid0 0
 check twovalid0 "panel connector 68 on crtc 203, fb 0" "twovalid0: the first valid CRTC wins the fallback scan"
+status_of crtcsecondfail FAKE_DRM_MODE=crtcsecondfail FAKE_DRM_PAGES=contiguous --
+check_status crtcsecondfail 1
+check crtcsecondfail "no CRTC with a valid mode" "crtcsecondfail: a CRTC that fails its re-read is refused"
+check_absent crtcsecondfail "panel connector 68 on crtc 203" "crtcsecondfail: no panel line for the failed re-read"
+status_of encboundlist0 FAKE_DRM_MODE=encboundlist0 FAKE_DRM_PAGES=contiguous --
+check_status encboundlist0 0
+check encboundlist0 "panel connector 68 on crtc 203, fb 0, mode 1080x2340@120 (1080x2340x120xcmdHS) (crtc off; the panel's mode would be programmed)" "encboundlist0: the bound encoder resolves the CRTC with no encoder list"
 
 status_of fbzero FAKE_DRM_MODE=fbzero FAKE_DRM_PAGES=contiguous --
 check_status fbzero 0
@@ -1805,6 +1815,11 @@ check badpropfirst "primary plane 138: ok" "badpropfirst: an unreadable first pr
 status_of plane64 FAKE_DRM_MODE=plane64 FAKE_DRM_PAGES=contiguous -- --planes
 check_status plane64 0
 check plane64 "64 planes, 2 crtcs" "plane64: exactly 64 planes is accepted"
+status_of plane64paint FAKE_DRM_MODE=plane64 FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --heap qcom,display --seconds 0
+check_status plane64paint 0
+check plane64paint "primary plane 138: ok (plane 138: XRGB8888 linear)" "plane64paint: the 64th plane is admitted, not an error"
+check_absent plane64paint "GETPLANERESOURCES" "plane64paint: no plane-resources refusal at the cap"
 status_of encmaskoff FAKE_DRM_MODE=encmaskoff FAKE_DRM_PAGES=contiguous --
 check_status encmaskoff 0
 check encmaskoff "panel connector 68 on crtc 203" "encmaskoff: the possible_crtcs mask resolves the panel CRTC"
@@ -1852,6 +1867,10 @@ status_of getplanefmtfail FAKE_DRM_MODE=getplanefmtfail FAKE_DRM_PAGES=contiguou
 check_status getplanefmtfail 0
 check getplanefmtfail "primary plane 138: unknown (GETPLANE formats: Input/output error)" "getplanefmtfail: a failed format fill is unknown, tried anyway"
 check getplanefmtfail "painted 0000ff into fb 501" "getplanefmtfail: the modeset goes through"
+status_of getplanefmtfailplanes FAKE_DRM_MODE=getplanefmtfail FAKE_DRM_PAGES=contiguous -- --planes
+check_status getplanefmtfailplanes 0
+check getplanefmtfailplanes "plane 138: GETPLANE formats: Input/output error" "getplanefmtfailplanes: the failed fill is reported as an error"
+check_absent getplanefmtfailplanes "plane 138: formats 00000000" "getplanefmtfailplanes: no zero format list is invented"
 status_of blobdatafail FAKE_DRM_MODE=blobdatafail FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status blobdatafail 0
 check blobdatafail "primary plane 138: unknown (GETPROPBLOB data: Input/output error)" "blobdatafail: a failed blob fill is unknown, tried anyway"

@@ -196,7 +196,7 @@ static const char *mode_name(void)
         "setmaster-eacces", "bloblen0", "prop32name", "getplanefmtfail",
         "blobdatafail", "manyidsc2", "type3plane", "zerodispv", "planezero",
         "connhdmi", "ghostlist", "twovalid0", "blobloopx", "maskswap",
-        "manyidsc3",
+        "manyidsc3", "connlvds", "crtcsecondfail", "encboundlist0",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -680,6 +680,7 @@ static int card_connector(struct drm_mode_get_connector *conn)
                      strcmp(mode, "crtcoffnodsi") == 0 ||
                      strcmp(mode, "fbzero") == 0 ||
                      strcmp(mode, "fbswap") == 0 ||
+                     strcmp(mode, "crtcsecondfail") == 0 ||
                      strcmp(mode, "twofb") == 0;
     int unbound = strcmp(mode, "unbound") == 0;
     int virt = strcmp(mode, "virtfirst") == 0 ||
@@ -823,9 +824,11 @@ static int card_connector(struct drm_mode_get_connector *conn)
     }
     conn->connector_type = strcmp(mode, "connvga") == 0
                                ? 1 /* DRM_MODE_CONNECTOR_VGA */
-                               : strcmp(mode, "connhdmi") == 0
-                                     ? 11 /* DRM_MODE_CONNECTOR_HDMIA */
-                                     : DRM_MODE_CONNECTOR_DSI;
+                               : strcmp(mode, "connlvds") == 0
+                                     ? 7 /* DRM_MODE_CONNECTOR_LVDS */
+                                     : strcmp(mode, "connhdmi") == 0
+                                           ? 11 /* DRM_MODE_CONNECTOR_HDMIA */
+                                           : DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
     conn->connection = connection;
     conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt &&
@@ -857,6 +860,10 @@ static int card_connector(struct drm_mode_get_connector *conn)
                    n * sizeof(uint32_t));
         }
         conn->count_encoders = 12;
+    } else if (strcmp(mode, "encboundlist0") == 0) {
+        /* Bound encoder_id set, but the possible-encoders list is
+         * empty: only the fast path can resolve the CRTC. */
+        conn->count_encoders = 0;
     } else if (strcmp(mode, "encfailfirst") == 0 ||
                strcmp(mode, "encfailoff") == 0 ||
                strcmp(mode, "enczeroentry") == 0) {
@@ -1624,6 +1631,17 @@ static int card_crtc(struct drm_mode_crtc *crtc)
         crtc->fb_id = LIVE_FB;
         return 0;
     }
+    /* crtcsecondfail: GETCRTC on the panel CRTC succeeds once (the
+     * fallback scan), then fails: the re-read must refuse. */
+    if (strcmp(mode, "crtcsecondfail") == 0 && crtc->crtc_id == DSI_CRTC) {
+        static int seen203;
+
+        if (seen203) {
+            errno = EIO;
+            return -1;
+        }
+        seen203 = 1;
+    }
     if (crtc->crtc_id != DSI_CRTC) {
         errno = ENOENT;
         return -1;
@@ -1636,6 +1654,7 @@ static int card_crtc(struct drm_mode_crtc *crtc)
      */
     if (strcmp(mode, "nomode") == 0 || strcmp(mode, "none") == 0 ||
         strcmp(mode, "crtc-off") == 0 || strcmp(mode, "unbound") == 0 ||
+        strcmp(mode, "encboundlist0") == 0 ||
         strcmp(mode, "encmaskoff") == 0 || strcmp(mode, "encfailoff") == 0 ||
         strcmp(mode, "crtcoffnodsi") == 0 ||
         strcmp(mode, "virtfirst") == 0 || strcmp(mode, "virtfirst2") == 0) {
