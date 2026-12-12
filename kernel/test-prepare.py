@@ -1795,6 +1795,15 @@ def main():
         expect(bootparsed42.ncmds == 3,
                'ncmds must be stored as parsed', result)
 
+        # Round-43: the HMAC key is one zero byte (RFC 2104 pads
+        # short keys with zeros, so b'' would digest identically;
+        # pin the source form the seal round-trips were built on).
+        with open(prepare.__file__, 'rb') as src43:
+            srclines43 = src43.read().splitlines()
+        expect(b"    digest = hmac.digest(b'\\0', data[fileoff:fileoff + size], 'sha256')"
+               in srclines43,
+               'the seal HMAC key must be one zero byte', result)
+
         # Round-40: section fileoff is a full unsigned u32
         # (section_64.offset in XNU loader.h).
         minimal_hi = bytearray(minimal)
@@ -1941,6 +1950,11 @@ def main():
         expect(kov_raised(FakeKovEmptyText((0x3000, 80, 0xa00)))
                == '__kalloc_var overlaps __fips_hmacs by address',
                'an empty text must not suppress the seal-field address overlap', result)
+        # Round-43: a var overlapping the text on BOTH axes names
+        # the file axis first (file checks precede address checks).
+        expect(kov_raised(FakeKov((0x1050, 80, 0x450)))
+               == '__kalloc_var overlaps the hashed text',
+               'a both-axis text overlap must name the file axis first', result)
         expect(kov_raised(FakeKov((0x6000, 0x80, 0x390)))
                == '__kalloc_var overlaps the hashed text',
                'a var starting before the text but ending inside it must refuse', result)
