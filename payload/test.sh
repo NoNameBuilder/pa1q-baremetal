@@ -1712,3 +1712,25 @@ grep -qxF -- '    put32(command + 60, 5);                 // initprot: read, exe
 grep -qxF -- '    put32(command + 12, 68);' "$here/macho.c" ||
     { echo "payload: FAIL: a round-54 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-54 pins present"
+
+# Round-55: source pins for fourteen currently-equivalent
+# sites (integer respellings, put32 parameter type, null
+# initializer, cast identities, parenthesized error
+# comparisons at two repeated-CHECK sites, operand swap,
+# ok&=0 form).
+grep -qxF -- '    put32(command + 0, 5);                  // LC_UNIXTHREAD' "$here/macho.c" &&
+grep -qxF -- 'static void put32(uint8_t *at, uint32_t value)' "$here/check.c" &&
+grep -qxF -- '    uint8_t *window = NULL;' "$here/check.c" &&
+grep -qxF -- '          kernel.segments[0].file_size == code_size &&' "$here/check.c" &&
+grep -qxF -- '    CHECK(rd32(image + 32 + 56) == 5, "the segment maxprot is read+execute");' "$here/check.c" &&
+grep -B1 -F '"a trailing command past sizeofcmds is refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_COMMANDS,' &&
+grep -B1 -F '"an unaligned entry is refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_ENTRY,' &&
+grep -qxF -- '        put32(copy + 392 + 4, 72);' "$here/check.c" &&
+grep -qxF -- '    if (file == NULL) {' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 0, 0x19);               // LC_SEGMENT_64' "$here/macho.c" &&
+grep -qxF -- '    put64(command + 32, vmsize);' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 4, 288);' "$here/macho.c" &&
+grep -qxF -- '    put64(command + 48, length);' "$here/macho.c" &&
+grep -qxF -- '        ok = 0;' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-55 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-55 pins present"
