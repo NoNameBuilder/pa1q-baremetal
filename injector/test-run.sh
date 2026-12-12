@@ -45,6 +45,18 @@ fi
     [ -f "$state/fail_push" ] && exit 1
     printf '%s\n' "$3" >>"$state/pushed"
     printf '%s %s\n' "$2" "$3" >>"$state/pushed_src"
+    # Record the device-side size run.sh verifies after the push;
+    # trunc_push models an exit-0 push that landed short.
+    _sz=$(wc -c <"$2" | tr -d ' ')
+    [ -f "$state/trunc_push" ] && _sz=$((_sz / 2))
+    case $3 in
+    */pa1qgo) _k=pa1qgo ;;
+    */pa1q_handoff.ko) _k=pa1q_handoff.ko ;;
+    */pa1q-kernel.macho) _k=pa1q-kernel.macho ;;
+    */pa1q.adt) _k=pa1q.adt ;;
+    *) _k=other ;;
+    esac
+    printf '%s' "$_sz" >"$state/pushsize_$_k"
     # Pushing the loader resets its mode on the phone: a chmod done
     # before this push does not survive it, so clear the mark.
     case $3 in
@@ -68,6 +80,16 @@ require_staged() {
 
 [ "$1" = shell ] || exit 2
 case $2 in
+"wc -c < "*)
+    case ${2#wc -c < } in
+    */pa1qgo) _k=pa1qgo ;;
+    */pa1q_handoff.ko) _k=pa1q_handoff.ko ;;
+    */pa1q-kernel.macho) _k=pa1q-kernel.macho ;;
+    */pa1q.adt) _k=pa1q.adt ;;
+    *) _k=other ;;
+    esac
+    cat "$state/pushsize_$_k" 2>/dev/null || echo 0
+    exit 0 ;;
 "chmod 755 /data/local/tmp/pa1qgo")
     [ -f "$state/fail_chmod" ] && exit 1
     : >"$state/chmod_done"
@@ -106,11 +128,26 @@ case $2 in
     exit 0 ;;
 "cat /proc/sys/kernel/random/boot_id")
     if [ "$which" = before ] && [ -f "$state/boot_cr" ]; then
-        printf 'boot-a\r\n'
+        printf '11111111-1111-1111-1111-111111111111\r\n'
         exit 0
     fi
     if [ "$which" = after ] && [ -f "$state/boot_cr_after" ]; then
-        printf 'boot-a\r\n'
+        printf '11111111-1111-1111-1111-111111111111\r\n'
+        exit 0
+    fi
+    if [ "$which" = before ] && [ -f "$state/boot_garbage_before" ]; then
+        printf 'not a boot id\nsecond line\n'
+        exit 0
+    fi
+    if [ "$which" = after ] && [ -f "$state/boot_flip_after" ]; then
+        c=$(cat "$state/boot_polls" 2>/dev/null || echo 0)
+        c=$((c + 1))
+        printf '%s' "$c" >"$state/boot_polls"
+        if [ $((c % 2)) -eq 1 ]; then
+            echo 22222222-2222-2222-2222-222222222222
+        else
+            echo 11111111-1111-1111-1111-111111111111
+        fi
         exit 0
     fi
     if [ "$which" = after ] && [ -f "$state/empty_boot_after" ]; then
@@ -129,7 +166,7 @@ case $2 in
         c=$((c + 1))
         printf '%s' "$c" >"$state/boot_polls"
         if [ "$c" -ge "$n" ]; then
-            echo boot-b
+            echo 22222222-2222-2222-2222-222222222222
         else
             cat "$state/boot_id"
         fi
@@ -309,7 +346,7 @@ run_case() {
     name=$1 mode=$2 reboot=$3 expect=$4 want=$5 failpush=${6:-no} failjump=${7:-no} flag=${8:-} extra=${9:-}
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
-    printf 'boot-a\n' >"$work/state/boot_id"
+    printf '11111111-1111-1111-1111-111111111111\n' >"$work/state/boot_id"
     printf '%s\n' "$reboot" >"$work/state/reboot"
     : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
@@ -340,6 +377,9 @@ run_case() {
     bothbar) printf '\126\064\022\377' | dd of="$work/state/frame_before" conv=notrunc 2>/dev/null ;;
     bootcr) : >"$work/state/boot_cr" ;;
     bootcr_after) : >"$work/state/boot_cr_after" ;;
+    boot_garbage_before) : >"$work/state/boot_garbage_before" ;;
+    boot_flip_after) : >"$work/state/boot_flip_after" ;;
+    trunc_push) : >"$work/state/trunc_push" ;;
     empty_boot_after) : >"$work/state/empty_boot_after" ;;
     dup_after) : >"$work/state/dup_after" ;;
     esac
@@ -365,7 +405,7 @@ run_headless() {
     name=$1 kind=$2 expect=$3 want=$4 flag=${5:-} extra=${6:-}
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
-    printf 'boot-a\n' >"$work/state/boot_id"
+    printf '11111111-1111-1111-1111-111111111111\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
     : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
@@ -431,7 +471,7 @@ run_headless_ramoops() {
     name=$1 kind=$2 expect=$3 want=$4 rmode=${5:-default}
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
-    printf 'boot-a\n' >"$work/state/boot_id"
+    printf '11111111-1111-1111-1111-111111111111\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
     : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
@@ -469,7 +509,7 @@ run_case_mailbox() {
     name=$1 mode=$2 discover=$3 expect=$4 want=$5
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
-    printf 'boot-a\n' >"$work/state/boot_id"
+    printf '11111111-1111-1111-1111-111111111111\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
     : >"$work/state/su_lag"
     _mb_saved_frame=$frame
@@ -557,7 +597,7 @@ run_watch() {
     name=$1 flag=$2 expect=$3 want=$4
     rm -rf "$work/run" "$work/state"
     mkdir -p "$work/run" "$work/state"
-    printf 'boot-a\n' >"$work/state/boot_id"
+    printf '11111111-1111-1111-1111-111111111111\n' >"$work/state/boot_id"
     printf 'yes\n' >"$work/state/reboot"
     : >"$work/state/su_lag"
     zeros "$work/state/frame_before" "$frame"
@@ -838,6 +878,15 @@ else
     echo "run-test: pass: a failed get-state preflight pushes nothing"
 fi
 run_case emptyboot painted yes fail "cannot read the phone's boot id" no no empty_boot || fail=1
+# Garbage is not a boot id either: a banner/multi-line answer must not
+# stand as boot_before for a later different line to "reboot" against.
+run_case garbageboot painted yes fail "cannot read the phone's boot id" no no boot_garbage_before || fail=1
+# A flapping A -> B -> A answer never repeats on the confirm re-read,
+# so it is no reboot proof even though B != A once.
+run_case bootflip painted yes fail "did not reboot" no no boot_flip_after "WAIT=9" || fail=1
+# An exit-0 push that lands short (device size != local size) refuses
+# by name instead of jumping on a truncated image.
+run_case truncpush painted yes fail "cannot verify push" no no trunc_push || fail=1
 run_case sunever painted yes fail "no root shell within" no no su_never || fail=1
 # The root-wait bound is >=: with WAIT=3 the loop polls twice after the
 # jump (root_wait 0, then 3) and refuses; a > bound polls a third time.

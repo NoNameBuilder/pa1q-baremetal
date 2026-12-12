@@ -177,6 +177,12 @@ while IFS= read -r line; do
             awk 'NR==2{print $0 " zz"; next} {print}' "$ring"
         elif [ "${FAKE_SWAP:-0}" = 1 ]; then
             awk 'NR==2{a=$0; next} NR==3{print; print a; next} {print}' "$ring"
+        elif [ "${FAKE_SWAPREWRITE:-0}" = 1 ]; then
+            # Payloads of the first two data lines change places but the
+            # offset labels stay put: the climb sees a perfect stream.
+            awk 'NR==2{saved=$5; next} NR==3{printf "[    0.000001] pa1q: 0000: %s\n", $5; printf "[    0.000001] pa1q: 0020: %s\n", saved; next} {print}' "$ring"
+        elif [ "${FAKE_CRLF:-0}" = 1 ]; then
+            awk '{printf "%s\r\n", $0}' "$ring"
         else
             cat "$ring"
         fi
@@ -793,6 +799,20 @@ case $swap_out in
 esac
 exact_first_line "fetch: peek lines are out of order or incomplete within a chunk" "$swap_out" "swapped lines' refusal is not the exact climb message"
 no_tmp_leftovers "the swapped lines"
+
+# Census pin (round 6): payloads swapped WITH their offset labels
+# rewritten to climb pass every framing check and fetch swaps the
+# bytes (byte 0 is line 2's first payload byte, 32, not 0). No fix
+# exists host-side: the peek protocol carries no checksum, so a
+# consistently lying device is indistinguishable from a truthful one
+# until handoff.c adds one. Pinned so nobody claims framing catches it.
+swaprw_out=$(FAKE_SWAPREWRITE=1 ADB=$fake "$fetch" 0xa1500000 64 "$work/swaprw.bin" 2>&1 >/dev/null) ||
+    { echo "fetch: FAIL: the rewritten-offset swap stream was refused: $swaprw_out" >&2; exit 1; }
+[ "$(od -An -tu1 -j 0 -N1 "$work/swaprw.bin" | tr -d ' \n')" = 32 ] &&
+[ "$(od -An -tu1 -j 32 -N1 "$work/swaprw.bin" | tr -d ' \n')" = 0 ] ||
+    { echo "fetch: FAIL: the rewritten-offset swap did not swap the fetched bytes (census pin moved)" >&2; exit 1; }
+echo "fetch: pass: rewritten-offset swap is the pinned census residual (no protocol checksum)"
+no_tmp_leftovers "the rewritten-offset swap"
 
 # A compensating split (chunk 1 short by one line, chunk 2 long by one,
 # headers telling the truth): every chunk is internally consistent and the
@@ -1509,6 +1529,10 @@ echo "fetch: pass: empty-offset/uppercase/junk/pre-header-data streams refuse at
 # Climb guards: chunk-transition count, offset-skips and duplicates,
 # and a chunk whose data overruns its header all refuse by name.
 refuse_case trans6 "$CLIMBM" FAKE_STREAM=trans6 CHUNK=4 0xa1500000 8 "$work/refuse4.bin"
+# A CRLF stream (adb over a pty) never matches the sed $ anchors, so
+# extraction finds no peek lines and the climb refuses: safe refusal,
+# pinned rather than silently accepting a stripped stream.
+refuse_case crlf "$CLIMBM" FAKE_CRLF=1 0xa1500000 4 "$work/refuse4.bin"
 refuse_case skipoff "$CLIMBM" FAKE_STREAM=skipoff 0xa1500000 6 "$work/refuse4.bin"
 refuse_case dupoff "$CLIMBM" FAKE_STREAM=dupoff 0xa1500000 4 "$work/refuse4.bin"
 refuse_case overlong "$CLIMBM" FAKE_STREAM=overlong 0xa1500000 2 "$work/refuse4.bin"

@@ -999,6 +999,31 @@ mkdir -p "$out"
 push() {
     "$adb" push "$1" "$2" >/dev/null ||
         { echo "run: cannot push $1 to $2" >&2; exit 1; }
+    # adb push can exit 0 over a truncated transfer (full /data, dropped
+    # connection): the loader would then jump on a short image instead
+    # of a named push refusal. Compare the device-side size before the
+    # next file goes out.
+    want=$(wc -c <"$1" | tr -d ' ')
+    got=$("$adb" shell "wc -c < $2" 2>/dev/null | tr -d ' \r')
+    [ "$got" = "$want" ] ||
+        { echo "run: cannot verify push of $1 to $2 (device size ${got:-unreadable}, want $want); refusing a truncated transfer" >&2; exit 1; }
+}
+
+# A boot id is a kernel UUID (36 chars, hex and dashes). Anything else
+# -- empty, a banner line, multi-line junk -- is no proof of anything:
+# accepting it would let garbage stand as boot_before and a later
+# different garbage line pass as the reboot.
+valid_boot_id() {
+    [ "${#1}" -eq 36 ] || return 1
+    case $1 in
+    *[!0-9a-f-]*) return 1 ;;
+    ????????-????-????-????-????????????) ;;
+    *) return 1 ;;
+    esac
+}
+
+boot_id_now() {
+    "$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r'
 }
 push "$loader" "$device/pa1qgo"
 push "$module" "$device/pa1q_handoff.ko"
@@ -1033,8 +1058,8 @@ fi
 # changed. A dump that fails here would leave no baseline, so stop instead of
 # reporting a stale log as this run's.
 if [ "$watch" = 0 ]; then
-    boot_before=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
-    [ -n "$boot_before" ] ||
+    boot_before=$(boot_id_now)
+    valid_boot_id "$boot_before" ||
         { echo "run: cannot read the phone's boot id" >&2; exit 1; }
     # Only the headless channel uses the region, so only it needs a baseline.
     if [ "$headless" = 1 ]; then
@@ -1081,9 +1106,15 @@ while [ "$waited" -lt "$wait" ]; do
     if [ $((wait - waited)) -lt 3 ]; then seg=$((wait - waited)); fi
     sleep "$seg"
     waited=$((waited + seg))
-    boot_after=$("$adb" shell "cat /proc/sys/kernel/random/boot_id" 2>/dev/null | tr -d '\r')
-    if [ -n "$boot_after" ] && [ "$boot_after" != "$boot_before" ]; then
-        break
+    boot_now=$(boot_id_now)
+    # One differing answer can be a stale adb reply or a flapping id
+    # (A -> B -> A), neither of which is the phone coming back: an
+    # immediate re-read must repeat it before it counts as the reboot.
+    if valid_boot_id "$boot_now" && [ "$boot_now" != "$boot_before" ]; then
+        if [ "$(boot_id_now)" = "$boot_now" ]; then
+            boot_after=$boot_now
+            break
+        fi
     fi
 done
 # An empty boot_after (adb answered nothing all WAIT: the phone is still

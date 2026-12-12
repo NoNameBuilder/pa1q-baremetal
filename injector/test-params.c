@@ -44,6 +44,79 @@ static void check(int ok, const char *what, const char *detail)
     }
 }
 
+/* Kernel lib/cmdline.c next_arg (v6.6 logic, _ctype isspace): the
+ * parser the parameter string actually meets on the phone. Round-trip
+ * oracle: format, walk the tokens with next_arg, and require the
+ * cmdline token's value to come back byte-identical -- quoting is
+ * correctness-critical, because a value that splits or loses its
+ * quote pair leaks the rest of the boot-args as module parameters. */
+static int kernel_isspace(char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static char *kernel_next_arg(char *args, char **param, char **val)
+{
+    unsigned int i, equals = 0;
+    int in_quote = 0, quoted = 0;
+
+    if (*args == '"') {
+        args++;
+        in_quote = 1;
+        quoted = 1;
+    }
+    for (i = 0; args[i]; i++) {
+        if (kernel_isspace(args[i]) && !in_quote) break;
+        if (equals == 0 && args[i] == '=') equals = i;
+        if (args[i] == '"') in_quote = !in_quote;
+    }
+    *param = args;
+    if (!equals) {
+        *val = NULL;
+    } else {
+        args[equals] = '\0';
+        *val = args + equals + 1;
+        if (**val == '"') {
+            (*val)++;
+            if (args[i - 1] == '"') args[i - 1] = '\0';
+        }
+    }
+    if (quoted && i > 0 && args[i - 1] == '"') args[i - 1] = '\0';
+    if (args[i]) {
+        args[i] = '\0';
+        args += i + 1;
+    } else {
+        args += i;
+    }
+    while (*args && kernel_isspace(*args)) args++;
+    return args;
+}
+
+static void check_kernel_roundtrip(const char *cmdline)
+{
+    struct handoff_params kp = {0};
+    char params[PA1Q_CMDLINE_BYTES + 1024];
+    char buf[sizeof params];
+    char *rest, *param = NULL, *val = NULL, *found = NULL;
+    size_t ntok = 0;
+    int n;
+
+    kp.cmdline = cmdline;
+    n = handoff_params_format(params, sizeof params, &kp);
+    check(n >= 0, "kernel-model cmdline must be accepted", cmdline);
+    if (n < 0) return;
+    strcpy(buf, params);
+    rest = buf;
+    while (rest && *rest) {
+        rest = kernel_next_arg(rest, &param, &val);
+        ntok++;
+        if (strcmp(param, "cmdline") == 0) found = val;
+    }
+    check(ntok == NAME_COUNT, "kernel model token count moved", params);
+    check(found && strcmp(found, cmdline) == 0,
+          "cmdline does not round-trip through kernel next_arg", cmdline);
+}
+
 int main(void)
 {
     struct handoff_params p = {
@@ -716,6 +789,27 @@ int main(void)
     p.ram_end = 0x380000000UL;
     check(handoff_params_format(params, sizeof params, NULL) < 0,
           "a NULL params struct must refuse, not crash", params);
+
+    /* Round-6: every accepted cmdline class must survive the kernel's
+     * own next_arg byte-identical (scratch model, 20k random cases,
+     * was clean; these pin the classes: backslash, '=', leading dash
+     * or space, every isspace byte, other controls, DEL, high bytes). */
+    {
+        static const char *const accepted[] = {
+            "-v", "debug=0x14e", "-v serial=0 cpus=8", "a=b:c", "=v", "k=",
+            "k==", "-", "--", "a\\b", "a \\", "\\", "a\\ b", " x", "x ",
+            " ", "   ", "-v\tserial=0", "-v\nserial=0", "-v\vserial",
+            "-v\fserial", "-v\rserial", "a'b", "a$b;c|d`e`", "\x01\x02v",
+            "\x7f", "caf\xc3\xa9", "\xff\xfe junk", "sp ace ",
+            "a  double  space", "trailing\\ ", "k=0x10 other=1",
+            "\xc2\x85", "\xc2\xa0x", "x\x1c y", "x\x1f y",
+        };
+        size_t i;
+
+        for (i = 0; i < sizeof accepted / sizeof accepted[0]; i++) {
+            check_kernel_roundtrip(accepted[i]);
+        }
+    }
 
     if (failures) {
         return 1;

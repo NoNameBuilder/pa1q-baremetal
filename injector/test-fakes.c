@@ -76,6 +76,10 @@
  *   FAKE_INSMOD_SLEEP=1 an insmod execve sleeps 3s after its capture
  *                      line, before any marker decision (the step-4
  *                      parent-death orphan case).
+ *   FAKE_INSMOD_FLOOD=1 an insmod execve writes 200 KiB to stdout
+ *                      before any marker decision: more than a pipe
+ *                      buffer, so a wait-then-read parent deadlocks
+ *                      (pair with FAKE_INSMOD_OK=1 to then load).
  *   FAKE_VENDOR_SLEEP=1 the vendor setcon write (attr/current holding
  *                      vendor_modprobe) sleeps 3s first, once per
  *                      process: the parent-death orphan cases kill
@@ -720,6 +724,19 @@ int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
         line[n] = '\0';
     }
     capture_write_to("FAKE_SYSCALL_FILE", line);
+    if (getenv("FAKE_INSMOD_FLOOD") && insmod_path(path)) {
+        char chunk[1024];
+        int left = 200 * 1024;
+
+        memset(chunk, 'x', sizeof chunk);
+        while (left > 0) {
+            ssize_t w = __real_write(STDOUT_FILENO, chunk, sizeof chunk);
+
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            left -= (int)w;
+        }
+    }
     if (getenv("FAKE_INSMOD_SLEEP") && insmod_path(path)) {
         /* Hold the insmod child at execve (after its capture line):
          * the step-4 parent-death case kills the loader here and

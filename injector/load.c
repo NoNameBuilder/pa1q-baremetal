@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -237,8 +238,30 @@ static int ko_path_matches(void) {
     return done == ko_img_len;
 }
 
+static void tail_append(char *tail, size_t cap, size_t *len,
+                        const char *buf, size_t n) {
+    if (n >= cap) {
+        memcpy(tail, buf + (n - cap), cap);
+        *len = cap;
+        return;
+    }
+    if (*len + n > cap) {
+        size_t drop = *len + n - cap;
+
+        if (drop >= *len) {
+            *len = 0;
+        } else {
+            memmove(tail, tail + drop, *len - drop);
+            *len -= drop;
+        }
+    }
+    memcpy(tail + *len, buf, n);
+    *len += n;
+}
+
 static int try_exec_insmod(void) {
     int pipefd[2];
+    int outpipe[2];
     int child_error = 0;
     size_t got = 0;
 
@@ -247,15 +270,35 @@ static int try_exec_insmod(void) {
        shipped) and an attr failure into the same EIO as insmod running
        and failing, which the kernel's own refusal text already covers. */
     if (pipe2(pipefd, O_CLOEXEC) < 0) return errno;
+    /* The child's stdout/stderr go through a second pipe the parent
+       drains while the child runs: an insmod that prints more than a
+       pipe buffer's worth (~64 KiB) blocked forever against the old
+       wait-then-read parent (child stopped writing, parent stopped
+       waiting). ponytail: only the last 8 KiB of child output is
+       replayed after the reap; insmod's own refusal is one line at
+       the tail, and a reader that never drains our stdout cannot be
+       satisfied beyond one pipe buffer anyway. */
+    if (pipe2(outpipe, O_CLOEXEC) < 0) {
+        int failed = errno;
+
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return failed;
+    }
     pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
+        int failed = errno;
+
         close(pipefd[0]);
         close(pipefd[1]);
-        return errno;
+        close(outpipe[0]);
+        close(outpipe[1]);
+        return failed;
     }
     if (pid == 0) {
         close(pipefd[0]);
+        close(outpipe[0]);
         // PDEATHSIG: a killed/timed-out loader must not orphan this
         // child into exec'ing insmod after the abort (go.c's vendor
         // child has the same guard). getppid-vs-prefork-pid closes
@@ -269,6 +312,11 @@ static int try_exec_insmod(void) {
         (void)!write(pipefd[1], &v, sizeof v); \
         _exit(1); \
     } while (0)
+        if (dup2(outpipe[1], STDOUT_FILENO) < 0 ||
+            dup2(outpipe[1], STDERR_FILENO) < 0) {
+            INSFAIL(errno);
+        }
+        if (outpipe[1] > STDERR_FILENO) close(outpipe[1]);
         /* attr/exec only takes effect on the next execve(). */
         if (write_file("/proc/self/attr/exec", ctx_vendor) != 0) {
             int failed = errno;
@@ -299,11 +347,98 @@ static int try_exec_insmod(void) {
     }
 #undef INSFAIL
     close(pipefd[1]);
+    close(outpipe[1]);
     int st = 0;
+    int reaped = 0;
+    char tail[8192];
+    size_t tail_len = 0;
+    struct pollfd fds[2] = { { pipefd[0], POLLIN, 0 }, { outpipe[0], POLLIN, 0 } };
+    int open_count = 2;
+
+    /* Drain both pipes while the child runs (see outpipe above): poll
+       wakes on pipe data/EOF and on the 100 ms reap check, so a child
+       that exits still ends the loop through EOF on both pipes. */
+    while (open_count > 0) {
+        int pr = poll(fds, 2, 100);
+
+        if (pr < 0 && errno != EINTR) break;
+        if (pr > 0) {
+            int i;
+
+            for (i = 0; i < 2; i++) {
+                char buf[4096];
+                ssize_t step;
+
+                if (fds[i].fd < 0 ||
+                    !(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    continue;
+                }
+                step = read(fds[i].fd, buf, sizeof buf);
+                if (step < 0 && errno == EINTR) continue;
+                if (step <= 0) {
+                    close(fds[i].fd);
+                    fds[i].fd = -1;
+                    open_count--;
+                    continue;
+                }
+                if (i == 1) {
+                    tail_append(tail, sizeof tail, &tail_len, buf,
+                                (size_t)step);
+                } else if (got < sizeof child_error) {
+                    size_t want = sizeof child_error - got;
+                    size_t take = (size_t)step < want ? (size_t)step : want;
+
+                    memcpy((char *)&child_error + got, buf, take);
+                    got += take;
+                }
+            }
+        }
+        if (!reaped) {
+            pid_t w;
+
+            do {
+                w = waitpid(pid, &st, WNOHANG);
+            } while (w < 0 && errno == EINTR);
+            if (w == pid) reaped = 1;
+        }
+        if (reaped) {
+            /* Best-effort final drain of what is already buffered; a
+               grandchild holding the pipe open must not hang the reap. */
+            while (fds[1].fd >= 0) {
+                struct pollfd z = { outpipe[0], POLLIN, 0 };
+                char buf[4096];
+                ssize_t step;
+
+                if (poll(&z, 1, 0) <= 0 ||
+                    !(z.revents & (POLLIN | POLLHUP | POLLERR))) {
+                    break;
+                }
+                step = read(outpipe[0], buf, sizeof buf);
+                if (step <= 0) break;
+                tail_append(tail, sizeof tail, &tail_len, buf,
+                            (size_t)step);
+            }
+            break;
+        }
+    }
+    /* pipefd[0] stays open for the errno read below; the output pipe
+       is done either way. */
+    if (fds[1].fd >= 0) close(fds[1].fd);
+    if (tail_len > 0) {
+        size_t done = 0;
+
+        while (done < tail_len) {
+            ssize_t step = write(STDOUT_FILENO, tail + done, tail_len - done);
+
+            if (step < 0 && errno == EINTR) continue;
+            if (step <= 0) break;
+            done += (size_t)step;
+        }
+    }
     /* Positive errno out, like try_finit: errno at the caller is whatever
        the last library call left, not why this child failed. insmod prints
        its own error in the child, so a nonzero exit needs no detail. */
-    if (wait_child(pid, &st) != 0) {
+    if (!reaped && wait_child(pid, &st) != 0) {
         close(pipefd[0]);
         return errno ? errno : EIO;
     }

@@ -198,6 +198,16 @@ execline=$(sed -n '1p' "$work/syscalls")
 [ "$execline" = "exec path=/vendor/bin/insmod argv=/vendor/bin/insmod,$kop envp=PATH=/system/bin:/vendor/bin" ]
 check $? "execve carries the vendor insmod path, KO and PATH envp (line [$execline])"
 
+# An insmod flooding stdout past a pipe buffer (200 KiB of xs) must not
+# deadlock the parent's wait: the child is drained while it runs and
+# its tail replayed, so the run completes and the verdict lands.
+setup_root
+load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 FAKE_INSMOD_FLOOD=1 "$bin"
+expect_rc 0 "a flooding insmod does not deadlock step 4"
+has "MODULE INJECTION WORKS (insmod as vendor_modprobe)" "flooding insmod still loads"
+grep -q 'xxxxxxxx' "$log"
+check $? "the flooding insmod's tail is replayed to the loader output"
+
 setup_root
 rm -f "$work/syscalls"
 load_run FAKE_FINIT_ERR=1 FAKE_INIT_ERR=1 FAKE_INSMOD_OK=1 FAKE_INSMOD_FAILS=1 \
