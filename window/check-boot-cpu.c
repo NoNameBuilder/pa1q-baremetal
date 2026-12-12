@@ -580,6 +580,27 @@ int main(void) {
         CHECK(pa1q_adt_set_boot_cpu(dup, dup_size, 0) == PA1Q_ERR_ADT);
         CHECK(pa1q_adt_set_cpu_regs(dup, dup_size, real, 1) == PA1Q_ERR_ADT);
     }
+    {
+        // Round-20: two correct-length "device_type" properties on
+        // one cpu node refuse: the seen flag, not the recorded value.
+        static uint8_t dup[512];
+        uint64_t dup_size = 0;
+        uint32_t zero = 0;
+
+        memset(dup, 0, sizeof(dup));
+        wr32(dup + dup_size, 1);
+        wr32(dup + dup_size + 4, 1);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "device-tree", 12);
+        wr32(dup + dup_size, 5);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "cpu0", 5);
+        add_prop(dup, &dup_size, "device_type", "cpu", 4);
+        add_prop(dup, &dup_size, "device_type", "cpu", 4);
+        add_prop(dup, &dup_size, "reg", &zero, 4);
+        add_prop(dup, &dup_size, "state", "wait", 4);
+        CHECK(pa1q_adt_cpu_count(dup, dup_size) == PA1Q_ERR_ADT);
+    }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
     // Walk guards no generated tree reaches: nesting past the depth limit

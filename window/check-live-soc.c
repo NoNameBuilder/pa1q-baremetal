@@ -1692,6 +1692,52 @@ int main(void) {
         CHECK(memcmp(before, tree, size) == 0);
     }
 
+    // Round-20: duplicate timebase-frequency, model and psci-method
+    // properties refuse (pointer guards in the live walker).
+    {
+        uint8_t four[4] = { 0 };
+        uint8_t model32[32] = { 0 };
+        uint64_t n = 0;
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.timebase = 24000000;
+        tlen3 = 0;
+        tw32b(3);
+        tw32b(0);
+        tnameb("device-tree");
+        tpropb("timebase-frequency", four, 4);
+        tpropb("timebase-frequency", four, 4);
+        n = tlen3;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = -1;
+        live.model = "Qualcomm Technologies, Inc. Sun SoC";
+        tlen3 = 0;
+        tw32b(3);
+        tw32b(0);
+        tnameb("device-tree");
+        tpropb("model", model32, 32);
+        tpropb("model", model32, 32);
+        n = tlen3;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+
+        memset(&live, 0, sizeof(live));
+        live.psci_hvc = 1;
+        tlen3 = 0;
+        tw32b(1);
+        tw32b(1);
+        tnameb("device-tree");
+        tw32b(3);
+        tw32b(0);
+        tnameb("psci");
+        tpropb("psci-method", four, 4);
+        tpropb("psci-method", four, 4);
+        n = tlen3;
+        CHECK(pa1q_adt_set_live_soc(tb2, n, &live) == PA1Q_ERR_ADT);
+    }
+
     printf("live-soc: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures != 0;
 }

@@ -491,6 +491,17 @@ static void check_gaps(void) {
     CHECK(gaps[0].start == 0 && gaps[0].end == 0x2000000ull, "contained: first gap");
     CHECK(gaps[1].start == 0x8000000ull && gaps[1].end == 0x10000000ull, "contained: second gap");
 
+    // Round-20: equal-start exclusions keep the larger first, so the
+    // one gap starts at the larger exclusion's end, not inside it.
+    exclude[0].start = 0;
+    exclude[0].end = 0x800000ull;
+    exclude[1].start = 0;
+    exclude[1].end = 0x200000ull;
+    count = pa1q_gaps(0, 0x1000000ull, exclude, 2, gaps, 8);
+    CHECK(count == 1 && gaps[0].start == 0x800000ull &&
+          gaps[0].end == 0x1000000ull,
+          "equal-start exclusions leave the gap past the larger one");
+
     // Empty and inverted exclusions are skipped, not sorted into the walk.
     exclude[0].start = 0x4000000ull;
     exclude[0].end = 0x4000000ull;
@@ -2029,6 +2040,15 @@ int main(void) {
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a 20-byte TrustCache property is rejected");
 
+            // Round-20: short is rejected too (length != 16, not > 16).
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "TrustCache", pair, 12);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a 12-byte TrustCache property is rejected");
+
             memset(&b, 0, sizeof(b));
             adt_node(&b, "device-tree", 1, 1);
             adt_node(&b, "chosen", 2, 0);
@@ -2181,6 +2201,32 @@ int main(void) {
                   !decl.has_trust && !decl.has_dram_base &&
                   !decl.has_dram_size && !decl.packed,
                   "an exact-fit empty root ADT scans");
+        }
+
+        {
+            // Round-20: the first child's last property is 1 byte
+            // ending exactly at the end of an exact-size allocation,
+            // with no pad bytes and a second child declared. The
+            // padded advance past the end refuses; reading on for
+            // the second child would walk off the allocation.
+            struct adt_builder b;
+            uint8_t one = 0x41;
+            uint8_t *exact = 0;
+            uint64_t exact_size = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "first", 2, 0);
+            adt_prop(&b, "x", &one, 1);
+            exact_size = b.used - 3;
+            exact = malloc(exact_size);
+            CHECK(exact != NULL, "the exact-size ADT allocation succeeds");
+            if (exact != NULL) {
+                memcpy(exact, b.bytes, exact_size);
+                CHECK(pa1q_scan_adt(exact, exact_size, &decl) == PA1Q_ERR_ADT,
+                      "a property pad past the end is rejected");
+                free(exact);
+            }
         }
 
         // A05: darwinboot-memory-size on the root node refuses.
