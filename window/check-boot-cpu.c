@@ -280,6 +280,17 @@ int main(void) {
     CHECK(pa1q_adt_cpu_count(0, size) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 8) == PA1Q_ERR_ADT);
     CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 0) == PA1Q_OK);
+    // Round-47: a one-slot capacity with a null regs array refuses
+    // like the eight-slot one; only zero capacity may pass null.
+    CHECK(pa1q_adt_set_cpu_regs(tree, size, NULL, 1) == PA1Q_ERR_ADT);
+    // Round-47: a bare 8-byte root header is a complete cpu-less
+    // tree for the cpu walker, header read exactly at the end.
+    {
+        uint8_t bare[8] = {0};
+
+        CHECK(pa1q_adt_cpu_count(bare, 8) == 0);
+        CHECK(pa1q_adt_set_cpu_regs(bare, 8, real, 1) == PA1Q_OK);
+    }
     // Round-39: a null scan output refuses before any deref.
     CHECK(pa1q_scan_adt(tree, size, NULL) == PA1Q_ERR_ADT);
     // set_pram needs a tree that names a pram node: on the panic-less tree an

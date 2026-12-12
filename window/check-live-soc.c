@@ -1251,6 +1251,23 @@ int main(void) {
             }
         }
 
+        // Round-47: 44 bytes: root claims one property and its
+        // zero-length header fits exactly at the end. Both the
+        // live walker and the cpu walker accept it.
+        {
+            uint8_t tiny[44];
+            uint64_t ebytes = 99;
+
+            memset(tiny, 0, sizeof(tiny));
+            wr32(tiny, 1);
+            memset(&live, 0, sizeof(live));
+            live.psci_hvc = -1;
+            CHECK(pa1q_adt_set_live_soc(tiny, sizeof(tiny), &live) == PA1Q_OK);
+            CHECK(pa1q_adt_panic_embedded(tiny, sizeof(tiny), &ebytes) == PA1Q_OK &&
+                  ebytes == 0);
+            CHECK(pa1q_adt_cpu_count(tiny, sizeof(tiny)) == 0);
+        }
+
         // timebase-frequency grown to 8 bytes on every cpu refuses.
         CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
         {
