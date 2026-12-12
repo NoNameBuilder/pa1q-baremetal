@@ -472,7 +472,7 @@ fi
 CHUNK=1 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=1' 0xa1500000 1
 # SU/MODULE metacharacters beyond ';': each lands unquoted in the device
 # shell text, so each refuses at its own guard before any plan prints.
-for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id'; do
+for bad_su in 'su id' 'su$id' 'su`id`' 'su|id' 'su&id' 'su(id)' 'su(id' 'su*id' "su'id" 'su>id' 'su+id' 'su:id' 'su~id' 'su=id' 'su?id' 'su<id' 'su!id' 'su@id' 'su%id' 'su#id' 'su,id' 'su\id'; do
     _rc=0
     _out=$(SU="$bad_su" "$fetch" --plan 0xa1500000 4096 2>"$work/badsu.err") || _rc=$?
     if [ "$_rc" -ne 2 ] || [ -n "$_out" ] ||
@@ -1717,6 +1717,27 @@ grep -qxF -- 'hexdata=$(mktemp) || { rm -f "$script" "$raw" "$stream"; echo "fet
 grep -qxF -- '        printf '"'"'dmesg -C\n'"'"'' "$fetch" ||
     { echo "fetch: FAIL: a round-33 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-33 pins present"
+
+# Round-34: source pins for thirteen proven-equivalent lines (case
+# word quoting x2, ADDRESS arm order, address assignment quoting,
+# module printf quoting, rmmod printf form, hexval return parens,
+# END operand order, climb awk operand form, exp_addr quoting,
+# count arithmetic spacing, count compare quoting, done spacing).
+grep -qxF -- 'case $hex in' "$fetch" &&
+grep -qxF -- 'case $bytes in' "$fetch" &&
+grep -qxF -- ''"'"''"'"'|*[!0-9a-fA-F]*) echo "fetch: ADDRESS is not hexadecimal" >&2; exit 2 ;;' "$fetch" &&
+grep -qxF -- 'address=$1' "$fetch" &&
+grep -qxF -- '            "$module" $((base + offset)) "$count"' "$fetch" &&
+grep -qxF -- '        printf '"'"'rmmod pa1q_handoff\n'"'"'' "$fetch" &&
+grep -qxF -- '        return v' "$fetch" &&
+grep -qxF -- '        if (!inchunk || acc != chunkn) bad = 1' "$fetch" &&
+grep -qxF -- ''"'"' "$stream" >"$hexdata"; then' "$fetch" &&
+grep -qxF -- 'exp_addr=$base' "$fetch" &&
+grep -qxF -- '            count=$((total - offset))' "$fetch" &&
+grep -qxF -- '    [ $# -eq 2 ] || usage' "$fetch" &&
+grep -qxF -- 'done <"$heads"' "$fetch" ||
+    { echo "fetch: FAIL: a round-34 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-34 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
