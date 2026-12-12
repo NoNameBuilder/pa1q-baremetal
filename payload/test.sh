@@ -1734,3 +1734,22 @@ grep -qxF -- '    put64(command + 48, length);' "$here/macho.c" &&
 grep -qxF -- '        ok = 0;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-55 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-55 pins present"
+
+# Round-56: source pins for eleven currently-equivalent
+# sites (operand swaps, null forms, offset respelling,
+# commutative multiply, two parenthesized comparisons
+# pair-pinned at repeated-CHECK sites, put32/put64
+# parameter types, u-suffixed literal).
+grep -qxF -- '    if (file == NULL) {' "$here/check.c" &&
+grep -qxF -- '    uint8_t *copy = NULL;' "$here/check.c" &&
+grep -qxF -- '    if (argc != 3) {' "$here/check.c" &&
+grep -qxF -- '    CHECK(kernel.segments[0].protection == 5, "the segment is read+execute exactly");' "$here/check.c" &&
+grep -qxF -- '        CHECK(rd64(args + 0x18) ==' "$here/check.c" &&
+grep -qxF -- '            CHECK(rd64(args + 0x28 + video_index * 8) == video[video_index],' "$here/check.c" &&
+grep -B1 -F '"sections past the segment command are refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_SEGMENT,' &&
+grep -B1 -F '"overlapping segments are refused"' "$here/check.c" | grep -qxF -- '        CHECK(pa1q_parse_kernel(copy, image_size, &mutated) == PA1Q_ERR_OVERLAP,' &&
+grep -qxF -- 'static void put32(uint8_t *at, uint32_t value)' "$here/macho.c" &&
+grep -qxF -- 'static void put64(uint8_t *at, uint64_t value)' "$here/macho.c" &&
+grep -qxF -- '    put32(command + 4, 72);' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-56 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-56 pins present"
