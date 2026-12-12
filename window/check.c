@@ -2121,6 +2121,22 @@ int main(void) {
                   "a RAMDisk under a non-chosen parent is not recorded");
         }
 
+        // Round-27: the TrustCache analogue — not recorded under a
+        // non-chosen parent either.
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0, 0};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "other", 1, 1);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "TrustCache", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK &&
+                  !decl.has_trust,
+                  "a TrustCache under a non-chosen parent is not recorded");
+        }
+
         // Round-12: two memory-map nodes under chosen, each with its
         // own RAMDisk, refuse as a cross-node duplicate (per-node
         // checks pass; only the scan-level has_ramdisk guard sees it).
