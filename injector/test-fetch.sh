@@ -1938,6 +1938,25 @@ grep -qxF -- '# silently read a different range than the one named.' "$fetch" ||
     { echo "fetch: FAIL: a round-46 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-46 pins present"
 
+# Round-47: source pins for fourteen proven-equivalent sites
+# (comment text — '#' discards to newline, POSIX 2.3 rule 9).
+grep -qxF -- '# a 0 address would load the module normally, print no lines, and only fail' "$fetch" &&
+grep -qxF -- '    # (and 08 must not die as an invalid octal digit).' "$fetch" &&
+grep -qxF -- '# full read reports as short (or the plan loops on a wrapped offset).' "$fetch" &&
+grep -qxF -- '# Length first: a CHUNK with more digits than int64 makes `[` error out instead' "$fetch" &&
+grep -qxF -- '# ADDRESS+BYTES past 2^64 wraps the generated peek= addresses into a different' "$fetch" &&
+grep -qxF -- '# base < 0 (address >= 2^63) with base > -total. total was bounded above.' "$fetch" &&
+grep -qxF -- '# The device stream keeps each chunk'"'"'s header (peek ADDR+COUNT) and each' "$fetch" &&
+grep -qxF -- '# would then fail with an empty log instead of an error.' "$fetch" &&
+grep -qxF -- '# Intermediates are mktemp files, never $out-derived names: those shared one' "$fetch" &&
+grep -qxF -- '# The device'"'"'s own words are the diagnosis (insmod'"'"'s refusal, su'"'"'s error):' "$fetch" &&
+grep -qxF -- '# at least one digit): an empty field would reach $((0x)) arithmetic or' "$fetch" &&
+grep -qxF -- '# Offsets restart at 0 in every chunk and climb by each line'"'"'s byte count;' "$fetch" &&
+grep -qxF -- '# Chunk headers must answer in plan order, at the plan addresses: a chunk' "$fetch" &&
+grep -qxF -- '# No aggregate hex-digit count here: the climb above forces each chunk'"'"'s' "$fetch" ||
+    { echo "fetch: FAIL: a round-47 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-47 pins present"
+
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
 _out=$(FAKE_STREAM=coff8 ADB=$fake "$fetch" 0xa1500000 4 "$work/coff8.bin" 2>"$work/coff8.err") || _rc=$?
