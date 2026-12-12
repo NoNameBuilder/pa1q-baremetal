@@ -1465,3 +1465,11 @@ grep -qxF -- '    at[2] = (uint8_t)(value >> 16);' "$here/check.c" &&
 grep -qxF -- '    size_t code_size = 0;' "$here/check.c" ||
     { echo "payload: FAIL: a round-28 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-28 pins present"
+
+# Round-29: source pins for two currently-equivalent lines (the
+# length init overwritten by read_all on success, the wb fopen
+# mode preserving binary intent off POSIX hosts).
+grep -qxF -- '    size_t length = 0;' "$here/macho.c" &&
+grep -qxF -- '    out = fopen(argv[2], "wb");' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-29 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-29 pins present"
