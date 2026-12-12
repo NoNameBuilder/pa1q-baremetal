@@ -417,6 +417,15 @@ SU=Zsu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_b
 MODULE=/custom/Z.ko check_plan 'insmod /custom/Z.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1b90000 peek_bytes=4096' 0xa1b90000 4096
 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=9' 0xa1500000 0x9
+SU=Asu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+SU=asu check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+SU=suz check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+SU=su0 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+MODULE=/custom/A.ko check_plan 'insmod /custom/A.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+MODULE=/custom/m0.ko check_plan 'insmod /custom/m0.ko peek=0xa1500000 peek_bytes=4096' 0xa1500000 4096
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=171' 0xa1500000 0xab
+check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa150000c peek_bytes=4' 0xa150000c 4
+CHUNK=5 check_plan 'insmod /data/local/tmp/pa1q_handoff.ko peek=0xa1500000 peek_bytes=5' 0xa1500000 5
 # Every numeric validator refuses garbage cleanly at rc2 by name, with no
 # plan printed: a deleted guard here died instead as a shell arithmetic
 # error (rc1, no message) after the plan had partly printed.
@@ -1638,6 +1647,15 @@ grep -qxF -- 'if ! sed -n -e '"'"'s/^.*pa1q: peek \([0-9a-f]\+\)+\([0-9]\+\)$/H 
 grep -qxF -- '            -e '"'"'s/^.*pa1q: \([0-9a-f]\+\): \([0-9a-f]*\)$/D \1 \2/p'"'"' \' "$fetch" ||
     { echo "fetch: FAIL: a round-28 source pin line moved or vanished" >&2; exit 1; }
 echo "fetch: pass: round-28 pins present"
+
+# Round-29: source pins for three proven-equivalent lines (the
+# --plan parameter form, the plan compare at both sites, the
+# argument count compare).
+grep -qxF -- 'if [ "${1:-}" = --plan ]; then' "$fetch" &&
+[ "$(grep -cxF 'if [ "$plan" = 1 ]; then' "$fetch")" = 2 ] &&
+grep -qxF -- '    if [ $# -ge 3 ]; then' "$fetch" ||
+    { echo "fetch: FAIL: a round-29 source pin line moved or vanished" >&2; exit 1; }
+echo "fetch: pass: round-29 pins present"
 
 # Round-11: one digit past hoff5 -- the capture is \+, not {1,7}.
 _rc=0
