@@ -2373,6 +2373,19 @@ int main(void) {
                   "a window size on the root node is rejected");
         }
 
+        // Round-28: dram-base on the root node refuses too (the
+        // A05 analogue for the dram pair).
+        {
+            struct adt_builder b;
+            uint64_t zero = 0;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 2, 0);
+            adt_prop(&b, "dram-base", &zero, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a dram-base on the root node is rejected");
+        }
+
         // A06: a second PackedRAMDisk anywhere refuses (the packed
         // flag is global, not per-node).
         {
