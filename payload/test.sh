@@ -1621,3 +1621,18 @@ grep -qxF -- '        CHECK(status == PA1Q_OK, "the offset-entry payload lays ou
 grep -qxF -- '              "the code follows the offset entry");' "$here/check.c" ||
     { echo "payload: FAIL: a round-47 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-47 pins present"
+
+# Round-48: source pins for six more failure-only CHECK
+# strings, the read_all success gate, and two macro uses
+# whose literals would be identical today.
+grep -qxF -- '              "boot_args revision/version are 2");' "$here/check.c" &&
+grep -qxF -- '              "boot_args MemorySize is the window minus the base offset");' "$here/check.c" &&
+grep -qxF -- "                  \"boot_args Video words match the caller's six words\");" "$here/check.c" &&
+grep -qxF -- '              "sections past the segment command are refused");' "$here/check.c" &&
+grep -qxF -- '              "an entry past the file-backed bytes is refused");' "$here/check.c" &&
+grep -qxF -- '              "the physical entry carries the entry offset");' "$here/check.c" &&
+grep -qxF -- '    CHECK(read_all(argv[2], &code, &code_size) == 0, "the payload reads");' "$here/check.c" &&
+grep -qxF -- '    put64(command + 272, PA1Q_PAYLOAD_VMADDR);' "$here/macho.c" &&
+grep -qxF -- '    put64(command + 40, PA1Q_PAYLOAD_FILEOFF);' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-48 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-48 pins present"
