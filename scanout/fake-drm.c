@@ -191,7 +191,7 @@ static const char *mode_name(void)
         "badpropfirst", "nine", "blobmodoff", "zerodisp", "firstbigc",
         "firstbigconn", "blobmodcount", "firstplanes", "setcrtc-eacces",
         "noconn", "blobwrap", "encfailfirst", "encfailoff", "enczeroentry", "bloboff1",
-        "blob64x",
+        "blob64x", "blobemptyhead", "blobexact65536", "connvga",
     };
     const char *value = getenv("FAKE_DRM_MODE");
     size_t index;
@@ -762,7 +762,9 @@ static int card_connector(struct drm_mode_get_connector *conn)
         errno = ENOENT;
         return -1;
     }
-    conn->connector_type = DRM_MODE_CONNECTOR_DSI;
+    conn->connector_type = strcmp(mode, "connvga") == 0
+                               ? 1 /* DRM_MODE_CONNECTOR_VGA */
+                               : DRM_MODE_CONNECTOR_DSI;
     conn->connector_type_id = 1;
     conn->connection = connection;
     conn->encoder_id = (connection != 2 && !no_encoder && !unbound && !virt &&
@@ -1277,6 +1279,56 @@ static int card_blob(struct drm_mode_get_blob *blob)
             memcpy((void *)(uintptr_t)blob->data, &wide, n);
         }
         blob->length = length;
+        return 0;
+    }
+    if (strcmp(mode_name(), "blobemptyhead") == 0) {
+        /* In-bounds empty table: head only, both offsets at the end. */
+        struct drm_format_modifier_blob head;
+
+        memset(&head, 0, sizeof head);
+        head.version = FORMAT_BLOB_CURRENT;
+        head.count_formats = 0;
+        head.formats_offset = FORMATS_OFFSET;
+        head.count_modifiers = 0;
+        head.modifiers_offset = FORMATS_OFFSET;
+        if (blob->data) {
+            uint32_t n = blob->length < (uint32_t)sizeof head
+                             ? blob->length
+                             : (uint32_t)sizeof head;
+
+            memcpy((void *)(uintptr_t)blob->data, &head, n);
+        }
+        blob->length = (uint32_t)sizeof head;
+        return 0;
+    }
+    if (strcmp(mode_name(), "blobexact65536") == 0) {
+        /* A valid blob padded to exactly the 65536-byte cap. */
+        static struct {
+            struct drm_format_modifier_blob head;
+            uint32_t formats[2];
+            struct drm_format_modifier mod;
+        } exact;
+
+        memset(&exact, 0, sizeof exact);
+        exact.head.version = FORMAT_BLOB_CURRENT;
+        exact.head.count_formats = 2;
+        exact.head.formats_offset = FORMATS_OFFSET;
+        exact.head.count_modifiers = 1;
+        exact.head.modifiers_offset =
+            FORMATS_OFFSET + 2 * sizeof(uint32_t);
+        exact.formats[0] = DRM_FORMAT_ARGB8888;
+        exact.formats[1] = DRM_FORMAT_XRGB8888;
+        exact.mod.formats = 2; /* bit 1: XRGB8888 at index 1 */
+        exact.mod.offset = 0;
+        exact.mod.modifier = DRM_FORMAT_MOD_LINEAR;
+        if (blob->data) {
+            uint32_t n = blob->length < (uint32_t)sizeof exact
+                             ? blob->length
+                             : (uint32_t)sizeof exact;
+
+            memcpy((void *)(uintptr_t)blob->data, &exact, n);
+        }
+        blob->length = 65536;
         return 0;
     }
     if (strcmp(mode_name(), "blob64x") == 0) {

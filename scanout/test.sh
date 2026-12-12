@@ -778,6 +778,12 @@ status_of format4plan FAKE_DRM_MODE=crtc-off FAKE_DRM_PAGES=contiguous -- \
 check_status format4plan 0
 check format4plan "painted 0000ff into fb 501" "format4plan: an out-of-range format clamps to unknown and still paints"
 check_absent format4plan "the plan says this modeset cannot work" "format4plan: unknown is not a refusal"
+sed 's/^plane 138$/plane -0/' "$out/plan.txt" > "$out/plan-minus0.txt"
+status_of planminus0 FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- \
+    --paint 0000ff --plan-file "$out/plan-minus0.txt" --seconds 0
+check_status planminus0 1
+check planminus0 "not a plan file (write one with --plan)" "planminus0: plane -0 poisons the plan"
+check_absent planminus0 "painted" "planminus0: nothing painted"
 status_of nofmtplan FAKE_DRM_MODE=nofmt FAKE_DRM_PAGES=contiguous -- \
     --plan "$out/nofmt.txt"
 check_status nofmtplan 0
@@ -890,6 +896,10 @@ echo "scanout: --- --list-heaps"
 status_of list FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps
 check_status list 0
 check list "qcom,display" "list: qcom,display"
+status_of listpaintplan FAKE_DRM_MODE=dsi FAKE_DRM_PAGES=contiguous -- --list-heaps --paint 0000ff --plan ignored
+check_status listpaintplan 0
+check listpaintplan "dma-buf heaps:" "listpaintplan: list-heaps wins over the paint+plan conflict"
+check_absent listpaintplan "--plan records a plan" "listpaintplan: conflict not raised"
 check list "qcom,camera" "list: qcom,camera"
 check_absent list "(none)" "list: a nonempty heap dir does not print (none)"
 # Every heap file is listed exactly once, as a whole word: "system" as a
@@ -1398,6 +1408,10 @@ check_status enczeroentry 0
 check enczeroentry "encoder 66: crtc 203" "enczeroentry: the real encoder is listed"
 check_absent enczeroentry "encoder 0:" "enczeroentry: a zero entry is skipped, not probed"
 
+status_of connvga FAKE_DRM_MODE=connvga FAKE_DRM_PAGES=contiguous --
+check_status connvga 0
+check connvga "connector 68 VGA-1 connected mode 1080x2340@120" "connvga: connector type 1 prints VGA"
+
 status_of twodsi FAKE_DRM_MODE=twodsi FAKE_DRM_PAGES=contiguous --
 check_status twodsi 0
 check twodsi "panel connector 68 on crtc 203" "twodsi: the first panel connector wins"
@@ -1565,6 +1579,15 @@ status_of bloboff1 FAKE_DRM_MODE=bloboff1 FAKE_DRM_PAGES=contiguous -- --paint 0
 check_status bloboff1 0
 check bloboff1 "primary plane 138: ok (plane 138: XRGB8888 linear)" "bloboff1: a nonzero modifier offset window is honoured"
 check bloboff1 "painted 0000ff into fb 501" "bloboff1: the modeset goes through"
+status_of blobemptyhead FAKE_DRM_MODE=blobemptyhead FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobemptyhead 1
+check blobemptyhead "primary plane 138: linear modifier not listed (plane 138 does not list XRGB8888 linear)" "blobemptyhead: an in-bounds empty table refuses linear"
+check_absent blobemptyhead "painted" "blobemptyhead: nothing painted"
+check_absent blobemptyhead "IN_FORMATS is unreadable" "blobemptyhead: an empty table is not unreadable"
+status_of blobexact65536 FAKE_DRM_MODE=blobexact65536 FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
+check_status blobexact65536 0
+check blobexact65536 "primary plane 138: ok (plane 138: XRGB8888 linear)" "blobexact65536: a blob at the exact cap is accepted"
+check_absent blobexact65536 "IN_FORMATS blob is 65536 bytes" "blobexact65536: the exact cap is not refused"
 status_of blobmodcount FAKE_DRM_MODE=blobmodcount FAKE_DRM_PAGES=contiguous -- --paint 0000ff --heap qcom,display --seconds 0
 check_status blobmodcount 0
 check blobmodcount "primary plane 138: unknown (plane 138 IN_FORMATS is unreadable)" "blobmodcount: a modifier count past the blob is unreadable, not walked"
