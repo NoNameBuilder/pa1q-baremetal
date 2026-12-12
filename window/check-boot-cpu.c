@@ -601,6 +601,29 @@ int main(void) {
         add_prop(dup, &dup_size, "state", "wait", 4);
         CHECK(pa1q_adt_cpu_count(dup, dup_size) == PA1Q_ERR_ADT);
     }
+
+    // Round-23: a device_type grown past 4 bytes ("cpu\0" plus
+    // padding zeros) still counts the cpu: the type check is a
+    // minimum length, not exact.
+    {
+        static uint8_t dup[4096];
+        static const char cpu8[8] = { 'c', 'p', 'u', 0, 0, 0, 0, 0 };
+        uint32_t zero = 0;
+        uint64_t dup_size = 0;
+
+        memset(dup, 0, sizeof(dup));
+        wr32(dup + dup_size, 1);
+        wr32(dup + dup_size + 4, 1);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "device-tree", 12);
+        wr32(dup + dup_size, 4);
+        dup_size += 8;
+        add_prop(dup, &dup_size, "name", "cpu0", 5);
+        add_prop(dup, &dup_size, "device_type", cpu8, 8);
+        add_prop(dup, &dup_size, "reg", &zero, 4);
+        add_prop(dup, &dup_size, "state", "waiting", 8);
+        CHECK(pa1q_adt_cpu_count(dup, dup_size) == 1);
+    }
     CHECK(pa1q_adt_build(tree, sizeof(tree), &params, &size) == 0);
 
     // Walk guards no generated tree reaches: nesting past the depth limit

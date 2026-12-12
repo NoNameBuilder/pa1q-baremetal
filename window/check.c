@@ -1248,6 +1248,18 @@ int main(void) {
     put64(image + 176 + 0x20, 0);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK, "a zero-size segment overlaps nothing");
 
+    // Round-23: a zero-filesize segment whose file offset sits past
+    // the image end refuses (the size-minus-offset clause alone
+    // would wrap and pass it); offset exactly at the end is fine.
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 176 + 0x28, IMAGE_SIZE + 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a zero-filesize segment past the image end is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put64(image + 176 + 0x28, IMAGE_SIZE);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK,
+          "a zero-filesize segment at the image end is accepted");
+
     // Non-adjacent overlap: __LINKEDIT contained inside __TEXT (segments 0
     // and 2). A neighbour-only comparison would accept it.
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
@@ -2196,6 +2208,26 @@ int main(void) {
             adt_prop(&b, "RAMDisk", pair, 16);
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "a second memory-map carrying the RAMDisk is rejected");
+        }
+
+        // Round-23: the children precheck divides by the 8-byte
+        // node header, not the 36-byte property header: a dense
+        // zero-property tree of five leaves scans clean.
+        {
+            struct adt_builder b;
+
+            memset(&b, 0, sizeof(b));
+            adt_u32(&b, 0);
+            adt_u32(&b, 1);
+            adt_u32(&b, 0);
+            adt_u32(&b, 5);
+            for (int leaf = 0; leaf < 5; leaf++) {
+                adt_u32(&b, 0);
+                adt_u32(&b, 0);
+            }
+            CHECK(b.used == 56 &&
+                  pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_OK,
+                  "a dense zero-property tree scans clean");
         }
         {
             struct adt_builder b;
