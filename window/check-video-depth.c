@@ -274,13 +274,20 @@ int main(void)
     // path itself only reads probe.bytes, never this block.
     {
         uint64_t block[6];
+        int slot;
+        for (slot = 0; slot < 6; slot++) block[slot] = 0xa5;
         pa1q_video_boot_args(&video, block);
-        CHECK(block[0] == 0, "block[0] is zeroed for an odd base");
+        CHECK(block[0] == 0 && block[1] == 0 && block[2] == 0 &&
+              block[3] == 0 && block[4] == 0 && block[5] == 0,
+              "the whole block is zeroed for an odd base");
         request.address = 3;
         CHECK(pa1q_video_setup(&request, &video) == PA1Q_VIDEO_OK,
               "address 3 with panel defaults is accepted");
+        for (slot = 0; slot < 6; slot++) block[slot] = 0xa5;
         pa1q_video_boot_args(&video, block);
-        CHECK(block[0] == 0, "block[0] is zeroed for base 3");
+        CHECK(block[0] == 0 && block[1] == 0 && block[2] == 0 &&
+              block[3] == 0 && block[4] == 0 && block[5] == 0,
+              "the whole block is zeroed for base 3");
     }
 
     // A valid frame's block[0] is the plain base: bit 0 stays clear
@@ -316,6 +323,41 @@ int main(void)
         pa1q_video_boot_args(&handmade, block);
         for (i = 0; i < 6; i++) {
             CHECK(block[i] == 0, "a base-less frame zeroes the whole video block");
+        }
+    }
+
+    // BootProgress parity: base <= UINTPTR_MAX - row*height verbatim.
+    // A base one page below 2^64 with panel geometry refuses (whole
+    // block zeroed). The highest 4-aligned base under the ceiling
+    // accepts (frame%4==0 makes the ceiling itself 3 mod 4, so the
+    // aligned ceiling is 3 lower); one aligned step past refuses.
+    {
+        struct pa1q_video handmade;
+        uint64_t block[6];
+        uint32_t i;
+        uint64_t frame = (uint64_t)PA1Q_PANEL_WIDTH * 4 *
+                         PA1Q_PANEL_HEIGHT;
+        memset(&handmade, 0, sizeof(handmade));
+        handmade.bytes = frame;
+        handmade.row_bytes = PA1Q_PANEL_WIDTH * 4;
+        handmade.width = PA1Q_PANEL_WIDTH;
+        handmade.height = PA1Q_PANEL_HEIGHT;
+        handmade.depth = PA1Q_PANEL_DEPTH;
+        handmade.base = ~(uint64_t)0 - 0x1000 + 1;
+        for (i = 0; i < 6; i++) { block[i] = 0xa5; }
+        pa1q_video_boot_args(&handmade, block);
+        for (i = 0; i < 6; i++) {
+            CHECK(block[i] == 0, "a wrapping base zeroes the whole video block");
+        }
+        handmade.base = ~(uint64_t)0 - frame - 3;
+        pa1q_video_boot_args(&handmade, block);
+        CHECK(block[0] == handmade.base,
+              "the exact-ceiling base takes the block");
+        handmade.base += 4;
+        for (i = 0; i < 6; i++) { block[i] = 0xa5; }
+        pa1q_video_boot_args(&handmade, block);
+        for (i = 0; i < 6; i++) {
+            CHECK(block[i] == 0, "one aligned step past the ceiling zeroes the block");
         }
     }
 

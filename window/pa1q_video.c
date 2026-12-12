@@ -126,7 +126,8 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
         video->row_bytes > 32768 || (video->row_bytes & 3) ||
         video->row_bytes < video->width * 4 ||
         video->depth != PA1Q_PANEL_DEPTH ||
-        video->row_bytes > (64ull << 20) / video->height) {
+        video->row_bytes > (64ull << 20) / video->height ||
+        video->base > ~(uint64_t)0 - video->row_bytes * video->height) {
         return;
     }
     // Plain physical address. initialize_screen() treats v_baseAddr as a
