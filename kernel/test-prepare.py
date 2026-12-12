@@ -532,6 +532,18 @@ def main():
         expect_refusal(tmp, 'longnames.macho', bytes(long_img),
                        'duplicate section __DATA_CONST_123,__kalloc_type_12')
 
+        # Round-24: a 16-char name reads exactly 16 bytes, not 17 into
+        # vmaddr: with vmaddr low byte 0x01 the refusal still names
+        # the bare 16-char segment, carries no stray \x01.
+        long17 = bytearray(image)
+        long17[272:288] = b'__DATA_CONST_123'
+        long17[336:352] = b'__kalloc_type_12'
+        long17[416:432] = b'__kalloc_type_12'
+        struct.pack_into('<Q', long17, 288, DATA_VA + 1)
+        struct.pack_into('<Q', long17, 368, DATA_VA + 1)
+        expect_refusal(tmp, 'longseg17.macho', bytes(long17),
+                       'duplicate section __DATA_CONST_123,__kalloc_type_12')
+
         # Only one of two views carries a symbol: the inferred stride would
         # double and skip the second view. Refuse on the skipped view shape.
         sparse, _ = build(drop_view=True)
@@ -797,6 +809,22 @@ def main():
         struct.pack_into('<I', kov_hmac, 0x400 + TEXT_SIZE + 64 + 40, viewflags)
         expect_refusal(tmp, 'kov-hmac.macho', kov_hmac,
                        '__kalloc_type overlaps __fips_hmacs')
+
+        # Round-24: with both faults present the static_if refusal
+        # fires before the kalloc-overlap refusal (message order).
+        static_kov, _ = build(with_static_if=True)
+        static_kov = bytearray(static_kov)
+        struct.pack_into('<Q', static_kov, 288, DATA_VA)
+        struct.pack_into('<Q', static_kov, 296, 0x3000)
+        struct.pack_into('<Q', static_kov, 304, 0)
+        struct.pack_into('<Q', static_kov, 312, 0x3000)
+        struct.pack_into('<I', static_kov, 384, 0x400 + TEXT_SIZE)
+        struct.pack_into('<Q', static_kov, 368, DATA_VA + 0x400 + TEXT_SIZE)
+        struct.pack_into('<Q', static_kov, 448, DATA_VA + (data_off + 0x80))
+        struct.pack_into('<I', static_kov, 0x400 + TEXT_SIZE + 40, viewflags)
+        struct.pack_into('<I', static_kov, 0x400 + TEXT_SIZE + 64 + 40, viewflags)
+        expect_refusal(tmp, 'static-kov.macho', bytes(static_kov),
+                       'the static_if test initializer is present')
 
         # _view_1 moved exactly onto the __kalloc_type end: it must not
         # count as a view symbol (addr <= value < addr+size), so the
