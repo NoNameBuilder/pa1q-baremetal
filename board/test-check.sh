@@ -135,6 +135,34 @@ grep -qxF "board: firmware at offset 73 ($panel_bytes bytes) carries the same pa
 grep -qxF "board: pass (panel 1080x2340, 7 modes, DSC 540/60, touch SE4, 4 rails)" "$work/firmware.log" ||
     { echo "board-check-test: FAIL: the pass line text changed" >&2; fail=1; }
 
+# Round 5: the firmware walk matches anchored trimmed lines, not
+# substrings. A candidate whose real width is 0x439 but whose string
+# value carries the 0x438 pattern must refuse by name (the substring
+# grep accepted it rc0 before the anchoring).
+awk '{ if (index($0, "qcom,mdss-dsi-panel-width = <0x438>;")) {
+          sub(/<0x438>/, "<0x439>");
+          print;
+          print "\t\tx-note = \"qcom,mdss-dsi-panel-width = <0x438>;\";";
+          n = 1; next }
+       print }' "$work/panel.dts" >"$work/panel-string.dts"
+grep -qF 'x-note = "qcom,mdss-dsi-panel-width = <0x438>;";' "$work/panel-string.dts" ||
+    { echo "board-check-test: FAIL: string-copy fixture lost the x-note line" >&2; exit 1; }
+"$dtc" -I dts -O dtb -o "$work/panel-string.dtb" "$work/panel-string.dts" 2>/dev/null || {
+    echo "board-check-test: FAIL: cannot build the string-copy DTB fixture" >&2
+    exit 1
+}
+{
+    printf 'junk-junk-junk'
+    cat "$work/panel-string.dtb"
+} >"$work/partition-string.bin"
+rc=0
+OUT="$work/string-out" "$here/check.sh" --firmware "$work/partition-string.bin" \
+    >"$work/string.log" 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -qxF "FAIL: firmware panel is not 1080 wide" "$work/string.log"; then
+    echo "board-check-test: FAIL: string-carried width pattern gave rc $rc without the width refusal" >&2
+    fail=1
+fi
+
 # A wrong overlay must FAIL the needs, and a 1-arg or 3-arg call is a usage
 # error: the overlay-only pass must never mask either (check.sh argc case).
 # check.sh resolves its overlay next to itself, so drive a scratch copy whose

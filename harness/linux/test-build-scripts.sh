@@ -58,8 +58,8 @@ if [ -n "${FAKE_PATH_LOG:-}" ]; then
     if [ -x "$_p0/clang" ]; then echo yes >> "$FAKE_PATH_LOG"; else echo no >> "$FAKE_PATH_LOG"; fi
 fi
 if [ -n "${FAKE_MAKE_ENV_LOG:-}" ]; then
-    printf 'MAKEFLAGS=[%s] HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] KCFLAGS=[%s] KAFLAGS=[%s] HOSTLDFLAGS=[%s] USERLDFLAGS=[%s] HOSTLDLIBS=[%s] HOSTRUSTFLAGS=[%s] CROSS_COMPILE=[%s] CPATH=[%s] C_INCLUDE_PATH=[%s] LIBRARY_PATH=[%s] KCONFIG_CONFIG=[%s] KCONFIG_AUTOCONFIG=[%s] KCONFIG_AUTOHEADER=[%s] KCONFIG_RUSTCCFG=[%s]\n' \
-        "${MAKEFLAGS-unset}" "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${KCFLAGS-unset}" "${KAFLAGS-unset}" "${HOSTLDFLAGS-unset}" "${USERLDFLAGS-unset}" "${HOSTLDLIBS-unset}" "${HOSTRUSTFLAGS-unset}" "${CROSS_COMPILE-unset}" "${CPATH-unset}" "${C_INCLUDE_PATH-unset}" "${LIBRARY_PATH-unset}" "${KCONFIG_CONFIG-unset}" "${KCONFIG_AUTOCONFIG-unset}" "${KCONFIG_AUTOHEADER-unset}" "${KCONFIG_RUSTCCFG-unset}" >> "$FAKE_MAKE_ENV_LOG"
+    printf 'MAKEFLAGS=[%s] HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] KCFLAGS=[%s] KAFLAGS=[%s] HOSTLDFLAGS=[%s] USERLDFLAGS=[%s] HOSTLDLIBS=[%s] HOSTRUSTFLAGS=[%s] CROSS_COMPILE=[%s] KBUILD_OUTPUT=[%s] KBUILD_EXTMOD=[%s] GIT_DIR=[%s] CPATH=[%s] C_INCLUDE_PATH=[%s] LIBRARY_PATH=[%s] KCONFIG_CONFIG=[%s] KCONFIG_AUTOCONFIG=[%s] KCONFIG_AUTOHEADER=[%s] KCONFIG_RUSTCCFG=[%s]\n' \
+        "${MAKEFLAGS-unset}" "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${KCFLAGS-unset}" "${KAFLAGS-unset}" "${HOSTLDFLAGS-unset}" "${USERLDFLAGS-unset}" "${HOSTLDLIBS-unset}" "${HOSTRUSTFLAGS-unset}" "${CROSS_COMPILE-unset}" "${KBUILD_OUTPUT-unset}" "${KBUILD_EXTMOD-unset}" "${GIT_DIR-unset}" "${CPATH-unset}" "${C_INCLUDE_PATH-unset}" "${LIBRARY_PATH-unset}" "${KCONFIG_CONFIG-unset}" "${KCONFIG_AUTOCONFIG-unset}" "${KCONFIG_AUTOHEADER-unset}" "${KCONFIG_RUSTCCFG-unset}" >> "$FAKE_MAKE_ENV_LOG"
 fi
 dir=
 for a in "$@"; do case $prev in -C) dir=$a;; esac; prev=$a; done
@@ -352,13 +352,16 @@ note "K60 done"
 # KCFLAGS/KAFLAGS/HOSTLDFLAGS/USERLDFLAGS/HOSTLDLIBS/HOSTRUSTFLAGS/
 # CROSS_COMPILE/CPATH/C_INCLUDE_PATH/LIBRARY_PATH reach neither make
 # invocation (both log the empty-clearing prefix), while ARCH/LLVM
-# argv is unaffected (K11 pins the argv).
+# argv is unaffected (K11 pins the argv). Round 5: KBUILD_OUTPUT/
+# KBUILD_EXTMOD are cleared the same way, and GIT_DIR (bogus path: a
+# leak would fail the script's own git reads, so rc0 plus the [unset]
+# log pin both) is unset before any git call.
 rm -f "$work/k58.log" "$work/k58make.log"
 rc=0
-run_kernel "$work/out58" env MAKEFLAGS=-j99 HOSTCFLAGS=caller HOSTCXXFLAGS=caller USERCFLAGS=caller KCFLAGS=caller KAFLAGS=caller HOSTLDFLAGS=caller USERLDFLAGS=caller HOSTLDLIBS=caller HOSTRUSTFLAGS=caller CROSS_COMPILE=caller- CPATH=caller C_INCLUDE_PATH=caller LIBRARY_PATH=caller KCONFIG_CONFIG=caller KCONFIG_AUTOCONFIG=caller KCONFIG_AUTOHEADER=caller KCONFIG_RUSTCCFG=caller \
+run_kernel "$work/out58" env MAKEFLAGS=-j99 HOSTCFLAGS=caller HOSTCXXFLAGS=caller USERCFLAGS=caller KCFLAGS=caller KAFLAGS=caller HOSTLDFLAGS=caller USERLDFLAGS=caller HOSTLDLIBS=caller HOSTRUSTFLAGS=caller CROSS_COMPILE=caller- KBUILD_OUTPUT=caller-out KBUILD_EXTMOD=caller-ext GIT_DIR="$work/no-such-repo" CPATH=caller C_INCLUDE_PATH=caller LIBRARY_PATH=caller KCONFIG_CONFIG=caller KCONFIG_AUTOCONFIG=caller KCONFIG_AUTOHEADER=caller KCONFIG_RUSTCCFG=caller \
     FAKE_MAKE_ENV_LOG="$work/k58.log" FAKE_MAKE_LOG="$work/k58make.log" >"$work/k58run.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { bad "K58 rc=$rc"; cat "$work/k58run.log" >&2; }
-[ "$(grep -cxF 'MAKEFLAGS=[] HOSTCFLAGS=[] HOSTCXXFLAGS=[] USERCFLAGS=[] KCFLAGS=[] KAFLAGS=[] HOSTLDFLAGS=[] USERLDFLAGS=[] HOSTLDLIBS=[] HOSTRUSTFLAGS=[] CROSS_COMPILE=[] CPATH=[] C_INCLUDE_PATH=[] LIBRARY_PATH=[] KCONFIG_CONFIG=[unset] KCONFIG_AUTOCONFIG=[unset] KCONFIG_AUTOHEADER=[unset] KCONFIG_RUSTCCFG=[unset]' "$work/k58.log" 2>/dev/null)" = 2 ] || bad "K58 caller make variables leaked into a make invocation"
+[ "$(grep -cxF 'MAKEFLAGS=[] HOSTCFLAGS=[] HOSTCXXFLAGS=[] USERCFLAGS=[] KCFLAGS=[] KAFLAGS=[] HOSTLDFLAGS=[] USERLDFLAGS=[] HOSTLDLIBS=[] HOSTRUSTFLAGS=[] CROSS_COMPILE=[] KBUILD_OUTPUT=[] KBUILD_EXTMOD=[] GIT_DIR=[unset] CPATH=[] C_INCLUDE_PATH=[] LIBRARY_PATH=[] KCONFIG_CONFIG=[unset] KCONFIG_AUTOCONFIG=[unset] KCONFIG_AUTOHEADER=[unset] KCONFIG_RUSTCCFG=[unset]' "$work/k58.log" 2>/dev/null)" = 2 ] || bad "K58 caller make variables leaked into a make invocation"
 grep -qF "ARCH=arm64 LLVM=1 olddefconfig" "$work/k58make.log" || bad "K58 olddefconfig lost ARCH/LLVM"
 note "K58 done"
 
@@ -925,7 +928,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 printf 'KERNEL_DIR=%s\n' "${KERNEL_DIR:-}"
 printf 'SYMVERS=%s\n' "${SYMVERS:-}"
 printf 'PATH0=%s\n' "$(printf '%s' "$PATH" | cut -d: -f1)"
-printf 'HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] HOSTLDFLAGS=[%s] USERLDFLAGS=[%s] HOSTLDLIBS=[%s] HOSTRUSTFLAGS=[%s] KCONFIG_CONFIG=[%s] KCONFIG_AUTOCONFIG=[%s] KCONFIG_AUTOHEADER=[%s] KCONFIG_RUSTCCFG=[%s]\n' "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${HOSTLDFLAGS-unset}" "${USERLDFLAGS-unset}" "${HOSTLDLIBS-unset}" "${HOSTRUSTFLAGS-unset}" "${KCONFIG_CONFIG-unset}" "${KCONFIG_AUTOCONFIG-unset}" "${KCONFIG_AUTOHEADER-unset}" "${KCONFIG_RUSTCCFG-unset}"
+printf 'HOSTCFLAGS=[%s] HOSTCXXFLAGS=[%s] USERCFLAGS=[%s] HOSTLDFLAGS=[%s] USERLDFLAGS=[%s] HOSTLDLIBS=[%s] HOSTRUSTFLAGS=[%s] KBUILD_OUTPUT=[%s] KBUILD_EXTMOD=[%s] KCONFIG_CONFIG=[%s] KCONFIG_AUTOCONFIG=[%s] KCONFIG_AUTOHEADER=[%s] KCONFIG_RUSTCCFG=[%s]\n' "${HOSTCFLAGS-unset}" "${HOSTCXXFLAGS-unset}" "${USERCFLAGS-unset}" "${HOSTLDFLAGS-unset}" "${USERLDFLAGS-unset}" "${HOSTLDLIBS-unset}" "${HOSTRUSTFLAGS-unset}" "${KBUILD_OUTPUT-unset}" "${KBUILD_EXTMOD-unset}" "${KCONFIG_CONFIG-unset}" "${KCONFIG_AUTOCONFIG-unset}" "${KCONFIG_AUTOHEADER-unset}" "${KCONFIG_RUSTCCFG-unset}"
 } >> "${FAKE_BUILD_ENV_LOG:-/dev/null}"
 [ -z "${FAKE_BUILD_FAIL:-}" ] || exit 1
 if [ -n "${FAKE_BUILD_SLEEP:-}" ]; then touch "${FAKE_SIG_MARKER}"; sleep "$FAKE_BUILD_SLEEP"; fi
@@ -1147,12 +1150,12 @@ note "M16 done"
 rm -f "$work/build-env.log"
 out=$work/mout17
 rc=0
-env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" HOSTCFLAGS=caller HOSTCXXFLAGS=caller USERCFLAGS=caller HOSTLDFLAGS=caller USERLDFLAGS=caller HOSTLDLIBS=caller HOSTRUSTFLAGS=caller KCONFIG_CONFIG=caller KCONFIG_AUTOCONFIG=caller KCONFIG_AUTOHEADER=caller KCONFIG_RUSTCCFG=caller FAKE_BUILD_ENV_LOG="$work/build-env.log" "$mroot/harness/linux/build-module.sh" >"$work/m17.log" 2>&1 || rc=$?
+env OUT="$out" KERNEL_BUILD="$kbuild" NDK_BIN="$ndk" HOSTCFLAGS=caller HOSTCXXFLAGS=caller USERCFLAGS=caller HOSTLDFLAGS=caller USERLDFLAGS=caller HOSTLDLIBS=caller HOSTRUSTFLAGS=caller KBUILD_OUTPUT=caller-out KBUILD_EXTMOD=caller-ext KCONFIG_CONFIG=caller KCONFIG_AUTOCONFIG=caller KCONFIG_AUTOHEADER=caller KCONFIG_RUSTCCFG=caller FAKE_BUILD_ENV_LOG="$work/build-env.log" "$mroot/harness/linux/build-module.sh" >"$work/m17.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { bad "M17 rc=$rc"; cat "$work/m17.log" >&2; }
 grep -qxF "KERNEL_DIR=$kbuild" "$work/build-env.log" || bad "M17 KERNEL_DIR wrong"
 grep -qxF "SYMVERS=$out/Module.symvers" "$work/build-env.log" || bad "M17 SYMVERS wrong"
 grep -qxF "PATH0=$ndk" "$work/build-env.log" || bad "M17 PATH0 is not the NDK"
-grep -qxF 'HOSTCFLAGS=[] HOSTCXXFLAGS=[] USERCFLAGS=[] HOSTLDFLAGS=[] USERLDFLAGS=[] HOSTLDLIBS=[] HOSTRUSTFLAGS=[] KCONFIG_CONFIG=[unset] KCONFIG_AUTOCONFIG=[unset] KCONFIG_AUTOHEADER=[unset] KCONFIG_RUSTCCFG=[unset]' "$work/build-env.log" || bad "M17 caller host/user flag variables leaked into injector build"
+grep -qxF 'HOSTCFLAGS=[] HOSTCXXFLAGS=[] USERCFLAGS=[] HOSTLDFLAGS=[] USERLDFLAGS=[] HOSTLDLIBS=[] HOSTRUSTFLAGS=[] KBUILD_OUTPUT=[] KBUILD_EXTMOD=[] KCONFIG_CONFIG=[unset] KCONFIG_AUTOCONFIG=[unset] KCONFIG_AUTOHEADER=[unset] KCONFIG_RUSTCCFG=[unset]' "$work/build-env.log" || bad "M17 caller host/user flag variables leaked into injector build"
 note "M17 done"
 
 # M18 KERNEL_BUILD unset defaults to $OUT/kernel

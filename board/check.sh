@@ -276,6 +276,17 @@ if [ "${1:-}" = "--firmware" ]; then
     # same partition, so a string hit is not enough. Walk every FDT magic instead,
     # and take the tree whose own bytes contain the panel node.
     magic=$(printf '\320\015\376\355')
+    # Anchored trimmed-line presence, the same rule need() uses: a
+    # pattern carried inside a string value (width 0x439 real, the
+    # 0x438 pattern only in an x-note string) must not accept the
+    # candidate. Presence (>= 1 anchored line anywhere) is kept from
+    # the grep -F walk below, per its contract comment.
+    cand_has() {
+        awk -v pat="$1" '
+            { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t); if (t == pat) found = 1 }
+            END { exit(found ? 0 : 1) }
+        ' "$out/pa1q-candidate.dts"
+    }
     best=""
     mismatch=""
     srcsize=$(wc -c <"$src" | tr -d ' ')
@@ -287,7 +298,7 @@ if [ "${1:-}" = "--firmware" ]; then
         dd if="$src" of="$out/pa1q-candidate.dtb" bs=1 skip="$off" count="$size" status=none
         rm -f "$out/pa1q-candidate.dts"
         "$dtc" -I dtb -O dts -o "$out/pa1q-candidate.dts" "$out/pa1q-candidate.dtb" 2>/dev/null || continue
-        grep -q -F 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' "$out/pa1q-candidate.dts" || continue
+        cand_has 'qcom,mdss-dsi-panel-name = "PA1_S6E3FAE_AMB616FL03";' || continue
         # Panel name alone does not accept the candidate: an earlier FDT
         # carrying the name with wrong geometry must not mask a later
         # genuine tree. Accept only a candidate that carries the name,
@@ -296,15 +307,15 @@ if [ "${1:-}" = "--firmware" ]; then
         # the first mismatch so the refusal when no candidate matches
         # still names the geometry fact.
         cand_bad=""
-        grep -q -F 'qcom,mdss-dsi-panel-width = <0x438>;' "$out/pa1q-candidate.dts" ||
+        cand_has 'qcom,mdss-dsi-panel-width = <0x438>;' ||
             cand_bad="FAIL: firmware panel is not 1080 wide"
         if [ -z "$cand_bad" ]; then
-            grep -q -F 'qcom,mdss-dsi-panel-height = <0x924>;' "$out/pa1q-candidate.dts" ||
+            cand_has 'qcom,mdss-dsi-panel-height = <0x924>;' ||
                 cand_bad="FAIL: firmware panel is not 2340 high"
         fi
         if [ -z "$cand_bad" ]; then
             for hz in 0x78 0x50 0x3c 0x30 0x1e 0x18 0x0a; do
-                grep -q -F "qcom,mdss-dsi-panel-framerate = <$hz>;" "$out/pa1q-candidate.dts" ||
+                cand_has "qcom,mdss-dsi-panel-framerate = <$hz>;" ||
                     { cand_bad="FAIL: firmware panel has no $hz Hz mode"; break; }
             done
         fi

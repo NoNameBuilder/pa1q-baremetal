@@ -977,6 +977,24 @@ for opt in --memory --dram-size --cpus --nvram-size --seed --panic-log --panic-l
     expect_usage "miss${opt##--}" --output "$out/missingval.adt" "$opt"
 done
 
+# Round 5: an empty --output is not a usage refusal: the tree builds
+# into ".tmp" in the cwd, the rename to "" fails rc1 by name, and no
+# temp is left behind. Run inside $out so the temp stays contained.
+case $out in
+    /*) _vd=$out/virt-dt ;;
+    *)  _vd=$PWD/$out/virt-dt ;;
+esac
+rc=0
+(cd "$out" && "$_vd" --output "") >"$out/emptyout.out" 2>"$out/emptyout.err" || rc=$?
+if [ "$rc" != 1 ] || [ -s "$out/emptyout.out" ] ||
+    ! grep -qxF 'virt-dt: cannot rename .tmp to ' "$out/emptyout.err" ||
+    [ -e "$out/.tmp" ]; then
+    echo "qemu-load: FAIL: --output '' gave rc=$rc without the rename refusal (or left .tmp)" >&2
+    cat "$out/emptyout.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: an empty --output is refused at rename, no temp left"
+
 # Round-7 pins: interior mask bits the boundary fixtures cannot see
 # (memory mask bits 1/11/19, panic addr bits 1/9, panic size bits
 # 2/10: a mask narrowed below any one bit still refuses the bit0
@@ -1964,6 +1982,27 @@ MALLOC_PERTURB_=170 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" \
 }
 echo "qemu-load: pass: the window buffer is zeroed past the used region"
 
+# Round 5: virt-dt output bytes do not depend on the environment:
+# same argv under MALLOC_PERTURB_/TZ/LANG produces the same tree.
+"$out/virt-dt" --output "$out/det1.adt" --cpus 8 \
+    --seed 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    >/dev/null || {
+    echo "qemu-load: FAIL: the determinism baseline virt-dt run was refused" >&2
+    exit 1
+}
+MALLOC_PERTURB_=170 TZ=Pacific/Kiritimati LC_ALL=C \
+    "$out/virt-dt" --output "$out/det2.adt" --cpus 8 \
+    --seed 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    >/dev/null || {
+    echo "qemu-load: FAIL: the perturbed-environment virt-dt run was refused" >&2
+    exit 1
+}
+cmp -s "$out/det1.adt" "$out/det2.adt" || {
+    echo "qemu-load: FAIL: virt-dt bytes differ across environments for identical argv" >&2
+    exit 1
+}
+echo "qemu-load: pass: virt-dt bytes are environment-independent"
+
 # The entry fixture branches to the physical entry the layout produced, with
 # x0 = the physical boot_args pointer, exactly like the injector's stub.
 "$cross_cc" -c -nostdlib -ffreestanding -fno-pic -fno-stack-protector \
@@ -2010,6 +2049,29 @@ echo "qemu-load: pass: entry.elf SCR_EL3/vector pins"
     echo "qemu-load: FAIL: entry.elf LOAD paddr is not 0x40080000" >&2; exit 1; }
 echo "qemu-load: pass: entry.elf entry/LOAD pins"
 
+# Boundary guard (round 5): everything above the marker line directly
+# below is the no-emulation static prefix. Extract it with
+#   sed -n '1,/^# STATIC-PREFIX-BOUNDARY$/p' harness/qemu/test.sh
+# This guard fails if the marker is missing from $0 (an extraction that
+# cut it off) or if a real QEMU execution line appears above it, so a
+# future edit cannot silently pull the QEMU run into the prefix. The
+# execution pattern is built by printf so this block cannot match
+# itself, and the marker search is anchored to a whole comment line so
+# neither this block nor the extraction range can end early.
+_qemu_exec_pat=$(printf '"%s" -M' '$qemu')
+_marker_line=$(grep -n '^# STATIC-PREFIX-BOUNDARY$' "$0" | head -n 1 | cut -d: -f1)
+[ -n "$_marker_line" ] || {
+    echo "qemu-load: FAIL: STATIC-PREFIX-BOUNDARY marker missing from $0; prefix extraction must include it" >&2
+    exit 1
+}
+_first_exec_line=$(grep -nF -- "$_qemu_exec_pat" "$0" | head -n 1 | cut -d: -f1)
+[ -n "$_first_exec_line" ] || _first_exec_line=999999999
+[ "$_first_exec_line" -gt "$_marker_line" ] || {
+    echo "qemu-load: FAIL: QEMU execution at line $_first_exec_line is above the STATIC-PREFIX-BOUNDARY marker at $_marker_line" >&2
+    exit 1
+}
+echo "qemu-load: pass: no QEMU execution above the STATIC-PREFIX-BOUNDARY"
+# STATIC-PREFIX-BOUNDARY
 # -d int records the guest's exceptions; the fixture prints the same ESR/ELR/FAR
 # from its own vector table if the fault lands before XNU installs one. The
 # monitor saves guest RAM after the boot has had time to run, so the kernel's

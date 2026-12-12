@@ -27,6 +27,14 @@ trap 'exit 143' TERM
 # from the tree copied and size-checked below.
 unset KCONFIG_CONFIG KCONFIG_AUTOCONFIG KCONFIG_AUTOHEADER KCONFIG_RUSTCCFG
 
+# Git identity variables: GIT_DIR and friends override -C "$src" for
+# every read below (rev-parse, status, ls-files, worktree), so a caller
+# value silently points the dirty checks and the worktree at another
+# repository while the config copy still comes from the phone tree.
+# GIT_CEILING_DIRECTORIES stays: it only narrows discovery, and the
+# test suite relies on it.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
+
 command -v dirname >/dev/null 2>&1 || { echo "build-kernel: missing dirname" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 src=${PA1Q_KERNEL_SRC:-}
@@ -190,11 +198,14 @@ export PATH=$ndk:$PATH
 # origin-environment value (KAFLAGS, HOSTLDFLAGS, USERLDFLAGS,
 # HOSTLDLIBS, HOSTRUSTFLAGS) plus CROSS_COMPILE (scripts/Makefile.clang
 # builds the clang --prefix from it) and the CPATH include/lib trio
-# clang/gcc honor for host tools.
-MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
+# clang/gcc honor for host tools. KBUILD_OUTPUT/KBUILD_EXTMOD are
+# cleared (empty reads as unset) because the top Makefile honors them
+# from the environment and would redirect the object tree or turn
+# this build into an external-module build in another tree.
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= KBUILD_OUTPUT= KBUILD_EXTMOD= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 # `modules` is not for the modules: it is what writes the complete
 # Module.symvers, including the built-in exports a module links against.
-MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= KBUILD_OUTPUT= KBUILD_EXTMOD= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
 [ -s "$build/arch/arm64/boot/Image" ] ||
     { echo "build-kernel: make left no Image at $build/arch/arm64/boot/Image" >&2; exit 1; }
 check_image "$build/arch/arm64/boot/Image" ||
