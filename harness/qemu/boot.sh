@@ -62,6 +62,22 @@ panic_size=0x80000
 window_base=${WINDOW_BASE:-0x60000000}
 window_size=${WINDOW_SIZE:-0x4000000}
 qemu_mem=${QEMU_MEM:-1024}
+# The tree's DRAM must name the RAM QEMU actually gets: derive dram-size
+# from QEMU_MEM instead of hardcoding a size the -m flag could outgrow.
+case $qemu_mem in
+    ''|*[!0-9]*)
+        echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count >= 512" >&2
+        exit 2
+        ;;
+esac
+while [ "${#qemu_mem}" -gt 1 ]; do
+    case $qemu_mem in 0*) qemu_mem=${qemu_mem#0} ;; *) break ;; esac
+done
+if [ "$qemu_mem" -lt 512 ]; then
+    echo "qemu-boot: FAIL: QEMU_MEM=$qemu_mem is not a numeric MiB count >= 512" >&2
+    exit 2
+fi
+dram_size=$(printf '0x%x' $((qemu_mem << 20)))
 # NVRAM_SIZE=0 makes IONVRAM::initImageFormat panic (IONVRAM.cpp:1432) after
 # boot_progress_start. With a framebuffer that paints the panic screen and
 # halts inside boot_progress_panic before XNU writes the embedded log; with
@@ -122,7 +138,7 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 if [ -n "${ADT_FILE:-}" ]; then
     cp "$ADT_FILE" "$work/virt.adt"
 else
-    "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size 0x20000000 \
+    "$work/virt-dt" --output "$work/virt.adt" --memory 0x10000000 --dram-size "$dram_size" \
         --cpus "$adt_cpus" --panic-log "$panic_pa" --panic-log-size "$panic_size" \
         ${nvram_size:+--nvram-size "$nvram_size"}
 fi
@@ -162,8 +178,20 @@ esac
 "$work/load" "$work/kernel.macho" "$work/virt.adt" "$work" "$window_base" "$window_size" \
     "$cmdline" > "$work/load.log"
 set -a
+unset NEED WINDOW_BASE ARGS_PA ENTRY_PA FB_BYTES
 . "$work/layout.env"
 set +a
+
+# QEMU virt RAM is 0x40000000..top; load.c knows no QEMU_MEM, so a
+# framebuffer below RAM or ending past the top is refused here by
+# name instead of being painted/dumped outside guest RAM.
+if [ "$video_pa" != 0 ]; then
+    ram_top=$((0x40000000 + qemu_mem * 1048576))
+    if [ $((video_pa < 0x40000000 || video_pa + FB_BYTES > ram_top)) -ne 0 ]; then
+        echo "qemu-boot: FAIL: framebuffer $video_pa+$FB_BYTES outside guest RAM (top $ram_top)" >&2
+        exit 2
+    fi
+fi
 
 # Only the used part of the claim is loaded; the stub is the claim's last page.
 prefix=$((NEED - 0x1000))

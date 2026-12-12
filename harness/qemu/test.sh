@@ -75,8 +75,27 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -I$root/window -I$root/adt"
 
 cpus=${PA1Q_CPUS:-1}
 mem=${PA1Q_MEM:-1024}
-dram=${PA1Q_DRAM:-0x20000000}
 panic_log=${PA1Q_PANIC_LOG:-}
+# An explicit PA1Q_DRAM wins; unset, dram-size derives from PA1Q_MEM so the
+# tree names the RAM QEMU gets (-m "$mem" below) instead of a fixed size.
+if [ -n "${PA1Q_DRAM:-}" ]; then
+    dram=$PA1Q_DRAM
+else
+    case $mem in
+        ''|*[!0-9]*)
+            echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count >= 512" >&2
+            exit 2
+            ;;
+    esac
+    while [ "${#mem}" -gt 1 ]; do
+        case $mem in 0*) mem=${mem#0} ;; *) break ;; esac
+    done
+    if [ "$mem" -lt 512 ]; then
+        echo "qemu-load: FAIL: PA1Q_MEM=$mem is not a numeric MiB count >= 512" >&2
+        exit 2
+    fi
+    dram=$(printf '0x%x' $((mem << 20)))
+fi
 
 # PA1Q_ADT replaces the generated tree below, whose pram PA is what
 # PA1Q_PANIC_LOG asserts. Both set would load FUNK at PA1Q_PANIC_LOG into
@@ -98,6 +117,15 @@ else
     "$out/virt-dt" --output "$out/virt.adt" --memory 0x10000000 --dram-size "$dram" --cpus "$cpus"
 fi
 need_file "$out/virt.adt"
+got=$("$out/adt-check" --prop "$out/virt.adt" /device-tree/chosen dram-size) || {
+    echo "qemu-load: FAIL: cannot read dram-size from the main generated tree" >&2
+    exit 1
+}
+[ "$got" = "$dram" ] || {
+    echo "qemu-load: FAIL: the main tree dram-size is '$got', want '$dram' (the PA1Q_DRAM/mem derivation)" >&2
+    exit 1
+}
+echo "qemu-load: pass: the main tree dram-size is the derived/explicit value"
 
 # Read the generated tree back with non-default values everywhere: the
 # defaults (memory 0x10000000, dram 0x20000000, panic size 0x100000) are
@@ -656,6 +684,7 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
 EOF
 "$cc" -shared -fPIC -o "$out/partwrite.so" "$out/partwrite.c" -ldl || {
     echo "qemu-load: FAIL: cannot build the partial-fwrite preload" >&2; exit 1; }
+printf 'GOOD-SENTINEL' > "$out/partwrite.adt"
 rc=0
 LD_PRELOAD="$out/partwrite.so" "$out/virt-dt" --output "$out/partwrite.adt" \
     >"$out/partwrite.out" 2>"$out/partwrite.log" || rc=$?
@@ -665,6 +694,31 @@ if [ "$rc" != 1 ] || [ "$(cat "$out/partwrite.log")" != "virt-dt: cannot write $
     exit 1
 fi
 echo "qemu-load: pass: a partial fwrite is refused as cannot-write"
+printf 'GOOD-SENTINEL' > "$out/partwrite.want"
+cmp -s "$out/partwrite.want" "$out/partwrite.adt" || {
+    echo "qemu-load: FAIL: a partial fwrite clobbered the prior good output" >&2
+    exit 1
+}
+[ ! -e "$out/partwrite.adt.tmp" ] || {
+    echo "qemu-load: FAIL: a partial fwrite left the temp tree behind" >&2
+    exit 1
+}
+echo "qemu-load: pass: a partial fwrite keeps the prior good output and leaves no temp"
+# A rename onto an existing directory fails by name, temp removed: the
+# temp+rename publish must not report cannot-write for a rename refusal.
+mkdir -p "$out/renamedir.adt"
+rc=0
+"$out/virt-dt" --output "$out/renamedir.adt" >"$out/rename.out" 2>"$out/rename.log" || rc=$?
+if [ "$rc" != 1 ] || [ "$(cat "$out/rename.log")" != "virt-dt: cannot rename $out/renamedir.adt.tmp to $out/renamedir.adt" ]; then
+    echo "qemu-load: FAIL: a rename onto a directory gave rc $rc, not the cannot-rename refusal" >&2
+    cat "$out/rename.log" >&2
+    exit 1
+fi
+[ -d "$out/renamedir.adt" ] && [ ! -e "$out/renamedir.adt.tmp" ] || {
+    echo "qemu-load: FAIL: a failed rename clobbered the output or left the temp behind" >&2
+    exit 1
+}
+echo "qemu-load: pass: a failed rename is refused by name and leaves no temp"
 
 # A leading '+' slips past strtoull's sign handling and past the octal
 # guard ("+010" read as 8): --cpus must refuse it, not build 8 CPUs.
@@ -1267,6 +1321,13 @@ grep -qxF "load: boot cpu 0 for MPIDR 0" "$out/probe.out" || {
 # A default-geometry video base outside the window loads clean.
 _video_set=1; _video_val="0x50000000"
 expect_load "PA1Q_VIDEO outside the window accepted" 0 "" 0x60000000 0x4000000
+# The stub touches only the bar (fb_bytes >> 4, entry.S) and host.S maps
+# one 1 GiB block for it: a bar crossing the block boundary refuses in
+# load.c, while a whole frame crossing it with the bar inside loads.
+_video_set=1; _video_val="0x7ff67000"
+expect_load "PA1Q_VIDEO bar crossing a 1 GiB block refused" 1 "load: the framebuffer bar crosses a 1 GiB block boundary" 0x60000000 0x4000000
+_video_set=1; _video_val="0x7ff60000"
+expect_load "PA1Q_VIDEO whole frame crossing the block, bar inside, accepted" 0 "" 0x60000000 0x4000000
 
 # Ordering failures: a rejected layout writes nothing, a bad Mach-O is
 # refused by the layout check, and an unwritable output directory fails
@@ -3403,6 +3464,14 @@ FAKEEOF
     VIDEO_PA=0X0 expect_fake_boot "VIDEO_PA=0X0 is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     VIDEO_PA=0x expect_fake_boot "VIDEO_PA=0x is headless" 0 "pass: kalloc, FIPS POST and BSD autoconf reached"
     VIDEO_PA=0x50000000 PA1Q_VIDEO=0x61000000 expect_fake_boot "good VIDEO_PA overrides inherited PA1Q_VIDEO" 0 "pass: text console painted"
+    # A framebuffer outside guest RAM (0x40000000..top for QEMU_MEM)
+    # refuses in boot.sh after load, before QEMU starts: below the
+    # base, and past the top with only the whole frame over (the bar
+    # fits its block, so load.c accepts and this check refuses).
+    VIDEO_PA=0x30000000 expect_fake_boot "framebuffer below guest RAM refused" 2 \
+        "qemu-boot: FAIL: framebuffer 0x30000000+0x9a3f80 outside guest RAM (top 2147483648)"
+    VIDEO_PA=0x7ff60000 expect_fake_boot "framebuffer past guest RAM top refused" 2 \
+        "qemu-boot: FAIL: framebuffer 0x7ff60000+0x9a3f80 outside guest RAM (top 2147483648)"
     unset VIDEO_PA PA1Q_VIDEO
     # SMP and ADT_CPUS are separate knobs: the tree names ADT_CPUS CPUs
     # (defaulting to SMP) and the cpu-count check holds the tree to
@@ -3580,6 +3649,7 @@ FAKEEOF
         'window_base=${WINDOW_BASE:-0x60000000}' \
         'window_size=${WINDOW_SIZE:-0x4000000}' \
         'qemu_mem=${QEMU_MEM:-1024}' \
+        'unset NEED WINDOW_BASE ARGS_PA ENTRY_PA FB_BYTES' \
         'keep=${KEEP:-0}' \
         'nvram_size=${NVRAM_SIZE:-}' \
         '    command -v "$tool" >/dev/null 2>&1 || { echo "qemu-boot: missing $tool" >&2; exit 1; }' \

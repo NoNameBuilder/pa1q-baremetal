@@ -199,6 +199,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         fb_bytes = frame.bytes;
+        // The stub paints and cleans only the bar: entry.S stores
+        // (fb_bytes >> 4) & ~7 bytes and cleans [base, base +
+        // (fb_bytes >> 4)). host.S maps a single 1 GiB block for the
+        // framebuffer, so a bar crossing into the next block would
+        // paint unmapped. Refuse that here; mapping both blocks in
+        // host.S is the deferred fix, not this minimal refusal.
+        if (video_pa != 0 &&
+            (video_pa & 0x3fffffff) + (fb_bytes >> 4) > 0x40000000) {
+            fprintf(stderr, "load: the framebuffer bar crosses a 1 GiB block boundary\n");
+            return 1;
+        }
         pa1q_video_boot_args(&frame, video);
         // pa1q_video_boot_args zeroes the block for geometry BootProgress
         // refuses (handoff.c refuses the jump there). A set PA1Q_VIDEO
