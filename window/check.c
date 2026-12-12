@@ -844,6 +844,28 @@ int main(void) {
           "__TEXT copied");
     CHECK(memcmp(window + (phys_base - window_base) + (DATA_VMADDR - TEXT_VMADDR),
                  image + DATA_FILEOFF, DATA_FILESIZE) == 0, "__DATA copied");
+    // Round-44: the segment copy loop must reach the last stored
+    // segment. Swap DATA and LINKEDIT so DATA is stored last; a
+    // loop stopping one short leaves its file bytes zeroed.
+    {
+        uint8_t segswap[72];
+
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+        memcpy(segswap, image + 104, 72);
+        memcpy(image + 104, image + 176, 72);
+        memcpy(image + 176, segswap, 72);
+        memset(window, 0xa5, PA1Q_DEFAULT_WINDOW);
+        status = pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size,
+                             (uint8_t *)ramdisk, sizeof(ramdisk),
+                             (uint8_t *)trust, sizeof(trust), window_base,
+                             PA1Q_DEFAULT_WINDOW, video, command_line,
+                             window, &layout);
+        CHECK(status == PA1Q_OK &&
+              memcmp(window + (phys_base - window_base) + (DATA_VMADDR - TEXT_VMADDR),
+                     image + DATA_FILEOFF, DATA_FILESIZE) == 0,
+              "the last stored segment's file bytes are copied");
+        build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    }
     // The poison pins the writes the memcmps above cannot see: the padding
     // below physBase, both segments' BSS tails (vmsize past filesize), the
     // fileless LINKEDIT span, and the gap between the last segment and args.
