@@ -120,13 +120,14 @@ void pa1q_video_boot_args(const struct pa1q_video *video, uint64_t video_block[6
     // enforces most of this, but a handmade struct must not write a
     // block BootProgress will reject (it then switches panic output
     // to the headless log). Zero block stays on any refusal.
-    if (!video || !video->base || (video->base & 3) ||
-        video->width < 18 || video->width > 8192 ||
-        video->height < 294 || video->height > 8192 ||
-        video->row_bytes > 32768 || (video->row_bytes & 3) ||
+    if (!video || !video->base || (video->base & (PA1Q_BP_ALIGN - 1)) ||
+        video->width < PA1Q_BP_MIN_WIDTH || video->width > PA1Q_BP_MAX_DIM ||
+        video->height < PA1Q_BP_MIN_HEIGHT || video->height > PA1Q_BP_MAX_DIM ||
+        video->row_bytes > PA1Q_BP_MAX_ROW ||
+        (video->row_bytes & (PA1Q_BP_ALIGN - 1)) ||
         video->row_bytes < video->width * 4 ||
         video->depth != PA1Q_PANEL_DEPTH ||
-        video->row_bytes > (64ull << 20) / video->height ||
+        video->row_bytes > PA1Q_BP_MAX_BYTES / video->height ||
         video->base > ~(uint64_t)0 - video->row_bytes * video->height) {
         return;
     }

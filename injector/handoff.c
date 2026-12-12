@@ -2570,9 +2570,8 @@ static int __init pa1q_handoff_init(void)
                 goto out;
             }
             // BootProgress (the early XNU screen console) refuses geometry
-            // outside its own limits: width/height over 8192, pitch over
-            // 32768, a frame over 64 MiB, or under its cell minimums
-            // (width < 18, height < 294; drivers/BootProgress geometry()).
+            // outside its own limits (the PA1Q_BP_* limits in
+            // pa1q_video.h: max dimension/pitch/frame, cell minimums).
             // Outside them BootProgress unbinds and its panic path writes
             // the HEADLESS log instead -- which a painted run never reads
             // back, so the panic text is lost on the next jump. Refuse
@@ -2583,8 +2582,9 @@ static int __init pa1q_handoff_init(void)
             // setup bounds above still refuse unsafe painting geometry,
             // and pa1q_video_boot_args zeroes this geometry for the
             // jump path regardless).
-            if (fb_width > 8192 || fb_height > 8192 || fb_row > 32768 ||
-                fb_bytes > (64ull << 20) || fb_width < 18 || fb_height < 294) {
+            if (fb_width > PA1Q_BP_MAX_DIM || fb_height > PA1Q_BP_MAX_DIM ||
+                fb_row > PA1Q_BP_MAX_ROW || fb_bytes > PA1Q_BP_MAX_BYTES ||
+                fb_width < PA1Q_BP_MIN_WIDTH || fb_height < PA1Q_BP_MIN_HEIGHT) {
                 if (go) {
                     pr_err("pa1q: fb %lux%lux%lu (%llu bytes) is outside the "
                             "BootProgress geometry limits; refusing the jump "

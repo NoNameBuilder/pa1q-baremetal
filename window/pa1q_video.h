@@ -28,13 +28,26 @@
 // Sanity bounds for a frame described on the command line. The panel is
 // 1080x2340; anything past these is a bad parameter, not a bigger screen, and
 // the multiply that computes one frame's size must not wrap. These are the
-// bar/scanout bounds only: XNU BootProgress paints a narrower subset
-// (min 18 wide, 294 high, 8192 dim, 32768 row, 64 MiB), so a frame inside
-// these bounds can still be unpaintable there; consumers warn, setup does
-// not tighten to BootProgress limits (the warn-only experiment stays legal).
+// bar/scanout bounds only: XNU BootProgress paints a narrower subset (the
+// PA1Q_BP_* limits below), so a frame inside these bounds can still be
+// unpaintable there; consumers warn, setup does not tighten to BootProgress
+// limits (the warn-only experiment stays legal).
 #define PA1Q_VIDEO_MAX_DIM   16384u
 #define PA1Q_VIDEO_MAX_ROW   65536u
 #define PA1Q_VIDEO_MAX_BYTES (256ull << 20)
+
+// BootProgress geometry() limits (drivers/BootProgress/BootProgress.c):
+// the early XNU screen console binds only inside these; outside them it
+// unbinds and panic output falls to the headless log. Single source for
+// the module gate (handoff.c, go-only) and pa1q_video_boot_args; the
+// loader keeps its own copy in go.c. Alignment: base and pitch are whole
+// 32-bit pixels.
+#define PA1Q_BP_MIN_WIDTH  18u
+#define PA1Q_BP_MIN_HEIGHT 294u
+#define PA1Q_BP_MAX_DIM    8192u
+#define PA1Q_BP_MAX_ROW    32768u
+#define PA1Q_BP_MAX_BYTES  (64ull << 20)
+#define PA1Q_BP_ALIGN      4u
 
 struct pa1q_video_request {
     uint64_t address;      // physical; 0: the caller has no framebuffer
