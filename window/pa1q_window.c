@@ -175,6 +175,8 @@ struct adt_state {
     int has_dram_base;
     int has_dram_size;
     int packed;
+    int chosen_seen; // a second depth-1 chosen refuses (XNU reads the first)
+    int mmap_seen;   // a second memory-map under chosen refuses (ditto)
 };
 
 static int adt_node(const uint8_t *data, uint64_t size, uint64_t *offset, int depth, int parent,
@@ -258,6 +260,18 @@ static int adt_node(const uint8_t *data, uint64_t size, uint64_t *offset, int de
     if (depth == 0) { path = 0; }
     if (depth == 1 && parent == 0 && name != 0 && name_is(name, name_length, "chosen")) { path = 1; }
     if (depth == 2 && parent == 1 && name != 0 && name_is(name, name_length, "memory-map")) { path = 2; }
+
+    // XNU path lookup takes the first name match, so a second chosen
+    // or memory-map node's properties would be recorded and patched
+    // where nothing reads them. Refuse field-carrying or not.
+    if (path == 1) {
+        if (state->chosen_seen) { return -1; }
+        state->chosen_seen = 1;
+    }
+    if (path == 2) {
+        if (state->mmap_seen) { return -1; }
+        state->mmap_seen = 1;
+    }
 
     if (path == 2 && has_ramdisk) {
         if (state->has_ramdisk) { return -1; }

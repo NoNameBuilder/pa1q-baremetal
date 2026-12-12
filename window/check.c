@@ -1365,6 +1365,19 @@ int main(void) {
                       0, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
                       video, command_line, window, &layout) == PA1Q_ERR_ADT,
           "a trust size without a pointer is rejected");
+    // Round-22: the other direction too, against an ADT naming no
+    // TrustCache: a trust pointer with size 0 refuses at the
+    // agreement check itself (no later mismatch would catch it).
+    {
+        struct adt_builder variant;
+        uint64_t variant_size = build_adt_ex(&variant, 1, 0, 0, 1);
+
+        CHECK(pa1q_layout(image, IMAGE_SIZE, variant.bytes, variant_size,
+                          (uint8_t *)ramdisk, sizeof(ramdisk),
+                          (uint8_t *)trust, 0, window_base, PA1Q_DEFAULT_WINDOW,
+                          video, command_line, window, &layout) == PA1Q_ERR_ADT,
+              "a trust pointer without a size is rejected");
+    }
     CHECK(pa1q_layout(image, IMAGE_SIZE, adt.bytes, adt_size, (uint8_t *)ramdisk, sizeof(ramdisk),
                       (uint8_t *)trust, sizeof(trust), window_base, PA1Q_DEFAULT_WINDOW,
                       video, command_line, 0, &layout) == PA1Q_ERR_WINDOW,
@@ -2152,6 +2165,37 @@ int main(void) {
             adt_prop(&b, "TrustCache", pair2, 16);
             CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
                   "two TrustCache properties on one memory-map node are rejected");
+        }
+
+        // Round-22: a second depth-1 chosen refuses even when only
+        // the second carries the window size: XNU reads the first
+        // chosen, so the recorded offset would patch a property
+        // nothing reads. Same for a second memory-map carrying
+        // the RAMDisk while the first carries nothing.
+        {
+            struct adt_builder b;
+            uint64_t win = PA1Q_DEFAULT_WINDOW;
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 2);
+            adt_node(&b, "chosen", 1, 0);
+            adt_node(&b, "chosen", 2, 0);
+            adt_prop(&b, "darwinboot-memory-size", &win, 8);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a second chosen carrying the window size is rejected");
+        }
+        {
+            struct adt_builder b;
+            uint64_t pair[2] = {0x1000, 16};
+
+            memset(&b, 0, sizeof(b));
+            adt_node(&b, "device-tree", 1, 1);
+            adt_node(&b, "chosen", 1, 2);
+            adt_node(&b, "memory-map", 1, 0);
+            adt_node(&b, "memory-map", 2, 0);
+            adt_prop(&b, "RAMDisk", pair, 16);
+            CHECK(pa1q_scan_adt(b.bytes, b.used, &decl) == PA1Q_ERR_ADT,
+                  "a second memory-map carrying the RAMDisk is rejected");
         }
         {
             struct adt_builder b;
