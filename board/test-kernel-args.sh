@@ -1634,5 +1634,76 @@ expect_ok dupdistinct '-v -no_corpses' 'distinct bare flags pass' <<'EOF'
 kernel_args=["-v", "-no_corpses"]
 EOF
 
+# An ignored key may hold a nested array over lines: a continuation
+# starting with '[' is array content, not a table header. Depth is
+# counted outside strings, comments, and multiline strings; an
+# unterminated ignored array, or a stray ']' closing nothing, refuses
+# instead of printing the payload section of a malformed file.
+expect_ok nestml '-v serial=0' 'nested ignored array over lines' <<'EOF'
+ignored=[
+ ["a","b"],
+ ["c"],
+]
+[payload]
+kernel_args=["-v", "serial=0"]
+EOF
+
+expect_ok nestdeep '-v' 'deeply nested ignored array over lines' <<'EOF'
+ignored=[
+ [[
+  ["x"],
+ ]],
+]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok nestafter '-v' 'nested ignored array after the payload' <<'EOF'
+[payload]
+kernel_args=["-v"]
+ignored=[["x"],
+ ["y"]]
+[other]
+z=1
+EOF
+
+expect_ok nestwrongtable '-v' 'nested kernel_args-shaped array under another table' <<'EOF'
+[other]
+kernel_args=[
+ ["x"],
+]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok neststrbracket '-v' 'brackets inside nested strings and comments' <<'EOF'
+ignored=[
+ ["[payload]"],
+ ["]#"],
+] # ]]]
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_ok nestunterminated '-v' 'unterminated ignored array after payload stays lenient' <<'EOF'
+[payload]
+kernel_args=["-v"]
+ignored=[
+ ["x"],
+EOF
+
+expect_rc nestswallow 1 'unterminated ignored array swallowing the payload' 'has no kernel_args array' <<'EOF'
+ignored=[
+ ["x"],
+[payload]
+kernel_args=["-v"]
+EOF
+
+expect_rc neststrayclose 1 'stray closing bracket outside any array' 'malformed kernel_args array' <<'EOF'
+ignored=]
+[payload]
+kernel_args=["-v"]
+EOF
+
 [ "$fail" -eq 0 ] || exit 1
 echo "kernel-args: pass"

@@ -18,7 +18,12 @@ dts="$here/pa1q-overlay.dts"
 out=${OUT:-"$here/out"}
 dtc=${DTC:-dtc}
 
-command -v "$dtc" >/dev/null 2>&1 || { echo "board: missing $dtc" >&2; exit 1; }
+# Every later external guarded by name up front: a missing dd/awk/cut
+# otherwise surfaced as a bare 127 (or a misleading count FAIL) halfway
+# through, after dtc had already compiled the overlay.
+for tool in "$dtc" mkdir rm cat awk cut wc tr grep od dd; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "board: missing $tool" >&2; exit 1; }
+done
 # Only the documented forms run: a typoed first argument used to fall through
 # to the overlay-only checks and print a pass for a firmware check that
 # never happened.

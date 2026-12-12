@@ -1186,6 +1186,29 @@ if [ "$rc" != 0 ] || grep -qF "board: missing" "$work/farm.log" ||
     fail=1
 fi
 
+# Each later external missing refuses by name up front (rc 1, exact
+# line), never a bare 127 at first use: dd in the firmware walk, awk
+# and cut in the overlay counts, grep/od/wc/tr in the FDT scan.
+for t in mkdir rm cat grep awk cut wc tr od dd; do
+    farmx=$work/farm-no-$t
+    rm -rf "$farmx"
+    mkdir -p "$farmx"
+    for u in dirname mkdir rm cat grep awk cut wc tr od dd; do
+        [ "$u" = "$t" ] && continue
+        ln -sf "$(command -v "$u")" "$farmx/$u" ||
+            { echo "board-check-test: FAIL: cannot farm $u" >&2; exit 1; }
+    done
+    ln -sf "$real_dtc" "$farmx/dtc"
+    rc=0
+    PATH="$farmx" OUT="$work/farm-no-$t-out" "$here/check.sh" \
+        >"$work/farm-no-$t.log" 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -qxF "board: missing $t" "$work/farm-no-$t.log"; then
+        echo "board-check-test: FAIL: missing $t gave rc $rc without its exact refusal" >&2
+        cat "$work/farm-no-$t.log" >&2
+        fail=1
+    fi
+done
+
 # A read-only (444) firmware file is readable enough: the refusal is
 # on unreadability, not writability. Non-root only: uid 0 writes anyway.
 if [ "$(id -u)" != 0 ]; then

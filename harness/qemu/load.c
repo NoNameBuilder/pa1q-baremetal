@@ -187,6 +187,26 @@ int main(int argc, char **argv) {
         }
         memset(&request, 0, sizeof(request));
         request.address = video_pa;
+        // Test seam for the zero-block refusal below: dimensions inside
+        // pa1q_video_setup limits but outside BootProgress geometry
+        // (width > 8192, height < 294) make pa1q_video_boot_args zero
+        // the block. Unset/empty keeps the panel defaults, like a
+        // request with width/height 0 in the module.
+        {
+            const char *width_env = getenv("PA1Q_VIDEO_WIDTH");
+            const char *height_env = getenv("PA1Q_VIDEO_HEIGHT");
+
+            if (width_env && *width_env &&
+                parse_size(width_env, &request.width) != 0) {
+                fprintf(stderr, "load: bad PA1Q_VIDEO_WIDTH\n");
+                return 2;
+            }
+            if (height_env && *height_env &&
+                parse_size(height_env, &request.height) != 0) {
+                fprintf(stderr, "load: bad PA1Q_VIDEO_HEIGHT\n");
+                return 2;
+            }
+        }
         if (pa1q_video_setup(&request, &frame) != PA1Q_VIDEO_OK) {
             fprintf(stderr, "load: the video request is invalid\n");
             return 1;

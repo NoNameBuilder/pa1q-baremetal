@@ -170,10 +170,15 @@ fi
     -d TRIM_UNUSED_KSYMS --set-str UNUSED_KSYMS_WHITELIST ""
 
 export PATH=$ndk:$PATH
-MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
+# Clear every caller variable the kernel Makefile folds into flags by
+# origin-environment value (KAFLAGS, HOSTLDFLAGS, USERLDFLAGS,
+# HOSTLDLIBS, HOSTRUSTFLAGS) plus CROSS_COMPILE (scripts/Makefile.clang
+# builds the clang --prefix from it) and the CPATH include/lib trio
+# clang/gcc honor for host tools.
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 olddefconfig
 # `modules` is not for the modules: it is what writes the complete
 # Module.symvers, including the built-in exports a module links against.
-MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
+MAKEFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= KCFLAGS= KAFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CROSS_COMPILE= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= make -C "$build" ARCH=arm64 LLVM=1 -j"$jobs" Image modules
 [ -s "$build/arch/arm64/boot/Image" ] ||
     { echo "build-kernel: make left no Image at $build/arch/arm64/boot/Image" >&2; exit 1; }
 check_image "$build/arch/arm64/boot/Image" ||

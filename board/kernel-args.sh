@@ -162,6 +162,17 @@ line=$(LC_ALL=C awk '
     # opened on the entry line must be closed out).
     {
         in_mlq_line = (mlq != "")
+        # Ignored-array depth, counted by the same scan below (brackets
+        # outside strings, comments, and multiline strings): a line that
+        # opens inside an ignored key array is array content, not
+        # structure, so a nested continuation like ["x"] must not run
+        # the header rule. The snapshot is taken at line start, so the
+        # opening line itself still runs the entry rule; the kernel_args
+        # entry assignments and the array close reset the depth, since
+        # the inside-block owns those lines and the scan does not run.
+        # A ']' at depth 0 outside the array closes nothing: malformed.
+        in_arr_line = (arr_depth > 0)
+        count_depth = !inside
         if (!inside || in_mlq_line) {
             mlq_s = $0; mlq_n = length(mlq_s); mlq_i = 1
             while (mlq_i <= mlq_n) {
@@ -184,11 +195,16 @@ line=$(LC_ALL=C awk '
                     }
                     continue
                 }
+                if (count_depth && mlq_c == "[") arr_depth++
+                else if (count_depth && mlq_c == "]") {
+                    if (arr_depth > 0) arr_depth--
+                    else bad = 1
+                }
                 mlq_i++
             }
         }
     }
-    /^[[:space:]]*\[/ && !in_mlq_line {
+    /^[[:space:]]*\[/ && !in_mlq_line && !in_arr_line {
         if (!(opening && !opened)) {
             # Scan to the closing bracket outside quotes: a ']' inside a
             # quoted name (["x]y"]) is content, not the close. An array
@@ -244,7 +260,7 @@ line=$(LC_ALL=C awk '
     # key/string ("[payload]", "[" cases), that prefix is a bad header.
     # A lone BOM prefix stays exempt: only a leading BOM is stripped
     # (NR==1 above), and a line-2 BOM header is pinned as a non-header.
-    !inside && !in_mlq_line {
+    !inside && !in_mlq_line && !in_arr_line {
         ah_i = index($0, "[")
         if (ah_i > 0) {
             ah_pfx = substr($0, 1, ah_i - 1)
@@ -256,7 +272,7 @@ line=$(LC_ALL=C awk '
             }
         }
     }
-    /^[[:space:]]*[^=]*=/ && !in_mlq_line && index($0, "kernel_args") > 0 {
+    /^[[:space:]]*[^=]*=/ && !in_mlq_line && !in_arr_line && index($0, "kernel_args") > 0 {
         # Only the [payload] array (or a table-less file) is the boot list:
         # an array under any other table is a different setting, and a
         # second kernel_args must not concatenate onto the first. A root
@@ -267,11 +283,11 @@ line=$(LC_ALL=C awk '
         sub(/=.*/, "", key)
         keyparse(key)
         if (!inside && kn == 2 && k1 == "payload" && k2 == "kernel_args" && !any_table && !done_payload) {
-            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR; arr_depth = 0
         } else if (!inside && kn == 1 && k1 == "kernel_args" && !any_table && !done_root) {
-            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "root"; entry = NR
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "root"; entry = NR; arr_depth = 0
         } else if (!inside && kn == 1 && k1 == "kernel_args" && table == "payload" && !done_payload) {
-            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR
+            inside = 1; opening = 1; opened = 0; after_value = 0; mode = "payload"; entry = NR; arr_depth = 0
         }
     }
     inside {
@@ -365,7 +381,7 @@ line=$(LC_ALL=C awk '
                     if (after_value && nc > 1) bad = 1
                 }
                 if (after ~ /[^[:space:]]/) bad = 1
-                inside = 0; opening = 0; opened = 0; after_value = 0
+                inside = 0; opening = 0; opened = 0; after_value = 0; arr_depth = 0
                 if (mode == "payload") done_payload = 1; else done_root = 1
             } else if (junk(s)) {
                 bad = 1
@@ -405,6 +421,11 @@ line=$(LC_ALL=C awk '
             print "kernel-args: malformed kernel_args array in " FILENAME > "/dev/stderr"
             exit 1
         }
+        # No arr_depth check here: an unterminated ignored array after
+        # the payload stays lenient like other ignored-section damage
+        # (pinned ignoredunterm). One opening before [payload] swallows
+        # the header and entry lines, so done_payload never sets and
+        # the shell refuses with no output instead.
         # The loader boot-args token caps the joined line at 1023 bytes
         # (injector/params.h PA1Q_CMDLINE_BYTES); refuse here, where the
         # metacharacter alphabet is already refused, not at jump time.

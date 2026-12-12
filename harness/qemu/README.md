@@ -67,6 +67,7 @@ Environment overrides, used to mirror a phone failure without touching the phone
 | `PA1Q_WAIT` | seconds `test.sh` waits before dumping guest RAM (default 12) |
 | `PA1Q_ADT` | use an existing ADT instead of the generated virt one |
 | `PA1Q_VIDEO` | physical address for the `Video` block, built by `pa1q_video.c` |
+| `PA1Q_VIDEO_WIDTH`/`PA1Q_VIDEO_HEIGHT` | framebuffer dimensions handed to `pa1q_video_setup` (default unset: panel 1080x2340). Test seam only: values inside setup limits but outside BootProgress geometry refuse in `load` instead of booting headless |
 | `PA1Q_PANIC_LOG` | physical address for the embedded panic log (test.sh) |
 | `PANIC_PA` | physical address for the embedded panic log (boot.sh, default 0x51000000) |
 | `NVRAM_SIZE` | bank size written to `chosen` for `boot.sh`; `0` panics in `IONVRAM.cpp:1432` (default 8192) |

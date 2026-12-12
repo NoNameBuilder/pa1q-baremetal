@@ -1267,18 +1267,24 @@ echo "qemu-load: pass: an unaligned framebuffer base is refused at the parser"
 probe_dir=$out/loadprobe
 _mpidr_set=
 _video_set=
+_width_set=
+_height_set=
 expect_load() { # NAME WANT_RC WANT_ERR BASE SIZE
     _name=$1; _want_rc=$2; _want_err=$3; _base=$4; _size=$5
     rm -rf "$probe_dir"
     mkdir -p "$probe_dir"
     if [ -n "$_mpidr_set" ]; then export BOOT_MPIDR="$_mpidr_val"; else unset BOOT_MPIDR; fi
     if [ -n "$_video_set" ]; then export PA1Q_VIDEO="$_video_val"; else unset PA1Q_VIDEO; fi
+    if [ -n "$_width_set" ]; then export PA1Q_VIDEO_WIDTH="$_width_val"; else unset PA1Q_VIDEO_WIDTH; fi
+    if [ -n "$_height_set" ]; then export PA1Q_VIDEO_HEIGHT="$_height_val"; else unset PA1Q_VIDEO_HEIGHT; fi
     _rc=0
     "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" "$_base" "$_size" \
         >"$out/probe.out" 2>"$out/probe.err" || _rc=$?
-    unset PA1Q_VIDEO BOOT_MPIDR
+    unset PA1Q_VIDEO BOOT_MPIDR PA1Q_VIDEO_WIDTH PA1Q_VIDEO_HEIGHT
     _video_set=
     _mpidr_set=
+    _width_set=
+    _height_set=
     if [ "$_rc" != "$_want_rc" ]; then
         echo "qemu-load: FAIL: $_name gave rc=$_rc, want $_want_rc" >&2
         cat "$out/probe.err" >&2
@@ -1344,6 +1350,23 @@ _video_set=1; _video_val="0x7ff67000"
 expect_load "PA1Q_VIDEO bar crossing a 1 GiB block refused" 1 "load: the framebuffer bar crosses a 1 GiB block boundary" 0x60000000 0x4000000
 _video_set=1; _video_val="0x7ff60000"
 expect_load "PA1Q_VIDEO whole frame crossing the block, bar inside, accepted" 0 "" 0x60000000 0x4000000
+# Zero-video-block seam: PA1Q_VIDEO_WIDTH/HEIGHT inside setup limits but
+# outside BootProgress geometry (width > 8192, height < 294) make
+# pa1q_video_boot_args zero the block; load refuses instead of booting
+# headless. Bad spellings refuse rc2 at the shared parser; empty or
+# unset keeps the panel defaults.
+_video_set=1; _video_val="0x50000000"; _width_set=1; _width_val="8193"
+expect_load "PA1Q_VIDEO_WIDTH beyond BootProgress limit refused" 1 "load: PA1Q_VIDEO geometry is outside the BootProgress limits" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000000"; _height_set=1; _height_val="100"
+expect_load "PA1Q_VIDEO_HEIGHT below BootProgress minimum refused" 1 "load: PA1Q_VIDEO geometry is outside the BootProgress limits" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000000"; _width_set=1; _width_val="junk"
+expect_load "bad PA1Q_VIDEO_WIDTH" 2 "load: bad PA1Q_VIDEO_WIDTH" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000000"; _height_set=1; _height_val="010"
+expect_load "bad PA1Q_VIDEO_HEIGHT" 2 "load: bad PA1Q_VIDEO_HEIGHT" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000000"; _width_set=1; _width_val=""
+expect_load "empty PA1Q_VIDEO_WIDTH means panel default" 0 "" 0x60000000 0x4000000
+_video_set=1; _video_val="0x50000000"; _width_set=1; _width_val="1080"
+expect_load "PA1Q_VIDEO_WIDTH at the panel width accepted" 0 "" 0x60000000 0x4000000
 
 # Ordering failures: a rejected layout writes nothing, a bad Mach-O is
 # refused by the layout check, and an unwritable output directory fails
@@ -1452,7 +1475,7 @@ echo "qemu-load: pass: layout.env happy-run values are exact"
 echo "qemu-load: pass: window.bin carries the full window size"
 rm -rf "$probe_dir"
 mkdir -p "$probe_dir"
-unset PA1Q_VIDEO BOOT_MPIDR
+unset PA1Q_VIDEO BOOT_MPIDR PA1Q_VIDEO_WIDTH PA1Q_VIDEO_HEIGHT
 "$out/load" "$kernel" "$out/virt.adt" "$probe_dir" 0x60000000 0x4000000 \
     >"$out/probe.out" 2>"$out/probe.err" || {
     echo "qemu-load: FAIL: the summary probe run was refused" >&2
@@ -3017,6 +3040,28 @@ if [ "$_rc" != 1 ] || ! grep -qxF "qemu-boot: missing python3" "$out/nopython3.e
     exit 1
 fi
 echo "qemu-load: pass: a missing python3 is refused by name"
+# head is a later external (the window-prefix cut): without the guard
+# it surfaced as a bare 127 after the load had already run.
+mkdir -p "$out/noheadmode-bin"
+for _t in dirname python3 wc tr cp mkdir rm head; do
+    [ "$_t" = head ] && continue
+    ln -sf "$(command -v "$_t")" "$out/noheadmode-bin/$_t" || { echo "qemu-load: FAIL: cannot farm $_t" >&2; exit 1; }
+done
+for _t in "$cc" "$cross_cc" "$cross_ld" "$qemu"; do
+    ln -sf "$(command -v "$_t")" "$out/noheadmode-bin/${_t##*/}" || { echo "qemu-load: FAIL: cannot farm $_t" >&2; exit 1; }
+done
+_oldpath=$PATH
+_rc=0
+PATH="$out/noheadmode-bin" CC="$cc" CROSS_CC="$cross_cc" CROSS_LD="$cross_ld" \
+    QEMU="$qemu" PA1Q_KERNEL="$out/fake.macho" STUB_BIN="$out/stub0.bin" \
+    "$here/boot.sh" >"$out/nohead.out" 2>"$out/nohead.err" || _rc=$?
+PATH="$_oldpath"
+if [ "$_rc" != 1 ] || ! grep -qxF "qemu-boot: missing head" "$out/nohead.err"; then
+    echo "qemu-load: FAIL: a missing head gave rc=$_rc without its refusal" >&2
+    cat "$out/nohead.err" >&2
+    exit 1
+fi
+echo "qemu-load: pass: a missing head is refused by name"
 # The kernel default is the repo out/ path: an empty PA1Q_KERNEL picks
 # it and names it when absent (skipped where a built kernel sits there).
 _default_kernel="$(cd "$here/../.." && pwd)/out/kernel/pa1q-kernel.macho"

@@ -121,7 +121,7 @@ fi
 # Caller CC/LD/OBJCOPY/XXD/STRIP would bypass the NDK guard above:
 # injector/build.sh takes env tools first, so clear them (empty
 # triggers its ${VAR:-default} NDK resolution).
-PATH=$ndk:$PATH CC= LD= OBJCOPY= XXD= STRIP= MAKEFLAGS= KCFLAGS= KAFLAGS= EXTRA_CFLAGS= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= KERNEL_DIR="$build" SYMVERS="$symvers" \
+PATH=$ndk:$PATH CC= LD= OBJCOPY= XXD= STRIP= MAKEFLAGS= KCFLAGS= KAFLAGS= EXTRA_CFLAGS= HOSTCFLAGS= HOSTCXXFLAGS= USERCFLAGS= HOSTLDFLAGS= USERLDFLAGS= HOSTLDLIBS= HOSTRUSTFLAGS= CPATH= C_INCLUDE_PATH= LIBRARY_PATH= KERNEL_DIR="$build" SYMVERS="$symvers" \
     "$scratch/injector/build.sh"
 
 [ -s "$scratch/injector/pa1q_handoff.ko" ] ||
