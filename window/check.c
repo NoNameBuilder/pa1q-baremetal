@@ -957,6 +957,14 @@ int main(void) {
     put64(image + 32 + 0x18, TEXT_VMADDR + 0x1000); // __TEXT overlaps __DATA
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_OVERLAP, "overlap rejected");
 
+    // Page-rounded overlap: __TEXT vmsize 0x1001 ends before __DATA at
+    // +0x1800 exactly, but both rounded ranges cover the same 16 KiB page.
+    build_macho(image, ENTRY_VMADDR, TEXT_VMADDR + 0x1800);
+    put64(image + 32 + 0x20, 0x1001);
+    put64(image + 32 + 0x30, 0x1000);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_OVERLAP,
+          "a same-page overlap is rejected");
+
     build_macho(image, ENTRY_VMADDR + 1, DATA_VMADDR); // entry not 4-byte aligned
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY, "unaligned entry rejected");
 
@@ -970,6 +978,10 @@ int main(void) {
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     put32(image + 0x0c, 1);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO, "wrong filetype rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 0x18, 0x80000000u); // MH_DYLIB_IN_CACHE
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_NOT_MACHO,
+          "a dyld-cache header flag is rejected");
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
     CHECK(pa1q_parse_kernel(image, 20, &kernel) == PA1Q_ERR_TRUNCATED, "a truncated header is rejected");
     build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
@@ -1028,6 +1040,10 @@ int main(void) {
     build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
           "an entry in a non-executable segment is rejected");
+    build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
+    put32(image + 32 + 0x3c, 4); // initprot execute only, no read
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
+          "an entry in an execute-only segment is rejected");
     build_macho(image, LINK_VMADDR, DATA_VMADDR);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_ENTRY,
           "an entry in the fileless tail is rejected");
@@ -1253,10 +1269,30 @@ int main(void) {
     put64(image + 32 + 0x18, 0);
     put64(image + 32 + 0x20, 0);
     put64(image + 32 + 0x30, 0);
+    put32(image + 32 + 0x3c, 0);
     put32(image + 104 + 0x3c, 5);
     CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
           kernel.count == 2 && kernel.base == DATA_VMADDR,
           "__PAGEZERO is skipped and the base is the lowest real segment");
+
+    // A stored segment at address zero is not __PAGEZERO: it would put
+    // virtBase at 0. The entry sits inside it, so only this refusal stops it.
+    build_macho(image, 0x800, DATA_VMADDR);
+    put64(image + 32 + 0x18, 0);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_ERR_SEGMENT,
+          "a segment at address zero is rejected");
+
+    // A small __PAGEZERO (nonzero vmsize, no file bytes, no protection)
+    // is skipped like the large one, not stored as a cheap base.
+    build_macho(image, DATA_VMADDR + 0x100, DATA_VMADDR);
+    put64(image + 32 + 0x18, 0);
+    put64(image + 32 + 0x20, 0x1000);
+    put64(image + 32 + 0x30, 0);
+    put32(image + 32 + 0x3c, 0);
+    put32(image + 104 + 0x3c, 5);
+    CHECK(pa1q_parse_kernel(image, IMAGE_SIZE, &kernel) == PA1Q_OK &&
+          kernel.count == 2 && kernel.base == DATA_VMADDR,
+          "a small __PAGEZERO is skipped, not stored");
 
     // A zero vmsize carrying file bytes is malformed (filesize past
     // vmsize), not a PAGEZERO: skipping it would zero-fill promised bytes.
@@ -1646,23 +1682,24 @@ int main(void) {
                          PA1Q_DEFAULT_WINDOW, video, command_line, window, &layout);
     CHECK(status == PA1Q_ERR_SPACE, "a segment span wider than the window is rejected");
 
-    // The span guard's own clause: segments at 0 and near 2^64 make
+    // The span guard's own clause: segments at 0x4000 and near 2^64 make
     // end-base wrap to a small span, so only the wrapped-span refusal
     // (each segment alone fits) rejects it. Deleting the guard lets
-    // the placement chain wrap back to a small used and pass.
+    // the placement chain wrap back to a small used and pass. (Not
+    // address 0: a stored segment there now refuses as SEGMENT.)
     {
         uint64_t u = 0;
         uint64_t p = 0;
 
         build_macho(image, ENTRY_VMADDR, DATA_VMADDR);
-        put64(image + 32 + 0x18, 0);
+        put64(image + 32 + 0x18, 0x4000);
         put64(image + 32 + 0x20, 0x1000);
         put64(image + 32 + 0x30, 0x1000);
         put64(image + 104 + 0x18, 0xfffffffffffff000ull);
         put64(image + 104 + 0x20, 0xfff);
         put64(image + 104 + 0x30, 0xfff);
         put64(image + 176 + 0x20, 0);
-        put64(image + 520, 0x800);
+        put64(image + 520, 0x4800);
         CHECK(pa1q_layout_check(image, IMAGE_SIZE, adt.bytes, adt_size,
                                 sizeof(ramdisk), sizeof(trust),
                                 PA1Q_DEFAULT_WINDOW, window_base,
@@ -2856,7 +2893,8 @@ int main(void) {
     }
 
     // Sixty-four segments: the parser cap. The layout loop must stop at
-    // the count, not read one segment past the array.
+    // the count, not read one segment past the array. The pads are one
+    // 16 KiB page each: 4 KiB spacing would share a page and overlap.
     {
         uint8_t *command = big_image + 32;
         uint8_t *thread;
@@ -2871,12 +2909,12 @@ int main(void) {
         command += segment(command, "__TEXT", TEXT_VMADDR, TEXT_VMSIZE,
                            TEXT_FILEOFF, TEXT_FILESIZE, 5);
         for (uint32_t index = 1; index < 62; index++) {
-            command += segment(command, "__PAD", TEXT_VMADDR + TEXT_VMSIZE + (index - 1) * 0x1000,
-                               0x1000, 0, 0, 1);
+            command += segment(command, "__PAD", TEXT_VMADDR + TEXT_VMSIZE + (index - 1) * 0x4000,
+                               0x4000, 0, 0, 1);
         }
-        command += segment(command, "__DATA", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x1000,
+        command += segment(command, "__DATA", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x4000,
                            DATA_VMSIZE, DATA_FILEOFF, DATA_FILESIZE, 3);
-        command += segment(command, "__LINKEDIT", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x1000 + DATA_VMSIZE,
+        command += segment(command, "__LINKEDIT", TEXT_VMADDR + TEXT_VMSIZE + 61 * 0x4000 + DATA_VMSIZE,
                            LINK_VMSIZE, 0, 0, 1);
         thread = command;
         memset(thread, 0, 288);

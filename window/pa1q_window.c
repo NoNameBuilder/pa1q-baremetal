@@ -71,7 +71,10 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
     if (image == 0 || kernel == 0) { return PA1Q_ERR_TRUNCATED; }
     if (size < 32) { return PA1Q_ERR_TRUNCATED; }
     if (rd32(image) != 0xfeedfacf || rd32(image + 4) != 0x0100000c ||
-        rd32(image + 8) != 0 || rd32(image + 12) != 2) {
+        rd32(image + 8) != 0 || rd32(image + 12) != 2 ||
+        (rd32(image + 24) & 0x80000000u) != 0) {
+        // MH_DYLIB_IN_CACHE: XNU's start.s hangs or slides from the first
+        // segment when it is set, not from the lowest vmaddr used below.
         return PA1Q_ERR_NOT_MACHO;
     }
     if (rd32(image + 20) > size - 32) { return PA1Q_ERR_COMMANDS; }
@@ -94,6 +97,17 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
             struct pa1q_segment *segment;
 
             if (length < 72 || rd32(image + offset + 64) > (length - 72) / 80) { return PA1Q_ERR_SEGMENT; }
+            if (rd64(image + offset + 24) == 0) {
+                // Address zero is __PAGEZERO only with no file bytes and
+                // no protection: skip it, never store it as the base. Any
+                // other segment at zero would write virtBase 0.
+                if (rd64(image + offset + 48) == 0 &&
+                    rd32(image + offset + 60) == 0) {
+                    offset += length;
+                    continue;
+                }
+                return PA1Q_ERR_SEGMENT;
+            }
             if (rd64(image + offset + 32) == 0 && rd64(image + offset + 48) != 0) {
                 // File bytes past a zero vmsize: malformed, not __PAGEZERO.
                 // Skipping it would zero-fill a range the header promised.
@@ -144,15 +158,29 @@ int pa1q_parse_kernel(const uint8_t *image, uint64_t size, struct pa1q_kernel *k
             if (segment->address < kernel->base) { kernel->base = segment->address; }
             if (segment->address + segment->size > kernel->end) { kernel->end = segment->address + segment->size; }
             if (kernel->entry - segment->address < segment->file_size &&
-                (segment->protection & 4) != 0) {
+                (segment->protection & 5) == 5) {
                 executable = 1;
             }
-            for (uint32_t other = 0; other < index; other++) {
-                const struct pa1q_segment *o = &kernel->segments[other];
+            {
+                // Overlap on 16 KiB-page-rounded ranges (arm64): two
+                // segments sharing a page collide even when their exact
+                // ranges are disjoint. The end saturates at ~0 instead
+                // of wrapping when the last page is at the top.
+                uint64_t start = segment->address & ~(uint64_t)16383;
+                uint64_t end = segment->address + segment->size;
 
-                if (segment->address < o->address + o->size &&
-                    o->address < segment->address + segment->size) {
-                    return PA1Q_ERR_OVERLAP;
+                end = end > ~(uint64_t)0 - 16383ull ? ~(uint64_t)0
+                    : (end + 16383) & ~(uint64_t)16383;
+                for (uint32_t other = 0; other < index; other++) {
+                    const struct pa1q_segment *o = &kernel->segments[other];
+                    uint64_t other_start = o->address & ~(uint64_t)16383;
+                    uint64_t other_end = o->address + o->size;
+
+                    other_end = other_end > ~(uint64_t)0 - 16383ull ? ~(uint64_t)0
+                        : (other_end + 16383) & ~(uint64_t)16383;
+                    if (start < other_end && other_start < end) {
+                        return PA1Q_ERR_OVERLAP;
+                    }
                 }
             }
         }

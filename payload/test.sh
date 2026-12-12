@@ -1255,7 +1255,7 @@ check_fail "segment flags top byte" "$out/patched.macho" "$out/phone.bin" \
 cp "$out/pa1q-test.macho" "$out/patched.macho"
 patch32 "$out/patched.macho" 92 4
 check_fail "initprot four" "$out/patched.macho" "$out/phone.bin" \
-    "the segment is read+execute exactly"
+    "the Mach-O parses"
 cp "$out/pa1q-test.macho" "$out/patched.macho"
 patch64 "$out/patched.macho" 56 4294963200
 patch64 "$out/patched.macho" 376 4294963200
