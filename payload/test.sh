@@ -1645,3 +1645,20 @@ grep -qxF -- '              "boot_args MemorySizeActual is the window size");' "
 grep -qxF -- '    uint8_t header[PA1Q_PAYLOAD_FILEOFF];' "$here/macho.c" ||
     { echo "payload: FAIL: a round-49 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-49 pins present"
+
+# Round-50: source pins for literal/cast drift sites and
+# the code pointer initializer the fail label frees.
+grep -qxF -- '    at[0] = (uint8_t)value;' "$here/check.c" &&
+grep -qxF -- '    uint8_t *code = NULL;' "$here/check.c" &&
+grep -qxF -- '    CHECK(rd32(image + 0x18) == 0, "the header flags word is zero");' "$here/check.c" &&
+grep -qxF -- '    CHECK(rd32(image + 32 + 68) == 0, "the segment flags word is zero");' "$here/check.c" &&
+grep -qxF -- '    window = malloc(PA1Q_DEFAULT_WINDOW);' "$here/check.c" &&
+grep -qxF -- '        put32(copy + 20, 72 + 288 + 72);' "$here/check.c" &&
+grep -qxF -- '#define PA1Q_PAYLOAD_VMADDR 0x100000000ull' "$here/macho.c" &&
+grep -qxF -- '#define PA1Q_PAYLOAD_MAX 0x10000ull' "$here/macho.c" &&
+grep -qxF -- '    put32(header + 0x00, 0xfeedfacf);       // MH_MAGIC_64' "$here/macho.c" &&
+grep -qxF -- '    put32(header + 0x14, 72 + 288);         // sizeofcmds' "$here/macho.c" &&
+grep -qxF -- '    command = header + 32;' "$here/macho.c" &&
+grep -qxF -- '    int ok = out != NULL &&' "$here/macho.c" ||
+    { echo "payload: FAIL: a round-50 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-50 pins present"
