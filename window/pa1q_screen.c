@@ -76,6 +76,14 @@ void pa1q_screen_redraw(struct pa1q_screen *s)
         !s->row_bytes || !s->height || (s->row_bytes & 3ul) != 0) {
         return;
     }
+    // A font height past 64 would index the glyph table out of bounds
+    // below, and the fill count row_bytes * height would wrap on huge
+    // dimensions: refuse the whole redraw, like an unaligned pitch.
+    // The in-tree font is 8x16, so 64 is a generous ceiling. row_bytes is
+    // nonzero here (checked above), so the division is safe.
+    if (s->font.height > 64 || s->height > ~0UL / s->row_bytes) {
+        return;
+    }
     // Fill the whole frame, not just a strip: a full-screen colour change is
     // unmistakable on a phone held at arm's length, and it still says which
     // step was reached when the font is missing. The count is the pitch times
@@ -88,7 +96,7 @@ void pa1q_screen_redraw(struct pa1q_screen *s)
     // read at the wrong stride (and shifted past the byte), so it draws
     // colour only, exactly like a missing font.
     if (!s->font.present || !s->font.data || !s->font.width ||
-        s->font.width > 8 || !s->font.height) {
+        s->font.width > 8 || !s->font.height || s->font.height > 64) {
         return;
     }
     ink = text_color(s->bar);

@@ -63,6 +63,18 @@ static int canary_intact(const struct frame *f)
     return 1;
 }
 
+static int frame_untouched(const struct frame *f)
+{
+    size_t index;
+
+    for (index = 0; index < f->frame_bytes; index++) {
+        if (f->base[index] != FRAME_BYTE) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void add(struct pa1q_screen *s, const char *fmt, ...)
 {
     va_list ap;
@@ -543,6 +555,61 @@ static void test_font_guards(void)
     }
 }
 
+// A font taller than 64, and dimensions whose row_bytes*height fill
+// count would wrap, refuse the whole redraw: the frame stays untouched.
+static void test_tall_font_and_overflow(void)
+{
+    static unsigned char tall_glyphs[256 * 65];
+    struct frame f;
+    struct pa1q_screen s;
+    struct pa1q_font font;
+
+    // Height 65: every glyph byte is solid, so without the ceiling the
+    // 'A' glyph (offset 65*65, 65 rows) would paint ink.
+    memset(&s, 0, sizeof s);
+    memset(tall_glyphs, 0xff, sizeof tall_glyphs);
+    memset(&font, 0, sizeof font);
+    font.present = 1;
+    font.width = 8;
+    font.height = 65;
+    font.data = tall_glyphs;
+    check(frame_init(&f, 256, 256) == 0, "allocate the tall-font frame");
+    pa1q_screen_begin(&s, f.base, 256, 256, 1, &font);
+    add(&s, "AAAA");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(frame_untouched(&f), "a taller-than-64 font painted anything");
+    check(canary_intact(&f), "the tall-font redraw ran past the frame");
+    free(f.base);
+
+    // Height ~0UL: row_bytes*height wraps, so the fill must be refused
+    // before it starts. The real frame stays small; only the dims lie.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 64) == 0, "allocate the huge-height frame");
+    pa1q_screen_begin(&s, f.base, 256, ~0UL, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(frame_untouched(&f), "a ~0UL height painted anything");
+    check(canary_intact(&f), "the huge-height redraw ran past the frame");
+    free(f.base);
+
+    // Pitch ~0UL/2+1 (a multiple of 4) at height 2: the product wraps
+    // to zero, so neither dimension is huge alone, yet the fill count
+    // would wrap.
+    memset(&s, 0, sizeof s);
+    make_font(&font);
+    check(frame_init(&f, 256, 64) == 0, "allocate the overflow-pitch frame");
+    pa1q_screen_begin(&s, f.base, ~0UL / 2 + 1, 2, 1, &font);
+    add(&s, "A");
+    s.bar = PA1Q_STAGE_FB;
+    pa1q_screen_redraw(&s);
+    check(frame_untouched(&f), "an overflowing pitch painted anything");
+    check(canary_intact(&f), "the overflow-pitch redraw ran past the frame");
+    free(f.base);
+}
+
 // Clip edges: a glyph that ends exactly at the row width draws, and a
 // glyph cut by the frame bottom keeps the rows that fit.
 static void test_clip_edges(void)
@@ -931,6 +998,7 @@ int main(void)
     test_small_font_flush_fit();
     test_wide_pitch_last_column();
     test_font_guards();
+    test_tall_font_and_overflow();
     test_clip_edges();
     test_long_line();
     test_unaligned_pitch();
