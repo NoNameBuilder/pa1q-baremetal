@@ -1507,3 +1507,19 @@ grep -qxF -- '             fwrite(header, 1, sizeof(header), out) == sizeof(head
 grep -qxF -- '             fwrite(payload, 1, length, out) == length;' "$here/macho.c" ||
     { echo "payload: FAIL: a round-32 source pin line moved or vanished" >&2; exit 1; }
 echo "payload: pass: round-32 pins present"
+
+# Round-33: source pins for seven currently-equivalent sites (the
+# count==1 CHECK gated by parse-OK, kernel.base identical to the
+# sole segment address, vmsize fitting u32 under the size gate,
+# check.c long size fitting every oracle input, put64 high word
+# fitting u16 oracle-wide, four misaligned-block fabrications,
+# video_index bounded by 6).
+grep -qxF -- '    CHECK(kernel.count == 1, "one segment");' "$here/check.c" &&
+grep -qxF -- '    CHECK(kernel.base == 0x100000000ull, "the segment is linked at 0x100000000");' "$here/check.c" &&
+grep -qxF -- '    uint64_t vmsize;' "$here/macho.c" &&
+grep -qxF -- '    long size;' "$here/check.c" &&
+grep -qxF -- '    put32(at + 4, (uint32_t)(value >> 32));' "$here/macho.c" &&
+[ "$(grep -cF 'put32(copy + 16, 3);' "$here/check.c")" = 4 ] &&
+grep -qxF -- '        uint32_t video_index;' "$here/check.c" ||
+    { echo "payload: FAIL: a round-33 source pin line moved or vanished" >&2; exit 1; }
+echo "payload: pass: round-33 pins present"
