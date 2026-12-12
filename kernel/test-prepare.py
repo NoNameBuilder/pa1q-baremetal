@@ -543,6 +543,11 @@ def main():
         struct.pack_into('<Q', long17, 368, DATA_VA + 1)
         expect_refusal(tmp, 'longseg17.macho', bytes(long17),
                        'duplicate section __DATA_CONST_123,__kalloc_type_12')
+        # Round-25: the section-name read is also exactly 16 bytes:
+        # the refusal's closing paren proves no 17th byte (the
+        # segname's first char) rides along.
+        expect_refusal(tmp, 'longsect17.macho', bytes(long17),
+                       'duplicate section __DATA_CONST_123,__kalloc_type_12)')
 
         # Only one of two views carries a symbol: the inferred stride would
         # double and skip the second view. Refuse on the skipped view shape.
@@ -648,6 +653,13 @@ def main():
         struct.pack_into('<Q', vmhi, 64, 0x2400)
         expect_refusal(tmp, 'vmhi.macho', vmhi,
                        'section __TEXT,__fips_hmacs lies outside its segment)')
+
+        # Round-25: one byte past the shrunk vmsize still refuses at
+        # parse (the +1 tolerance mutant would seal this image).
+        vmhi1 = bytearray(image)
+        struct.pack_into('<Q', vmhi1, 64, 0x241f)
+        expect_refusal(tmp, 'vmhi1.macho', vmhi1,
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
 
         # Parse containment, file-lo side alone: __kalloc_var's fileoff
         # 16 bytes below its segment's fileoff (its file end still fits).
@@ -772,6 +784,15 @@ def main():
         notext = bytearray(image)
         notext[104:120] = b'__texx' + b'\0' * 10
         expect_refusal(tmp, 'notext.macho', notext, 'no __TEXT,__text')
+
+        # Round-25: with both __text and __fips_hmacs renamed away,
+        # the missing-text refusal fires before the missing-seal one.
+        notextnofips = bytearray(image)
+        notextnofips[104:120] = b'__texx' + b'\0' * 10
+        at = notextnofips.find(b'__fips_hmacs\0\0\0\0')
+        expect(at > 0, 'fixture carries the __fips_hmacs section name', result)
+        notextnofips[at:at + 16] = b'__fipx_hmacs' + b'\0' * 4
+        expect_refusal(tmp, 'notextnofips.macho', notextnofips, ': no __TEXT,__text')
 
         nokalloc = bytearray(image)
         nokalloc[336:352] = b'__kalloc_tyz' + b'\0' * 4
@@ -1720,6 +1741,16 @@ def main():
         expect_refusal(tmp, 'zerofillmask2.macho', zfm2,
                        'lies outside its segment file range')
 
+        # Round-25: type 0x21 (bits 0 and 5) is not zerofill under the
+        # one-byte mask, so the same moved section refuses at parse
+        # under the segment message, not the acted-on file-range one.
+        zfm3 = bytearray(image)
+        struct.pack_into('<I', zfm3, 248, 0x21)
+        struct.pack_into('<Q', zfm3, 216, TEXT_VA - 0x400 + 0x2500)
+        struct.pack_into('<I', zfm3, 232, 0x2500)
+        expect_refusal(tmp, 'secttype21.macho', zfm3,
+                       '(section __TEXT,__fips_hmacs lies outside its segment)')
+
         # An 8-byte unknown load command is the smallest legal length:
         # length < 8 refuses undersized, and == 8 must still walk.
         len8 = bytearray(image)
@@ -2353,6 +2384,9 @@ def main():
                    '   kt_signature' in result.stdout,
                '--help must keep the raw docstring line break (no formatter wrap)',
                result)
+        expect(result.returncode == 0
+               and 'write here instead of in place' in result.stdout,
+               '--help must keep the --output help text', result)
 
         imgO10, _t = build(with_static_if=True)
         imgO10 = bytearray(imgO10)
